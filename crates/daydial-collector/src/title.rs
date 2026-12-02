@@ -1045,7 +1045,7 @@ fn extract_repo_from_dot_segments(core: &str) -> Option<String> {
     extract_github_repo_name(core)
 }
 
-/// Extracts clean `<repo>` name from an `<owner>/<repo>` token (e.g. `qingz/time-trace` -> `time-trace`)
+/// Extracts clean `<repo>` name from an `<owner>/<repo>` token (e.g. `octocat/daydial` -> `daydial`)
 /// so GitHub browser tabs automatically aggregate with VS Code & Terminal segments for the same repo.
 fn extract_github_repo_name(s: &str) -> Option<String> {
     let trimmed = s.trim();
@@ -1706,7 +1706,7 @@ mod tests {
         let edge_en = parse_window_context(
             "msedge.exe",
             "Edge",
-            "GitHub - qingz/time-trace: Native Windows Rust tracker and 7 more pages - Personal - Microsoft\u{200B} Edge",
+            "GitHub - octocat/time-trace: Native Windows Rust tracker and 7 more pages - Personal - Microsoft\u{200B} Edge",
         );
         assert!(edge_en.is_browser);
         assert_eq!(edge_en.site.as_deref(), Some("github.com"));
@@ -1724,24 +1724,24 @@ mod tests {
         let gh_pr = parse_window_context(
             "chrome.exe",
             "Chrome",
-            "(2) Fix UWP unwrapping · Pull Request #42 · qingz/time-trace - Google Chrome",
+            "(2) Fix UWP unwrapping · Pull Request #42 · octocat/time-trace - Google Chrome",
         );
         assert_eq!(gh_pr.site.as_deref(), Some("github.com"));
         assert_eq!(gh_pr.project.as_deref(), Some("time-trace"));
 
         // Additional GitHub tab formats (PR list, Issues list, file-at-branch, compare) -> clean repo name
-        let gh_prs = parse_window_context("brave.exe", "Brave", "Pull requests · qingz/time-trace - Brave");
+        let gh_prs = parse_window_context("brave.exe", "Brave", "Pull requests · octocat/time-trace - Brave");
         assert_eq!(gh_prs.site.as_deref(), Some("github.com"));
         assert_eq!(gh_prs.project.as_deref(), Some("time-trace"));
 
-        let gh_issues = parse_window_context("brave.exe", "Brave", "Issues · qingz/gauge - Brave");
+        let gh_issues = parse_window_context("brave.exe", "Brave", "Issues · octocat/gauge - Brave");
         assert_eq!(gh_issues.site.as_deref(), Some("github.com"));
         assert_eq!(gh_issues.project.as_deref(), Some("gauge"));
 
         let gh_file = parse_window_context(
             "chrome.exe",
             "Chrome",
-            "crates/daydial-collector/src/title.rs at main · qingz/time-trace - Google Chrome",
+            "crates/daydial-collector/src/title.rs at main · octocat/time-trace - Google Chrome",
         );
         assert_eq!(gh_file.site.as_deref(), Some("github.com"));
         assert_eq!(gh_file.project.as_deref(), Some("time-trace"));
@@ -1749,7 +1749,7 @@ mod tests {
         let gh_cmp = parse_window_context(
             "msedge.exe",
             "Edge",
-            "Comparing main...feat/uia · qingz/byteatlas - Microsoft\u{200B} Edge",
+            "Comparing main...feat/uia · octocat/byteatlas - Microsoft\u{200B} Edge",
         );
         assert_eq!(gh_cmp.site.as_deref(), Some("github.com"));
         assert_eq!(gh_cmp.project.as_deref(), Some("byteatlas"));
@@ -1846,7 +1846,7 @@ mod tests {
         let wt = parse_window_context(
             "windowsterminal.exe",
             "Windows Terminal",
-            "Administrator: C:\\Users\\qingz\\agent-home\\repos\\time-trace\\crates\\src",
+            "Administrator: C:\\Users\\dev\\workspace\\repos\\time-trace\\crates\\src",
         );
         assert_eq!(wt.project.as_deref(), Some("time-trace"));
         assert_eq!(wt.category_hint, Some(Category::Engineering));

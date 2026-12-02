@@ -3,7 +3,10 @@ name = "daydial-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Single portable binary host (daemon + Focus Capsule, on-demand --panel, CLI, --self-test, --capture) for DayDial"
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "Single portable binary host (tray-first daemon + on-demand Focus Pill, Direct2D --panel, CLI, --self-test, --capture) for DayDial"
 
 [[bin]]
 name = "daydial"

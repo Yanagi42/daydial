@@ -2984,7 +2984,7 @@ mod tests {
             2,
             20,
             "C:\\Apps\\brave.exe",
-            "Pull requests · qingz/time-trace - Brave",
+            "Pull requests · octocat/time-trace - Brave",
             "Chrome_WidgetWin_1",
         );
         let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
