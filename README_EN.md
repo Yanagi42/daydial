@@ -10,10 +10,10 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-18191C?style=flat-square" alt="Windows 10/11 x64" />
+  <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
-  <img src="https://img.shields.io/badge/Single%20Exe-1.51%20MiB-1B7A5E?style=flat-square" alt="1.51 MiB Single Exe" />
-  <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-1B7A5E?style=flat-square" alt="2.3 MB Daemon RAM" />
+  <img src="https://img.shields.io/badge/Single%20Exe-1.51%20MiB-2F343D?style=flat-square" alt="1.51 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
 </p>
@@ -23,11 +23,12 @@
 </p>
 
 <p>
+  <a href="#download--install">Download &amp; Install</a> ·
   <a href="#features">Features</a> ·
   <a href="#on-demand-focus-pill">On-Demand Pill</a> ·
   <a href="#windows-edge-cases">Windows Edge Cases</a> ·
   <a href="#architecture--benchmarks">Architecture &amp; Benchmarks</a> ·
-  <a href="#quickstart--cli">Quickstart &amp; CLI</a>
+  <a href="#cli--shortcuts">CLI &amp; Shortcuts</a>
 </p>
 
 <br />
@@ -170,33 +171,46 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 
 <br />
 
-## Quickstart & CLI
+## Download & Install
+
+### 1. Windows Installer (Recommended)
+
+Download `DayDial-Setup-0.1.0-x64.exe` (`2.57 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest):
+
+- **Zero admin required**: Installs per-user to `%LOCALAPPDATA%\Programs\DayDial`, keeping user history and rules separated in `%LOCALAPPDATA%\DayDial`.
+- **Clean integration**: Creates a Start Menu shortcut, with optional silent login autostart (`--silent`) and User `PATH` registration for the `daydial` CLI.
+- **Standard uninstall**: Removable from Windows **Settings → Apps → Installed apps**; upgrades preserve data automatically and interactive uninstall prompts before deleting `%LOCALAPPDATA%\DayDial`.
+
+> **SmartScreen note**: Because this personal open-source release is not signed with a commercial Authenticode certificate, Windows SmartScreen may show a warning on first run. Choose **More info → Run anyway**, and verify checksums against `SHA256SUMS.txt` if desired.
+
+### 2. PowerShell One-Liner (Install / Upgrade / Uninstall)
+
+Downloads the latest Windows x64 archive, verifies `SHA256SUMS.txt`, installs to `%LOCALAPPDATA%\Programs\DayDial`, adds Start Menu & User `PATH`, and registers DayDial in Windows Installed Apps:
 
 ```powershell
-# Explore 20 weeks of deterministic demo data (writes nothing to disk)
-.\daydial.exe --demo
+# Install or upgrade to the latest release
+irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 
-# Start background tracking and open the dashboard (autostart passes --silent)
-.\daydial.exe
+# Install and enable silent login autostart
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1))) -Autostart
 
-# Synchronous CLI queries and exports
-.\daydial.exe today --demo
-.\daydial.exe summary --days 14 --demo
-.\daydial.exe report --demo --privacy --compact --copy
-.\daydial.exe status
-.\daydial.exe search rust-lang --days 30 --privacy
-.\daydial.exe purge --app WeChat.exe
-.\daydial.exe doctor --privacy
-.\daydial.exe export --demo --svg card.svg --dark --privacy
-.\daydial.exe export --demo --png card.png --dark --privacy
+# Uninstall (preserves %LOCALAPPDATA%\DayDial by default)
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1))) -Uninstall
+
+# Uninstall and remove all local history and config
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1))) -Uninstall -Purge
 ```
 
+### 3. Portable ZIP
+
+Download `daydial-v0.1.0-windows-x64.zip` (about `800 KB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. To keep history and config alongside the executable, place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`).
+
 <details>
-<summary><b>Build &amp; verify from source</b></summary>
+<summary><b>Build, verify &amp; package locally from source</b></summary>
 
 <br />
 
-Requires Rust (`x86_64-pc-windows-gnu`) and MinGW `windres`:
+Requires Rust (`x86_64-pc-windows-gnu`) and MinGW `windres` (plus Inno Setup 6 via `winget install --id JRSoftware.InnoSetup --scope user` if building the installer):
 
 ```powershell
 cargo test --workspace --all-targets
@@ -204,9 +218,44 @@ cargo build --release --workspace
 copy target\release\daydial.exe .\daydial.exe
 .\daydial.exe --self-test --allow-multiple
 .\daydial.exe --capture .\captures --demo --allow-multiple
+
+# Build DayDial-Setup-<ver>-x64.exe, portable ZIP, and SHA256SUMS.txt into dist\v<ver>\
+.\scripts\package-release.ps1
 ```
 
 </details>
+
+<br />
+
+## CLI & Shortcuts
+
+Use `daydial` directly after installing (or `.\daydial.exe` in portable mode):
+
+```powershell
+# Explore 20 weeks of deterministic demo data (writes nothing to disk)
+daydial --demo
+
+# Start background tracking and open the dashboard (autostart passes --silent)
+daydial
+
+# Synchronous CLI queries and exports
+daydial today --demo
+daydial summary --days 14 --demo
+daydial report --demo --privacy --compact --copy
+daydial status
+daydial search rust-lang --days 30 --privacy
+daydial purge --app WeChat.exe
+daydial doctor --privacy
+daydial export --demo --svg card.svg --dark --privacy
+daydial export --demo --png card.png --dark --privacy
+```
+
+| Shortcut | Action | Shortcut | Action |
+| :--- | :--- | :--- | :--- |
+| `1` – `4` | Switch Today / Rhythm / Projects & Rules / Share | `P` | Toggle Privacy Mode (synced across UI, pill & exports) |
+| `←` / `→` | Previous / next day, week, or month | `D` | Toggle Warm Paper (Light) / Obsidian (Dark) theme |
+| `T` | Jump back to today / current period | `Ctrl+C` | Copy current Markdown report to clipboard |
+| `R` / `F5` | Refresh local activity data | `Esc` | Dismiss popover/selection, press again to close panel |
 
 ## Privacy & Non-Goals
 

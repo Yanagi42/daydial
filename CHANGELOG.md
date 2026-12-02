@@ -27,3 +27,10 @@ Initial public release of **DayDial**, a local-first Windows screen-time tracker
 - **Privacy Controls & Synchronous CLI**
   - Press `P` to deterministically mask project names, titles, domains, and file paths across UI, pill, cards, reports, and CLI.
   - Includes timed pause (`30m` / `1h`), title-less recording mode, append-only daily JSONL storage, portable mode (`daydial.portable`), and `today` / `summary` / `report` / `status` / `export` / `search` / `purge` / `doctor` CLI commands.
+
+### Downloads
+
+- **`DayDial-Setup-0.1.0-x64.exe`** (Recommended): Per-user Windows installer (`%LOCALAPPDATA%\Programs\DayDial`, zero admin required, Start Menu shortcut, optional `--silent` login autostart & User `PATH`, standard Windows Settings uninstall preserving `%LOCALAPPDATA%\DayDial`).
+- **PowerShell One-Liner**: `irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex` (verifies `SHA256SUMS.txt` automatically).
+- **`daydial-v0.1.0-windows-x64.zip`**: Portable archive with `daydial.exe` (`1.51 MiB`) and docs.
+- **`SHA256SUMS.txt`**: SHA-256 checksums for all release files.

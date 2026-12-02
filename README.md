@@ -10,10 +10,10 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-18191C?style=flat-square" alt="Windows 10/11 x64" />
+  <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
-  <img src="https://img.shields.io/badge/Single%20Exe-1.51%20MiB-1B7A5E?style=flat-square" alt="1.51 MiB Single Exe" />
-  <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-1B7A5E?style=flat-square" alt="2.3 MB Daemon RAM" />
+  <img src="https://img.shields.io/badge/Single%20Exe-1.51%20MiB-2F343D?style=flat-square" alt="1.51 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
 </p>
@@ -23,11 +23,11 @@
 </p>
 
 <p>
+  <a href="#下载与安装">下载与安装</a> ·
   <a href="#核心功能">核心功能</a> ·
   <a href="#按需浮条">按需浮条</a> ·
   <a href="#底层设计">底层设计</a> ·
   <a href="#架构与实测">架构与实测</a> ·
-  <a href="#快速上手">快速上手</a> ·
   <a href="#cli-与快捷键">CLI 与快捷键</a>
 </p>
 
@@ -177,30 +177,59 @@ flowchart LR
 
 <br />
 
-## 快速上手
+## 下载与安装
 
-### 1. 先看演示数据（零写入）
+### 1. Windows 安装程序（推荐）
 
-用内置确定性 20 周演示数据直接打开面板体验全部视图，不会修改任何本地用户数据：
+前往 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 `DayDial-Setup-0.1.0-x64.exe`（约 `2.57 MiB`）并运行：
+
+- **免管理员权限**：默认安装到 `%LOCALAPPDATA%\Programs\DayDial`，与用户数据目录 `%LOCALAPPDATA%\DayDial` 分离。
+- **开箱即用**：自动创建开始菜单快捷方式，安装向导中可勾选「开机静默自启（`--silent`）」与加入用户 `PATH`（随时在终端运行 `daydial` 命令）。
+- **标准卸载**：可在 Windows「设置 → 应用 → 安装的应用」中直接卸载；覆盖升级默认保留历史记录与规则，交互卸载时会询问是否保留个人数据。
+
+> **关于 Windows SmartScreen 提示**：个人开源项目未购买商业代码签名证书，首次运行安装程序若出现蓝色拦截弹窗，点击「更多信息 → 仍要运行」即可；也可以对照同目录的 `SHA256SUMS.txt` 校验文件哈希。
+
+### 2. PowerShell 一键安装 / 升级 / 卸载
+
+会自动拉取最新 Release 压缩包、核验 `SHA256SUMS.txt`、安装到 `%LOCALAPPDATA%\Programs\DayDial`、写入开始菜单与用户 `PATH`，并注册到 Windows「安装的应用」：
 
 ```powershell
-.\daydial.exe --demo
+# 安装或平滑升级到最新版本
+irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
+
+# 安装并一并开启开机静默自启
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1))) -Autostart
+
+# 卸载程序（默认保留 %LOCALAPPDATA%\DayDial 历史数据）
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1))) -Uninstall
+
+# 卸载并彻底清除全部本地数据
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1))) -Uninstall -Purge
 ```
 
-### 2. 日常使用
+### 3. 绿色便携版（ZIP）
 
-直接双击 `daydial.exe` 启动后台记录并打开主面板，关闭窗口后自动静默留在系统托盘（勾选「开机静默自启」后会自动附带 `--silent`，开机纯后台运行不弹窗）：
+在 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 `daydial-v0.1.0-windows-x64.zip`（约 `800 KB`），解压后直接运行 `daydial.exe`。如果希望配置与历史记录随身存于同目录，在 `daydial.exe` 旁新建空文件 `daydial.portable` 或 `data\` 文件夹（或加 `--portable` 启动）即可；否则默认存于 `%LOCALAPPDATA%\DayDial\`。
+
+### 4. 首次体验与日常使用
+
+想先看界面效果、不写任何本地数据，可以用内置 20 周演示数据启动：
+
+```powershell
+daydial --demo
+```
+
+直接启动 `daydial` 会开启后台记录并打开主面板，关闭窗口后自动静默留在系统托盘（开机自启会附带 `--silent`，开机纯后台不弹窗）：
 
 - **左键托盘图标**：随时打开或关闭仪表盘。
 - **右键托盘图标**：开启 `25 / 45 / 60m` 专注倒计时或 `5m` 休息、复制今日日报、切换一键脱敏、定时暂停（`30m / 1h` / 手动恢复）、切换主题、开启常驻浮条或打开数据目录。
-- **便携模式**：在 `daydial.exe` 同目录新建空文件 `daydial.portable` 或 `data\` 文件夹（或加 `--portable` 启动），数据会改存到同目录 `data\`；否则默认存于 `%LOCALAPPDATA%\DayDial\`。
 
 <details>
-<summary><b>展开查看：从源码编译、自检与离线截图命令</b></summary>
+<summary><b>展开查看：从源码编译、自检与本地构建安装包</b></summary>
 
 <br />
 
-需要 Rust（`x86_64-pc-windows-gnu`）与 MinGW `windres`：
+需要 Rust（`x86_64-pc-windows-gnu`）与 MinGW `windres`；如需一并生成安装程序，另需本机安装 Inno Setup 6（`winget install --id JRSoftware.InnoSetup --scope user`）：
 
 ```powershell
 cargo test --workspace --all-targets
@@ -212,6 +241,9 @@ copy target\release\daydial.exe .\daydial.exe
 
 # 无头离屏渲染全部视觉验测图与分享卡
 .\daydial.exe --capture .\captures --demo --allow-multiple
+
+# 本地打包安装程序、便携 ZIP 与 SHA256SUMS.txt（输出到 dist\v<version>\）
+.\scripts\package-release.ps1
 ```
 
 </details>
@@ -220,20 +252,20 @@ copy target\release\daydial.exe .\daydial.exe
 
 ## CLI 与快捷键
 
-### 命令行子命令（零界面输出，支持管道与 `--privacy`）
+### 命令行子命令（零界面输出，支持管道与 `--privacy`；便携版请改用 `.\daydial.exe`）
 
 ```powershell
-.\daydial.exe today --demo                                  # 今日摘要、分时专注条与项目/应用排行
-.\daydial.exe today --privacy --json                        # 脱敏 JSON 输出
-.\daydial.exe summary --days 14 --demo                      # 近 14 天节律与连续达标汇总
-.\daydial.exe report --demo --privacy --compact --copy      # 脱敏 Markdown 日报（可加 --weekly / --detailed）
-.\daydial.exe status                                        # 检查后台守护状态、当前专注与数据目录
-.\daydial.exe search rust-lang --days 30 --privacy          # 跨天全文检索活动记录（支持 --json）
-.\daydial.exe purge --app WeChat.exe                        # 原子清理指定应用、日期（--date）或过期记录（--before）
-.\daydial.exe doctor --privacy                              # 只读诊断：体积、数据目录、守护与隔离状态
-.\daydial.exe export --demo --svg card.svg --dark --privacy # 导出 720×480 矢量 SVG 分享卡
-.\daydial.exe export --demo --png card.png --dark --privacy # 导出 1440×960 (3×) 高清 PNG 分享卡
-.\daydial.exe export --demo --csv today.csv --privacy       # 导出脱敏 CSV 明细
+daydial today --demo                                  # 今日摘要、分时专注条与项目/应用排行
+daydial today --privacy --json                        # 脱敏 JSON 输出
+daydial summary --days 14 --demo                      # 近 14 天节律与连续达标汇总
+daydial report --demo --privacy --compact --copy      # 脱敏 Markdown 日报（可加 --weekly / --detailed）
+daydial status                                        # 检查后台守护状态、当前专注与数据目录
+daydial search rust-lang --days 30 --privacy          # 跨天全文检索活动记录（支持 --json）
+daydial purge --app WeChat.exe                        # 原子清理指定应用、日期（--date）或过期记录（--before）
+daydial doctor --privacy                              # 只读诊断：体积、数据目录、守护与隔离状态
+daydial export --demo --svg card.svg --dark --privacy # 导出 720×480 矢量 SVG 分享卡
+daydial export --demo --png card.png --dark --privacy # 导出 1440×960 (3×) 高清 PNG 分享卡
+daydial export --demo --csv today.csv --privacy       # 导出脱敏 CSV 明细
 ```
 
 ### 仪表盘快捷键
