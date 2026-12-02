@@ -61,8 +61,8 @@ use crate::cli::AppOptions;
 use crate::ipc::{
     acquire_panel_guard, activate_existing_panel, broadcast_config_sync, load_res_icon,
     notify_daemon_panel_state, notify_daemon_rules_changed, request_daemon_flush_live,
-    CLASS_PANEL, RES_ICON_ACTIVE, WM_APP_ACTIVATE_INSTANCE, WM_APP_DATA_UPDATED,
-    WM_APP_SYNC_CONFIG,
+    send_daemon_focus_timer, CLASS_PANEL, RES_ICON_ACTIVE, WM_APP_ACTIVATE_INSTANCE,
+    WM_APP_DATA_UPDATED, WM_APP_SYNC_CONFIG,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -503,12 +503,14 @@ impl PanelHostState {
         if self.is_demo {
             let edited_rules = self.snapshot.rules.clone();
             let edited_collector = self.snapshot.config.collector.clone();
+            let edited_capsule = self.snapshot.config.capsule.clone();
             let mut snap = if !edited_rules.rules.is_empty() || !edited_rules.projects.is_empty() {
                 build_demo_snapshot_with_rules(clamped, theme, privacy, edited_rules)
             } else {
                 build_demo_snapshot(clamped, theme, privacy)
             };
             snap.config.collector = edited_collector;
+            snap.config.capsule = edited_capsule;
             Self::reclassify_live_segment_in_memory(&mut snap);
             self.snapshot = snap;
         } else {
@@ -737,6 +739,11 @@ impl PanelHostState {
                 let prev_afk = self.snapshot.config.collector.idle_timeout_secs;
                 let prev_titles = self.snapshot.config.collector.record_window_titles;
                 let prev_goal = self.snapshot.config.collector.daily_deep_goal_secs;
+                let prev_cap_vis = self.snapshot.config.capsule.visible;
+                let prev_cap_mode = self.snapshot.config.capsule.display_mode;
+                let prev_distract = self.snapshot.config.capsule.auto_surface_distraction_mins;
+                let prev_stretch = self.snapshot.config.capsule.auto_surface_stretch_mins;
+                let prev_temp = self.snapshot.config.capsule.auto_surface_temp_states;
                 self.snapshot.config = cfg;
                 self.view.theme_mode = self.snapshot.config.theme;
                 self.view.privacy_mode = self.snapshot.config.privacy_mode;
@@ -746,6 +753,37 @@ impl PanelHostState {
                     self.reload_date(self.current_date, true);
                     let hrs = (self.snapshot.config.collector.daily_deep_goal_secs / 3600).max(1);
                     self.show_toast(format!("已将每日深度目标调整为 {hrs} 小时"));
+                } else if self.snapshot.config.capsule.visible != prev_cap_vis {
+                    if self.snapshot.config.capsule.visible {
+                        self.show_toast("已开启常驻桌面浮条");
+                    } else {
+                        self.show_toast("已切回仅托盘静默模式（计时与提醒时仍自动露头）");
+                    }
+                } else if self.snapshot.config.capsule.display_mode != prev_cap_mode {
+                    self.show_toast(format!(
+                        "常驻浮条已切换为「{}」视角",
+                        self.snapshot.config.capsule.display_mode.label_zh()
+                    ));
+                } else if self.snapshot.config.capsule.auto_surface_distraction_mins != prev_distract {
+                    let m = self.snapshot.config.capsule.auto_surface_distraction_mins;
+                    if m == 0 {
+                        self.show_toast("已关闭分心超时提醒");
+                    } else {
+                        self.show_toast(format!("分心连续超过 {m} 分钟时将自动露头提醒"));
+                    }
+                } else if self.snapshot.config.capsule.auto_surface_stretch_mins != prev_stretch {
+                    let m = self.snapshot.config.capsule.auto_surface_stretch_mins;
+                    if m == 0 {
+                        self.show_toast("已关闭久坐用屏提醒");
+                    } else {
+                        self.show_toast(format!("连续用屏超过 {m} 分钟时将自动提醒休息"));
+                    }
+                } else if self.snapshot.config.capsule.auto_surface_temp_states != prev_temp {
+                    if self.snapshot.config.capsule.auto_surface_temp_states {
+                        self.show_toast("已开启暂停与脱敏状态自动露头");
+                    } else {
+                        self.show_toast("已关闭暂停与脱敏状态自动露头");
+                    }
                 } else if self.snapshot.config.collector.enable_browser_uia != prev_uia {
                     if self.snapshot.config.collector.enable_browser_uia {
                         self.show_toast("已开启浏览器地址栏域名读取（仅主机名，立即生效）");
@@ -766,6 +804,15 @@ impl PanelHostState {
                     self.invalidate();
                 } else {
                     self.show_toast("配置已保存");
+                }
+            }
+            PanelAction::StartFocusTimer(mins) => {
+                if self.is_demo {
+                    self.show_toast(format!("演示模式预览：正式运行时将唤出 {mins} 分钟专注浮条"));
+                } else if send_daemon_focus_timer(mins, false) {
+                    self.show_toast(format!("已开启 {mins} 分钟专注倒计时浮条"));
+                } else {
+                    self.show_toast("未检测到后台守护进程，请先运行 daydial.exe");
                 }
             }
             PanelAction::SaveRules(rules) => {

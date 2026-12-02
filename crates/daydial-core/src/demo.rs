@@ -1355,12 +1355,11 @@ pub fn build_demo_capsule_states() -> Vec<LiveCapsuleState> {
             streak_start_hhmm: "16:52".into(),
             today_active_secs: active,
             today_deep_secs: deep,
+            today_deep_goal_secs: 7_200,
             today_longest_deep_secs: longest,
             today_switches: switches,
             today_focus_score: score,
-            privacy_mode: false,
-            tracking_paused: false,
-            panel_open: false,
+            ..Default::default()
         },
         // 2. Shallow / Building (< 25m chronograph amber dot)
         LiveCapsuleState {
@@ -1372,12 +1371,11 @@ pub fn build_demo_capsule_states() -> Vec<LiveCapsuleState> {
             streak_start_hhmm: "14:52".into(),
             today_active_secs: active,
             today_deep_secs: deep,
+            today_deep_goal_secs: 7_200,
             today_longest_deep_secs: longest,
             today_switches: switches,
             today_focus_score: score,
-            privacy_mode: false,
-            tracking_paused: false,
-            panel_open: false,
+            ..Default::default()
         },
         // 3. Passive Media / Meeting Guard (steel blue hollow ring)
         LiveCapsuleState {
@@ -1389,12 +1387,11 @@ pub fn build_demo_capsule_states() -> Vec<LiveCapsuleState> {
             streak_start_hhmm: "13:26".into(),
             today_active_secs: active,
             today_deep_secs: deep,
+            today_deep_goal_secs: 7_200,
             today_longest_deep_secs: longest,
             today_switches: switches,
             today_focus_score: score,
-            privacy_mode: false,
-            tracking_paused: false,
-            panel_open: false,
+            ..Default::default()
         },
         // 4. Idle / AFK (quiet hollow stone ring)
         LiveCapsuleState {
@@ -1402,16 +1399,13 @@ pub fn build_demo_capsule_states() -> Vec<LiveCapsuleState> {
             label: "待机".into(),
             app_name: "System".into(),
             category: Category::IdleAfk,
-            streak_secs: 0,
-            streak_start_hhmm: String::new(),
             today_active_secs: active,
             today_deep_secs: deep,
+            today_deep_goal_secs: 7_200,
             today_longest_deep_secs: longest,
             today_switches: switches,
             today_focus_score: score,
-            privacy_mode: false,
-            tracking_paused: false,
-            panel_open: false,
+            ..Default::default()
         },
         // 5. Privacy Lock Active (P) — zero private project/title leak
         LiveCapsuleState {
@@ -1423,12 +1417,12 @@ pub fn build_demo_capsule_states() -> Vec<LiveCapsuleState> {
             streak_start_hhmm: "16:52".into(),
             today_active_secs: active,
             today_deep_secs: deep,
+            today_deep_goal_secs: 7_200,
             today_longest_deep_secs: longest,
             today_switches: switches,
             today_focus_score: score,
             privacy_mode: true,
-            tracking_paused: false,
-            panel_open: false,
+            ..Default::default()
         },
         // 6. Tracking Paused
         LiveCapsuleState {
@@ -1436,16 +1430,14 @@ pub fn build_demo_capsule_states() -> Vec<LiveCapsuleState> {
             label: "已暂停".into(),
             app_name: "DayDial".into(),
             category: Category::Uncategorized,
-            streak_secs: 0,
-            streak_start_hhmm: String::new(),
             today_active_secs: active,
             today_deep_secs: deep,
+            today_deep_goal_secs: 7_200,
             today_longest_deep_secs: longest,
             today_switches: switches,
             today_focus_score: score,
-            privacy_mode: false,
             tracking_paused: true,
-            panel_open: false,
+            ..Default::default()
         },
     ]
 }

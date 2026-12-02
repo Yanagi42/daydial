@@ -8,8 +8,8 @@ use std::time::Instant;
 use chrono::{Datelike, NaiveDate};
 use daydial_core::analytics::{build_focus_card_data_with_rules, period_date_range};
 use daydial_core::model::{
-    Category, DashboardSnapshot, DashboardTab, FocusCardData, FocusRole, PeriodScope, ReportScope,
-    ReportVerbosity, ThemeMode,
+    CapsuleDisplayMode, Category, DashboardSnapshot, DashboardTab, FocusCardData, FocusRole,
+    PeriodScope, ReportScope, ReportVerbosity, ThemeMode,
 };
 use daydial_core::rules::default_categories;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -175,6 +175,14 @@ pub enum ProjectsRightMode {
     Categories,
 }
 
+/// Bottom-left settings card sub-tab inside View 3 (`采集设置` | `浮条与提醒`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsCardMode {
+    #[default]
+    Collector,
+    Capsule,
+}
+
 /// Semantic target for the unified Floating Category Picker Popover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CategoryPickerTarget {
@@ -250,6 +258,13 @@ pub enum HitId {
     SettingsDeepGoal(u32),
     SettingsToggleRecordTitles,
     SettingsRemoveIgnoredApp(String),
+    SettingsCardMode(SettingsCardMode),
+    SettingsToggleCapsuleVisible,
+    SettingsCapsuleDisplayMode(CapsuleDisplayMode),
+    SettingsDistractionNudge(u32),
+    SettingsStretchNudge(u32),
+    SettingsToggleTempSurface,
+    StartFocusTimer(u32),
     OpenDataDir,
     RuleFilterCat(Option<Category>),
     RuleFilterDistraction,
@@ -369,6 +384,7 @@ pub struct PanelUiState {
 
     // View 3: Projects, Rules & Category Manager
     pub projects_right_mode: ProjectsRightMode,
+    pub settings_card_mode: SettingsCardMode,
     pub project_list_scroll: f32,
     pub rules_scroll: f32,
     pub categories_scroll: f32,
@@ -429,6 +445,7 @@ impl Default for PanelUiState {
             hovered_chrono_hour: None,
             hovered_week_idx: None,
             projects_right_mode: ProjectsRightMode::Rules,
+            settings_card_mode: SettingsCardMode::Collector,
             project_list_scroll: 0.0,
             rules_scroll: 0.0,
             categories_scroll: 0.0,

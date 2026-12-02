@@ -107,6 +107,8 @@ pub struct CollectorEngine {
     today_date: NaiveDate,
     today_committed: Vec<ActivitySegment>,
     focus_streak_start_unix: Option<i64>,
+    distraction_streak_start_unix: Option<i64>,
+    continuous_screen_start_unix: Option<i64>,
     last_live_push_mono: Option<Duration>,
     /// Active away span `(start_unix, Idle | Locked | Sleep)` recorded on AFK/Lock/DisplayOff
     /// and committed as a midnight-split `__system__` segment upon resume or shutdown.
@@ -137,6 +139,8 @@ impl CollectorEngine {
             today_date: today,
             today_committed: Vec::new(),
             focus_streak_start_unix: None,
+            distraction_streak_start_unix: None,
+            continuous_screen_start_unix: None,
             last_live_push_mono: None,
             away_span: None,
             followup_checks: Vec::new(),
@@ -219,6 +223,8 @@ impl CollectorEngine {
         self.paused_until_mono = duration.filter(|d| !d.is_zero()).map(|d| now_mono + d);
         self.pending = None;
         self.focus_streak_start_unix = None;
+        self.distraction_streak_start_unix = None;
+        self.continuous_screen_start_unix = None;
         self.close_active_at(now_unix, sink);
         sink.on_flush();
         self.push_live(now_unix, now_mono, sink);
@@ -281,6 +287,14 @@ impl CollectorEngine {
 
     pub fn update_rules(&mut self, rules: RulesConfig) {
         self.rules = RuleEngine::from_config(rules);
+        if let Some(act) = &self.active {
+            let classified = self.rules.classify(&act.segment);
+            if classified.is_distraction {
+                self.distraction_streak_start_unix.get_or_insert(act.start_unix);
+            } else {
+                self.distraction_streak_start_unix = None;
+            }
+        }
     }
 
     /// Computes next kernel sleep duration for `recv_timeout`:
@@ -966,7 +980,7 @@ impl CollectorEngine {
             state: seg_state,
         };
 
-        // Update focus streak tracking
+        // Update focus, distraction, and continuous-screen streak tracking
         let classified = self.rules.classify(&segment);
         if classified.category.is_focus() {
             if self.focus_streak_start_unix.is_none() {
@@ -974,6 +988,14 @@ impl CollectorEngine {
             }
         } else if classified.is_distraction {
             self.focus_streak_start_unix = None;
+        }
+        if classified.is_distraction {
+            self.distraction_streak_start_unix.get_or_insert(start_unix);
+        } else {
+            self.distraction_streak_start_unix = None;
+        }
+        if !matches!(self.afk.state(), AfkState::Idle | AfkState::Locked) {
+            self.continuous_screen_start_unix.get_or_insert(start_unix);
         }
 
         self.active = Some(ActiveTrack {
@@ -1102,6 +1124,8 @@ impl CollectorEngine {
             } => {
                 self.pending = None;
                 self.focus_streak_start_unix = None;
+                self.distraction_streak_start_unix = None;
+                self.continuous_screen_start_unix = None;
                 self.close_active_at(cutoff_unix_secs, sink);
                 if self.away_span.is_none() {
                     self.away_span = Some((cutoff_unix_secs, away_state));
@@ -1112,6 +1136,8 @@ impl CollectorEngine {
             AfkAction::EnterIdle { cutoff_unix_secs } => {
                 self.pending = None;
                 self.focus_streak_start_unix = None;
+                self.distraction_streak_start_unix = None;
+                self.continuous_screen_start_unix = None;
                 self.close_active_at(cutoff_unix_secs, sink);
                 if self.away_span.is_none() {
                     self.away_span = Some((cutoff_unix_secs, SegmentState::Idle));
@@ -1122,6 +1148,8 @@ impl CollectorEngine {
             AfkAction::ClockJumpGap { cutoff_unix_secs } => {
                 self.pending = None;
                 self.focus_streak_start_unix = None;
+                self.distraction_streak_start_unix = None;
+                self.continuous_screen_start_unix = None;
                 self.close_active_at(cutoff_unix_secs, sink);
                 let away_start = self
                     .away_span
@@ -1197,6 +1225,13 @@ impl CollectorEngine {
                 act.segment.dom = Some(domain.clone());
                 act.segment.src = Some(DomainSource::Uia);
                 act.key.site = Some(domain);
+                let classified = self.rules.classify(&act.segment);
+                if classified.is_distraction {
+                    self.distraction_streak_start_unix.get_or_insert(act.start_unix);
+                    self.focus_streak_start_unix = None;
+                } else {
+                    self.distraction_streak_start_unix = None;
+                }
                 self.push_live(now_unix, now_mono, sink);
                 return;
             }
@@ -1350,6 +1385,25 @@ impl CollectorEngine {
             today_focus_score: summary.focus_score,
         };
 
+        let distraction_streak_secs = if self.paused
+            || matches!(self.afk.state(), AfkState::Idle | AfkState::Locked)
+        {
+            0
+        } else {
+            self.distraction_streak_start_unix
+                .map(|s| now_unix.saturating_sub(s).clamp(0, u32::MAX as i64) as u32)
+                .unwrap_or(0)
+        };
+        let continuous_screen_secs = if self.paused
+            || matches!(self.afk.state(), AfkState::Idle | AfkState::Locked)
+        {
+            0
+        } else {
+            self.continuous_screen_start_unix
+                .map(|s| now_unix.saturating_sub(s).clamp(0, u32::MAX as i64) as u32)
+                .unwrap_or(0)
+        };
+
         let capsule = LiveCapsuleState {
             status,
             label,
@@ -1359,9 +1413,16 @@ impl CollectorEngine {
             streak_start_hhmm,
             today_active_secs,
             today_deep_secs: summary.deep_focus_secs,
+            today_deep_goal_secs: self.config.collector.daily_deep_goal_secs,
             today_longest_deep_secs: live.today_longest_deep_secs,
             today_switches: summary.context_switches,
             today_focus_score: summary.focus_score,
+            distraction_streak_secs,
+            continuous_screen_secs,
+            timer_phase: daydial_core::model::FocusTimerPhase::Idle,
+            timer_remaining_secs: 0,
+            timer_total_secs: 0,
+            timer_distractions: 0,
             privacy_mode: self.config.privacy_mode,
             tracking_paused: self.paused,
             panel_open: false,
@@ -2928,5 +2989,86 @@ mod tests {
         assert_eq!(sink.committed[1].proj.as_deref(), Some("time-trace"));
         assert_eq!(sink.committed[1].dom.as_deref(), Some("github.com"));
         assert_eq!(sink.committed[1].cat, Some(Category::Engineering));
+    }
+
+    #[test]
+    fn tracks_distraction_and_continuous_screen_streaks_and_resets_on_lock() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 10, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(
+            1,
+            10,
+            "C:\\Apps\\Code.exe",
+            "engine.rs - daydial - Visual Studio Code",
+            "Chrome_WidgetWin_1",
+        );
+        raw.add_win(
+            2,
+            20,
+            "C:\\Apps\\WeChat.exe",
+            "WeChat",
+            "WeChatMainWndForPC",
+        );
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        // 1) Start in VS Code for 200s (4 × 50s ticks) -> continuous screen grows, distraction stays 0
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        for _ in 0..4 {
+            clock.advance_secs(50);
+            probe.last_input_tick = clock.tick_u32;
+            engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        }
+        let c1 = sink.last_capsule.as_ref().unwrap();
+        assert_eq!(c1.distraction_streak_secs, 0);
+        assert!(c1.continuous_screen_secs >= 200, "got {}", c1.continuous_screen_secs);
+
+        // 2) Switch to WeChat (default CommsChat distraction) and stay 120s
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 2, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_ms(2000);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        for _ in 0..3 {
+            clock.advance_secs(40);
+            probe.last_input_tick = clock.tick_u32;
+            engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        }
+        let c2 = sink.last_capsule.as_ref().unwrap();
+        assert!(c2.distraction_streak_secs >= 120, "got {}", c2.distraction_streak_secs);
+        assert!(c2.continuous_screen_secs >= 320, "got {}", c2.continuous_screen_secs);
+
+        // 3) Return to VS Code -> distraction streak clears immediately, continuous screen keeps running
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_ms(2000);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        let c3 = sink.last_capsule.as_ref().unwrap();
+        assert_eq!(c3.distraction_streak_secs, 0);
+        assert!(c3.continuous_screen_secs >= 320);
+
+        // 4) Session lock -> both continuous screen and distraction reset to 0
+        engine.handle_event(
+            CollectorEvent::SessionLocked { at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        let c4 = sink.last_capsule.as_ref().unwrap();
+        assert_eq!(c4.distraction_streak_secs, 0);
+        assert_eq!(c4.continuous_screen_secs, 0);
     }
 }

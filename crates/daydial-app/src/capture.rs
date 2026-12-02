@@ -16,6 +16,7 @@ use daydial_ui::capsule::CapsuleRenderer;
 use daydial_ui::d2d::{encode_bgra_png_wic, render_offscreen_png, D2DFactories, Fonts};
 use daydial_ui::panel::PanelView;
 use daydial_ui::platform::enable_dpi_awareness;
+use daydial_ui::widgets::SettingsCardMode;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
 use crate::cli::{attach_console_if_needed, AppOptions};
@@ -324,6 +325,19 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             let path = out_dir.join("14-week-light.png");
             render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
                 view.render_to_target(&factories, rt, &fonts, w_dip, h_dip, &snap_week_light);
+            })?;
+            println!("  [OK] {}", path.display());
+        }
+        // 15: View 3 Projects -> Floating Pill & Smart Nudges Settings Tab Light
+        {
+            let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+            view.ui.settings_card_mode = SettingsCardMode::Capsule;
+            let s = (dpi / 96.0).max(1.0);
+            let w_dip = w_px as f32 / s;
+            let h_dip = h_px as f32 / s;
+            let path = out_dir.join("15-projects-capsule-light.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
+                view.render_to_target(&factories, rt, &fonts, w_dip, h_dip, &snap_light);
             })?;
             println!("  [OK] {}", path.display());
         }

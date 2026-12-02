@@ -10,15 +10,15 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use daydial_collector::{CollectorHandle, CollectorOptions};
 use daydial_core::model::{
-    AppConfig, CapsuleStatus, DashboardTab, DockAnchor, LiveCapsuleState, ReportScope,
-    ReportVerbosity,
+    AppConfig, CapsuleConfig, CapsuleStatus, DashboardTab, DockAnchor, FocusTimerPhase,
+    LiveCapsuleState, ReportScope, ReportVerbosity,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::generate_markdown_report;
 use daydial_core::storage::{DataDir, DataStore};
 use daydial_ui::capsule::{
-    CapsuleAction, CapsuleDragTracker, CapsuleRenderer, DragReleaseOutcome, PILL_H_MINI_DIP,
-    PILL_H_STD_DIP, PILL_W_MIN_DIP, SHADOW_PAD_DIP, TOOLTIP_H_DIP, TOOLTIP_W_DIP,
+    CapsuleAction, CapsuleDragTracker, CapsuleRenderer, ContextMenuState, DragReleaseOutcome,
+    PILL_H_MINI_DIP, PILL_H_STD_DIP, PILL_W_MIN_DIP, SHADOW_PAD_DIP, TOOLTIP_H_DIP, TOOLTIP_W_DIP,
 };
 use daydial_ui::platform::{
     clamp_pos_to_monitor_work, compact_heap_and_trim_working_set, compute_dock_pos,
@@ -55,18 +55,33 @@ use crate::ipc::{
     acquire_daemon_guard, activate_existing_daemon, broadcast_config_sync, load_res_icon,
     notify_panel_data_updated, open_or_focus_panel, toggle_panel, PanelSpawnArgs, CLASS_CAPSULE,
     RES_ICON_ACTIVE, RES_ICON_IDLE, RES_ICON_PRIVACY, WM_APP_ACTIVATE_INSTANCE,
-    WM_APP_COLLECTOR_EVENT, WM_APP_DATA_UPDATED, WM_APP_FLUSH_LIVE, WM_APP_PANEL_STATE,
-    WM_APP_SHUTDOWN, WM_APP_SYNC_CONFIG, WM_APP_SYNC_RULES, WM_APP_TOGGLE_PAUSE, WM_APP_TRAY,
+    WM_APP_COLLECTOR_EVENT, WM_APP_DATA_UPDATED, WM_APP_FLUSH_LIVE, WM_APP_FOCUS_TIMER,
+    WM_APP_PANEL_STATE, WM_APP_SHUTDOWN, WM_APP_SYNC_CONFIG, WM_APP_SYNC_RULES,
+    WM_APP_TOGGLE_PAUSE, WM_APP_TRAY,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_CAPSULE_TICK: usize = 1;
 const TIMER_HOVER_TOOLTIP: usize = 2;
 const TIMER_TOP_AUTO_HIDE: usize = 3;
+const TIMER_FOCUS_TICK: usize = 4;
 const TOP_AUTO_HIDE_EXPANDED_POLL_MS: u32 = 80;
 const TOP_AUTO_HIDE_COLLAPSED_POLL_MS: u32 = 120;
 const TOP_AUTO_HIDE_COLLAPSE_GRACE: Duration = Duration::from_millis(320);
 const PANEL_LIVE_NOTIFY_MIN_GAP: Duration = Duration::from_millis(1500);
+const NUDGE_SNOOZE_DURATION: Duration = Duration::from_secs(20 * 60);
+
+#[link(name = "user32")]
+extern "system" {
+    fn MessageBeep(utype: u32) -> i32;
+}
+
+fn play_gentle_chime() {
+    // MB_ICONASTERISK (0x40): soft native Windows notification chime, zero extra DLLs.
+    unsafe {
+        let _ = MessageBeep(0x0000_0040);
+    }
+}
 
 /// Pure fullscreen classifier excluding Windows Desktop, Taskbar, DayDial's own windows,
 /// and ordinary maximized windows so the capsule never vanishes falsely.
@@ -308,6 +323,222 @@ impl TopAutoHideState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimerTickOutcome {
+    None,
+    FocusCompleted,
+    BreakCompleted,
+}
+
+/// Pure, headless-testable focus & break countdown state machine owned by the resident daemon.
+#[derive(Debug, Default, Clone)]
+struct FocusTimerState {
+    phase: FocusTimerPhase,
+    total_secs: u32,
+    ends_at: Option<Instant>,
+    distraction_switches: u32,
+    in_distraction: bool,
+}
+
+impl FocusTimerState {
+    fn start_focus(&mut self, mins: u32, now: Instant) {
+        let secs = mins.clamp(1, 240).saturating_mul(60);
+        self.phase = FocusTimerPhase::Focusing;
+        self.total_secs = secs;
+        self.ends_at = Some(now + Duration::from_secs(u64::from(secs)));
+        self.distraction_switches = 0;
+        self.in_distraction = false;
+    }
+
+    fn start_break(&mut self, mins: u32, now: Instant) {
+        let secs = mins.clamp(1, 60).saturating_mul(60);
+        self.phase = FocusTimerPhase::Breaking;
+        self.total_secs = secs;
+        self.ends_at = Some(now + Duration::from_secs(u64::from(secs)));
+        self.in_distraction = false;
+    }
+
+    fn extend_minutes(&mut self, mins: u32, now: Instant) {
+        let add_secs = mins.clamp(1, 120).saturating_mul(60);
+        match self.phase {
+            FocusTimerPhase::Focusing => {
+                let rem = self.remaining_secs(now);
+                let next_rem = rem.saturating_add(add_secs);
+                self.total_secs = self.total_secs.saturating_add(add_secs);
+                self.ends_at = Some(now + Duration::from_secs(u64::from(next_rem)));
+            }
+            FocusTimerPhase::FocusDone => {
+                self.phase = FocusTimerPhase::Focusing;
+                self.total_secs = self.total_secs.saturating_add(add_secs);
+                self.ends_at = Some(now + Duration::from_secs(u64::from(add_secs)));
+            }
+            FocusTimerPhase::Breaking => {
+                let rem = self.remaining_secs(now);
+                let next_rem = rem.saturating_add(add_secs);
+                self.total_secs = self.total_secs.saturating_add(add_secs);
+                self.ends_at = Some(now + Duration::from_secs(u64::from(next_rem)));
+            }
+            FocusTimerPhase::Idle => {
+                self.start_focus(mins, now);
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.phase = FocusTimerPhase::Idle;
+        self.total_secs = 0;
+        self.ends_at = None;
+        self.distraction_switches = 0;
+        self.in_distraction = false;
+    }
+
+    fn needs_second_tick(&self) -> bool {
+        matches!(
+            self.phase,
+            FocusTimerPhase::Focusing | FocusTimerPhase::Breaking
+        )
+    }
+
+    fn remaining_secs(&self, now: Instant) -> u32 {
+        match self.phase {
+            FocusTimerPhase::Focusing | FocusTimerPhase::Breaking => self
+                .ends_at
+                .map(|end| {
+                    let rem = end.saturating_duration_since(now);
+                    if rem.is_zero() {
+                        0
+                    } else {
+                        ((rem.as_millis() + 999) / 1000).min(u32::MAX as u128) as u32
+                    }
+                })
+                .unwrap_or(0),
+            FocusTimerPhase::FocusDone | FocusTimerPhase::Idle => 0,
+        }
+    }
+
+    fn observe_distraction(&mut self, is_distracting: bool) {
+        if self.phase != FocusTimerPhase::Focusing {
+            self.in_distraction = false;
+            return;
+        }
+        if is_distracting && !self.in_distraction {
+            self.distraction_switches = self.distraction_switches.saturating_add(1);
+        }
+        self.in_distraction = is_distracting;
+    }
+
+    fn tick(&mut self, now: Instant) -> TimerTickOutcome {
+        let Some(end) = self.ends_at else {
+            return TimerTickOutcome::None;
+        };
+        if now < end {
+            return TimerTickOutcome::None;
+        }
+        match self.phase {
+            FocusTimerPhase::Focusing => {
+                self.phase = FocusTimerPhase::FocusDone;
+                self.ends_at = None;
+                self.in_distraction = false;
+                TimerTickOutcome::FocusCompleted
+            }
+            FocusTimerPhase::Breaking => {
+                self.stop();
+                TimerTickOutcome::BreakCompleted
+            }
+            FocusTimerPhase::FocusDone | FocusTimerPhase::Idle => TimerTickOutcome::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoSurfaceReason {
+    Pinned,
+    FocusTimer,
+    DistractionAlert,
+    StretchAlert,
+    TempState,
+}
+
+impl AutoSurfaceReason {
+    const fn is_nudge(self) -> bool {
+        matches!(self, Self::DistractionAlert | Self::StretchAlert)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct NudgeSnoozeState {
+    distraction_until: Option<Instant>,
+    stretch_until: Option<Instant>,
+}
+
+impl NudgeSnoozeState {
+    fn clear_if_recovered(&mut self, distraction_secs: u32, continuous_secs: u32) {
+        if distraction_secs == 0 {
+            self.distraction_until = None;
+        }
+        if continuous_secs == 0 {
+            self.stretch_until = None;
+        }
+    }
+
+    fn snooze(&mut self, reason: AutoSurfaceReason, now: Instant) {
+        let until = now + NUDGE_SNOOZE_DURATION;
+        match reason {
+            AutoSurfaceReason::DistractionAlert => self.distraction_until = Some(until),
+            AutoSurfaceReason::StretchAlert => self.stretch_until = Some(until),
+            _ => {}
+        }
+    }
+
+    fn is_distraction_snoozed(&self, now: Instant) -> bool {
+        self.distraction_until.is_some_and(|u| now < u)
+    }
+
+    fn is_stretch_snoozed(&self, now: Instant) -> bool {
+        self.stretch_until.is_some_and(|u| now < u)
+    }
+}
+
+/// Pure decision function for smart on-demand capsule visibility.
+fn resolve_surface_reason(
+    cfg: &CapsuleConfig,
+    capsule: &LiveCapsuleState,
+    timer_phase: FocusTimerPhase,
+    privacy_mode: bool,
+    snooze: &NudgeSnoozeState,
+    no_ui: bool,
+    now: Instant,
+) -> Option<AutoSurfaceReason> {
+    if no_ui || cfg.tray_hover_mode {
+        return None;
+    }
+    if timer_phase.is_active() {
+        return Some(AutoSurfaceReason::FocusTimer);
+    }
+    if !capsule.tracking_paused {
+        if cfg.auto_surface_distraction_mins > 0
+            && capsule.distraction_streak_secs
+                >= cfg.auto_surface_distraction_mins.saturating_mul(60)
+            && !snooze.is_distraction_snoozed(now)
+        {
+            return Some(AutoSurfaceReason::DistractionAlert);
+        }
+        if cfg.auto_surface_stretch_mins > 0
+            && capsule.continuous_screen_secs >= cfg.auto_surface_stretch_mins.saturating_mul(60)
+            && !snooze.is_stretch_snoozed(now)
+        {
+            return Some(AutoSurfaceReason::StretchAlert);
+        }
+    }
+    if cfg.visible {
+        return Some(AutoSurfaceReason::Pinned);
+    }
+    if cfg.auto_surface_temp_states && (capsule.tracking_paused || privacy_mode) {
+        return Some(AutoSurfaceReason::TempState);
+    }
+    None
+}
+
 struct DaemonState {
     hwnd: HWND,
     tooltip_hwnd: HWND,
@@ -317,6 +548,9 @@ struct DaemonState {
     collector: Option<CollectorHandle>,
     renderer: CapsuleRenderer,
     capsule: LiveCapsuleState,
+    focus_timer: FocusTimerState,
+    nudge_snooze: NudgeSnoozeState,
+    capsule_shown: bool,
     tray: Option<TrayIcon>,
     icon_active: HICON,
     icon_privacy: HICON,
@@ -325,6 +559,7 @@ struct DaemonState {
     allow_multiple: bool,
     portable: bool,
     demo: bool,
+    no_ui: bool,
     pos: (i32, i32),
     hovered: bool,
     tracking_mouse: bool,
@@ -374,32 +609,33 @@ fn show_context_menu_outside_borrow() {
         d.hide_tooltip();
         d.menu_open = true;
         d.top_auto_hide.leave_since = None;
+        let now = Instant::now();
         let pause_rem = d
             .collector
             .as_ref()
             .and_then(|c| c.pause_remaining_secs());
+        let active_nudge = d
+            .active_surface_reason(now)
+            .is_some_and(AutoSurfaceReason::is_nudge);
         (
             d.hwnd,
             d.config.capsule.clone(),
-            d.config.theme,
-            d.config.privacy_mode,
-            is_autostart_enabled(),
-            d.capsule.tracking_paused,
-            pause_rem,
+            ContextMenuState {
+                theme_mode: d.config.theme,
+                privacy_mode: d.config.privacy_mode,
+                autostart: is_autostart_enabled(),
+                paused: d.capsule.tracking_paused,
+                pause_remaining_secs: pause_rem,
+                timer_phase: d.focus_timer.phase,
+                timer_remaining_secs: d.focus_timer.remaining_secs(now),
+                active_nudge,
+            },
         )
     });
-    let Some((hwnd, cap_cfg, theme, privacy, autostart, paused, pause_rem)) = menu_params else {
+    let Some((hwnd, cap_cfg, menu_state)) = menu_params else {
         return;
     };
-    let action = CapsuleRenderer::show_context_menu_with_pause(
-        hwnd,
-        &cap_cfg,
-        theme,
-        privacy,
-        autostart,
-        paused,
-        pause_rem,
-    );
+    let action = CapsuleRenderer::show_context_menu_full(hwnd, &cap_cfg, menu_state);
     with_daemon(|d| {
         d.menu_open = false;
         d.top_auto_hide.leave_since = None;
@@ -423,11 +659,104 @@ impl DaemonState {
         }
     }
 
+    fn active_surface_reason(&self, now: Instant) -> Option<AutoSurfaceReason> {
+        resolve_surface_reason(
+            &self.config.capsule,
+            &self.capsule,
+            self.focus_timer.phase,
+            self.config.privacy_mode,
+            &self.nudge_snooze,
+            self.no_ui,
+            now,
+        )
+    }
+
+    fn should_show_capsule(&self, now: Instant) -> bool {
+        self.active_surface_reason(now).is_some()
+    }
+
+    fn rendered_capsule(&self, now: Instant) -> LiveCapsuleState {
+        let mut st = self.capsule.clone();
+        st.privacy_mode = self.config.privacy_mode;
+        if st.today_deep_goal_secs == 0 {
+            st.today_deep_goal_secs = self.config.collector.daily_deep_goal_secs;
+        }
+        st.timer_phase = self.focus_timer.phase;
+        st.timer_remaining_secs = self.focus_timer.remaining_secs(now);
+        st.timer_total_secs = self.focus_timer.total_secs;
+        st.timer_distractions = self.focus_timer.distraction_switches;
+        match self.active_surface_reason(now) {
+            Some(AutoSurfaceReason::FocusTimer) => {
+                st.status = match self.focus_timer.phase {
+                    FocusTimerPhase::Focusing => CapsuleStatus::FocusTimer,
+                    FocusTimerPhase::FocusDone | FocusTimerPhase::Breaking => {
+                        CapsuleStatus::FocusBreak
+                    }
+                    FocusTimerPhase::Idle => st.status,
+                };
+            }
+            Some(AutoSurfaceReason::DistractionAlert) => {
+                st.status = CapsuleStatus::DistractionAlert;
+            }
+            Some(AutoSurfaceReason::StretchAlert) => {
+                st.status = CapsuleStatus::StretchAlert;
+            }
+            _ => {}
+        }
+        st
+    }
+
+    fn sync_focus_timer_tick(&self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            if self.focus_timer.needs_second_tick() {
+                let _ = SetTimer(self.hwnd, TIMER_FOCUS_TICK, 1_000, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_FOCUS_TICK);
+            }
+        }
+    }
+
+    fn start_focus_timer(&mut self, mins: u32) {
+        let now = Instant::now();
+        self.focus_timer.start_focus(mins, now);
+        self.sync_focus_timer_tick();
+        self.sync_tray_icon_and_tip();
+        self.sync_visibility_and_topmost();
+    }
+
+    fn start_break_timer(&mut self, mins: u32) {
+        let now = Instant::now();
+        self.focus_timer.start_break(mins, now);
+        self.sync_focus_timer_tick();
+        self.sync_tray_icon_and_tip();
+        self.sync_visibility_and_topmost();
+    }
+
+    fn extend_focus_timer(&mut self, mins: u32) {
+        let now = Instant::now();
+        self.focus_timer.extend_minutes(mins, now);
+        self.sync_focus_timer_tick();
+        self.sync_tray_icon_and_tip();
+        self.sync_visibility_and_topmost();
+    }
+
+    fn stop_focus_timer(&mut self) {
+        self.focus_timer.stop();
+        self.sync_focus_timer_tick();
+        self.sync_tray_icon_and_tip();
+        self.sync_visibility_and_topmost();
+    }
+
     fn is_top_auto_hide_active(&self) -> bool {
+        let now = Instant::now();
+        // Only collapse to a 9px top peek strip when passively pinned;
+        // keep active countdowns and soft nudges fully legible!
         if !self.config.capsule.top_auto_hide
-            || !self.config.capsule.visible
-            || self.config.capsule.tray_hover_mode
             || self.fullscreen_hidden
+            || self.active_surface_reason(now) != Some(AutoSurfaceReason::Pinned)
         {
             return false;
         }
@@ -610,14 +939,11 @@ impl DaemonState {
     }
 
     fn redraw_capsule(&mut self) {
-        if self.hwnd.0.is_null()
-            || !self.config.capsule.visible
-            || self.config.capsule.tray_hover_mode
-            || self.fullscreen_hidden
-        {
+        let now = Instant::now();
+        if self.hwnd.0.is_null() || !self.should_show_capsule(now) || self.fullscreen_hidden {
             return;
         }
-        self.capsule.privacy_mode = self.config.privacy_mode;
+        let render_state = self.rendered_capsule(now);
         let peek = self.is_top_peek_collapsed();
         let (w, h) = if peek {
             self.resolved_expanded_px_size()
@@ -635,7 +961,7 @@ impl DaemonState {
         if let Ok((nw, nh)) = self.renderer.present_to_hwnd(
             self.hwnd,
             self.pos,
-            &self.capsule,
+            &render_state,
             &self.config.capsule,
             self.config.theme,
             self.dpi,
@@ -650,7 +976,7 @@ impl DaemonState {
                     let _ = self.renderer.present_to_hwnd(
                         self.hwnd,
                         self.pos,
-                        &self.capsule,
+                        &render_state,
                         &self.config.capsule,
                         self.config.theme,
                         self.dpi,
@@ -672,6 +998,7 @@ impl DaemonState {
     }
 
     fn sync_tray_icon_and_tip(&mut self) {
+        let now = Instant::now();
         let desired_icon = if self.config.privacy_mode {
             self.icon_privacy
         } else if self.capsule.tracking_paused
@@ -681,12 +1008,27 @@ impl DaemonState {
         } else {
             self.icon_active
         };
-        let label = if self.config.privacy_mode {
-            "隐私脱敏已开启".to_string()
-        } else if self.capsule.label.is_empty() {
-            "DayDial".to_string()
-        } else {
-            self.capsule.label.clone()
+        let label = match self.focus_timer.phase {
+            FocusTimerPhase::Focusing => {
+                let rem = self.focus_timer.remaining_secs(now);
+                format!("专注剩余 {:02}:{:02}", rem / 60, rem % 60)
+            }
+            FocusTimerPhase::FocusDone => "本轮专注已达成".to_string(),
+            FocusTimerPhase::Breaking => {
+                let rem = self.focus_timer.remaining_secs(now);
+                format!("休息剩余 {:02}:{:02}", rem / 60, rem % 60)
+            }
+            FocusTimerPhase::Idle => {
+                if self.config.privacy_mode {
+                    "隐私脱敏已开启".to_string()
+                } else if self.capsule.tracking_paused {
+                    "已暂停记录".to_string()
+                } else if self.capsule.label.is_empty() {
+                    "后台记录中".to_string()
+                } else {
+                    self.capsule.label.clone()
+                }
+            }
         };
         let tip = format!(
             "DayDial · {} · 今日 {} (深度 {})",
@@ -706,14 +1048,27 @@ impl DaemonState {
         if self.hwnd.0.is_null() {
             return;
         }
+        let now = Instant::now();
+        let want_show = self.should_show_capsule(now);
         unsafe {
-            if self.config.capsule.visible && !self.config.capsule.tray_hover_mode {
-                self.fullscreen_hidden = false;
-                self.assert_capsule_zorder(true);
-                self.redraw_capsule();
-                self.sync_top_auto_hide_timer();
+            if want_show {
+                let fs = self.config.capsule.hide_on_fullscreen
+                    && is_true_fullscreen_app_active(self.hwnd);
+                self.fullscreen_hidden = fs;
+                self.capsule_shown = true;
+                if fs {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                } else {
+                    self.assert_capsule_zorder(true);
+                    self.redraw_capsule();
+                    self.sync_top_auto_hide_timer();
+                }
                 let _ = SetTimer(self.hwnd, TIMER_CAPSULE_TICK, 5_000, None);
             } else {
+                self.capsule_shown = false;
+                self.fullscreen_hidden = false;
+                self.hovered = false;
+                self.hide_tooltip();
                 let _ = KillTimer(self.hwnd, TIMER_CAPSULE_TICK);
                 let _ = KillTimer(self.hwnd, TIMER_TOP_AUTO_HIDE);
                 self.top_auto_hide.reset();
@@ -752,6 +1107,12 @@ impl DaemonState {
                 self.capsule.privacy_mode = self.config.privacy_mode;
                 self.save_config_and_broadcast();
                 self.sync_tray_icon_and_tip();
+                self.sync_visibility_and_topmost();
+            }
+            CapsuleAction::SetDisplayMode(mode) => {
+                self.config.capsule.display_mode = mode;
+                self.top_auto_hide.expanded_px_size = (0, 0);
+                self.save_config_and_broadcast();
                 self.redraw_capsule();
             }
             CapsuleAction::SetDock(anchor) => {
@@ -761,7 +1122,6 @@ impl DaemonState {
                 self.dpi = dpi_for_point(wcx, wcy).max(96.0);
                 self.config.capsule.dock_anchor = anchor;
                 self.config.capsule.custom_pos = None;
-                self.config.capsule.visible = true;
                 self.config.capsule.tray_hover_mode = false;
                 self.fullscreen_hidden = false;
                 self.top_auto_hide.reset();
@@ -863,7 +1223,7 @@ impl DaemonState {
                     c.pause_for(Some(Duration::from_secs(u64::from(mins) * 60)));
                 }
                 self.sync_tray_icon_and_tip();
-                self.redraw_capsule();
+                self.sync_visibility_and_topmost();
             }
             CapsuleAction::PauseIndefinite => {
                 self.capsule.tracking_paused = true;
@@ -873,7 +1233,7 @@ impl DaemonState {
                     c.pause_for(None);
                 }
                 self.sync_tray_icon_and_tip();
-                self.redraw_capsule();
+                self.sync_visibility_and_topmost();
             }
             CapsuleAction::ResumeTracking => {
                 self.capsule.tracking_paused = false;
@@ -881,7 +1241,7 @@ impl DaemonState {
                     c.resume();
                 }
                 self.sync_tray_icon_and_tip();
-                self.redraw_capsule();
+                self.sync_visibility_and_topmost();
             }
             CapsuleAction::TogglePause => {
                 if self.capsule.tracking_paused {
@@ -898,7 +1258,28 @@ impl DaemonState {
                     }
                 }
                 self.sync_tray_icon_and_tip();
-                self.redraw_capsule();
+                self.sync_visibility_and_topmost();
+            }
+            CapsuleAction::StartFocusTimer(mins) => {
+                self.start_focus_timer(mins);
+            }
+            CapsuleAction::StartBreakTimer(mins) => {
+                self.start_break_timer(mins);
+            }
+            CapsuleAction::ExtendFocusTimer(mins) => {
+                self.extend_focus_timer(mins);
+            }
+            CapsuleAction::StopFocusTimer => {
+                self.stop_focus_timer();
+            }
+            CapsuleAction::SnoozeNudge => {
+                let now = Instant::now();
+                if let Some(reason) = self.active_surface_reason(now) {
+                    if reason.is_nudge() {
+                        self.nudge_snooze.snooze(reason, now);
+                        self.sync_visibility_and_topmost();
+                    }
+                }
             }
             CapsuleAction::OpenDataDir => {
                 let _ = self.store.ensure_dirs();
@@ -951,12 +1332,13 @@ impl DaemonState {
             shadow_px,
             scale,
         );
+        let render_state = self.rendered_capsule(Instant::now());
         if self
             .renderer
             .present_tooltip_to_hwnd(
                 self.tooltip_hwnd,
                 pos,
-                &self.capsule,
+                &render_state,
                 self.config.theme,
                 self.dpi,
             )
@@ -997,10 +1379,7 @@ unsafe extern "system" fn capsule_wndproc(
                 WM_LBUTTONUP => {
                     let args = with_daemon(|d| {
                         // Also self-heal capsule visibility/z-order if stuck behind desktop/overlays
-                        if d.config.capsule.visible
-                            && !d.config.capsule.tray_hover_mode
-                            && !d.fullscreen_hidden
-                        {
+                        if d.should_show_capsule(Instant::now()) && !d.fullscreen_hidden {
                             d.assert_capsule_zorder(true);
                             d.redraw_capsule();
                             d.sync_top_auto_hide_timer();
@@ -1020,19 +1399,30 @@ unsafe extern "system" fn capsule_wndproc(
         }
         WM_APP_COLLECTOR_EVENT => {
             let should_notify_panel = with_daemon(|d| {
+                let now = Instant::now();
                 if let Some(c) = &d.collector {
                     let prev_open = d.capsule.panel_open;
                     d.capsule = c.latest_capsule();
                     d.capsule.panel_open = prev_open;
                     d.capsule.privacy_mode = d.config.privacy_mode;
                 }
+                d.nudge_snooze.clear_if_recovered(
+                    d.capsule.distraction_streak_secs,
+                    d.capsule.continuous_screen_secs,
+                );
+                d.focus_timer
+                    .observe_distraction(d.capsule.distraction_streak_secs > 0);
                 d.sync_tray_icon_and_tip();
-                d.redraw_capsule();
-                if d.tooltip_visible {
-                    d.show_tooltip_now();
+                let want_show = d.should_show_capsule(now);
+                if want_show != d.capsule_shown {
+                    d.sync_visibility_and_topmost();
+                } else if want_show {
+                    d.redraw_capsule();
+                    if d.tooltip_visible {
+                        d.show_tooltip_now();
+                    }
                 }
                 if d.capsule.panel_open {
-                    let now = Instant::now();
                     let due = d
                         .last_panel_notify
                         .is_none_or(|t| now.saturating_duration_since(t) >= PANEL_LIVE_NOTIFY_MIN_GAP);
@@ -1100,6 +1490,20 @@ unsafe extern "system" fn capsule_wndproc(
             with_daemon(|d| d.handle_menu_action(CapsuleAction::TogglePause));
             LRESULT(0)
         }
+        WM_APP_FOCUS_TIMER => {
+            let mins = wparam.0 as u32;
+            let is_break = lparam.0 != 0;
+            with_daemon(|d| {
+                if mins == 0 {
+                    d.stop_focus_timer();
+                } else if is_break {
+                    d.start_break_timer(mins);
+                } else {
+                    d.start_focus_timer(mins);
+                }
+            });
+            LRESULT(0)
+        }
         WM_APP_ACTIVATE_INSTANCE => {
             let tab = DashboardTab::from_u8(wparam.0 as u8);
             let args = with_daemon(|d| d.spawn_args(tab));
@@ -1151,8 +1555,56 @@ unsafe extern "system" fn capsule_wndproc(
             });
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_FOCUS_TICK => {
+            let chime = with_daemon(|d| {
+                let now = Instant::now();
+                let outcome = d.focus_timer.tick(now);
+                d.sync_focus_timer_tick();
+                d.sync_tray_icon_and_tip();
+                match outcome {
+                    TimerTickOutcome::FocusCompleted => {
+                        d.sync_visibility_and_topmost();
+                        true
+                    }
+                    TimerTickOutcome::BreakCompleted => {
+                        d.sync_visibility_and_topmost();
+                        true
+                    }
+                    TimerTickOutcome::None => {
+                        if d.should_show_capsule(now) {
+                            d.redraw_capsule();
+                            if d.tooltip_visible {
+                                d.show_tooltip_now();
+                            }
+                        }
+                        false
+                    }
+                }
+            })
+            .unwrap_or(false);
+            if chime {
+                play_gentle_chime();
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_CAPSULE_TICK => {
             with_daemon(|d| {
+                let now = Instant::now();
+                if let Some(c) = &d.collector {
+                    let prev_open = d.capsule.panel_open;
+                    d.capsule = c.latest_capsule();
+                    d.capsule.panel_open = prev_open;
+                    d.capsule.privacy_mode = d.config.privacy_mode;
+                }
+                d.nudge_snooze.clear_if_recovered(
+                    d.capsule.distraction_streak_secs,
+                    d.capsule.continuous_screen_secs,
+                );
+                let want_show = d.should_show_capsule(now);
+                if !want_show {
+                    d.sync_visibility_and_topmost();
+                    return;
+                }
                 if d.config.capsule.hide_on_fullscreen {
                     let fs = is_true_fullscreen_app_active(hwnd);
                     if fs != d.fullscreen_hidden {
@@ -1174,22 +1626,13 @@ unsafe extern "system" fn capsule_wndproc(
                     d.sync_top_auto_hide_timer();
                 }
                 // Self-heal Win+D / unlock / z-order burial while visible and not fullscreen-hidden
-                if d.config.capsule.visible
-                    && !d.config.capsule.tray_hover_mode
-                    && !d.fullscreen_hidden
-                {
+                if !d.fullscreen_hidden {
                     let vis = unsafe { IsWindowVisible(hwnd).as_bool() };
                     if !vis || d.config.capsule.topmost {
                         d.assert_capsule_zorder(!vis);
                     }
+                    d.redraw_capsule();
                 }
-                if let Some(c) = &d.collector {
-                    let prev_open = d.capsule.panel_open;
-                    d.capsule = c.latest_capsule();
-                    d.capsule.panel_open = prev_open;
-                    d.capsule.privacy_mode = d.config.privacy_mode;
-                }
-                d.redraw_capsule();
             });
             LRESULT(0)
         }
@@ -1344,10 +1787,7 @@ unsafe extern "system" fn capsule_wndproc(
                     d.pos = rescued_pos;
                 }
                 d.top_auto_hide.expanded_px_size = (0, 0);
-                if d.config.capsule.visible
-                    && !d.config.capsule.tray_hover_mode
-                    && !d.fullscreen_hidden
-                {
+                if d.should_show_capsule(Instant::now()) && !d.fullscreen_hidden {
                     d.assert_capsule_zorder(true);
                     d.redraw_capsule();
                     d.sync_top_auto_hide_timer();
@@ -1382,6 +1822,7 @@ unsafe extern "system" fn capsule_wndproc(
             let _ = KillTimer(hwnd, TIMER_CAPSULE_TICK);
             let _ = KillTimer(hwnd, TIMER_HOVER_TOOLTIP);
             let _ = KillTimer(hwnd, TIMER_TOP_AUTO_HIDE);
+            let _ = KillTimer(hwnd, TIMER_FOCUS_TICK);
             with_daemon(|d| {
                 if !d.tooltip_hwnd.0.is_null() {
                     let _ = DestroyWindow(d.tooltip_hwnd);
@@ -1438,9 +1879,14 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
     if let Some(v) = opts.compact_capsule {
         config.capsule.compact = v;
     }
+    if let Some(v) = opts.show_capsule {
+        config.capsule.visible = v;
+    }
     if opts.no_ui {
         config.capsule.visible = false;
     }
+    let open_panel_on_launch =
+        !opts.silent && !opts.no_ui && !opts.allow_multiple && !config.capsule.visible;
     let rules = store.load_rules();
 
     unsafe {
@@ -1553,6 +1999,9 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             collector,
             renderer: CapsuleRenderer::new(),
             capsule: LiveCapsuleState::default(),
+            focus_timer: FocusTimerState::default(),
+            nudge_snooze: NudgeSnoozeState::default(),
+            capsule_shown: false,
             tray,
             icon_active,
             icon_privacy,
@@ -1561,6 +2010,7 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             allow_multiple: opts.allow_multiple,
             portable: opts.portable,
             demo: opts.demo,
+            no_ui: opts.no_ui,
             pos: (0, 0),
             hovered: false,
             tracking_mouse: false,
@@ -1574,11 +2024,20 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
         };
 
         DAEMON.with(|cell| *cell.borrow_mut() = Some(state));
-        with_daemon(|d| {
+        let launch_panel_args = with_daemon(|d| {
             d.sync_tray_icon_and_tip();
             d.sync_visibility_and_topmost();
-        });
+            if open_panel_on_launch {
+                Some(d.spawn_args(opts.tab))
+            } else {
+                None
+            }
+        })
+        .flatten();
         compact_heap_and_trim_working_set();
+        if let Some(args) = launch_panel_args {
+            let _ = open_or_focus_panel(&args);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1789,5 +2248,114 @@ mod tests {
         );
         assert!(tip_above.1 < 740 - 46, "tooltip should flip above bottom-docked capsule on Monitor 2");
         assert!(tip_above.1 >= mon2_work.top - 10);
+    }
+
+    #[test]
+    fn focus_timer_tracks_countdown_distractions_extension_and_break_lifecycle() {
+        let t0 = Instant::now();
+        let mut timer = FocusTimerState::default();
+        assert_eq!(timer.phase, FocusTimerPhase::Idle);
+        assert!(!timer.needs_second_tick());
+
+        timer.start_focus(25, t0);
+        assert_eq!(timer.phase, FocusTimerPhase::Focusing);
+        assert_eq!(timer.total_secs, 1500);
+        assert_eq!(timer.remaining_secs(t0), 1500);
+        assert!(timer.needs_second_tick());
+
+        // Edge-triggered distraction counter during focus sprint
+        timer.observe_distraction(true);
+        timer.observe_distraction(true);
+        assert_eq!(timer.distraction_switches, 1);
+        timer.observe_distraction(false);
+        timer.observe_distraction(true);
+        assert_eq!(timer.distraction_switches, 2);
+
+        // Midway tick does not complete
+        assert_eq!(
+            timer.tick(t0 + Duration::from_secs(600)),
+            TimerTickOutcome::None
+        );
+        assert_eq!(timer.remaining_secs(t0 + Duration::from_secs(600)), 900);
+
+        // Reaching deadline transitions to FocusDone
+        assert_eq!(
+            timer.tick(t0 + Duration::from_secs(1500)),
+            TimerTickOutcome::FocusCompleted
+        );
+        assert_eq!(timer.phase, FocusTimerPhase::FocusDone);
+        assert!(!timer.needs_second_tick());
+
+        // Extend by 10m from FocusDone resumes Focusing
+        let t_done = t0 + Duration::from_secs(1505);
+        timer.extend_minutes(10, t_done);
+        assert_eq!(timer.phase, FocusTimerPhase::Focusing);
+        assert_eq!(timer.remaining_secs(t_done), 600);
+        assert_eq!(timer.total_secs, 2100);
+
+        // Switch to 5m break and finish -> auto-stops to Idle
+        timer.start_break(5, t_done);
+        assert_eq!(timer.phase, FocusTimerPhase::Breaking);
+        assert_eq!(
+            timer.tick(t_done + Duration::from_secs(300)),
+            TimerTickOutcome::BreakCompleted
+        );
+        assert_eq!(timer.phase, FocusTimerPhase::Idle);
+        assert!(!timer.needs_second_tick());
+    }
+
+    #[test]
+    fn smart_auto_surface_defaults_to_tray_only_and_surfaces_on_timer_nudges_and_temp_states() {
+        let now = Instant::now();
+        let cfg = CapsuleConfig::default();
+        assert!(!cfg.visible, "default config must be tray-only");
+
+        let mut st = LiveCapsuleState::default();
+        let mut snooze = NudgeSnoozeState::default();
+
+        // 1) Normal coding -> stays hidden in tray
+        assert_eq!(
+            resolve_surface_reason(&cfg, &st, FocusTimerPhase::Idle, false, &snooze, false, now),
+            None
+        );
+
+        // 2) Active focus timer -> surfaces immediately
+        assert_eq!(
+            resolve_surface_reason(&cfg, &st, FocusTimerPhase::Focusing, false, &snooze, false, now),
+            Some(AutoSurfaceReason::FocusTimer)
+        );
+
+        // 3) Distraction crosses 15m -> soft nudge surfaces; snooze hides for 20m; recovery resets
+        st.distraction_streak_secs = 15 * 60;
+        assert_eq!(
+            resolve_surface_reason(&cfg, &st, FocusTimerPhase::Idle, false, &snooze, false, now),
+            Some(AutoSurfaceReason::DistractionAlert)
+        );
+        snooze.snooze(AutoSurfaceReason::DistractionAlert, now);
+        assert_eq!(
+            resolve_surface_reason(&cfg, &st, FocusTimerPhase::Idle, false, &snooze, false, now + Duration::from_secs(60)),
+            None
+        );
+        st.distraction_streak_secs = 0;
+        snooze.clear_if_recovered(0, 0);
+
+        // 4) Continuous screen crosses 60m -> stretch nudge surfaces
+        st.continuous_screen_secs = 60 * 60;
+        assert_eq!(
+            resolve_surface_reason(&cfg, &st, FocusTimerPhase::Idle, false, &snooze, false, now),
+            Some(AutoSurfaceReason::StretchAlert)
+        );
+        st.continuous_screen_secs = 0;
+
+        // 5) Privacy lock or paused -> temp state surfaces when auto_surface_temp_states is ON
+        assert_eq!(
+            resolve_surface_reason(&cfg, &st, FocusTimerPhase::Idle, true, &snooze, false, now),
+            Some(AutoSurfaceReason::TempState)
+        );
+        st.tracking_paused = true;
+        assert_eq!(
+            resolve_surface_reason(&cfg, &st, FocusTimerPhase::Idle, false, &snooze, false, now),
+            Some(AutoSurfaceReason::TempState)
+        );
     }
 }

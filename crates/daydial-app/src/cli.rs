@@ -99,6 +99,8 @@ pub struct AppOptions {
     pub top_auto_hide: Option<bool>,
     pub tray_hover: Option<bool>,
     pub compact_capsule: Option<bool>,
+    pub show_capsule: Option<bool>,
+    pub silent: bool,
     pub portable: bool,
     pub data_dir: Option<PathBuf>,
     pub capture_dir: Option<PathBuf>,
@@ -122,6 +124,8 @@ impl Default for AppOptions {
             top_auto_hide: None,
             tray_hover: None,
             compact_capsule: None,
+            show_capsule: None,
+            silent: false,
             portable: false,
             data_dir: None,
             capture_dir: None,
@@ -278,6 +282,9 @@ where
                 }
             }
             "--no-ui" => opts.no_ui = true,
+            "--silent" | "--background" | "--autostart" => opts.silent = true,
+            "--capsule" => opts.show_capsule = Some(true),
+            "--no-capsule" => opts.show_capsule = Some(false),
             "--mini" => opts.compact_capsule = Some(true),
             "--compact" => {
                 opts.compact_capsule = Some(true);
@@ -552,7 +559,7 @@ fn print_help() {
         "DayDial v{} — Windows 原生 Rust 极轻自动时间与专注计时器\n\
 \n\
 用法:\n\
-  daydial.exe [选项]                   启动常驻采集守护 + 桌面专注胶囊 + 系统托盘\n\
+  daydial.exe [选项]                   启动无感托盘后台记录并打开仪表盘（--silent 静默启动）\n\
   daydial.exe --panel [选项]           打开 Direct2D 四视图仪表盘（关闭即释放 100% 内存）\n\
   daydial.exe --demo                   直接打开带 20 周演示数据的仪表盘（零写入）\n\
   daydial.exe <子命令> [选项]          纯本地快速终端查询与导出（零界面，<40 ms）\n\
@@ -570,6 +577,8 @@ fn print_help() {
 \n\
 常用选项:\n\
   --demo                               使用内置确定性 20 周演示数据（绝不修改真实数据）\n\
+  --silent, --background               仅静默启动系统托盘后台记录，不自动弹出仪表盘\n\
+  --capsule / --no-capsule             强制显示或隐藏常驻桌面浮条（默认仅按需浮现）\n\
   --privacy, --redact                  开启零泄露脱敏模式（同步覆盖输出与导出）\n\
   --light / --dark                     浅色纸感 (Paper) / 深色工作室 (Obsidian) 主题\n\
   --tab <today|rhythm|projects|share>  打开面板时直达指定视图\n\
@@ -579,7 +588,7 @@ fn print_help() {
   --portable / --data-dir <目录>       便携目录或自定义本地数据目录\n\
   --json                               以机器可读 JSON 格式输出\n\
   --self-test --allow-multiple         运行双进程内存/DLL 隔离/延迟自检\n\
-  --capture <目录> --demo              无头离屏 WIC+D2D 渲染 10 组视觉验测图\n\
+  --capture <目录> --demo              无头离屏 WIC+D2D 渲染全组视觉验测图\n\
   -h, --help / -V, --version           显示帮助或版本号",
         env!("CARGO_PKG_VERSION")
     );

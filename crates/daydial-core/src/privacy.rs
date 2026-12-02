@@ -393,11 +393,21 @@ impl Redactor {
         let mut out = state.clone();
         out.privacy_mode = true;
         out.app_name = self.app_display_name(&state.app_name, None);
-        if !matches!(state.status, CapsuleStatus::Idle | CapsuleStatus::Paused) {
+        if !matches!(
+            state.status,
+            CapsuleStatus::Idle
+                | CapsuleStatus::Paused
+                | CapsuleStatus::FocusTimer
+                | CapsuleStatus::FocusBreak
+                | CapsuleStatus::DistractionAlert
+                | CapsuleStatus::StretchAlert
+        ) {
             out.status = CapsuleStatus::PrivacyLocked;
-            if !state.label.trim().is_empty() {
-                out.label = self.project(&state.label);
-            }
+        }
+        if !matches!(state.status, CapsuleStatus::Idle | CapsuleStatus::Paused)
+            && !state.label.trim().is_empty()
+        {
+            out.label = self.project(&state.label);
         }
         out
     }

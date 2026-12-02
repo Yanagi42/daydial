@@ -39,6 +39,7 @@ pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 7;
 pub const WM_APP_TOGGLE_PAUSE: u32 = WM_APP + 8;
 pub const WM_APP_COLLECTOR_EVENT: u32 = WM_APP + 9;
 pub const WM_APP_SHUTDOWN: u32 = WM_APP + 10;
+pub const WM_APP_FOCUS_TIMER: u32 = WM_APP + 11;
 
 /// Arguments forwarded from daemon when spawning the on-demand `--panel` subprocess.
 #[derive(Debug, Clone, Default)]
@@ -132,6 +133,17 @@ pub fn notify_daemon_panel_state(open: bool) -> bool {
 
 pub fn request_daemon_flush_live() -> bool {
     post_to_class(CLASS_CAPSULE, WM_APP_FLUSH_LIVE, 0, 0)
+}
+
+/// Starts (`mins > 0`) or stops (`mins == 0`) the daemon's on-demand focus/break countdown.
+/// `is_break == false` starts a focus sprint; `is_break == true` starts a break countdown.
+pub fn send_daemon_focus_timer(mins: u32, is_break: bool) -> bool {
+    post_to_class(
+        CLASS_CAPSULE,
+        WM_APP_FOCUS_TIMER,
+        mins as usize,
+        isize::from(is_break),
+    )
 }
 
 pub fn notify_panel_data_updated() -> bool {

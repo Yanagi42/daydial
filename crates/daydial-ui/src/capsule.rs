@@ -7,7 +7,10 @@ use std::f32::consts::PI;
 use std::mem::{size_of, zeroed};
 use std::ptr;
 
-use daydial_core::model::{CapsuleConfig, CapsuleStatus, Category, DockAnchor, LiveCapsuleState, ThemeMode};
+use daydial_core::model::{
+    CapsuleConfig, CapsuleDisplayMode, CapsuleStatus, Category, DockAnchor, FocusTimerPhase,
+    LiveCapsuleState, ThemeMode,
+};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -54,15 +57,25 @@ const CMD_PAUSE_30M: u32 = 2028;
 const CMD_PAUSE_60M: u32 = 2029;
 const CMD_PAUSE_INDEFINITE: u32 = 2030;
 const CMD_RESUME_TRACKING: u32 = 2031;
+const CMD_FOCUS_25M: u32 = 2040;
+const CMD_FOCUS_45M: u32 = 2041;
+const CMD_FOCUS_60M: u32 = 2042;
+const CMD_BREAK_5M: u32 = 2043;
+const CMD_FOCUS_EXTEND_10M: u32 = 2044;
+const CMD_FOCUS_STOP: u32 = 2045;
+const CMD_SNOOZE_NUDGE: u32 = 2046;
+const CMD_DISPLAY_GOAL: u32 = 2047;
+const CMD_DISPLAY_ACTIVITY: u32 = 2048;
 const CMD_QUIT: u32 = 2099;
 
-/// Actions returned from the capsule right-click context menu.
+/// Actions returned from the capsule/tray right-click context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapsuleAction {
     OpenDashboard,
     CopyDailyMarkdown,
     TogglePrivacy,
     SetDock(DockAnchor),
+    SetDisplayMode(CapsuleDisplayMode),
     ToggleTopAutoHide,
     ToggleCompact,
     ToggleHideFullscreen,
@@ -73,8 +86,26 @@ pub enum CapsuleAction {
     PauseForMinutes(u32),
     PauseIndefinite,
     ResumeTracking,
+    StartFocusTimer(u32),
+    StartBreakTimer(u32),
+    ExtendFocusTimer(u32),
+    StopFocusTimer,
+    SnoozeNudge,
     OpenDataDir,
     Quit,
+}
+
+/// Dynamic runtime flags passed into the tray/capsule context menu builder.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ContextMenuState {
+    pub theme_mode: ThemeMode,
+    pub privacy_mode: bool,
+    pub autostart: bool,
+    pub paused: bool,
+    pub pause_remaining_secs: Option<u32>,
+    pub timer_phase: FocusTimerPhase,
+    pub timer_remaining_secs: u32,
+    pub active_nudge: bool,
 }
 
 /// Lightweight drag-vs-click state machine for the floating Focus Capsule window.
@@ -960,7 +991,40 @@ fn fmt_capsule_dur(secs: u32) -> String {
     }
 }
 
+fn fmt_countdown_mmss(secs: u32) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn fmt_goal_compact(secs: u32) -> String {
+    let mins = secs.max(60) / 60;
+    if mins % 60 == 0 {
+        format!("{}h", mins / 60)
+    } else if mins >= 60 {
+        format!("{}h{}m", mins / 60, mins % 60)
+    } else {
+        format!("{mins}m")
+    }
+}
+
 fn effective_status(state: &LiveCapsuleState) -> CapsuleStatus {
+    match state.timer_phase {
+        FocusTimerPhase::Focusing => return CapsuleStatus::FocusTimer,
+        FocusTimerPhase::FocusDone | FocusTimerPhase::Breaking => return CapsuleStatus::FocusBreak,
+        FocusTimerPhase::Idle => {}
+    }
+    if matches!(
+        state.status,
+        CapsuleStatus::DistractionAlert | CapsuleStatus::StretchAlert
+    ) {
+        return state.status;
+    }
     if state.privacy_mode {
         CapsuleStatus::PrivacyLocked
     } else if state.tracking_paused {
@@ -970,8 +1034,15 @@ fn effective_status(state: &LiveCapsuleState) -> CapsuleStatus {
     }
 }
 
-fn capsule_display_label(state: &LiveCapsuleState) -> String {
+fn capsule_display_label_for(state: &LiveCapsuleState, mode: CapsuleDisplayMode) -> String {
     match effective_status(state) {
+        CapsuleStatus::FocusTimer => "专注中".to_string(),
+        CapsuleStatus::FocusBreak => match state.timer_phase {
+            FocusTimerPhase::FocusDone => "专注完成".to_string(),
+            _ => "休息中".to_string(),
+        },
+        CapsuleStatus::DistractionAlert => "分心提醒".to_string(),
+        CapsuleStatus::StretchAlert => "连续用屏".to_string(),
         CapsuleStatus::Idle => "待机".to_string(),
         CapsuleStatus::Paused => {
             if state.label.starts_with("已暂停") {
@@ -981,7 +1052,13 @@ fn capsule_display_label(state: &LiveCapsuleState) -> String {
             }
         }
         CapsuleStatus::PrivacyLocked => {
-            if state.label.is_empty() || state.label.starts_with("项目 ") {
+            if mode == CapsuleDisplayMode::DailyGoal {
+                if state.today_deep_secs > 0 {
+                    "今日深度".to_string()
+                } else {
+                    "今日活跃".to_string()
+                }
+            } else if state.label.is_empty() || state.label.starts_with("项目 ") {
                 if state.label.is_empty() {
                     "项目 A".to_string()
                 } else {
@@ -992,7 +1069,13 @@ fn capsule_display_label(state: &LiveCapsuleState) -> String {
             }
         }
         _ => {
-            if !state.label.is_empty() {
+            if mode == CapsuleDisplayMode::DailyGoal {
+                if state.today_deep_secs > 0 {
+                    "今日深度".to_string()
+                } else {
+                    "今日活跃".to_string()
+                }
+            } else if !state.label.is_empty() {
                 state.label.clone()
             } else if !state.app_name.is_empty() {
                 state.app_name.clone()
@@ -1003,11 +1086,25 @@ fn capsule_display_label(state: &LiveCapsuleState) -> String {
     }
 }
 
+#[cfg(test)]
+fn capsule_display_label(state: &LiveCapsuleState) -> String {
+    capsule_display_label_for(state, CapsuleDisplayMode::CurrentActivity)
+}
+
 /// Right-hand tabular timer shown on the capsule pill.
-/// For timed pause (`Paused` with `streak_secs > 0`), displays remaining countdown (`28m`);
-/// for indefinite pause or `Idle`, displays today's active total (`5h 12m`).
-fn capsule_timer_str(state: &LiveCapsuleState) -> String {
+fn capsule_timer_str_for(
+    state: &LiveCapsuleState,
+    mode: CapsuleDisplayMode,
+    compact: bool,
+) -> String {
     match effective_status(state) {
+        CapsuleStatus::FocusTimer => fmt_countdown_mmss(state.timer_remaining_secs),
+        CapsuleStatus::FocusBreak => match state.timer_phase {
+            FocusTimerPhase::FocusDone => "歇5m".to_string(),
+            _ => fmt_countdown_mmss(state.timer_remaining_secs),
+        },
+        CapsuleStatus::DistractionAlert => fmt_capsule_dur(state.distraction_streak_secs),
+        CapsuleStatus::StretchAlert => fmt_capsule_dur(state.continuous_screen_secs),
         CapsuleStatus::Idle => fmt_capsule_dur(state.today_active_secs),
         CapsuleStatus::Paused => {
             if state.streak_secs > 0 {
@@ -1016,8 +1113,36 @@ fn capsule_timer_str(state: &LiveCapsuleState) -> String {
                 fmt_capsule_dur(state.today_active_secs)
             }
         }
-        _ => fmt_capsule_dur(state.streak_secs),
+        _ => {
+            if mode == CapsuleDisplayMode::DailyGoal {
+                let goal = if state.today_deep_goal_secs > 0 {
+                    state.today_deep_goal_secs
+                } else {
+                    7_200
+                };
+                if state.today_deep_secs > 0 {
+                    if compact {
+                        fmt_capsule_dur(state.today_deep_secs)
+                    } else {
+                        format!(
+                            "{}/{}",
+                            fmt_capsule_dur(state.today_deep_secs),
+                            fmt_goal_compact(goal)
+                        )
+                    }
+                } else {
+                    fmt_capsule_dur(state.today_active_secs)
+                }
+            } else {
+                fmt_capsule_dur(state.streak_secs)
+            }
+        }
     }
+}
+
+#[cfg(test)]
+fn capsule_timer_str(state: &LiveCapsuleState) -> String {
+    capsule_timer_str_for(state, CapsuleDisplayMode::CurrentActivity, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1028,6 +1153,7 @@ fn draw_capsule_at(
     pw: f32,
     ph: f32,
     state: &LiveCapsuleState,
+    display_mode: CapsuleDisplayMode,
     compact: bool,
     theme: &Theme,
     hovered: bool,
@@ -1065,7 +1191,19 @@ fn draw_capsule_at(
     surf.fill_round_rect_vgrad(ox, oy, pw, ph, radius, bg_t, bg_b);
 
     // 3. Hairline outer rim
-    let rim = if state.privacy_mode || status == CapsuleStatus::PrivacyLocked {
+    let rim = if status == CapsuleStatus::DistractionAlert {
+        theme.danger.with_alpha(0.55)
+    } else if status == CapsuleStatus::StretchAlert {
+        theme.amber.with_alpha(0.55)
+    } else if status == CapsuleStatus::FocusTimer {
+        theme.accent.with_alpha(0.55)
+    } else if status == CapsuleStatus::FocusBreak {
+        if state.timer_phase == FocusTimerPhase::FocusDone {
+            theme.accent.with_alpha(0.65)
+        } else {
+            theme.cat_engineering.with_alpha(0.52)
+        }
+    } else if state.privacy_mode || status == CapsuleStatus::PrivacyLocked {
         theme.pill_rim_privacy
     } else if hovered || state.panel_open {
         theme.pill_rim_hover
@@ -1079,9 +1217,30 @@ fn draw_capsule_at(
     let cy = oy + ph * 0.5 - 0.8;
     let dot_x = ox + 14.0;
 
-    // 4. Live status indicator (6 unmistakable states)
+    // 4. Live status indicator
     let pulse_a = 0.20 + 0.08 * (pulse_phase * 2.0 * PI).sin().abs();
     match status {
+        CapsuleStatus::FocusTimer => {
+            surf.fill_circle(dot_x, cy, 5.6, theme.accent.with_alpha(pulse_a + 0.06));
+            surf.fill_circle(dot_x, cy, 3.0, theme.accent);
+        }
+        CapsuleStatus::FocusBreak => {
+            if state.timer_phase == FocusTimerPhase::FocusDone {
+                surf.fill_circle(dot_x, cy, 5.6, theme.accent.with_alpha(0.28));
+                surf.stroke_circle(dot_x, cy, 3.2, 1.4, theme.accent);
+            } else {
+                surf.fill_circle(dot_x, cy, 4.8, theme.cat_engineering.with_alpha(0.18));
+                surf.stroke_circle(dot_x, cy, 3.1, 1.35, theme.cat_engineering);
+            }
+        }
+        CapsuleStatus::DistractionAlert => {
+            surf.fill_circle(dot_x, cy, 5.4, theme.danger.with_alpha(pulse_a + 0.06));
+            surf.fill_circle(dot_x, cy, 2.9, theme.danger);
+        }
+        CapsuleStatus::StretchAlert => {
+            surf.fill_circle(dot_x, cy, 5.4, theme.amber.with_alpha(pulse_a + 0.06));
+            surf.fill_circle(dot_x, cy, 2.9, theme.amber);
+        }
         CapsuleStatus::DeepFocus => {
             surf.fill_circle(dot_x, cy, 5.4, theme.accent.with_alpha(pulse_a));
             surf.fill_circle(dot_x, cy, 2.8, theme.accent);
@@ -1107,17 +1266,36 @@ fn draw_capsule_at(
     // 5. Text segments
     let is_idle = matches!(status, CapsuleStatus::Idle | CapsuleStatus::Paused);
     let is_timed_pause = status == CapsuleStatus::Paused && state.streak_secs > 0;
-    let timer_str = capsule_timer_str(state);
-    let timer_col = if is_timed_pause {
-        theme.amber_text
-    } else if is_idle {
-        theme.muted
-    } else if status == CapsuleStatus::MeetingMedia {
-        theme.sub
-    } else if state.streak_secs >= 1500 || status == CapsuleStatus::DeepFocus {
-        theme.accent
+    let timer_str = capsule_timer_str_for(state, display_mode, compact);
+    let goal_secs = if state.today_deep_goal_secs > 0 {
+        state.today_deep_goal_secs
     } else {
-        theme.text
+        7_200
+    };
+    let goal_met = state.today_deep_secs >= goal_secs;
+    let timer_col = match status {
+        CapsuleStatus::FocusTimer => theme.accent,
+        CapsuleStatus::FocusBreak => {
+            if state.timer_phase == FocusTimerPhase::FocusDone {
+                theme.accent
+            } else {
+                theme.cat_engineering
+            }
+        }
+        CapsuleStatus::DistractionAlert => theme.danger,
+        CapsuleStatus::StretchAlert => theme.amber_text,
+        _ if is_timed_pause => theme.amber_text,
+        _ if is_idle => theme.muted,
+        CapsuleStatus::MeetingMedia => theme.sub,
+        _ if display_mode == CapsuleDisplayMode::DailyGoal => {
+            if goal_met {
+                theme.accent
+            } else {
+                theme.text
+            }
+        }
+        _ if state.streak_secs >= 1500 || status == CapsuleStatus::DeepFocus => theme.accent,
+        _ => theme.text,
     };
 
     if compact {
@@ -1133,13 +1311,12 @@ fn draw_capsule_at(
             theme.is_dark,
         );
     } else {
-        // Calm single-metric pill: `● daydial │ 47m` (Idle: `○ 待机 │ 5h 12m`)
         let timer_w = surf.measure_text_dip(&timer_str, CapsuleFontKind::MonoTimer);
         let right_pad = 14.0;
         let div_gap = 9.0;
         let div_x = ox + pw - right_pad - timer_w - div_gap;
         let max_label_w = (div_x - (ox + 26.0) - div_gap).clamp(40.0, 128.0);
-        let raw_label = capsule_display_label(state);
+        let raw_label = capsule_display_label_for(state, display_mode);
         let label = surf.truncate_to_width_dip(&raw_label, CapsuleFontKind::UiLabel, max_label_w);
         let label_col = if is_idle { theme.muted } else { theme.text };
 
@@ -1157,7 +1334,7 @@ fn draw_capsule_at(
         // Vertical hairline divider
         surf.draw_line_aa(div_x, oy + 8.5, div_x, oy + ph - 9.5, theme.border, 1.0);
 
-        // Single tabular timer (streak when active, today's total when idle/paused)
+        // Single tabular metric / countdown
         let tx = div_x + div_gap;
         surf.draw_text_2x(
             &timer_str,
@@ -1171,36 +1348,84 @@ fn draw_capsule_at(
         );
     }
 
-    // 6. Bottom-inset 2.0 DIP rhythm / focus progress bar (0..90m cycle, 25m milestone tick)
+    // 6. Bottom-inset 2.0 DIP progress track
     let bar_x = ox + 16.0;
     let bar_w = (pw - 32.0).max(24.0);
     let bar_y = oy + ph - 3.6;
     let bar_h = 2.0;
     surf.fill_round_rect_vgrad(bar_x, bar_y, bar_w, bar_h, 1.0, theme.grid, theme.grid);
 
-    if !is_idle && state.streak_secs > 0 {
-        let frac = (state.streak_secs as f32 / 5400.0).clamp(0.04, 1.0);
-        let fill_col = if status == CapsuleStatus::MeetingMedia {
-            theme.cat_engineering
-        } else if state.streak_secs >= 1500 || status == CapsuleStatus::DeepFocus {
-            theme.accent
-        } else {
-            theme.amber
-        };
+    let mut show_25m_tick = false;
+    let bar_fill: Option<(f32, ColorF)> = match status {
+        CapsuleStatus::FocusTimer => {
+            let total = state.timer_total_secs.max(1) as f32;
+            let elapsed = state.timer_total_secs.saturating_sub(state.timer_remaining_secs) as f32;
+            Some(((elapsed / total).clamp(0.05, 1.0), theme.accent))
+        }
+        CapsuleStatus::FocusBreak => {
+            if state.timer_phase == FocusTimerPhase::FocusDone {
+                Some((1.0, theme.accent))
+            } else {
+                let total = state.timer_total_secs.max(1) as f32;
+                let elapsed =
+                    state.timer_total_secs.saturating_sub(state.timer_remaining_secs) as f32;
+                Some(((elapsed / total).clamp(0.05, 1.0), theme.cat_engineering))
+            }
+        }
+        CapsuleStatus::DistractionAlert => {
+            let frac = (state.distraction_streak_secs as f32 / 1800.0).clamp(0.35, 1.0);
+            Some((frac, theme.danger))
+        }
+        CapsuleStatus::StretchAlert => Some((1.0, theme.amber)),
+        _ if is_idle => None,
+        _ if display_mode == CapsuleDisplayMode::DailyGoal => {
+            let frac = (state.today_deep_secs as f32 / goal_secs as f32).clamp(0.0, 1.0);
+            if frac > 0.0 {
+                let col = if goal_met {
+                    theme.accent
+                } else {
+                    theme.cat_engineering
+                };
+                Some((frac.max(0.04), col))
+            } else {
+                None
+            }
+        }
+        _ => {
+            show_25m_tick = true;
+            if state.streak_secs > 0 {
+                let frac = (state.streak_secs as f32 / 5400.0).clamp(0.04, 1.0);
+                let fill_col = if status == CapsuleStatus::MeetingMedia {
+                    theme.cat_engineering
+                } else if state.streak_secs >= 1500 || status == CapsuleStatus::DeepFocus {
+                    theme.accent
+                } else {
+                    theme.amber
+                };
+                Some((frac, fill_col))
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some((frac, fill_col)) = bar_fill {
         let fw = (bar_w * frac).max(3.0);
         surf.fill_round_rect_vgrad(bar_x, bar_y, fw, bar_h, 1.0, fill_col, fill_col);
     }
 
-    // Subtle 25-minute deep-focus milestone tick along the track (25/90 = 0.278)
-    let mark_x = bar_x + bar_w * (1500.0 / 5400.0);
-    surf.draw_line_aa(
-        mark_x,
-        bar_y - 0.5,
-        mark_x,
-        bar_y + bar_h + 0.5,
-        theme.muted.with_alpha(0.5),
-        0.9,
-    );
+    if show_25m_tick {
+        // Subtle 25-minute deep-focus milestone tick along the 90m track (25/90 = 0.278)
+        let mark_x = bar_x + bar_w * (1500.0 / 5400.0);
+        surf.draw_line_aa(
+            mark_x,
+            bar_y - 0.5,
+            mark_x,
+            bar_y + bar_h + 0.5,
+            theme.muted.with_alpha(0.5),
+            0.9,
+        );
+    }
 }
 
 fn draw_top_peek_at(
@@ -1231,10 +1456,13 @@ fn draw_top_peek_at(
         0.75,
     );
     let ind_col = match effective_status(state) {
-        CapsuleStatus::DeepFocus => theme.accent,
-        CapsuleStatus::PrivacyLocked => theme.amber,
+        CapsuleStatus::FocusTimer | CapsuleStatus::DeepFocus => theme.accent,
+        CapsuleStatus::FocusBreak => theme.cat_engineering,
+        CapsuleStatus::DistractionAlert => theme.danger,
+        CapsuleStatus::StretchAlert | CapsuleStatus::PrivacyLocked | CapsuleStatus::Shallow => {
+            theme.amber
+        }
         CapsuleStatus::MeetingMedia => theme.cat_engineering,
-        CapsuleStatus::Shallow => theme.amber,
         CapsuleStatus::Paused => theme.amber.with_alpha(0.75),
         CapsuleStatus::Idle => theme.muted,
     };
@@ -1245,23 +1473,67 @@ fn draw_top_peek_at(
 
 /// Builds the 3 pure-data lines for the delayed hover tooltip card (zero tutorial copy).
 fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
-    let line1 = if state.privacy_mode {
-        capsule_display_label(state)
-    } else if !state.app_name.is_empty() && state.app_name != state.label {
-        format!("{} · {}", capsule_display_label(state), state.app_name)
-    } else {
-        capsule_display_label(state)
+    let status = effective_status(state);
+    let line1 = match status {
+        CapsuleStatus::FocusTimer => {
+            let mins = state.timer_total_secs.div_ceil(60).max(1);
+            format!("专注倒计时 · {mins} 分钟冲刺")
+        }
+        CapsuleStatus::FocusBreak => match state.timer_phase {
+            FocusTimerPhase::FocusDone => {
+                let mins = state.timer_total_secs.div_ceil(60).max(1);
+                format!("本轮 {mins} 分钟专注已达成")
+            }
+            _ => "休息倒计时 · 放松眼睛与肩颈".to_string(),
+        },
+        CapsuleStatus::DistractionAlert => "分心超时提醒 · 切回工作自动收起".to_string(),
+        CapsuleStatus::StretchAlert => "久坐用屏提醒 · 离开电脑自动重置".to_string(),
+        _ if state.privacy_mode => {
+            capsule_display_label_for(state, CapsuleDisplayMode::CurrentActivity)
+        }
+        _ if !state.app_name.is_empty() && state.app_name != state.label => format!(
+            "{} · {}",
+            capsule_display_label_for(state, CapsuleDisplayMode::CurrentActivity),
+            state.app_name
+        ),
+        _ => capsule_display_label_for(state, CapsuleDisplayMode::CurrentActivity),
     };
     let since = if state.streak_start_hhmm.is_empty() {
         "刚刚"
     } else {
         &state.streak_start_hhmm
     };
-    let line2 = match effective_status(state) {
+    let line2 = match status {
+        CapsuleStatus::FocusTimer => format!(
+            "剩余 {} · 本轮分心切换 {} 次",
+            fmt_countdown_mmss(state.timer_remaining_secs),
+            state.timer_distractions
+        ),
+        CapsuleStatus::FocusBreak => match state.timer_phase {
+            FocusTimerPhase::FocusDone => {
+                if state.timer_distractions == 0 {
+                    "全程零分心 · 右键可开启 5 分钟休息".to_string()
+                } else {
+                    format!("本轮分心 {} 次 · 右键可开启 5 分钟休息", state.timer_distractions)
+                }
+            }
+            _ => format!("休息剩余 {}", fmt_countdown_mmss(state.timer_remaining_secs)),
+        },
+        CapsuleStatus::DistractionAlert => format!(
+            "当前连续分心: {}（右键可暂缓 20m）",
+            fmt_capsule_dur(state.distraction_streak_secs)
+        ),
+        CapsuleStatus::StretchAlert => format!(
+            "已连续用屏: {}（起身活动一下吧）",
+            fmt_capsule_dur(state.continuous_screen_secs)
+        ),
         CapsuleStatus::Idle => "当前状态: 离开 / 待机".to_string(),
         CapsuleStatus::Paused => {
             if state.streak_secs > 0 {
-                format!("当前状态: 已暂停（剩余 {} 自动恢复）", fmt_capsule_dur(state.streak_secs))
+                format!(
+                    "当前状态: 已暂停（剩余 {} 自动恢复）",
+                    fmt_capsule_dur(state.streak_secs)
+                )
             } else {
                 "当前状态: 已手动暂停记录".to_string()
             }
@@ -1291,7 +1563,7 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
     [line1, line2, line3]
 }
 
-/// Draws the delayed 3-line pure-data hover summary tooltip card (`268 × 76 DIP` body).
+/// Draws the delayed 3-line pure-data hover summary tooltip card (`246 × 76 DIP` body).
 fn draw_hover_tooltip_at(
     surf: &mut CpuCapsuleSurface,
     ox: f32,
@@ -1325,8 +1597,10 @@ fn draw_hover_tooltip_at(
     let l3 = surf.truncate_to_width_dip(&raw3, CapsuleFontKind::UiSmall, inner_w);
 
     let l2_col = match effective_status(state) {
+        CapsuleStatus::DistractionAlert => theme.danger,
+        CapsuleStatus::StretchAlert => theme.amber_text,
         CapsuleStatus::Idle | CapsuleStatus::Paused => theme.muted,
-        CapsuleStatus::MeetingMedia => theme.sub,
+        CapsuleStatus::MeetingMedia | CapsuleStatus::FocusBreak => theme.cat_engineering,
         _ => theme.accent,
     };
 
@@ -1383,15 +1657,16 @@ impl CapsuleRenderer {
     fn compute_body_dip(
         surf: &CpuCapsuleSurface,
         state: &LiveCapsuleState,
+        display_mode: CapsuleDisplayMode,
         compact: bool,
     ) -> (f32, f32) {
-        let timer_str = capsule_timer_str(state);
+        let timer_str = capsule_timer_str_for(state, display_mode, compact);
         let timer_w = surf.measure_text_dip(&timer_str, CapsuleFontKind::MonoTimer);
         if compact {
-            let pw = (26.0 + timer_w + 16.0).clamp(78.0, 108.0);
+            let pw = (26.0 + timer_w + 16.0).clamp(78.0, 112.0);
             return (pw, PILL_H_MINI_DIP);
         }
-        let label = capsule_display_label(state);
+        let label = capsule_display_label_for(state, display_mode);
         let label_w = surf
             .measure_text_dip(&label, CapsuleFontKind::UiLabel)
             .clamp(44.0, 114.0);
@@ -1433,7 +1708,7 @@ impl CapsuleRenderer {
         let (dip_w, dip_h, pw, ph) = if top_peek_collapsed {
             (PEEK_W_DIP, PEEK_H_DIP, PEEK_W_DIP, PEEK_H_DIP)
         } else {
-            let (pw, ph) = Self::compute_body_dip(surf, state, cfg.compact);
+            let (pw, ph) = Self::compute_body_dip(surf, state, cfg.display_mode, cfg.compact);
             (pw + SHADOW_PAD_DIP * 2.0, ph + SHADOW_PAD_DIP * 2.0, pw, ph)
         };
         let px_w = (dip_w * scale).round().max(16.0) as i32;
@@ -1452,6 +1727,7 @@ impl CapsuleRenderer {
                 pw,
                 ph,
                 state,
+                cfg.display_mode,
                 cfg.compact,
                 theme,
                 hovered,
@@ -1551,9 +1827,84 @@ impl CapsuleRenderer {
             1.0,
         );
 
-        let demo_states: [(&str, LiveCapsuleState, bool, bool); 6] = [
+        let demo_states: [(&str, LiveCapsuleState, CapsuleDisplayMode, bool, bool); 6] = [
             (
-                "1. Deep Focus (≥25m)",
+                "1. Focus Countdown (25m Sprint) · Break (5m)",
+                LiveCapsuleState {
+                    status: CapsuleStatus::FocusTimer,
+                    label: "daydial-rs".into(),
+                    app_name: "VS Code".into(),
+                    category: Category::Engineering,
+                    streak_secs: 47 * 60,
+                    streak_start_hhmm: "10:15".into(),
+                    today_active_secs: 6 * 3600 + 42 * 60,
+                    today_deep_secs: 4 * 3600 + 42 * 60,
+                    today_deep_goal_secs: 7_200,
+                    today_longest_deep_secs: 87 * 60,
+                    today_switches: 21,
+                    today_focus_score: 84,
+                    timer_phase: FocusTimerPhase::Focusing,
+                    timer_remaining_secs: 14 * 60 + 28,
+                    timer_total_secs: 25 * 60,
+                    timer_distractions: 0,
+                    ..Default::default()
+                },
+                CapsuleDisplayMode::DailyGoal,
+                false,
+                false,
+            ),
+            (
+                "2. Daily Deep Goal Progress (Quota View)",
+                LiveCapsuleState {
+                    status: CapsuleStatus::DeepFocus,
+                    label: "daydial-rs".into(),
+                    app_name: "VS Code".into(),
+                    category: Category::Engineering,
+                    streak_secs: 47 * 60,
+                    streak_start_hhmm: "10:15".into(),
+                    today_active_secs: 5 * 3600 + 18 * 60,
+                    today_deep_secs: 1 * 3600 + 42 * 60,
+                    today_deep_goal_secs: 7_200,
+                    today_longest_deep_secs: 87 * 60,
+                    ..Default::default()
+                },
+                CapsuleDisplayMode::DailyGoal,
+                false,
+                false,
+            ),
+            (
+                "3. Auto-Surface Nudges: Distraction · Stretch",
+                LiveCapsuleState {
+                    status: CapsuleStatus::DistractionAlert,
+                    distraction_streak_secs: 18 * 60,
+                    today_active_secs: 4 * 3600 + 35 * 60,
+                    today_deep_secs: 1 * 3600 + 20 * 60,
+                    today_deep_goal_secs: 7_200,
+                    ..Default::default()
+                },
+                CapsuleDisplayMode::DailyGoal,
+                false,
+                false,
+            ),
+            (
+                "4. Temp State Auto-Surface: Privacy · Paused",
+                LiveCapsuleState {
+                    status: CapsuleStatus::PrivacyLocked,
+                    label: "项目 A".into(),
+                    app_name: "VS Code".into(),
+                    streak_secs: 47 * 60,
+                    today_active_secs: 6 * 3600 + 42 * 60,
+                    today_deep_secs: 1 * 3600 + 42 * 60,
+                    today_deep_goal_secs: 7_200,
+                    privacy_mode: true,
+                    ..Default::default()
+                },
+                CapsuleDisplayMode::CurrentActivity,
+                false,
+                false,
+            ),
+            (
+                "5. Classic Activity Streak (Optional View)",
                 LiveCapsuleState {
                     status: CapsuleStatus::DeepFocus,
                     label: "daydial-rs".into(),
@@ -1563,82 +1914,49 @@ impl CapsuleRenderer {
                     streak_start_hhmm: "10:15".into(),
                     today_active_secs: 6 * 3600 + 42 * 60,
                     today_deep_secs: 4 * 3600 + 42 * 60,
-                    today_longest_deep_secs: 87 * 60,
-                    today_switches: 21,
-                    today_focus_score: 84,
+                    today_deep_goal_secs: 7_200,
                     ..Default::default()
                 },
+                CapsuleDisplayMode::CurrentActivity,
                 false,
                 false,
             ),
             (
-                "2. Active / Shallow (<25m)",
+                "6. Minimal Pill & Top-Edge Auto-Hide Peek",
                 LiveCapsuleState {
-                    status: CapsuleStatus::Shallow,
-                    label: "Q4-架构设计".into(),
-                    app_name: "Figma".into(),
-                    category: Category::DesignWriting,
-                    streak_secs: 12 * 60,
-                    streak_start_hhmm: "14:20".into(),
-                    today_active_secs: 5 * 3600 + 10 * 60,
-                    ..Default::default()
-                },
-                false,
-                false,
-            ),
-            (
-                "3. Passive Media / Meeting Guard",
-                LiveCapsuleState {
-                    status: CapsuleStatus::MeetingMedia,
-                    label: "腾讯会议".into(),
-                    app_name: "腾讯会议".into(),
-                    category: Category::MediaMeeting,
-                    streak_secs: 32 * 60,
-                    today_active_secs: 4 * 3600 + 35 * 60,
-                    ..Default::default()
-                },
-                false,
-                false,
-            ),
-            (
-                "4. Idle / AFK  ·  Paused (Timed 28m)",
-                LiveCapsuleState {
-                    status: CapsuleStatus::Idle,
-                    label: String::new(),
-                    today_active_secs: 5 * 3600 + 12 * 60,
-                    ..Default::default()
-                },
-                false,
-                false,
-            ),
-            (
-                "5. Privacy Mode Locked (P)",
-                LiveCapsuleState {
-                    status: CapsuleStatus::PrivacyLocked,
-                    label: "项目 A".into(),
-                    app_name: "VS Code".into(),
-                    streak_secs: 47 * 60,
+                    status: CapsuleStatus::FocusTimer,
+                    timer_phase: FocusTimerPhase::Focusing,
+                    timer_remaining_secs: 14 * 60 + 28,
+                    timer_total_secs: 25 * 60,
                     today_active_secs: 6 * 3600 + 42 * 60,
-                    privacy_mode: true,
+                    today_deep_secs: 1 * 3600 + 42 * 60,
+                    today_deep_goal_secs: 7_200,
                     ..Default::default()
                 },
-                false,
-                false,
-            ),
-            (
-                "6. Minimal Pill & Top-Edge Peek",
-                LiveCapsuleState {
-                    status: CapsuleStatus::DeepFocus,
-                    label: "daydial-rs".into(),
-                    streak_secs: 47 * 60,
-                    today_active_secs: 6 * 3600 + 42 * 60,
-                    ..Default::default()
-                },
+                CapsuleDisplayMode::DailyGoal,
                 true,
                 true,
             ),
         ];
 
+        let break_demo = LiveCapsuleState {
+            status: CapsuleStatus::FocusBreak,
+            timer_phase: FocusTimerPhase::Breaking,
+            timer_remaining_secs: 4 * 60 + 32,
+            timer_total_secs: 5 * 60,
+            today_active_secs: 6 * 3600 + 42 * 60,
+            today_deep_secs: 4 * 3600 + 42 * 60,
+            today_deep_goal_secs: 7_200,
+            ..Default::default()
+        };
+        let stretch_demo = LiveCapsuleState {
+            status: CapsuleStatus::StretchAlert,
+            continuous_screen_secs: 64 * 60,
+            today_active_secs: 4 * 3600 + 35 * 60,
+            today_deep_secs: 1 * 3600 + 20 * 60,
+            today_deep_goal_secs: 7_200,
+            ..Default::default()
+        };
         let paused_demo = LiveCapsuleState {
             status: CapsuleStatus::Paused,
             tracking_paused: true,
@@ -1650,9 +1968,9 @@ impl CapsuleRenderer {
         for (col_idx, theme) in [paper, obsidian].iter().enumerate() {
             let col_x = col_idx as f32 * (sheet_w_dip * 0.5) + 24.0;
             let header = if theme.is_dark {
-                "DAYDIAL CAPSULE · OBSIDIAN DARK"
+                "DAYDIAL ON-DEMAND PILL · OBSIDIAN DARK"
             } else {
-                "DAYDIAL CAPSULE · WARM PAPER LIGHT"
+                "DAYDIAL ON-DEMAND PILL · WARM PAPER LIGHT"
             };
             surf.draw_text_2x(
                 header,
@@ -1665,7 +1983,9 @@ impl CapsuleRenderer {
                 theme.is_dark,
             );
 
-            for (row_idx, (caption, state, compact, show_peek)) in demo_states.iter().enumerate() {
+            for (row_idx, (caption, state, mode, compact, show_peek)) in
+                demo_states.iter().enumerate()
+            {
                 let ry = 46.0 + row_idx as f32 * 56.0;
                 surf.draw_text_2x(
                     caption,
@@ -1677,7 +1997,7 @@ impl CapsuleRenderer {
                     theme.muted,
                     theme.is_dark,
                 );
-                let (pw, ph) = Self::compute_body_dip(&surf, state, *compact);
+                let (pw, ph) = Self::compute_body_dip(&surf, state, *mode, *compact);
                 draw_capsule_at(
                     &mut surf,
                     col_x,
@@ -1685,20 +2005,28 @@ impl CapsuleRenderer {
                     pw,
                     ph,
                     state,
+                    *mode,
                     *compact,
                     theme,
                     row_idx == 0,
                     0.25,
                 );
-                if row_idx == 3 {
-                    let (ppw, pph) = Self::compute_body_dip(&surf, &paused_demo, false);
+                let companion: Option<(&LiveCapsuleState, CapsuleDisplayMode)> = match row_idx {
+                    0 => Some((&break_demo, CapsuleDisplayMode::DailyGoal)),
+                    2 => Some((&stretch_demo, CapsuleDisplayMode::DailyGoal)),
+                    3 => Some((&paused_demo, CapsuleDisplayMode::CurrentActivity)),
+                    _ => None,
+                };
+                if let Some((comp_st, comp_mode)) = companion {
+                    let (cpw, cph) = Self::compute_body_dip(&surf, comp_st, comp_mode, false);
                     draw_capsule_at(
                         &mut surf,
-                        col_x + pw + 14.0,
+                        col_x + pw + 12.0,
                         ry + 17.0,
-                        ppw,
-                        pph,
-                        &paused_demo,
+                        cpw,
+                        cph,
+                        comp_st,
+                        comp_mode,
                         false,
                         theme,
                         false,
@@ -1776,9 +2104,33 @@ impl CapsuleRenderer {
         paused: bool,
         pause_remaining_secs: Option<u32>,
     ) -> Option<CapsuleAction> {
+        Self::show_context_menu_full(
+            hwnd,
+            cfg,
+            ContextMenuState {
+                theme_mode,
+                privacy_mode,
+                autostart,
+                paused,
+                pause_remaining_secs,
+                timer_phase: FocusTimerPhase::Idle,
+                timer_remaining_secs: 0,
+                active_nudge: false,
+            },
+        )
+    }
+
+    /// Shows the tray / floating-pill Win32 context menu:
+    /// - Focus timer controls (25m / 45m / 60m sprint, 5m break, extend / stop)
+    /// - Contextual nudge snooze when a distraction/stretch reminder is active
+    /// - Clean tray-first menu: collapses dock/capsule options when pinned capsule is hidden
+    pub fn show_context_menu_full(
+        hwnd: HWND,
+        cfg: &CapsuleConfig,
+        ms: ContextMenuState,
+    ) -> Option<CapsuleAction> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
-            let dock_sub = CreatePopupMenu().ok()?;
 
             let append_item = |m, flags, id: usize, text: &str| {
                 let w = to_wide_null(text);
@@ -1789,48 +2141,69 @@ impl CapsuleRenderer {
             append_item(menu, MF_STRING, CMD_COPY_DAILY_MD as usize, "复制今日 Markdown 日报");
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-            let priv_flags = MF_STRING | if privacy_mode { MF_CHECKED } else { MF_UNCHECKED };
+            // Focus / Break Timer controls
+            match ms.timer_phase {
+                FocusTimerPhase::Idle => {
+                    if let Ok(focus_sub) = CreatePopupMenu() {
+                        append_item(focus_sub, MF_STRING, CMD_FOCUS_25M as usize, "专注 25 分钟");
+                        append_item(focus_sub, MF_STRING, CMD_FOCUS_45M as usize, "专注 45 分钟");
+                        append_item(focus_sub, MF_STRING, CMD_FOCUS_60M as usize, "专注 60 分钟");
+                        let _ = AppendMenuW(focus_sub, MF_SEPARATOR, 0, PCWSTR::null());
+                        append_item(focus_sub, MF_STRING, CMD_BREAK_5M as usize, "休息 5 分钟");
+                        let focus_lbl = to_wide_null("专注倒计时");
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_POPUP,
+                            focus_sub.0 as usize,
+                            PCWSTR(focus_lbl.as_ptr()),
+                        );
+                    }
+                }
+                FocusTimerPhase::Focusing => {
+                    let stop_lbl = format!(
+                        "结束专注计时 (剩余 {})",
+                        fmt_countdown_mmss(ms.timer_remaining_secs)
+                    );
+                    append_item(
+                        menu,
+                        MF_STRING | MF_CHECKED,
+                        CMD_FOCUS_STOP as usize,
+                        &stop_lbl,
+                    );
+                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_10M as usize, "专注加时 10 分钟");
+                    append_item(menu, MF_STRING, CMD_BREAK_5M as usize, "立即休息 5 分钟");
+                }
+                FocusTimerPhase::FocusDone => {
+                    append_item(menu, MF_STRING, CMD_BREAK_5M as usize, "开始 5 分钟休息");
+                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_10M as usize, "继续专注 10 分钟");
+                    append_item(menu, MF_STRING, CMD_FOCUS_STOP as usize, "收起完成提示");
+                }
+                FocusTimerPhase::Breaking => {
+                    let stop_lbl = format!(
+                        "结束休息 (剩余 {})",
+                        fmt_countdown_mmss(ms.timer_remaining_secs)
+                    );
+                    append_item(
+                        menu,
+                        MF_STRING | MF_CHECKED,
+                        CMD_FOCUS_STOP as usize,
+                        &stop_lbl,
+                    );
+                }
+            }
+
+            if ms.active_nudge {
+                append_item(menu, MF_STRING, CMD_SNOOZE_NUDGE as usize, "暂缓提醒 20 分钟");
+            }
+
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            let priv_flags = MF_STRING | if ms.privacy_mode { MF_CHECKED } else { MF_UNCHECKED };
             append_item(menu, priv_flags, CMD_TOGGLE_PRIVACY as usize, "一键脱敏模式 (P)");
 
-            // Dock submenu
-            for (idx, anchor) in DockAnchor::ALL.iter().enumerate() {
-                let checked = cfg.custom_pos.is_none() && cfg.dock_anchor == *anchor;
-                let f = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-                append_item(dock_sub, f, (CMD_DOCK_BASE + idx as u32) as usize, anchor.menu_label_zh());
-            }
-            let _ = AppendMenuW(dock_sub, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(
-                dock_sub,
-                MF_STRING | if cfg.top_auto_hide { MF_CHECKED } else { MF_UNCHECKED },
-                CMD_TOGGLE_TOP_AUTO_HIDE as usize,
-                "顶边自动隐藏",
-            );
-            append_item(
-                dock_sub,
-                MF_STRING | if cfg.compact { MF_CHECKED } else { MF_UNCHECKED },
-                CMD_TOGGLE_COMPACT as usize,
-                "极简模式",
-            );
-            append_item(
-                dock_sub,
-                MF_STRING | if cfg.hide_on_fullscreen { MF_CHECKED } else { MF_UNCHECKED },
-                CMD_TOGGLE_HIDE_FULLSCREEN as usize,
-                "全屏时自动隐藏",
-            );
-
-            let dock_lbl = to_wide_null("停靠位置");
-            let _ = AppendMenuW(menu, MF_POPUP, dock_sub.0 as usize, PCWSTR(dock_lbl.as_ptr()));
-
-            let theme_lbl = if theme_mode.is_dark() {
-                "切换到浅色主题 (Warm Paper)"
-            } else {
-                "切换到深色主题 (Obsidian)"
-            };
-            append_item(menu, MF_STRING, CMD_TOGGLE_THEME as usize, theme_lbl);
-
             // Timed Pause submenu (when tracking) OR top-level Resume item (when paused)
-            if paused {
-                let resume_lbl = match pause_remaining_secs.filter(|&s| s > 0) {
+            if ms.paused {
+                let resume_lbl = match ms.pause_remaining_secs.filter(|&s| s > 0) {
                     Some(rem) => format!("恢复自动记录 (剩余 {})", fmt_capsule_dur(rem)),
                     None => "恢复自动记录".to_string(),
                 };
@@ -1861,18 +2234,96 @@ impl CapsuleRenderer {
                 append_item(menu, MF_STRING, CMD_TOGGLE_PAUSE as usize, "暂停自动记录");
             }
 
+            let theme_lbl = if ms.theme_mode.is_dark() {
+                "切换到浅色主题 (Warm Paper)"
+            } else {
+                "切换到深色主题 (Obsidian)"
+            };
+            append_item(menu, MF_STRING, CMD_TOGGLE_THEME as usize, theme_lbl);
+
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            // Only show dock/view submenu when pinned capsule is visible OR a pill is actively surfaced
+            let show_pill_opts = cfg.visible || ms.timer_phase.is_active() || ms.active_nudge;
+            if show_pill_opts {
+                if let Ok(dock_sub) = CreatePopupMenu() {
+                    append_item(
+                        dock_sub,
+                        MF_STRING
+                            | if cfg.display_mode == CapsuleDisplayMode::DailyGoal {
+                                MF_CHECKED
+                            } else {
+                                MF_UNCHECKED
+                            },
+                        CMD_DISPLAY_GOAL as usize,
+                        "显示今日深度目标进度",
+                    );
+                    append_item(
+                        dock_sub,
+                        MF_STRING
+                            | if cfg.display_mode == CapsuleDisplayMode::CurrentActivity {
+                                MF_CHECKED
+                            } else {
+                                MF_UNCHECKED
+                            },
+                        CMD_DISPLAY_ACTIVITY as usize,
+                        "显示当前专注应用",
+                    );
+                    let _ = AppendMenuW(dock_sub, MF_SEPARATOR, 0, PCWSTR::null());
+                    for (idx, anchor) in DockAnchor::ALL.iter().enumerate() {
+                        let checked = cfg.custom_pos.is_none() && cfg.dock_anchor == *anchor;
+                        let f = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+                        append_item(
+                            dock_sub,
+                            f,
+                            (CMD_DOCK_BASE + idx as u32) as usize,
+                            anchor.menu_label_zh(),
+                        );
+                    }
+                    let _ = AppendMenuW(dock_sub, MF_SEPARATOR, 0, PCWSTR::null());
+                    append_item(
+                        dock_sub,
+                        MF_STRING | if cfg.top_auto_hide { MF_CHECKED } else { MF_UNCHECKED },
+                        CMD_TOGGLE_TOP_AUTO_HIDE as usize,
+                        "顶边自动隐藏",
+                    );
+                    append_item(
+                        dock_sub,
+                        MF_STRING | if cfg.compact { MF_CHECKED } else { MF_UNCHECKED },
+                        CMD_TOGGLE_COMPACT as usize,
+                        "极简模式",
+                    );
+                    append_item(
+                        dock_sub,
+                        MF_STRING | if cfg.hide_on_fullscreen { MF_CHECKED } else { MF_UNCHECKED },
+                        CMD_TOGGLE_HIDE_FULLSCREEN as usize,
+                        "全屏时自动隐藏",
+                    );
+                    let dock_lbl = to_wide_null("桌面浮条设置");
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_POPUP,
+                        dock_sub.0 as usize,
+                        PCWSTR(dock_lbl.as_ptr()),
+                    );
+                }
+            }
+
             append_item(
                 menu,
-                MF_STRING,
+                MF_STRING | if cfg.visible { MF_CHECKED } else { MF_UNCHECKED },
                 CMD_TOGGLE_VISIBLE as usize,
-                if cfg.visible { "隐藏悬浮胶囊（仅托盘）" } else { "显示悬浮胶囊" },
+                if cfg.visible {
+                    "常驻桌面浮条（点击退回仅托盘）"
+                } else {
+                    "常驻桌面浮条"
+                },
             );
             append_item(
                 menu,
-                MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },
+                MF_STRING | if ms.autostart { MF_CHECKED } else { MF_UNCHECKED },
                 CMD_TOGGLE_AUTOSTART as usize,
-                "开机自启动",
+                "开机静默自启",
             );
             append_item(menu, MF_STRING, CMD_OPEN_DATA_DIR as usize, "打开本地数据目录");
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1908,6 +2359,17 @@ impl CapsuleRenderer {
                 CMD_PAUSE_60M => Some(CapsuleAction::PauseForMinutes(60)),
                 CMD_PAUSE_INDEFINITE => Some(CapsuleAction::PauseIndefinite),
                 CMD_RESUME_TRACKING => Some(CapsuleAction::ResumeTracking),
+                CMD_FOCUS_25M => Some(CapsuleAction::StartFocusTimer(25)),
+                CMD_FOCUS_45M => Some(CapsuleAction::StartFocusTimer(45)),
+                CMD_FOCUS_60M => Some(CapsuleAction::StartFocusTimer(60)),
+                CMD_BREAK_5M => Some(CapsuleAction::StartBreakTimer(5)),
+                CMD_FOCUS_EXTEND_10M => Some(CapsuleAction::ExtendFocusTimer(10)),
+                CMD_FOCUS_STOP => Some(CapsuleAction::StopFocusTimer),
+                CMD_SNOOZE_NUDGE => Some(CapsuleAction::SnoozeNudge),
+                CMD_DISPLAY_GOAL => Some(CapsuleAction::SetDisplayMode(CapsuleDisplayMode::DailyGoal)),
+                CMD_DISPLAY_ACTIVITY => {
+                    Some(CapsuleAction::SetDisplayMode(CapsuleDisplayMode::CurrentActivity))
+                }
                 CMD_OPEN_DATA_DIR => Some(CapsuleAction::OpenDataDir),
                 CMD_QUIT => Some(CapsuleAction::Quit),
                 x if (CMD_DOCK_BASE..CMD_DOCK_BASE + DockAnchor::ALL.len() as u32).contains(&x) => {
@@ -2085,7 +2547,8 @@ mod tests {
             today_switches: 21,
             ..Default::default()
         };
-        let (pw, ph) = CapsuleRenderer::compute_body_dip(&surf, &st, false);
+        let (pw, ph) =
+            CapsuleRenderer::compute_body_dip(&surf, &st, CapsuleDisplayMode::CurrentActivity, false);
         assert!(
             (PILL_W_MIN_DIP..=PILL_W_MAX_DIP).contains(&pw),
             "expected slimmer pill in 168..=218 DIP, got {pw}"
@@ -2108,6 +2571,108 @@ mod tests {
             "tooltip line 3 ({l3_w} DIP) must fit cleanly inside {} DIP without truncation",
             TOOLTIP_W_DIP - 24.0
         );
+    }
+
+    #[test]
+    fn focus_timer_daily_goal_and_soft_nudges_render_cleanly_without_privacy_leaks() {
+        let mut renderer = CapsuleRenderer::new();
+        let surf = CpuCapsuleSurface::new(32, 32, 96.0).expect("cpu surface");
+
+        let focus_st = LiveCapsuleState {
+            status: CapsuleStatus::FocusTimer,
+            label: "secret-repo".into(),
+            app_name: "VS Code".into(),
+            timer_phase: FocusTimerPhase::Focusing,
+            timer_remaining_secs: 14 * 60 + 28,
+            timer_total_secs: 25 * 60,
+            timer_distractions: 1,
+            today_active_secs: 3 * 3600,
+            today_deep_secs: 1 * 3600 + 42 * 60,
+            today_deep_goal_secs: 7_200,
+            privacy_mode: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            capsule_display_label_for(&focus_st, CapsuleDisplayMode::DailyGoal),
+            "专注中"
+        );
+        assert_eq!(
+            capsule_timer_str_for(&focus_st, CapsuleDisplayMode::DailyGoal, false),
+            "14:28"
+        );
+        assert!(
+            !hover_tooltip_lines(&focus_st)
+                .iter()
+                .any(|l| l.contains("secret")),
+            "focus timer tooltip must never leak project name in privacy mode"
+        );
+
+        let goal_st = LiveCapsuleState {
+            status: CapsuleStatus::DeepFocus,
+            label: "secret-repo".into(),
+            today_active_secs: 4 * 3600,
+            today_deep_secs: 1 * 3600 + 42 * 60,
+            today_deep_goal_secs: 7_200,
+            privacy_mode: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            capsule_display_label_for(&goal_st, CapsuleDisplayMode::DailyGoal),
+            "今日深度"
+        );
+        assert_eq!(
+            capsule_timer_str_for(&goal_st, CapsuleDisplayMode::DailyGoal, false),
+            "1h 42m/2h"
+        );
+        let (gw, _) =
+            CapsuleRenderer::compute_body_dip(&surf, &goal_st, CapsuleDisplayMode::DailyGoal, false);
+        assert!((PILL_W_MIN_DIP..=PILL_W_MAX_DIP).contains(&gw));
+
+        let distract_st = LiveCapsuleState {
+            status: CapsuleStatus::DistractionAlert,
+            label: "secret-site.com".into(),
+            distraction_streak_secs: 18 * 60,
+            privacy_mode: true,
+            ..Default::default()
+        };
+        let stretch_st = LiveCapsuleState {
+            status: CapsuleStatus::StretchAlert,
+            continuous_screen_secs: 64 * 60,
+            ..Default::default()
+        };
+        assert_eq!(
+            capsule_display_label_for(&distract_st, CapsuleDisplayMode::DailyGoal),
+            "分心提醒"
+        );
+        assert_eq!(
+            capsule_timer_str_for(&distract_st, CapsuleDisplayMode::DailyGoal, false),
+            "18m"
+        );
+        assert_eq!(
+            capsule_display_label_for(&stretch_st, CapsuleDisplayMode::DailyGoal),
+            "连续用屏"
+        );
+        assert_eq!(
+            capsule_timer_str_for(&stretch_st, CapsuleDisplayMode::DailyGoal, false),
+            "1h 04m"
+        );
+        assert!(!hover_tooltip_lines(&distract_st)
+            .iter()
+            .any(|l| l.contains("secret")));
+
+        for st in [&focus_st, &goal_st, &distract_st, &stretch_st] {
+            for theme in [ThemeMode::Paper, ThemeMode::Obsidian] {
+                let (w, h, buf) = renderer.render_to_bgra(
+                    st,
+                    &CapsuleConfig::default(),
+                    theme,
+                    144.0,
+                    false,
+                    false,
+                );
+                assert_premultiplied_bgra_valid(w, h, &buf);
+            }
+        }
     }
 
     #[test]

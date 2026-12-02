@@ -822,7 +822,7 @@ fn draw_ready_empty_card(
     );
     draw_text(
         rt,
-        "静默驻留托盘与桌面胶囊，随用随查",
+        "静默驻留系统托盘，随时点开复盘",
         &fonts.ui_micro,
         rect_f(lx + 108.0, auto_y + 9.0, (sw_r.left - 12.0 - (lx + 108.0)).max(80.0), 18.0),
         theme.muted,
@@ -841,7 +841,7 @@ fn draw_ready_empty_card(
     draw_h_divider(rt, r.left + 1.0, r.right - 1.0, foot_y, theme.border);
     let hints: [(&str, &str); 3] = [
         ("P", "一键脱敏"),
-        ("点胶囊", "快速开关面板"),
+        ("点托盘", "快速开关面板"),
         ("1–4", "切换视图"),
     ];
     let mut hx = r.left + pad;

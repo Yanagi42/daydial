@@ -499,7 +499,7 @@ impl Default for LiveState {
     }
 }
 
-/// Live visual status of the resident Focus Capsule (`docs/DESIGN.md` Section 3.3).
+/// Live visual status of the resident/on-demand Focus Capsule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CapsuleStatus {
     DeepFocus,
@@ -509,6 +509,54 @@ pub enum CapsuleStatus {
     Idle,
     PrivacyLocked,
     Paused,
+    /// User-started focus countdown sprint (e.g. 25m / 45m / 60m).
+    FocusTimer,
+    /// Focus sprint completed or break countdown active.
+    FocusBreak,
+    /// Soft auto-surface nudge when distraction streak crosses configured threshold.
+    DistractionAlert,
+    /// Soft auto-surface nudge when continuous screen time crosses configured threshold.
+    StretchAlert,
+}
+
+/// Primary display perspective when the user manually pins the floating capsule on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CapsuleDisplayMode {
+    /// Quota-like daily deep-focus goal progress (`今日深度 1h 42m / 2h`).
+    #[default]
+    DailyGoal,
+    /// Classic live activity streak (`daydial-rs | 47m`).
+    CurrentActivity,
+}
+
+impl CapsuleDisplayMode {
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::DailyGoal => "目标进度",
+            Self::CurrentActivity => "当前专注",
+        }
+    }
+}
+
+/// Active user-started countdown phase hosted by the floating Focus Pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusTimerPhase {
+    #[default]
+    Idle,
+    /// Active countdown focus sprint (e.g. 25m / 45m / 60m).
+    Focusing,
+    /// Countdown reached zero, waiting for user to start a break, extend, or dismiss.
+    FocusDone,
+    /// Rest / stretch break countdown (e.g. 5m).
+    Breaking,
+}
+
+impl FocusTimerPhase {
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
 }
 
 /// Compact snapshot consumed by `daydial-ui::capsule` (zero Direct2D types).
@@ -522,15 +570,33 @@ pub struct LiveCapsuleState {
     pub streak_start_hhmm: String,
     pub today_active_secs: u32,
     pub today_deep_secs: u32,
+    pub today_deep_goal_secs: u32,
     pub today_longest_deep_secs: u32,
     pub today_switches: u32,
     pub today_focus_score: u8,
+    pub distraction_streak_secs: u32,
+    pub continuous_screen_secs: u32,
+    pub timer_phase: FocusTimerPhase,
+    pub timer_remaining_secs: u32,
+    pub timer_total_secs: u32,
+    pub timer_distractions: u32,
     pub privacy_mode: bool,
     pub tracking_paused: bool,
     pub panel_open: bool,
 }
 
+fn default_distraction_alert_mins() -> u32 {
+    15
+}
+
+fn default_stretch_alert_mins() -> u32 {
+    60
+}
+
 /// Floating Focus Capsule configuration (`config.json`).
+///
+/// Defaults to tray-only background tracking (`visible: false`) with smart on-demand
+/// surfacing for active focus countdowns, distraction/stretch nudges, and temporary states.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CapsuleConfig {
@@ -543,12 +609,23 @@ pub struct CapsuleConfig {
     pub monitor_index: usize,
     pub custom_pos: Option<(i32, i32)>,
     pub compact: bool,
+    #[serde(default)]
+    pub display_mode: CapsuleDisplayMode,
+    /// Auto-surface soft nudge after staying in distraction apps for N minutes (`0` = off).
+    #[serde(default = "default_distraction_alert_mins")]
+    pub auto_surface_distraction_mins: u32,
+    /// Auto-surface stretch/eye-break nudge after N minutes continuous screen time (`0` = off).
+    #[serde(default = "default_stretch_alert_mins")]
+    pub auto_surface_stretch_mins: u32,
+    /// Auto-surface indicator while tracking is paused or privacy lock (`P`) is active.
+    #[serde(default = "default_true")]
+    pub auto_surface_temp_states: bool,
 }
 
 impl Default for CapsuleConfig {
     fn default() -> Self {
         Self {
-            visible: true,
+            visible: false,
             topmost: true,
             dock_anchor: DockAnchor::TopRight,
             top_auto_hide: false,
@@ -557,6 +634,10 @@ impl Default for CapsuleConfig {
             monitor_index: 0,
             custom_pos: None,
             compact: false,
+            display_mode: CapsuleDisplayMode::DailyGoal,
+            auto_surface_distraction_mins: default_distraction_alert_mins(),
+            auto_surface_stretch_mins: default_stretch_alert_mins(),
+            auto_surface_temp_states: true,
         }
     }
 }

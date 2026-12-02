@@ -89,6 +89,7 @@ pub enum PanelAction {
     ExportDayJson,
     SaveConfig(AppConfig),
     SaveRules(RulesConfig),
+    StartFocusTimer(u32),
     OpenDataDir,
     SwitchToDemo,
     ToggleAutostart,

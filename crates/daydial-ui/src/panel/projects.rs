@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use daydial_core::model::{
-    Category, CategoryDef, DashboardSnapshot, DomainSource, FocusRole, MatchRule, ProjectMeta,
-    CATEGORY_COLOR_KEYS,
+    CapsuleDisplayMode, Category, CategoryDef, DashboardSnapshot, DomainSource, FocusRole,
+    MatchRule, ProjectMeta, CATEGORY_COLOR_KEYS,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::rules::{
@@ -27,7 +27,7 @@ use crate::widgets::{
     draw_card, draw_ghost_button, draw_h_divider, draw_inset_well, draw_lock_icon, draw_pill_badge,
     draw_primary_button, draw_scrollbar, draw_secondary_button, draw_segmented_control,
     draw_toggle_switch, draw_tooltip_card, fmt_duration, CategoryPickerState, CategoryPickerTarget,
-    HitId, HitRegistry, PanelUiState, ProjectsRightMode, TooltipLine,
+    HitId, HitRegistry, PanelUiState, ProjectsRightMode, SettingsCardMode, TooltipLine,
 };
 
 const GUTTER: f32 = 12.0;
@@ -637,15 +637,40 @@ fn draw_privacy_settings_card(
 
     let cw = r.right - r.left;
     let pad = 16.0;
-    let header_h = 32.0;
+    let header_h = 34.0;
     let footer_h = 28.0;
 
+    // Header: Clean 2-way segmented switcher (`采集设置` | `浮条与提醒`)
+    let tab_w = 162.0;
+    let tab_r = rect_f(r.left + pad, r.top + 6.0, tab_w, 22.0);
+    let tab_idx = match ui.settings_card_mode {
+        SettingsCardMode::Collector => 0,
+        SettingsCardMode::Capsule => 1,
+    };
+    let tab_segs = draw_segmented_control(
+        rt,
+        fonts,
+        theme,
+        tab_r,
+        &["采集设置", "浮条与提醒"],
+        tab_idx,
+        ui.mouse_dip,
+    );
+    if tab_segs.len() == 2 {
+        hits.push(tab_segs[0], HitId::SettingsCardMode(SettingsCardMode::Collector));
+        hits.push(tab_segs[1], HitId::SettingsCardMode(SettingsCardMode::Capsule));
+    }
+    let pill_badge = if snapshot.config.capsule.visible {
+        "常驻开启"
+    } else {
+        "仅托盘"
+    };
     draw_text(
         rt,
-        "采集设置",
-        &fonts.ui_section,
-        rect_f(r.left + pad, r.top + 6.0, 120.0, 20.0),
-        theme.text,
+        pill_badge,
+        &fonts.ui_micro_right,
+        rect_f(tab_r.right + 8.0, r.top + 8.0, (r.right - pad - (tab_r.right + 8.0)).max(40.0), 18.0),
+        theme.muted,
     );
     draw_h_divider(rt, r.left + 1.0, r.right - 1.0, r.top + header_h, theme.border);
 
@@ -653,6 +678,226 @@ fn draw_privacy_settings_card(
     let sw_h = 18.0;
     let sw_x = r.right - pad - sw_w;
     let left_w = (sw_x - 10.0 - (r.left + pad)).max(120.0);
+    let foot_top = r.bottom - footer_h;
+
+    if ui.settings_card_mode == SettingsCardMode::Capsule {
+        let cap = &snapshot.config.capsule;
+        let cap_w = (cw - pad * 2.0).max(160.0);
+        let h1 = 33.0;
+        let h2 = 21.0;
+        let h3 = 21.0;
+        let h4 = 21.0;
+        let h5 = 20.0;
+        let sum_h = h1 + h2 + h3 + h4 + h5;
+        let interior_h = (foot_top - (r.top + header_h)).max(sum_h + 12.0);
+        let outer_pad = if interior_h - sum_h >= 40.0 { 9.0 } else { 6.0 };
+        let row_gap = ((interior_h - sum_h - outer_pad * 2.0) / 4.0).max(4.0);
+
+        // Row 1: Resident Floating Pill toggle (default OFF)
+        let r1_y = (r.top + header_h + outer_pad).floor();
+        draw_text(
+            rt,
+            "常驻桌面浮条",
+            &fonts.ui_reg_semi,
+            rect_f(r.left + pad, r1_y, left_w, 18.0),
+            theme.text,
+        );
+        let vis_r = rect_f(sw_x, r1_y, sw_w, sw_h);
+        draw_toggle_switch(rt, vis_r, cap.visible, ui.is_hovered(&vis_r), theme);
+        hits.push(vis_r, HitId::SettingsToggleCapsuleVisible);
+        draw_text(
+            rt,
+            "默认仅驻留托盘，计时与提醒时自动露头",
+            &fonts.ui_micro,
+            rect_f(r.left + pad, r1_y + 18.0, cap_w, 15.0),
+            theme.muted,
+        );
+        draw_h_divider(
+            rt,
+            r.left + pad,
+            r.right - pad,
+            r1_y + h1 + row_gap * 0.5,
+            theme.grid,
+        );
+
+        // Row 2: Pinned Capsule Display Mode (`目标进度` | `当前专注`)
+        let r2_y = (r1_y + h1 + row_gap).floor();
+        let mode_w = 136.0;
+        draw_text(
+            rt,
+            "常驻显示视角",
+            &fonts.ui_small,
+            rect_f(r.left + pad, r2_y + 1.0, (cw - pad * 2.0 - mode_w - 8.0).max(80.0), 19.0),
+            theme.text,
+        );
+        let mode_idx = match cap.display_mode {
+            CapsuleDisplayMode::DailyGoal => 0,
+            CapsuleDisplayMode::CurrentActivity => 1,
+        };
+        let mode_r = rect_f(r.right - pad - mode_w, r2_y, mode_w, 21.0);
+        let mode_segs = draw_segmented_control(
+            rt,
+            fonts,
+            theme,
+            mode_r,
+            &["目标进度", "当前专注"],
+            mode_idx,
+            ui.mouse_dip,
+        );
+        if mode_segs.len() == 2 {
+            hits.push(
+                mode_segs[0],
+                HitId::SettingsCapsuleDisplayMode(CapsuleDisplayMode::DailyGoal),
+            );
+            hits.push(
+                mode_segs[1],
+                HitId::SettingsCapsuleDisplayMode(CapsuleDisplayMode::CurrentActivity),
+            );
+        }
+        draw_h_divider(
+            rt,
+            r.left + pad,
+            r.right - pad,
+            r2_y + h2 + row_gap * 0.5,
+            theme.grid,
+        );
+
+        // Row 3: Distraction Auto-Surface Nudge (`关 | 15m | 25m`)
+        let r3_y = (r2_y + h2 + row_gap).floor();
+        let seg_w = 116.0;
+        draw_text(
+            rt,
+            "分心超时提醒",
+            &fonts.ui_small,
+            rect_f(r.left + pad, r3_y + 1.0, (cw - pad * 2.0 - seg_w - 8.0).max(80.0), 19.0),
+            theme.text,
+        );
+        let d_idx = if cap.auto_surface_distraction_mins == 0 {
+            0
+        } else if cap.auto_surface_distraction_mins <= 15 {
+            1
+        } else {
+            2
+        };
+        let d_r = rect_f(r.right - pad - seg_w, r3_y, seg_w, 21.0);
+        let d_segs = draw_segmented_control(
+            rt,
+            fonts,
+            theme,
+            d_r,
+            &["关", "15m", "25m"],
+            d_idx,
+            ui.mouse_dip,
+        );
+        if d_segs.len() == 3 {
+            hits.push(d_segs[0], HitId::SettingsDistractionNudge(0));
+            hits.push(d_segs[1], HitId::SettingsDistractionNudge(15));
+            hits.push(d_segs[2], HitId::SettingsDistractionNudge(25));
+        }
+        draw_h_divider(
+            rt,
+            r.left + pad,
+            r.right - pad,
+            r3_y + h3 + row_gap * 0.5,
+            theme.grid,
+        );
+
+        // Row 4: Continuous Screen Stretch Nudge (`关 | 60m | 90m`)
+        let r4_y = (r3_y + h3 + row_gap).floor();
+        draw_text(
+            rt,
+            "久坐用屏提醒",
+            &fonts.ui_small,
+            rect_f(r.left + pad, r4_y + 1.0, (cw - pad * 2.0 - seg_w - 8.0).max(80.0), 19.0),
+            theme.text,
+        );
+        let s_idx = if cap.auto_surface_stretch_mins == 0 {
+            0
+        } else if cap.auto_surface_stretch_mins <= 60 {
+            1
+        } else {
+            2
+        };
+        let s_r = rect_f(r.right - pad - seg_w, r4_y, seg_w, 21.0);
+        let s_segs = draw_segmented_control(
+            rt,
+            fonts,
+            theme,
+            s_r,
+            &["关", "60m", "90m"],
+            s_idx,
+            ui.mouse_dip,
+        );
+        if s_segs.len() == 3 {
+            hits.push(s_segs[0], HitId::SettingsStretchNudge(0));
+            hits.push(s_segs[1], HitId::SettingsStretchNudge(60));
+            hits.push(s_segs[2], HitId::SettingsStretchNudge(90));
+        }
+        draw_h_divider(
+            rt,
+            r.left + pad,
+            r.right - pad,
+            r4_y + h4 + row_gap * 0.5,
+            theme.grid,
+        );
+
+        // Row 5: Auto-Surface on Pause / Privacy Lock toggle
+        let r5_y = (r4_y + h4 + row_gap).floor();
+        draw_text(
+            rt,
+            "暂停 / 脱敏时自动露头",
+            &fonts.ui_small,
+            rect_f(r.left + pad, r5_y, left_w, 20.0),
+            theme.text,
+        );
+        let tmp_r = rect_f(sw_x, r5_y + 1.0, sw_w, sw_h);
+        draw_toggle_switch(rt, tmp_r, cap.auto_surface_temp_states, ui.is_hovered(&tmp_r), theme);
+        hits.push(tmp_r, HitId::SettingsToggleTempSurface);
+
+        // Footer: Quick Focus Sprint Launchers + Open Data Dir
+        draw_h_divider(rt, r.left + 1.0, r.right - 1.0, foot_top, theme.border);
+        let open_w = 62.0;
+        let open_r = rect_f(r.right - pad - open_w, foot_top + 3.0, open_w, 22.0);
+        let open_hov = ui.is_hovered(&open_r);
+        if open_hov {
+            fill_round_rect(rt, open_r, 4.0, theme.accent_soft);
+        }
+        draw_text(
+            rt,
+            "打开目录 ›",
+            &fonts.ui_small_center,
+            open_r,
+            if open_hov { theme.accent } else { theme.sub },
+        );
+        hits.push(open_r, HitId::OpenDataDir);
+
+        let b1 = rect_f(r.left + pad, foot_top + 4.0, 68.0, 20.0);
+        let b1_hov = ui.is_hovered(&b1);
+        draw_pill_badge(
+            rt,
+            fonts,
+            b1,
+            "25m 专注",
+            if b1_hov { theme.accent } else { theme.accent_soft },
+            if b1_hov { theme.surface } else { theme.accent },
+            Some(theme.accent.with_alpha(0.45)),
+        );
+        hits.push(b1, HitId::StartFocusTimer(25));
+
+        let b2 = rect_f(b1.right + 6.0, foot_top + 4.0, 68.0, 20.0);
+        let b2_hov = ui.is_hovered(&b2);
+        draw_pill_badge(
+            rt,
+            fonts,
+            b2,
+            "45m 专注",
+            if b2_hov { theme.hover } else { theme.surface_subtle },
+            if b2_hov { theme.text } else { theme.sub },
+            Some(theme.border),
+        );
+        hits.push(b2, HitId::StartFocusTimer(45));
+        return;
+    }
 
     // Measure live Browser UIA status caption dynamically so every row shares an equal vertical rhythm
     let (uia_caption, uia_verified) = uia_status_caption(snapshot, privacy_mode, redactor);
@@ -670,7 +915,6 @@ fn draw_privacy_settings_card(
     let h4 = 21.0;
     let h5 = 21.0;
     let h6 = if has_ignored { 21.0 } else { 0.0 };
-    let foot_top = r.bottom - footer_h;
     let sum_h = h1 + h2 + h3 + h4 + h5 + h6;
     let num_gaps = if has_ignored { 5.0 } else { 4.0 };
     let interior_h = (foot_top - (r.top + header_h)).max(sum_h + 12.0);
@@ -2315,6 +2559,39 @@ pub fn handle_click(
             cfg.collector.record_window_titles = !cfg.collector.record_window_titles;
             PanelAction::SaveConfig(cfg)
         }
+        HitId::SettingsCardMode(mode) => {
+            ui.settings_card_mode = *mode;
+            PanelAction::Redraw
+        }
+        HitId::SettingsToggleCapsuleVisible => {
+            let mut cfg = snapshot.config.clone();
+            cfg.capsule.visible = !cfg.capsule.visible;
+            if cfg.capsule.visible {
+                cfg.capsule.tray_hover_mode = false;
+            }
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SettingsCapsuleDisplayMode(mode) => {
+            let mut cfg = snapshot.config.clone();
+            cfg.capsule.display_mode = *mode;
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SettingsDistractionNudge(mins) => {
+            let mut cfg = snapshot.config.clone();
+            cfg.capsule.auto_surface_distraction_mins = *mins;
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SettingsStretchNudge(mins) => {
+            let mut cfg = snapshot.config.clone();
+            cfg.capsule.auto_surface_stretch_mins = *mins;
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SettingsToggleTempSurface => {
+            let mut cfg = snapshot.config.clone();
+            cfg.capsule.auto_surface_temp_states = !cfg.capsule.auto_surface_temp_states;
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::StartFocusTimer(mins) => PanelAction::StartFocusTimer(*mins),
         HitId::SettingsRemoveIgnoredApp(exe) => {
             let mut next_rules = snapshot.rules.clone();
             if remove_ignored_app(&mut next_rules, exe) {
