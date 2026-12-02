@@ -1,0 +1,12 @@
+[package]
+name = "daydial-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust core domain model, storage, session merger, rules, analytics, privacy redaction, reports, SVG card, and demo engine for DayDial"
+
+[dependencies]
+chrono.workspace = true
+memchr.workspace = true
+serde.workspace = true
+serde_json.workspace = true

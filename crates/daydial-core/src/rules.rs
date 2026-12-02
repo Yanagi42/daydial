@@ -1,0 +1,2398 @@
+//! Zero-regex priority rule engine, `*` wildcard glob matcher, cross-app
+//! `project_aliases` unification, built-in Windows ruleset, live CRUD helpers,
+//! and deterministic FNV-1a `rules_hash`.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::model::{
+    ActivitySegment, Category, CategoryDef, ClassifiedSegment, FocusRole, MatchRule, ProjectMeta,
+    RulesConfig, SegmentState, CATEGORY_COLOR_KEYS,
+};
+
+/// Case-insensitive wildcard matcher supporting `*` (0+ chars) and `?` (1 char).
+/// Zero regex, zero heap allocation, O(N*M) worst-case, O(N) typical.
+pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match_bytes_ci(pattern.as_bytes(), text.as_bytes());
+    }
+    let p: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+    let t: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    wildcard_match_slice(&p, &t)
+}
+
+fn wildcard_match_bytes_ci(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn wildcard_match_slice(p: &[char], t: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Case-insensitive substring search (fast zero-alloc path for ASCII).
+pub fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// Normalize domain string (trim, lowercase, strip leading `www.`).
+pub fn normalize_domain(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    trimmed
+        .strip_prefix("www.")
+        .unwrap_or(&trimmed)
+        .to_string()
+}
+
+/// Match a single `match_app` pattern against `app_exe` and friendly `app_name`.
+pub fn match_app_pattern(pattern: &str, app_exe: &str, app_name: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.contains('*') || pat.contains('?') {
+        return wildcard_match_ci(pat, app_exe) || wildcard_match_ci(pat, app_name);
+    }
+    if app_exe.eq_ignore_ascii_case(pat) || app_name.eq_ignore_ascii_case(pat) {
+        return true;
+    }
+    // Allow matching exe basename without `.exe` suffix (e.g. "Code" matches "Code.exe")
+    if let Some(stem) = strip_exe_suffix(app_exe) {
+        if stem.eq_ignore_ascii_case(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_exe_suffix(exe: &str) -> Option<&str> {
+    if exe.len() > 4 && exe[exe.len() - 4..].eq_ignore_ascii_case(".exe") {
+        Some(&exe[..exe.len() - 4])
+    } else {
+        None
+    }
+}
+
+/// Match a single `match_domain` pattern against an extracted hostname.
+/// - Without wildcards: matches exact host or any subdomain (`github.com` matches `docs.github.com`).
+/// - With `*`/`?`: wildcard glob match (`*.github.com` matches `gist.github.com`).
+pub fn match_domain_pattern(pattern: &str, domain: &str) -> bool {
+    let pat = pattern.trim().trim_end_matches('.');
+    if pat.is_empty() || domain.is_empty() {
+        return false;
+    }
+    let dom = normalize_domain(domain);
+    if pat.contains('*') || pat.contains('?') {
+        let pat_norm = pat.to_ascii_lowercase();
+        return wildcard_match_ci(&pat_norm, &dom)
+            || wildcard_match_ci(&pat_norm, domain.trim());
+    }
+    let pat_norm = normalize_domain(pat);
+    if dom == pat_norm {
+        return true;
+    }
+    if dom.len() > pat_norm.len() + 1 && dom.ends_with(&pat_norm) {
+        let dot_pos = dom.len() - pat_norm.len() - 1;
+        return dom.as_bytes()[dot_pos] == b'.';
+    }
+    false
+}
+
+/// Match a `match_title_contains` pattern against a window title.
+pub fn match_title_pattern(pattern: &str, title: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.contains('*') || pat.contains('?') {
+        wildcard_match_ci(pat, title)
+    } else {
+        contains_ci(title, pat)
+    }
+}
+
+/// Infer a canonical domain from a window title when `seg.dom` is `None`
+/// (e.g., Browser UIA OFF or unusual page title format). Zero-regex, pure ASCII/UTF-8 scan.
+pub fn infer_domain_from_title(title: &str) -> Option<&'static str> {
+    let t = title.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_lowercase();
+    if lower.contains("github.com")
+        || lower.contains("github")
+        || lower.starts_with("your repositories")
+    {
+        return Some("github.com");
+    }
+    if lower.contains("linux.do") || lower.contains("linux do") {
+        return Some("linux.do");
+    }
+    if lower.contains("gitlab.com") || lower.contains("gitlab") {
+        return Some("gitlab.com");
+    }
+    if lower.contains("docs.rs") {
+        return Some("docs.rs");
+    }
+    if lower.contains("developer.mozilla.org") || lower.contains("mdn web docs") {
+        return Some("developer.mozilla.org");
+    }
+    if lower.contains("learn.microsoft.com") || lower.contains("microsoft learn") {
+        return Some("learn.microsoft.com");
+    }
+    if lower.contains("stackoverflow.com") || lower.contains("stack overflow") {
+        return Some("stackoverflow.com");
+    }
+    if lower.contains("chatgpt.com") || lower.contains("chatgpt") {
+        return Some("chatgpt.com");
+    }
+    if lower.contains("claude.ai")
+        || lower.ends_with(" - claude")
+        || lower.ends_with(" · claude")
+        || lower == "claude"
+    {
+        return Some("claude.ai");
+    }
+    if lower.contains("gemini.google.com")
+        || lower.contains("google gemini")
+        || lower.ends_with(" - gemini")
+        || lower == "gemini"
+    {
+        return Some("gemini.google.com");
+    }
+    if lower.contains("bilibili.com") || lower.contains("bilibili") || t.contains("哔哩哔哩") {
+        return Some("bilibili.com");
+    }
+    if lower.contains("youtube.com") || lower.contains("youtube") {
+        return Some("youtube.com");
+    }
+    if lower.contains("zhihu.com") || t.contains("知乎") {
+        return Some("zhihu.com");
+    }
+    if lower.contains("figma.com") {
+        return Some("figma.com");
+    }
+    if lower.contains("notion.so") || lower.contains("notion.site") {
+        return Some("notion.so");
+    }
+    None
+}
+
+fn title_contains_domain_literal(title: &str, pattern: &str) -> bool {
+    let clean = pattern
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('*')
+        .trim_end_matches('*')
+        .trim_end_matches('.');
+    if clean.len() < 4 || !clean.contains('.') {
+        return false;
+    }
+    let hay = title.to_lowercase();
+    let needle = clean.to_ascii_lowercase();
+    let mut start = 0usize;
+    while let Some(rel) = hay[start..].find(&needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == hay.len() || !hay.as_bytes()[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRule {
+    rule: MatchRule,
+    /// True when this is a built-in rule whose classification or match parameters
+    /// have been edited by the user away from factory defaults.
+    modified_builtin: bool,
+}
+
+impl CompiledRule {
+    fn tier(&self) -> u8 {
+        if !self.rule.builtin {
+            3 // Custom user rule: highest priority
+        } else if self.modified_builtin {
+            2 // User-edited built-in rule: beats untouched built-ins and ProjectMeta
+        } else {
+            1 // Factory built-in rule
+        }
+    }
+
+    fn matches(&self, seg: &ActivitySegment) -> bool {
+        if !self.rule.enabled {
+            return false;
+        }
+        let has_app = !self.rule.match_app.is_empty();
+        let has_dom = !self.rule.match_domain.is_empty();
+        let has_title = !self.rule.match_title_contains.is_empty();
+        if !has_app && !has_dom && !has_title {
+            return false;
+        }
+        if has_app
+            && !self
+                .rule
+                .match_app
+                .iter()
+                .any(|p| match_app_pattern(p, &seg.app, &seg.name))
+        {
+            return false;
+        }
+        if has_dom {
+            let effective_dom = seg
+                .dom
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .or_else(|| infer_domain_from_title(&seg.title));
+            let dom_ok = match effective_dom {
+                Some(dom) => self
+                    .rule
+                    .match_domain
+                    .iter()
+                    .any(|p| match_domain_pattern(p, dom)),
+                None => self
+                    .rule
+                    .match_domain
+                    .iter()
+                    .any(|p| title_contains_domain_literal(&seg.title, p)),
+            };
+            if !dom_ok {
+                return false;
+            }
+        }
+        if has_title {
+            let title_ok = self.rule.match_title_contains.iter().any(|p| {
+                match_title_pattern(p, &seg.title)
+                    || seg
+                        .dom
+                        .as_deref()
+                        .is_some_and(|d| match_title_pattern(p, d))
+            });
+            if !title_ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Compiled high-speed rule & project alias engine.
+#[derive(Debug, Clone)]
+pub struct RuleEngine {
+    config: RulesConfig,
+    compiled: Vec<CompiledRule>,
+    /// Lowercased alias -> canonical project name.
+    alias_lookup: HashMap<String, String>,
+    /// Ordered list of `(alias_lower, canonical_name)` for title fallback matching (longest first).
+    title_aliases: Vec<(String, String)>,
+    /// Lowercased canonical project name -> `ProjectMeta`.
+    project_meta_lookup: HashMap<String, ProjectMeta>,
+    hash: String,
+}
+
+impl RuleEngine {
+    pub fn from_config(mut config: RulesConfig) -> Self {
+        ensure_builtin_categories(&mut config);
+        let mut engine = Self {
+            config,
+            compiled: Vec::new(),
+            alias_lookup: HashMap::new(),
+            title_aliases: Vec::new(),
+            project_meta_lookup: HashMap::new(),
+            hash: String::new(),
+        };
+        engine.rebuild_indices();
+        engine
+    }
+
+    pub fn with_builtins() -> Self {
+        Self::from_config(default_rules_config())
+    }
+
+    pub fn config(&self) -> &RulesConfig {
+        &self.config
+    }
+
+    pub fn rules_hash(&self) -> &str {
+        &self.hash
+    }
+
+    pub fn is_ignored_app(&self, app_exe: &str) -> bool {
+        // Defense-in-depth: never let DayDial (or legacy Trace) self-tracking pollute focus metrics
+        let trimmed = app_exe.trim();
+        if trimmed.eq_ignore_ascii_case("daydial.exe") || trimmed.eq_ignore_ascii_case("trace.exe") {
+            return true;
+        }
+        self.config
+            .ignore_apps
+            .iter()
+            .any(|a| match_app_pattern(a, app_exe, app_exe))
+    }
+
+    pub fn is_project_sensitive(&self, project: &str) -> bool {
+        let canonical = self.resolve_project_alias(project);
+        self.project_meta_lookup
+            .get(&canonical.to_lowercase())
+            .map_or(false, |m| m.sensitive)
+    }
+
+    pub fn project_meta(&self, project: &str) -> Option<&ProjectMeta> {
+        let canonical = self.resolve_project_alias(project);
+        self.project_meta_lookup.get(&canonical.to_lowercase())
+    }
+
+    /// Resolve a raw project hint through `project_aliases` and `ProjectMeta.aliases`.
+    pub fn resolve_project_alias(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let key = trimmed.to_lowercase();
+        if let Some(canonical) = self.alias_lookup.get(&key) {
+            return canonical.clone();
+        }
+        trimmed.to_string()
+    }
+
+    /// Resolve a `CategoryDef` from this engine's `RulesConfig` (supports custom & built-in IDs).
+    pub fn resolve_category(&self, cat: Category, cat_id: Option<&str>) -> CategoryDef {
+        resolve_category(&self.config, cat, cat_id)
+    }
+
+    /// Classify a single `ActivitySegment` non-destructively using priority rules,
+    /// `ProjectMeta` overrides, and custom/built-in `CategoryDef` registry.
+    pub fn classify(&self, seg: &ActivitySegment) -> ClassifiedSegment {
+        if seg.state.is_away() {
+            return ClassifiedSegment {
+                segment: seg.clone(),
+                category: Category::IdleAfk,
+                category_id: Some(Category::IdleAfk.builtin_id().to_string()),
+                focus_role: FocusRole::Neutral,
+                project: None,
+                is_distraction: false,
+            };
+        }
+
+        let matched = self.compiled.iter().find(|r| r.matches(seg));
+
+        // 1. Resolve raw project candidate: explicit rule > segment hint > alias scan in title
+        let raw_project = matched
+            .and_then(|r| r.rule.assign_project.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| seg.proj.clone().filter(|s| !s.trim().is_empty()))
+            .or_else(|| self.infer_project_from_title(&seg.title));
+
+        let project = raw_project.map(|p| self.resolve_project_alias(&p));
+
+        // 2. Resolve `(category, category_id)` with transparent precedence:
+        //    (1) Custom user rule (`!builtin`)
+        //    (2) User-modified built-in rule (`builtin && modified_builtin`)
+        //    (3) Explicit `ProjectMeta` override (for non-meeting, non-distraction unmodified built-ins)
+        //    (4) Unmodified built-in rule (Meeting state stays MediaMeeting unless overridden by user)
+        //    (5) Fallback (`PassiveMedia`/`Meeting` -> `MediaMeeting`, else `seg.cat`, else `Uncategorized`)
+        let explicit_user_rule = matched.is_some_and(|m| !m.rule.builtin || m.modified_builtin);
+        let project_override = project.as_deref().and_then(|p| self.project_meta(p)).and_then(|m| {
+            let has_custom = m.category_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+            if has_custom || m.category != Category::Uncategorized {
+                Some((m.category, m.category_id.clone()))
+            } else {
+                None
+            }
+        });
+
+        let matched_is_distraction = matched.is_some_and(|m| {
+            let def = resolve_category(
+                &self.config,
+                m.rule.assign_category,
+                m.rule.category_id.as_deref(),
+            );
+            effective_rule_distraction(&m.rule, m.modified_builtin, &def)
+        });
+
+        let (raw_cat, raw_cat_id) = if let Some(m) = matched {
+            if explicit_user_rule {
+                (m.rule.assign_category, m.rule.category_id.clone())
+            } else if seg.state == SegmentState::Meeting {
+                (
+                    Category::MediaMeeting,
+                    Some(Category::MediaMeeting.builtin_id().to_string()),
+                )
+            } else if let Some((proj_cat, proj_cat_id)) = project_override {
+                if !matched_is_distraction {
+                    (proj_cat, proj_cat_id)
+                } else {
+                    (m.rule.assign_category, m.rule.category_id.clone())
+                }
+            } else {
+                (m.rule.assign_category, m.rule.category_id.clone())
+            }
+        } else if seg.state.is_passive_or_meeting() {
+            (
+                Category::MediaMeeting,
+                Some(Category::MediaMeeting.builtin_id().to_string()),
+            )
+        } else if let Some((proj_cat, proj_cat_id)) = project_override {
+            (proj_cat, proj_cat_id)
+        } else {
+            (seg.cat.unwrap_or(Category::Uncategorized), None)
+        };
+
+        let cat_def = resolve_category(&self.config, raw_cat, raw_cat_id.as_deref());
+        let category = Category::from_builtin_id(&cat_def.id).unwrap_or(raw_cat);
+        let category_id = Some(cat_def.id.clone());
+
+        // 3. Focus role & distraction flag:
+        //    - Derived from resolved `CategoryDef.focus_role`
+        //    - Explicit per-rule distraction override (`mark_distraction`) still takes precedence
+        //      on custom/modified rules or built-in exception rules (e.g. Bilibili video, Email).
+        let is_distraction = if seg.state == SegmentState::Meeting {
+            matched
+                .and_then(|m| {
+                    if !m.rule.builtin || m.modified_builtin {
+                        m.rule.mark_distraction
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(false)
+        } else if let Some(m) = matched {
+            effective_rule_distraction(&m.rule, m.modified_builtin, &cat_def)
+        } else {
+            cat_def.focus_role == FocusRole::Distraction
+        };
+
+        let focus_role = if is_distraction {
+            FocusRole::Distraction
+        } else {
+            cat_def.focus_role
+        };
+
+        ClassifiedSegment {
+            segment: seg.clone(),
+            category,
+            category_id,
+            focus_role,
+            project,
+            is_distraction,
+        }
+    }
+
+    /// Re-classify an entire slice of segments immediately (non-destructive).
+    pub fn classify_all(&self, segments: &[ActivitySegment]) -> Vec<ClassifiedSegment> {
+        segments.iter().map(|s| self.classify(s)).collect()
+    }
+
+    // ------------------------------------------------------------------------
+    // Instant Rule & Project CRUD Helpers (for View 3 live editing)
+    // ------------------------------------------------------------------------
+
+    /// Insert a new rule or update an existing rule with matching `id`, recompiling & rehashing.
+    pub fn upsert_rule(&mut self, rule: MatchRule) {
+        if let Some(slot) = self.config.rules.iter_mut().find(|r| r.id == rule.id) {
+            *slot = rule;
+        } else {
+            self.config.rules.push(rule);
+        }
+        self.rebuild_indices();
+    }
+
+    /// Remove a rule by `id`. Returns `true` if a rule was removed.
+    pub fn remove_rule(&mut self, rule_id: &str) -> bool {
+        let before = self.config.rules.len();
+        self.config.rules.retain(|r| r.id != rule_id);
+        let removed = self.config.rules.len() != before;
+        if removed {
+            self.rebuild_indices();
+        }
+        removed
+    }
+
+    /// Toggle `enabled` flag on a rule by `id`.
+    pub fn toggle_rule_enabled(&mut self, rule_id: &str) -> bool {
+        if let Some(r) = self.config.rules.iter_mut().find(|r| r.id == rule_id) {
+            r.enabled = !r.enabled;
+            self.rebuild_indices();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggle `mark_distraction` on a rule by `id`.
+    pub fn toggle_rule_distraction(&mut self, rule_id: &str) -> bool {
+        if let Some(r) = self.config.rules.iter_mut().find(|r| r.id == rule_id) {
+            let cur = r
+                .mark_distraction
+                .unwrap_or_else(|| r.assign_category.is_default_distraction());
+            r.mark_distraction = Some(!cur);
+            self.rebuild_indices();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reassign a rule's `assign_category` by `id` (syncs `category_id` to built-in ID).
+    pub fn set_rule_category(&mut self, rule_id: &str, category: Category) -> bool {
+        if let Some(r) = self.config.rules.iter_mut().find(|r| r.id == rule_id) {
+            r.assign_category = category;
+            r.category_id = Some(category.builtin_id().to_string());
+            self.rebuild_indices();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reassign a rule to any built-in or custom category ID.
+    pub fn set_rule_category_id(
+        &mut self,
+        rule_id: &str,
+        target_cat: Category,
+        target_cat_id: Option<&str>,
+    ) -> bool {
+        let resolved = resolve_category(&self.config, target_cat, target_cat_id);
+        if let Some(r) = self.config.rules.iter_mut().find(|r| r.id == rule_id) {
+            r.assign_category = Category::from_builtin_id(&resolved.id).unwrap_or(target_cat);
+            r.category_id = Some(resolved.id);
+            self.rebuild_indices();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restore a modified built-in rule back to its factory default definition.
+    pub fn reset_builtin_rule(&mut self, rule_id: &str) -> bool {
+        let factory = factory_builtin_by_id(rule_id);
+        let Some(orig) = factory else {
+            return false;
+        };
+        self.upsert_rule(orig);
+        true
+    }
+
+    /// Insert or update project metadata (category, sensitivity, aliases).
+    pub fn upsert_project_meta(&mut self, meta: ProjectMeta) {
+        if let Some(slot) = self
+            .config
+            .projects
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&meta.name))
+        {
+            *slot = meta;
+        } else {
+            self.config.projects.push(meta);
+        }
+        self.rebuild_indices();
+    }
+
+    /// Register an alias mapping to a canonical project name.
+    pub fn add_project_alias(&mut self, canonical: impl Into<String>, alias: impl Into<String>) {
+        let canonical = canonical.into();
+        let alias = alias.into();
+        let entry = self.config.project_aliases.entry(canonical).or_default();
+        if !entry.iter().any(|a| a.eq_ignore_ascii_case(&alias)) {
+            entry.push(alias);
+        }
+        self.rebuild_indices();
+    }
+
+    /// Add an application executable basename to `ignore_apps` (case-insensitive deduplication)
+    /// and immediately refresh `rules_hash`. Returns `true` if newly added.
+    pub fn add_ignored_app(&mut self, exe: &str) -> bool {
+        if add_ignored_app(&mut self.config, exe) {
+            self.rebuild_indices();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove an application executable basename from `ignore_apps` (case-insensitive)
+    /// and immediately refresh `rules_hash`. Returns `true` if removed.
+    pub fn remove_ignored_app(&mut self, exe: &str) -> bool {
+        if remove_ignored_app(&mut self.config, exe) {
+            self.rebuild_indices();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn infer_project_from_title(&self, title: &str) -> Option<String> {
+        if title.is_empty() || self.title_aliases.is_empty() {
+            return None;
+        }
+        let lower = title.to_lowercase();
+        for (alias_lower, canonical) in &self.title_aliases {
+            if alias_lower.chars().count() >= 3 && lower.contains(alias_lower.as_str()) {
+                return Some(canonical.clone());
+            }
+        }
+        None
+    }
+
+    fn rebuild_indices(&mut self) {
+        // 1. Compile and sort rules deterministically:
+        //    tier desc (custom user > modified built-in > factory built-in)
+        //    -> priority desc -> id asc
+        let factory_defaults = all_known_factory_builtins();
+        let mut compiled: Vec<CompiledRule> = self
+            .config
+            .rules
+            .iter()
+            .cloned()
+            .map(|rule| {
+                let modified_builtin = rule.builtin
+                    && factory_defaults
+                        .get(rule.id.as_str())
+                        .is_some_and(|orig| !rules_semantically_equal(&rule, orig));
+                CompiledRule {
+                    rule,
+                    modified_builtin,
+                }
+            })
+            .collect();
+        compiled.sort_by(|a, b| {
+            b.tier()
+                .cmp(&a.tier())
+                .then_with(|| b.rule.priority.cmp(&a.rule.priority))
+                .then_with(|| a.rule.id.cmp(&b.rule.id))
+        });
+        self.compiled = compiled;
+
+        // 2. Build project alias & metadata maps
+        self.alias_lookup.clear();
+        self.title_aliases.clear();
+        self.project_meta_lookup.clear();
+
+        for (canonical, aliases) in &self.config.project_aliases {
+            let canon_trim = canonical.trim();
+            if canon_trim.is_empty() {
+                continue;
+            }
+            let canon_lower = canon_trim.to_lowercase();
+            self.alias_lookup
+                .insert(canon_lower.clone(), canon_trim.to_string());
+            self.title_aliases
+                .push((canon_lower, canon_trim.to_string()));
+            for alias in aliases {
+                let a = alias.trim();
+                if !a.is_empty() {
+                    let al = a.to_lowercase();
+                    self.alias_lookup.insert(al.clone(), canon_trim.to_string());
+                    self.title_aliases.push((al, canon_trim.to_string()));
+                }
+            }
+        }
+
+        for meta in &self.config.projects {
+            let canon_trim = meta.name.trim();
+            if canon_trim.is_empty() {
+                continue;
+            }
+            let canon_lower = canon_trim.to_lowercase();
+            self.project_meta_lookup
+                .insert(canon_lower.clone(), meta.clone());
+            self.alias_lookup
+                .entry(canon_lower.clone())
+                .or_insert_with(|| canon_trim.to_string());
+            self.title_aliases
+                .push((canon_lower, canon_trim.to_string()));
+            for alias in &meta.aliases {
+                let a = alias.trim();
+                if !a.is_empty() {
+                    let al = a.to_lowercase();
+                    self.alias_lookup
+                        .entry(al.clone())
+                        .or_insert_with(|| canon_trim.to_string());
+                    self.title_aliases.push((al, canon_trim.to_string()));
+                }
+            }
+        }
+
+        // Longest aliases first so "daydial-ui" matches before "daydial"
+        self.title_aliases
+            .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        self.title_aliases.dedup_by(|a, b| a.0 == b.0);
+
+        // 3. Recompute deterministic FNV-1a 64-bit rules hash
+        self.hash = compute_rules_hash(&self.config);
+    }
+}
+
+/// Compute a deterministic 64-bit FNV-1a hex hash over a `RulesConfig`.
+pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+    #[inline]
+    fn feed(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    }
+    #[inline]
+    fn feed_str(h: &mut u64, s: &str) {
+        feed(h, &(s.len() as u32).to_le_bytes());
+        feed(h, s.as_bytes());
+        feed(h, &[0x1f]);
+    }
+    #[inline]
+    fn feed_vec(h: &mut u64, list: &[String]) {
+        feed(h, &(list.len() as u32).to_le_bytes());
+        for s in list {
+            feed_str(h, s);
+        }
+        feed(h, &[0x1e]);
+    }
+
+    let mut h = FNV_OFFSET;
+    feed(&mut h, &[cfg.v]);
+
+    // Hash all category definitions (names, short_names, color_keys, focus_roles, builtins)
+    let mut cats_sorted = cfg.categories.clone();
+    cats_sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    feed(&mut h, &(cats_sorted.len() as u32).to_le_bytes());
+    for c in &cats_sorted {
+        feed_str(&mut h, &c.id);
+        feed_str(&mut h, &c.name);
+        feed_str(&mut h, &c.short_name);
+        feed_str(&mut h, &c.color_key);
+        let role_tag = match c.focus_role {
+            FocusRole::Deep => 1u8,
+            FocusRole::Neutral => 2u8,
+            FocusRole::Distraction => 3u8,
+        };
+        feed(&mut h, &[role_tag, c.builtin as u8]);
+    }
+
+    let mut rules_sorted = cfg.rules.clone();
+    rules_sorted.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.builtin.cmp(&b.builtin))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    feed(&mut h, &(rules_sorted.len() as u32).to_le_bytes());
+    for r in &rules_sorted {
+        feed_str(&mut h, &r.id);
+        feed(&mut h, &r.priority.to_le_bytes());
+        feed(&mut h, &[r.enabled as u8, r.builtin as u8]);
+        feed_vec(&mut h, &r.match_app);
+        feed_vec(&mut h, &r.match_domain);
+        feed_vec(&mut h, &r.match_title_contains);
+        feed_str(&mut h, r.assign_category.id());
+        match &r.category_id {
+            Some(cid) => {
+                feed(&mut h, &[1]);
+                feed_str(&mut h, cid);
+            }
+            None => feed(&mut h, &[0]),
+        }
+        match &r.assign_project {
+            Some(p) => {
+                feed(&mut h, &[1]);
+                feed_str(&mut h, p);
+            }
+            None => feed(&mut h, &[0]),
+        }
+        match r.mark_distraction {
+            Some(true) => feed(&mut h, &[2]),
+            Some(false) => feed(&mut h, &[1]),
+            None => feed(&mut h, &[0]),
+        }
+    }
+
+    let mut projects_sorted = cfg.projects.clone();
+    projects_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    feed(&mut h, &(projects_sorted.len() as u32).to_le_bytes());
+    for p in &projects_sorted {
+        feed_str(&mut h, &p.name);
+        feed_str(&mut h, p.category.id());
+        match &p.category_id {
+            Some(cid) => {
+                feed(&mut h, &[1]);
+                feed_str(&mut h, cid);
+            }
+            None => feed(&mut h, &[0]),
+        }
+        feed(&mut h, &[p.sensitive as u8]);
+        feed_vec(&mut h, &p.aliases);
+    }
+
+    feed(&mut h, &(cfg.project_aliases.len() as u32).to_le_bytes());
+    for (k, v) in &cfg.project_aliases {
+        feed_str(&mut h, k);
+        feed_vec(&mut h, v);
+    }
+
+    let mut ignored = cfg.ignore_apps.clone();
+    ignored.sort_by_key(|s| s.to_ascii_lowercase());
+    feed_vec(&mut h, &ignored);
+
+    format!("{h:016x}")
+}
+
+/// Add an application executable basename to `rules.ignore_apps` (case-insensitive deduplication).
+/// Reflected automatically in `compute_rules_hash(&rules)`. Returns `true` if newly added.
+pub fn add_ignored_app(rules: &mut RulesConfig, exe: &str) -> bool {
+    let clean = exe.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    if rules
+        .ignore_apps
+        .iter()
+        .any(|existing| existing.trim().eq_ignore_ascii_case(clean))
+    {
+        return false;
+    }
+    rules.ignore_apps.push(clean.to_string());
+    true
+}
+
+/// Remove an application executable basename from `rules.ignore_apps` (case-insensitive).
+/// Reflected automatically in `compute_rules_hash(&rules)`. Returns `true` if removed.
+pub fn remove_ignored_app(rules: &mut RulesConfig, exe: &str) -> bool {
+    let clean = exe.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let before = rules.ignore_apps.len();
+    rules
+        .ignore_apps
+        .retain(|existing| !existing.trim().eq_ignore_ascii_case(clean));
+    rules.ignore_apps.len() != before
+}
+
+// ============================================================================
+// Category Registry, CRUD & One-Click Quick-Assign
+// ============================================================================
+
+/// Default 6 built-in active categories (aligned with Swiss dual-theme swatches).
+pub fn default_categories() -> Vec<CategoryDef> {
+    vec![
+        CategoryDef {
+            id: "engineering".into(),
+            name: "工程与代码".into(),
+            short_name: "工程".into(),
+            color_key: "steel".into(),
+            focus_role: FocusRole::Deep,
+            builtin: true,
+        },
+        CategoryDef {
+            id: "design_writing".into(),
+            name: "设计与写作".into(),
+            short_name: "设计".into(),
+            color_key: "amber".into(),
+            focus_role: FocusRole::Deep,
+            builtin: true,
+        },
+        CategoryDef {
+            id: "research_web".into(),
+            name: "调研与浏览".into(),
+            short_name: "调研".into(),
+            color_key: "violet".into(),
+            focus_role: FocusRole::Neutral,
+            builtin: true,
+        },
+        CategoryDef {
+            id: "comms_chat".into(),
+            name: "沟通与消息".into(),
+            short_name: "沟通".into(),
+            color_key: "coral".into(),
+            focus_role: FocusRole::Distraction,
+            builtin: true,
+        },
+        CategoryDef {
+            id: "media_meeting".into(),
+            name: "会议与影音".into(),
+            short_name: "会议".into(),
+            color_key: "slate".into(),
+            focus_role: FocusRole::Neutral,
+            builtin: true,
+        },
+        CategoryDef {
+            id: "uncategorized".into(),
+            name: "未分类".into(),
+            short_name: "其他".into(),
+            color_key: "muted".into(),
+            focus_role: FocusRole::Neutral,
+            builtin: true,
+        },
+    ]
+}
+
+/// Ensure all 6 built-in categories exist in `rules.categories` without losing user edits
+/// or custom categories (automatically upgrades legacy `rules.json` files lacking `categories`).
+pub fn ensure_builtin_categories(rules: &mut RulesConfig) {
+    let defaults = default_categories();
+    if rules.categories.is_empty() {
+        rules.categories = defaults;
+        return;
+    }
+    for def in defaults {
+        let exists = rules
+            .categories
+            .iter()
+            .any(|c| c.id.eq_ignore_ascii_case(&def.id));
+        if !exists {
+            rules.categories.push(def);
+        }
+    }
+}
+
+/// Resolve a `CategoryDef` from `rules.categories` by `cat_id` (custom or built-in) or `cat`,
+/// falling back cleanly to the built-in definition if absent.
+pub fn resolve_category<'a>(
+    rules: &'a RulesConfig,
+    cat: Category,
+    cat_id: Option<&str>,
+) -> CategoryDef {
+    if let Some(id) = cat_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = rules
+            .categories
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(id))
+        {
+            return found.clone();
+        }
+        if let Some(builtin_cat) = Category::from_builtin_id(id) {
+            return builtin_category_fallback(builtin_cat);
+        }
+    }
+    if let Some(found) = rules
+        .categories
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(cat.builtin_id()))
+    {
+        return found.clone();
+    }
+    builtin_category_fallback(cat)
+}
+
+fn builtin_category_fallback(cat: Category) -> CategoryDef {
+    if let Some(def) = default_categories()
+        .into_iter()
+        .find(|c| c.id == cat.builtin_id())
+    {
+        return def;
+    }
+    match cat {
+        Category::DeepFocus => CategoryDef {
+            id: "deep_focus".into(),
+            name: "深度专注".into(),
+            short_name: "深度".into(),
+            color_key: "emerald".into(),
+            focus_role: FocusRole::Deep,
+            builtin: true,
+        },
+        Category::IdleAfk => CategoryDef {
+            id: "idle_afk".into(),
+            name: "离开 / 锁屏".into(),
+            short_name: "离开".into(),
+            color_key: "muted".into(),
+            focus_role: FocusRole::Neutral,
+            builtin: true,
+        },
+        other => CategoryDef {
+            id: other.builtin_id().into(),
+            name: other.label_zh().into(),
+            short_name: other.short_zh().into(),
+            color_key: "muted".into(),
+            focus_role: FocusRole::Neutral,
+            builtin: true,
+        },
+    }
+}
+
+/// Derive a crisp 2–4 char compact pill label from a display category name.
+pub fn derive_short_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "其他".into();
+    }
+    if trimmed.chars().count() <= 4 {
+        return trimmed.to_string();
+    }
+    // Prefer segment before separator (`与`, `&`, `/`, `·`, ` `) if >= 2 chars
+    for sep in ['与', '&', '/', '·', ' ', '-'] {
+        if let Some((head, _)) = trimmed.split_once(sep) {
+            let h = head.trim();
+            let cnt = h.chars().count();
+            if (2..=4).contains(&cnt) {
+                return h.to_string();
+            }
+        }
+    }
+    trimmed.chars().take(4).collect()
+}
+
+fn sanitize_color_key(raw: &str) -> String {
+    let key = raw.trim().to_ascii_lowercase();
+    if key == "muted" || CATEGORY_COLOR_KEYS.contains(&key.as_str()) {
+        key
+    } else {
+        "emerald".to_string()
+    }
+}
+
+fn fnv1a_32_hex(s: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in s.as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{h:08x}")
+}
+
+fn slugify_ascii(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Create a new user custom category with a unique stable `id` (`"cat-..."`) and
+/// auto-derived compact `short_name`, inserted right before `"uncategorized"`.
+pub fn create_custom_category(
+    rules: &mut RulesConfig,
+    name: &str,
+    color_key: &str,
+    focus_role: FocusRole,
+) -> CategoryDef {
+    ensure_builtin_categories(rules);
+    let clean_name = {
+        let t = name.trim();
+        if t.is_empty() {
+            "自定义分类".to_string()
+        } else {
+            t.chars().take(24).collect()
+        }
+    };
+    let short_name = derive_short_name(&clean_name);
+    let clean_color = sanitize_color_key(color_key);
+
+    let slug = slugify_ascii(&clean_name);
+    let base_id = if !slug.is_empty() {
+        format!("cat-{slug}")
+    } else {
+        format!("cat-{}", fnv1a_32_hex(&clean_name))
+    };
+
+    let mut id = base_id.clone();
+    let mut suffix = 2u32;
+    while rules
+        .categories
+        .iter()
+        .any(|c| c.id.eq_ignore_ascii_case(&id))
+    {
+        id = format!("{base_id}-{suffix}");
+        suffix += 1;
+    }
+
+    let def = CategoryDef {
+        id,
+        name: clean_name,
+        short_name,
+        color_key: clean_color,
+        focus_role,
+        builtin: false,
+    };
+
+    if let Some(pos) = rules
+        .categories
+        .iter()
+        .position(|c| c.id.eq_ignore_ascii_case("uncategorized"))
+    {
+        rules.categories.insert(pos, def.clone());
+    } else {
+        rules.categories.push(def.clone());
+    }
+    def
+}
+
+/// Update display name, swatch `color_key`, and `focus_role` for ANY category (custom OR built-in).
+pub fn update_category(
+    rules: &mut RulesConfig,
+    id: &str,
+    name: &str,
+    color_key: &str,
+    focus_role: FocusRole,
+) -> bool {
+    ensure_builtin_categories(rules);
+    let Some(slot) = rules
+        .categories
+        .iter_mut()
+        .find(|c| c.id.eq_ignore_ascii_case(id))
+    else {
+        return false;
+    };
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        slot.name = trimmed.chars().take(24).collect();
+        slot.short_name = derive_short_name(&slot.name);
+    }
+    slot.color_key = sanitize_color_key(color_key);
+    let role_changed = slot.focus_role != focus_role;
+    slot.focus_role = focus_role;
+    let target_id = slot.id.clone();
+
+    if role_changed {
+        // Keep quick-assign rules bound to this category synced with its updated FocusRole
+        let is_dist = focus_role == FocusRole::Distraction;
+        for rule in &mut rules.rules {
+            if rule.id.starts_with("user-quick-")
+                && rule
+                    .category_id
+                    .as_deref()
+                    .is_some_and(|cid| cid.eq_ignore_ascii_case(&target_id))
+            {
+                rule.mark_distraction = Some(is_dist);
+            }
+        }
+    }
+    true
+}
+
+/// Delete a user custom category (strictly refuses built-in categories).
+/// Resets any rules or projects referencing it cleanly to `Uncategorized` (`category_id = None`).
+pub fn delete_custom_category(rules: &mut RulesConfig, id: &str) -> bool {
+    let Some(pos) = rules
+        .categories
+        .iter()
+        .position(|c| c.id.eq_ignore_ascii_case(id))
+    else {
+        return false;
+    };
+    if rules.categories[pos].builtin {
+        return false;
+    }
+    let removed_id = rules.categories.remove(pos).id;
+
+    for rule in &mut rules.rules {
+        if rule
+            .category_id
+            .as_deref()
+            .is_some_and(|cid| cid.eq_ignore_ascii_case(&removed_id))
+        {
+            rule.category_id = None;
+            rule.assign_category = Category::Uncategorized;
+            if rule.id.starts_with("user-quick-") {
+                rule.mark_distraction = Some(false);
+            }
+        }
+    }
+    for proj in &mut rules.projects {
+        if proj
+            .category_id
+            .as_deref()
+            .is_some_and(|cid| cid.eq_ignore_ascii_case(&removed_id))
+        {
+            proj.category_id = None;
+            proj.category = Category::Uncategorized;
+        }
+    }
+    true
+}
+
+/// Restore a built-in category's name, swatch color, and focus role to factory defaults.
+pub fn reset_builtin_category(rules: &mut RulesConfig, id: &str) -> bool {
+    let Some(orig) = default_categories()
+        .into_iter()
+        .find(|c| c.id.eq_ignore_ascii_case(id))
+    else {
+        return false;
+    };
+    if let Some(slot) = rules
+        .categories
+        .iter_mut()
+        .find(|c| c.id.eq_ignore_ascii_case(&orig.id))
+    {
+        *slot = orig;
+    } else {
+        rules.categories.push(orig);
+    }
+    true
+}
+
+/// One-click quick-assign from Today's `应用与活动` list:
+/// Creates or updates a high-priority custom rule matching `domain` (when `Some`, e.g.
+/// `github.com`, `bilibili.com`) or `app_exe` (when `None`, e.g. `WeChat.exe`, `CalculatorApp.exe`),
+/// syncing `mark_distraction` to the target category's `FocusRole == Distraction`.
+pub fn quick_assign_app_category(
+    rules: &mut RulesConfig,
+    app_exe: &str,
+    domain: Option<&str>,
+    target_cat: Category,
+    target_cat_id: Option<&str>,
+) {
+    ensure_builtin_categories(rules);
+    let resolved = resolve_category(rules, target_cat, target_cat_id);
+    let assign_cat = Category::from_builtin_id(&resolved.id).unwrap_or(target_cat);
+    let is_distraction = resolved.focus_role == FocusRole::Distraction;
+
+    if let Some(dom_raw) = domain.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_dom = normalize_domain(dom_raw);
+        let slug = slugify_ascii(&norm_dom);
+        let rule_id = if slug.is_empty() {
+            format!("user-quick-dom-{}", fnv1a_32_hex(&norm_dom))
+        } else {
+            format!("user-quick-dom-{slug}")
+        };
+        let new_rule = MatchRule {
+            id: rule_id.clone(),
+            priority: 1100,
+            enabled: true,
+            builtin: false,
+            match_app: Vec::new(),
+            match_domain: vec![norm_dom.clone()],
+            match_title_contains: Vec::new(),
+            assign_category: assign_cat,
+            category_id: Some(resolved.id),
+            assign_project: None,
+            mark_distraction: Some(is_distraction),
+        };
+        if let Some(slot) = rules.rules.iter_mut().find(|r| {
+            r.id == rule_id
+                || (!r.builtin
+                    && r.match_app.is_empty()
+                    && r.match_title_contains.is_empty()
+                    && r.match_domain.len() == 1
+                    && normalize_domain(&r.match_domain[0]) == norm_dom)
+        }) {
+            *slot = new_rule;
+        } else {
+            rules.rules.push(new_rule);
+        }
+        return;
+    }
+
+    let exe = app_exe.trim();
+    if exe.is_empty() {
+        return;
+    }
+    let slug = slugify_ascii(&exe.to_ascii_lowercase());
+    let rule_id = if slug.is_empty() {
+        format!("user-quick-app-{}", fnv1a_32_hex(&exe.to_ascii_lowercase()))
+    } else {
+        format!("user-quick-app-{slug}")
+    };
+    let new_rule = MatchRule {
+        id: rule_id.clone(),
+        priority: 1100,
+        enabled: true,
+        builtin: false,
+        match_app: vec![exe.to_string()],
+        match_domain: Vec::new(),
+        match_title_contains: Vec::new(),
+        assign_category: assign_cat,
+        category_id: Some(resolved.id),
+        assign_project: None,
+        mark_distraction: Some(is_distraction),
+    };
+    if let Some(slot) = rules.rules.iter_mut().find(|r| {
+        r.id == rule_id
+            || (!r.builtin
+                && r.match_domain.is_empty()
+                && r.match_title_contains.is_empty()
+                && r.match_app.len() == 1
+                && r.match_app[0].eq_ignore_ascii_case(exe))
+    }) {
+        *slot = new_rule;
+    } else {
+        rules.rules.push(new_rule);
+    }
+}
+
+fn effective_rule_distraction(rule: &MatchRule, modified_builtin: bool, cat_def: &CategoryDef) -> bool {
+    let role_is_distraction = cat_def.focus_role == FocusRole::Distraction;
+    if !rule.builtin || modified_builtin {
+        return rule.mark_distraction.unwrap_or(role_is_distraction);
+    }
+    // For unmodified built-ins, honor explicit exception flags that intentionally differ from
+    // the built-in category's factory role (e.g. Bilibili video = MediaMeeting + distraction,
+    // Email = CommsChat + non-distraction), otherwise defer to the live `CategoryDef.focus_role`.
+    if let Some(explicit) = rule.mark_distraction {
+        let factory_cat_default = rule.assign_category.is_default_distraction();
+        if explicit != factory_cat_default {
+            return explicit;
+        }
+    }
+    role_is_distraction
+}
+
+fn builtin_rule(
+    id: &str,
+    priority: i32,
+    match_app: &[&str],
+    match_domain: &[&str],
+    match_title_contains: &[&str],
+    assign_category: Category,
+    mark_distraction: Option<bool>,
+) -> MatchRule {
+    MatchRule {
+        id: id.to_string(),
+        priority,
+        enabled: true,
+        builtin: true,
+        match_app: match_app.iter().map(|s| (*s).to_string()).collect(),
+        match_domain: match_domain.iter().map(|s| (*s).to_string()).collect(),
+        match_title_contains: match_title_contains
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        assign_category,
+        category_id: Some(assign_category.builtin_id().to_string()),
+        assign_project: None,
+        mark_distraction,
+    }
+}
+
+fn rules_semantically_equal(a: &MatchRule, b: &MatchRule) -> bool {
+    fn norm_cid(r: &MatchRule) -> &str {
+        r.category_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| r.assign_category.builtin_id())
+    }
+    fn norm_dist(r: &MatchRule) -> bool {
+        r.mark_distraction
+            .unwrap_or_else(|| r.assign_category.is_default_distraction())
+    }
+    a.enabled == b.enabled
+        && a.assign_category == b.assign_category
+        && norm_cid(a).eq_ignore_ascii_case(norm_cid(b))
+        && a.assign_project == b.assign_project
+        && norm_dist(a) == norm_dist(b)
+        && a.match_app == b.match_app
+        && a.match_domain == b.match_domain
+        && a.match_title_contains == b.match_title_contains
+}
+
+fn legacy_title_builtin_rules() -> Vec<MatchRule> {
+    vec![
+        builtin_rule(
+            "builtin-title-github",
+            155,
+            &[],
+            &[],
+            &["GitHub", "GitLab"],
+            Category::Engineering,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-title-dev-docs",
+            150,
+            &[],
+            &[],
+            &["Docs.rs", "MDN Web Docs", "Microsoft Learn", "Stack Overflow"],
+            Category::ResearchWeb,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-title-ai-assistants",
+            150,
+            &[],
+            &[],
+            &["ChatGPT", "Claude", "Gemini"],
+            Category::ResearchWeb,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-title-video",
+            155,
+            &[],
+            &[],
+            &["哔哩哔哩", "Bilibili", "YouTube"],
+            Category::MediaMeeting,
+            Some(true),
+        ),
+        builtin_rule(
+            "builtin-title-zhihu",
+            150,
+            &[],
+            &[],
+            &["知乎"],
+            Category::ResearchWeb,
+            Some(true),
+        ),
+    ]
+}
+
+fn all_known_factory_builtins() -> HashMap<String, MatchRule> {
+    let mut map = HashMap::new();
+    for r in default_builtin_rules()
+        .into_iter()
+        .chain(legacy_title_builtin_rules())
+    {
+        map.insert(r.id.clone(), r);
+    }
+    map
+}
+
+fn factory_builtin_by_id(rule_id: &str) -> Option<MatchRule> {
+    default_builtin_rules()
+        .into_iter()
+        .chain(legacy_title_builtin_rules())
+        .find(|r| r.id == rule_id)
+}
+
+/// Curated factory built-in rules covering Windows IDEs, terminals, browsers, design/writing,
+/// documentation, AI assistants, communication, meetings, and entertainment/media.
+///
+/// Domain rules automatically match both extracted hostnames (`seg.dom`) and title-inferred
+/// domains when Browser UIA is disabled, avoiding duplicate conflicting title rules.
+pub fn default_builtin_rules() -> Vec<MatchRule> {
+    vec![
+        // --- Engineering: Editors & IDEs ---
+        builtin_rule(
+            "builtin-vscode",
+            120,
+            &[
+                "Code.exe",
+                "Code - Insiders.exe",
+                "VSCodium.exe",
+                "VS Code",
+            ],
+            &[],
+            &[],
+            Category::Engineering,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-ai-editors",
+            120,
+            &["Cursor.exe", "Windsurf.exe", "Zed.exe", "Trae.exe"],
+            &[],
+            &[],
+            Category::Engineering,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-jetbrains",
+            120,
+            &[
+                "idea64.exe",
+                "rustrover64.exe",
+                "clion64.exe",
+                "pycharm64.exe",
+                "webstorm64.exe",
+                "goland64.exe",
+                "rider64.exe",
+                "datagrip64.exe",
+                "fleet.exe",
+            ],
+            &[],
+            &[],
+            Category::Engineering,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-visual-studio",
+            120,
+            &["devenv.exe", "Visual Studio"],
+            &[],
+            &[],
+            Category::Engineering,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-terminals",
+            115,
+            &[
+                "WindowsTerminal.exe",
+                "pwsh.exe",
+                "powershell.exe",
+                "cmd.exe",
+                "alacritty.exe",
+                "wezterm-gui.exe",
+                "warp.exe",
+                "mintty.exe",
+                "Windows Terminal",
+            ],
+            &[],
+            &[],
+            Category::Engineering,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-dev-tools",
+            110,
+            &[
+                "sublime_text.exe",
+                "notepad++.exe",
+                "GitHubDesktop.exe",
+                "Postman.exe",
+                "Insomnia.exe",
+                "DBeaver.exe",
+                "Docker Desktop.exe",
+            ],
+            &[],
+            &[],
+            Category::Engineering,
+            Some(false),
+        ),
+        // --- Engineering Web: Code Forges & Localhost ---
+        builtin_rule(
+            "builtin-web-code-forges",
+            165,
+            &[],
+            &[
+                "github.com",
+                "gitlab.com",
+                "bitbucket.org",
+                "linear.app",
+                "localhost",
+                "127.0.0.1",
+            ],
+            &[],
+            Category::Engineering,
+            Some(false),
+        ),
+        // --- Design & Writing ---
+        builtin_rule(
+            "builtin-figma",
+            125,
+            &["Figma.exe", "Figma"],
+            &[],
+            &[],
+            Category::DesignWriting,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-web-design",
+            165,
+            &[],
+            &["figma.com", "excalidraw.com", "miro.com", "canva.com"],
+            &[],
+            Category::DesignWriting,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-obsidian-notion",
+            125,
+            &[
+                "Obsidian.exe",
+                "Notion.exe",
+                "Typora.exe",
+                "Logseq.exe",
+                "Obsidian",
+                "Notion",
+            ],
+            &[],
+            &[],
+            Category::DesignWriting,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-web-notion",
+            165,
+            &[],
+            &["notion.so", "notion.site", "yuque.com", "docs.google.com"],
+            &[],
+            Category::DesignWriting,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-office",
+            110,
+            &[
+                "WINWORD.EXE",
+                "POWERPNT.EXE",
+                "EXCEL.EXE",
+                "wps.exe",
+                "Photoshop.exe",
+                "Illustrator.exe",
+                "Blender.exe",
+            ],
+            &[],
+            &[],
+            Category::DesignWriting,
+            Some(false),
+        ),
+        // --- Research, Documentation & AI Assistants ---
+        builtin_rule(
+            "builtin-web-dev-docs",
+            170,
+            &[],
+            &[
+                "docs.rs",
+                "doc.rust-lang.org",
+                "crates.io",
+                "developer.mozilla.org",
+                "learn.microsoft.com",
+                "stackoverflow.com",
+                "cppreference.com",
+                "arxiv.org",
+                "wikipedia.org",
+            ],
+            &[],
+            Category::ResearchWeb,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-web-ai-assistants",
+            170,
+            &[],
+            &[
+                "chatgpt.com",
+                "chat.openai.com",
+                "claude.ai",
+                "gemini.google.com",
+                "perplexity.ai",
+                "deepseek.com",
+            ],
+            &[],
+            Category::ResearchWeb,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-ai-desktop-apps",
+            135,
+            &[
+                "gemini.exe",
+                "claude.exe",
+                "chatgpt.exe",
+                "Gemini",
+                "Claude",
+                "ChatGPT",
+            ],
+            &[],
+            &[],
+            Category::ResearchWeb,
+            Some(false),
+        ),
+        // --- Communication & Chat (Distraction-marked by default) ---
+        builtin_rule(
+            "builtin-wechat",
+            140,
+            &["WeChat.exe", "Weixin.exe", "WeChat", "微信"],
+            &[],
+            &[],
+            Category::CommsChat,
+            Some(true),
+        ),
+        builtin_rule(
+            "builtin-feishu-dingtalk",
+            140,
+            &[
+                "Feishu.exe",
+                "Lark.exe",
+                "DingTalk.exe",
+                "Feishu",
+                "飞书",
+                "钉钉",
+            ],
+            &[],
+            &[],
+            Category::CommsChat,
+            Some(true),
+        ),
+        builtin_rule(
+            "builtin-slack-discord",
+            140,
+            &[
+                "Slack.exe",
+                "Discord.exe",
+                "Telegram.exe",
+                "QQ.exe",
+                "TIM.exe",
+                "Slack",
+                "Discord",
+            ],
+            &[],
+            &[],
+            Category::CommsChat,
+            Some(true),
+        ),
+        builtin_rule(
+            "builtin-web-chat",
+            165,
+            &[],
+            &["slack.com", "discord.com", "web.telegram.org"],
+            &[],
+            Category::CommsChat,
+            Some(true),
+        ),
+        builtin_rule(
+            "builtin-email",
+            130,
+            &["OUTLOOK.EXE", "olk.exe", "thunderbird.exe"],
+            &[],
+            &[],
+            Category::CommsChat,
+            Some(false),
+        ),
+        // --- Meetings (Non-distraction scheduled collaboration) ---
+        builtin_rule(
+            "builtin-meetings",
+            150,
+            &[
+                "wemeetapp.exe",
+                "Zoom.exe",
+                "ms-teams.exe",
+                "Teams.exe",
+                "Tencent Meeting",
+                "腾讯会议",
+                "Zoom",
+            ],
+            &[],
+            &[],
+            Category::MediaMeeting,
+            Some(false),
+        ),
+        builtin_rule(
+            "builtin-web-meetings",
+            175,
+            &[],
+            &[
+                "meet.google.com",
+                "zoom.us",
+                "meeting.tencent.com",
+                "vc.feishu.cn",
+            ],
+            &[],
+            Category::MediaMeeting,
+            Some(false),
+        ),
+        // --- Video, Streaming & Social Feeds ---
+        builtin_rule(
+            "builtin-web-video",
+            170,
+            &[],
+            &[
+                "bilibili.com",
+                "youtube.com",
+                "youtu.be",
+                "twitch.tv",
+                "netflix.com",
+            ],
+            &[],
+            Category::MediaMeeting,
+            Some(true),
+        ),
+        builtin_rule(
+            "builtin-web-social-feeds",
+            165,
+            &[],
+            &[
+                "zhihu.com",
+                "x.com",
+                "twitter.com",
+                "reddit.com",
+                "weibo.com",
+                "xiaohongshu.com",
+            ],
+            &[],
+            Category::ResearchWeb,
+            Some(true),
+        ),
+        builtin_rule(
+            "builtin-media-players",
+            120,
+            &[
+                "PotPlayerMini64.exe",
+                "vlc.exe",
+                "mpv.exe",
+                "Spotify.exe",
+                "cloudmusic.exe",
+                "QQMusic.exe",
+            ],
+            &[],
+            &[],
+            Category::MediaMeeting,
+            Some(false),
+        ),
+        // --- Generic Browsers Fallback (lower priority than domain/title rules) ---
+        builtin_rule(
+            "builtin-browsers-fallback",
+            50,
+            &[
+                "msedge.exe",
+                "chrome.exe",
+                "firefox.exe",
+                "brave.exe",
+                "arc.exe",
+                "vivaldi.exe",
+                "opera.exe",
+                "zen.exe",
+                "Edge",
+                "Chrome",
+                "Firefox",
+                "Brave",
+                "Arc",
+            ],
+            &[],
+            &[],
+            Category::ResearchWeb,
+            Some(false),
+        ),
+    ]
+}
+
+/// Complete default `RulesConfig` populated with built-in categories, Windows rules, and shell ignore list.
+pub fn default_rules_config() -> RulesConfig {
+    RulesConfig {
+        v: 1,
+        categories: default_categories(),
+        rules: default_builtin_rules(),
+        projects: Vec::new(),
+        project_aliases: BTreeMap::new(),
+        ignore_apps: vec![
+            "LockApp.exe".into(),
+            "SearchHost.exe".into(),
+            "ShellExperienceHost.exe".into(),
+            "StartMenuExperienceHost.exe".into(),
+            "ScreenClippingHost.exe".into(),
+            "daydial.exe".into(),
+            "trace.exe".into(),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(app: &str, name: &str, title: &str, proj: Option<&str>, dom: Option<&str>) -> ActivitySegment {
+        ActivitySegment {
+            v: 1,
+            s: 1000,
+            e: 1600,
+            app: app.into(),
+            name: name.into(),
+            title: title.into(),
+            proj: proj.map(Into::into),
+            dom: dom.map(Into::into),
+            src: None,
+            cat: None,
+            state: SegmentState::Active,
+        }
+    }
+
+    #[test]
+    fn wildcard_matching_is_case_insensitive_and_exact() {
+        assert!(wildcard_match_ci("*.github.com", "docs.GITHUB.com"));
+        assert!(wildcard_match_ci("*code*.exe", "VSCode.exe"));
+        assert!(!wildcard_match_ci("*.github.com", "github.com"));
+        assert!(wildcard_match_ci("a?c", "AbC"));
+        assert!(!wildcard_match_ci("a?c", "ac"));
+        assert!(wildcard_match_ci("*架构*", "Q4-架构设计评审"));
+    }
+
+    #[test]
+    fn domain_matching_handles_subdomains_and_wildcards() {
+        assert!(match_domain_pattern("github.com", "github.com"));
+        assert!(match_domain_pattern("github.com", "www.github.com"));
+        assert!(match_domain_pattern("github.com", "gist.github.com"));
+        assert!(!match_domain_pattern("github.com", "evilgithub.com"));
+        assert!(match_domain_pattern("*.github.com", "docs.github.com"));
+        assert!(!match_domain_pattern("*.github.com", "github.com"));
+    }
+
+    #[test]
+    fn builtin_rules_classify_major_windows_apps_and_sites() {
+        let engine = RuleEngine::with_builtins();
+
+        let code = engine.classify(&seg("Code.exe", "VS Code", "main.rs - trace", Some("trace"), None));
+        assert_eq!(code.category, Category::Engineering);
+        assert!(!code.is_distraction);
+
+        let term = engine.classify(&seg("WindowsTerminal.exe", "Windows Terminal", "cargo test", None, None));
+        assert_eq!(term.category, Category::Engineering);
+
+        let figma = engine.classify(&seg("Figma.exe", "Figma", "Trace UI v2", Some("design"), None));
+        assert_eq!(figma.category, Category::DesignWriting);
+
+        let docs = engine.classify(&seg("msedge.exe", "Edge", "chrono - Docs.rs", None, Some("docs.rs")));
+        assert_eq!(docs.category, Category::ResearchWeb);
+        assert!(!docs.is_distraction);
+
+        let gh = engine.classify(&seg("chrome.exe", "Chrome", "Pull Request #1", None, Some("github.com")));
+        assert_eq!(gh.category, Category::Engineering);
+
+        let wechat = engine.classify(&seg("WeChat.exe", "WeChat", "微信", None, None));
+        assert_eq!(wechat.category, Category::CommsChat);
+        assert!(wechat.is_distraction);
+
+        let meeting = engine.classify(&seg("wemeetapp.exe", "Tencent Meeting", "周会", None, None));
+        assert_eq!(meeting.category, Category::MediaMeeting);
+        assert!(!meeting.is_distraction);
+
+        let bili = engine.classify(&seg("msedge.exe", "Edge", "RustConf - 哔哩哔哩", None, Some("bilibili.com")));
+        assert_eq!(bili.category, Category::MediaMeeting);
+        assert!(bili.is_distraction);
+
+        let claude = engine.classify(&seg("Arc.exe", "Arc", "Architecture - Claude", None, Some("claude.ai")));
+        assert_eq!(claude.category, Category::ResearchWeb);
+        assert!(!claude.is_distraction);
+    }
+
+    #[test]
+    fn user_rule_priority_and_project_aliases_work() {
+        let mut cfg = default_rules_config();
+        cfg.project_aliases.insert(
+            "time-trace".into(),
+            vec!["daydial-core".into(), "daydial-ui".into()],
+        );
+        cfg.rules.push(MatchRule {
+            id: "user-bili-study".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["msedge.exe".into()],
+            match_domain: vec!["bilibili.com".into()],
+            match_title_contains: vec!["RustConf".into()],
+            assign_category: Category::ResearchWeb,
+            category_id: Some("research_web".into()),
+            assign_project: Some("daydial-core".into()),
+            mark_distraction: Some(false),
+        });
+
+        let engine = RuleEngine::from_config(cfg);
+        let c = engine.classify(&seg(
+            "msedge.exe",
+            "Edge",
+            "RustConf 2026 Direct2D - 哔哩哔哩",
+            None,
+            Some("bilibili.com"),
+        ));
+        assert_eq!(c.category, Category::ResearchWeb);
+        assert_eq!(c.project.as_deref(), Some("time-trace"));
+        assert!(!c.is_distraction);
+    }
+
+    #[test]
+    fn rules_hash_is_deterministic_and_sensitive_to_mutations() {
+        let mut engine = RuleEngine::with_builtins();
+        let h1 = engine.rules_hash().to_string();
+        assert_eq!(h1.len(), 16);
+
+        let engine2 = RuleEngine::with_builtins();
+        assert_eq!(h1, engine2.rules_hash());
+
+        assert!(engine.toggle_rule_distraction("builtin-wechat"));
+        let h2 = engine.rules_hash().to_string();
+        assert_ne!(h1, h2);
+
+        assert!(engine.reset_builtin_rule("builtin-wechat"));
+        assert_eq!(h1, engine.rules_hash());
+    }
+
+    #[test]
+    fn rule_crud_helpers_reclassify_immediately() {
+        let mut engine = RuleEngine::with_builtins();
+        let s = seg("CustomApp.exe", "CustomApp", "Secret Spec", None, None);
+        assert_eq!(engine.classify(&s).category, Category::Uncategorized);
+
+        engine.upsert_rule(MatchRule {
+            id: "user-custom-1".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["CustomApp.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec![],
+            assign_category: Category::DesignWriting,
+            category_id: Some("design_writing".into()),
+            assign_project: Some("spec-proj".into()),
+            mark_distraction: Some(false),
+        });
+        engine.add_project_alias("Q4-Spec", "spec-proj");
+
+        let c1 = engine.classify(&s);
+        assert_eq!(c1.category, Category::DesignWriting);
+        assert_eq!(c1.project.as_deref(), Some("Q4-Spec"));
+
+        assert!(engine.set_rule_category("user-custom-1", Category::DeepFocus));
+        assert_eq!(engine.classify(&s).category, Category::DeepFocus);
+
+        assert!(engine.toggle_rule_enabled("user-custom-1"));
+        assert_eq!(engine.classify(&s).category, Category::Uncategorized);
+
+        assert!(engine.remove_rule("user-custom-1"));
+        assert!(!engine.remove_rule("user-custom-1"));
+    }
+
+    #[test]
+    fn editing_github_rule_or_legacy_title_rule_immediately_updates_github_segments() {
+        // Case 1: Fresh builtins — edit `builtin-web-code-forges` (github.com) to ResearchWeb
+        let mut engine = RuleEngine::with_builtins();
+        let gh_with_dom = seg(
+            "msedge.exe",
+            "Edge",
+            "org/repo - GitHub",
+            Some("org/repo"),
+            Some("github.com"),
+        );
+        let gh_title_only = seg(
+            "msedge.exe",
+            "Edge",
+            "Pull Requests · GitHub - Microsoft Edge",
+            None,
+            None,
+        );
+        assert_eq!(engine.classify(&gh_with_dom).category, Category::Engineering);
+        assert_eq!(engine.classify(&gh_title_only).category, Category::Engineering);
+
+        // Even if the project has ProjectMeta::Engineering, an explicitly edited rule wins!
+        engine.upsert_project_meta(ProjectMeta {
+            name: "org/repo".into(),
+            category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            sensitive: false,
+            aliases: vec![],
+        });
+        assert!(engine.set_rule_category("builtin-web-code-forges", Category::ResearchWeb));
+        assert_eq!(engine.classify(&gh_with_dom).category, Category::ResearchWeb);
+        assert_eq!(engine.classify(&gh_title_only).category, Category::ResearchWeb);
+
+        // Case 2: Legacy rules.json containing BOTH `builtin-web-code-forges` (165) and `builtin-title-github` (155)
+        let mut legacy_cfg = default_rules_config();
+        legacy_cfg.rules.push(builtin_rule(
+            "builtin-title-github",
+            155,
+            &[],
+            &[],
+            &["GitHub", "GitLab"],
+            Category::DesignWriting, // User edited the legacy title rule!
+            Some(false),
+        ));
+        let legacy_engine = RuleEngine::from_config(legacy_cfg);
+        // Modified legacy title rule (Tier 2) MUST beat untouched domain rule (Tier 1, prio 165)!
+        assert_eq!(
+            legacy_engine.classify(&gh_with_dom).category,
+            Category::DesignWriting
+        );
+        assert_eq!(
+            legacy_engine.classify(&gh_title_only).category,
+            Category::DesignWriting
+        );
+    }
+
+    #[test]
+    fn project_meta_category_override_reclassifies_project_segments_and_changes_hash() {
+        let mut engine = RuleEngine::with_builtins();
+        let h_before = engine.rules_hash().to_string();
+
+        let code_seg = seg(
+            "Code.exe",
+            "VS Code",
+            "spec.md - my-proj - Visual Studio Code",
+            Some("my-proj"),
+            None,
+        );
+        let gh_seg = seg(
+            "msedge.exe",
+            "Edge",
+            "my-proj · GitHub",
+            Some("my-proj"),
+            Some("github.com"),
+        );
+        assert_eq!(engine.classify(&code_seg).category, Category::Engineering);
+        assert_eq!(engine.classify(&gh_seg).category, Category::Engineering);
+
+        engine.upsert_project_meta(ProjectMeta {
+            name: "my-proj".into(),
+            category: Category::DesignWriting,
+            category_id: Some("design_writing".into()),
+            sensitive: false,
+            aliases: vec![],
+        });
+        assert_ne!(engine.rules_hash(), h_before);
+        assert_eq!(engine.classify(&code_seg).category, Category::DesignWriting);
+        assert_eq!(engine.classify(&gh_seg).category, Category::DesignWriting);
+    }
+
+    #[test]
+    fn category_crud_create_update_delete_reset_and_hash_invalidation() {
+        let mut cfg = default_rules_config();
+        assert_eq!(cfg.categories.len(), 6);
+        let h0 = compute_rules_hash(&cfg);
+
+        // 1. Create custom category ("学习", teal, Deep) -> inserted before uncategorized
+        let study = create_custom_category(&mut cfg, "学习", "teal", FocusRole::Deep);
+        assert!(study.id.starts_with("cat-"));
+        assert_eq!(study.name, "学习");
+        assert_eq!(study.short_name, "学习");
+        assert_eq!(study.color_key, "teal");
+        assert_eq!(study.focus_role, FocusRole::Deep);
+        assert!(!study.builtin);
+        assert_eq!(cfg.categories.last().unwrap().id, "uncategorized");
+
+        let h1 = compute_rules_hash(&cfg);
+        assert_ne!(h0, h1);
+
+        // Duplicate name gets unique suffixed ID
+        let study2 = create_custom_category(&mut cfg, "学习", "indigo", FocusRole::Neutral);
+        assert_ne!(study.id, study2.id);
+
+        // 2. Update custom category (rename + recolor + role edit)
+        assert!(update_category(
+            &mut cfg,
+            &study.id,
+            "深度阅读与学习",
+            "emerald",
+            FocusRole::Deep
+        ));
+        let resolved = resolve_category(&cfg, Category::Uncategorized, Some(&study.id));
+        assert_eq!(resolved.name, "深度阅读与学习");
+        assert_eq!(resolved.short_name, "深度阅读");
+        assert_eq!(resolved.color_key, "emerald");
+        let h2 = compute_rules_hash(&cfg);
+        assert_ne!(h1, h2);
+
+        // 3. Update & reset built-in category
+        assert!(update_category(
+            &mut cfg,
+            "engineering",
+            "核心研发",
+            "indigo",
+            FocusRole::Neutral
+        ));
+        let eng = resolve_category(&cfg, Category::Engineering, Some("engineering"));
+        assert_eq!(eng.name, "核心研发");
+        assert_eq!(eng.color_key, "indigo");
+        assert_eq!(eng.focus_role, FocusRole::Neutral);
+        assert!(reset_builtin_category(&mut cfg, "engineering"));
+        let eng_reset = resolve_category(&cfg, Category::Engineering, None);
+        assert_eq!(eng_reset.name, "工程与代码");
+        assert_eq!(eng_reset.color_key, "steel");
+        assert_eq!(eng_reset.focus_role, FocusRole::Deep);
+
+        // 4. Delete refuses built-ins
+        assert!(!delete_custom_category(&mut cfg, "engineering"));
+        assert!(!delete_custom_category(&mut cfg, "uncategorized"));
+
+        // 5. Delete custom category resets referencing rules & projects to Uncategorized
+        quick_assign_app_category(
+            &mut cfg,
+            "Anki.exe",
+            None,
+            Category::Uncategorized,
+            Some(&study.id),
+        );
+        cfg.projects.push(ProjectMeta {
+            name: "rust-book".into(),
+            category: Category::Uncategorized,
+            category_id: Some(study.id.clone()),
+            sensitive: false,
+            aliases: vec![],
+        });
+        assert!(delete_custom_category(&mut cfg, &study.id));
+        let anki_rule = cfg
+            .rules
+            .iter()
+            .find(|r| r.id == "user-quick-app-anki-exe")
+            .unwrap();
+        assert_eq!(anki_rule.category_id, None);
+        assert_eq!(anki_rule.assign_category, Category::Uncategorized);
+        let proj = cfg.projects.iter().find(|p| p.name == "rust-book").unwrap();
+        assert_eq!(proj.category_id, None);
+        assert_eq!(proj.category, Category::Uncategorized);
+    }
+
+    #[test]
+    fn quick_assign_app_category_works_for_domains_and_native_apps() {
+        let mut cfg = default_rules_config();
+        let study = create_custom_category(&mut cfg, "学习", "teal", FocusRole::Deep);
+        let gaming = create_custom_category(&mut cfg, "游戏娱乐", "coral", FocusRole::Distraction);
+
+        // 1. Browser domain quick-assign: bilibili.com -> custom "学习" (Deep, non-distraction)
+        quick_assign_app_category(
+            &mut cfg,
+            "msedge.exe",
+            Some("www.bilibili.com"),
+            Category::Uncategorized,
+            Some(&study.id),
+        );
+        // 2. Native app quick-assign: CalculatorApp.exe -> custom "游戏娱乐" (Distraction)
+        quick_assign_app_category(
+            &mut cfg,
+            "CalculatorApp.exe",
+            None,
+            Category::Uncategorized,
+            Some(&gaming.id),
+        );
+
+        let engine = RuleEngine::from_config(cfg.clone());
+        let bili = engine.classify(&seg(
+            "msedge.exe",
+            "Edge",
+            "CSAPP Lecture - 哔哩哔哩",
+            None,
+            Some("bilibili.com"),
+        ));
+        assert_eq!(bili.category_id.as_deref(), Some(study.id.as_str()));
+        assert_eq!(bili.focus_role, FocusRole::Deep);
+        assert!(!bili.is_distraction);
+
+        let calc = engine.classify(&seg("CalculatorApp.exe", "计算器", "计算器", None, None));
+        assert_eq!(calc.category_id.as_deref(), Some(gaming.id.as_str()));
+        assert_eq!(calc.focus_role, FocusRole::Distraction);
+        assert!(calc.is_distraction);
+
+        // Repeated quick-assign updates the same rule in place (zero duplicate buildup!)
+        let count_before = cfg.rules.len();
+        quick_assign_app_category(
+            &mut cfg,
+            "msedge.exe",
+            Some("bilibili.com"),
+            Category::Engineering,
+            Some("engineering"),
+        );
+        assert_eq!(cfg.rules.len(), count_before);
+        let engine2 = RuleEngine::from_config(cfg);
+        let bili2 = engine2.classify(&seg(
+            "msedge.exe",
+            "Edge",
+            "RustConf - 哔哩哔哩",
+            None,
+            Some("bilibili.com"),
+        ));
+        assert_eq!(bili2.category, Category::Engineering);
+        assert_eq!(bili2.category_id.as_deref(), Some("engineering"));
+    }
+
+    #[test]
+    fn desktop_ai_rules_trace_self_ignore_and_linux_do_inference() {
+        let defaults = default_rules_config();
+        assert!(
+            defaults
+                .ignore_apps
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("trace.exe")),
+            "default ignore_apps must contain trace.exe"
+        );
+
+        let engine = RuleEngine::with_builtins();
+        for (exe, name) in [
+            ("gemini.exe", "Gemini"),
+            ("claude.exe", "Claude"),
+            ("chatgpt.exe", "ChatGPT"),
+        ] {
+            let c = engine.classify(&seg(exe, name, "Architecture Q&A", None, None));
+            assert_eq!(c.category, Category::ResearchWeb, "{exe} should map to ResearchWeb");
+            assert!(!c.is_distraction, "{exe} must not be marked distraction");
+        }
+
+        // Defense-in-depth: even a legacy rules.json with empty ignore_apps ignores trace.exe
+        let mut legacy = default_rules_config();
+        legacy.ignore_apps.clear();
+        let legacy_engine = RuleEngine::from_config(legacy);
+        assert!(legacy_engine.is_ignored_app("trace.exe"));
+        assert!(legacy_engine.is_ignored_app("TRACE.EXE"));
+        assert!(!legacy_engine.is_ignored_app("Code.exe"));
+
+        // Browser title domain inference additions
+        assert_eq!(
+            infer_domain_from_title("LINUX DO - 社区讨论 - Microsoft Edge"),
+            Some("linux.do")
+        );
+        assert_eq!(
+            infer_domain_from_title("Your Repositories - Microsoft Edge"),
+            Some("github.com")
+        );
+    }
+
+    #[test]
+    fn add_and_remove_ignored_app_are_case_insensitive_and_invalidate_rules_hash() {
+        let mut cfg = default_rules_config();
+        let h0 = compute_rules_hash(&cfg);
+
+        assert!(add_ignored_app(&mut cfg, "Steam.exe"));
+        assert!(!add_ignored_app(&mut cfg, "steam.exe")); // duplicate ignored
+        assert!(!add_ignored_app(&mut cfg, "   ")); // empty ignored
+        let h1 = compute_rules_hash(&cfg);
+        assert_ne!(h0, h1);
+
+        let mut engine = RuleEngine::from_config(cfg.clone());
+        assert!(engine.is_ignored_app("STEAM.EXE"));
+        assert_eq!(engine.rules_hash(), h1);
+
+        assert!(engine.remove_ignored_app("steam.exe"));
+        assert!(!engine.is_ignored_app("Steam.exe"));
+        assert_eq!(engine.rules_hash(), h0);
+        assert!(!engine.remove_ignored_app("Steam.exe"));
+
+        // Re-adding via RuleEngine updates hash identically
+        assert!(engine.add_ignored_app("Steam.exe"));
+        assert_eq!(engine.rules_hash(), h1);
+    }
+}

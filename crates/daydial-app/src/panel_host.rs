@@ -1,0 +1,1452 @@
+//! On-demand Direct2D/DirectWrite Dashboard Panel host (`daydial.exe --panel`).
+//!
+//! Overlaps background snapshot loading with Direct2D/DirectWrite initialization & font
+//! prewarming, applies Win11 DWM frame styling, handles keyboard/mouse/IPC/export actions,
+//! and exits the subprocess completely on close so Windows reclaims 100% of graphics memory.
+
+use std::cell::RefCell;
+use std::io::Write as _;
+use std::time::{Duration, Instant};
+
+use chrono::{Days, Local, NaiveDate};
+use daydial_core::analytics::build_focus_card_data_with_rules;
+use daydial_core::card_svg::render_focus_card_svg;
+use daydial_core::demo::{build_demo_snapshot, build_demo_snapshot_with_rules, default_demo_date};
+use daydial_core::model::{
+    DashboardSnapshot, DashboardTab, ReportScope, ReportVerbosity, ThemeMode,
+};
+use daydial_core::privacy::Redactor;
+use daydial_core::report::{export_day_json, generate_markdown_report};
+use daydial_core::rules::RuleEngine;
+use daydial_core::storage::{DataDir, DataStore};
+use daydial_ui::d2d::{is_recreate_target_err, D2DFactories, Fonts, WindowSurface};
+use daydial_ui::panel::{projects as panel_projects, PanelAction, PanelView};
+use daydial_ui::platform::{
+    apply_win11_frame, copy_text_to_clipboard, dpi_for_point, enable_dpi_awareness,
+    get_cursor_pos, get_work_area, is_autostart_enabled, monitor_index_and_desc_for_point,
+    monitor_work_center, open_folder_in_explorer, prompt_save_file, read_self_private_mb,
+    set_autostart_enabled, to_wide_null, window_dpi_scale,
+};
+use daydial_ui::theme::theme_for;
+use daydial_ui::widgets::HitId;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor,
+    SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_MODERN, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetMessageW, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MoveWindow,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    ES_AUTOHSCROLL, HCURSOR, HICON, HMENU, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+};
+
+use crate::cli::AppOptions;
+use crate::ipc::{
+    acquire_panel_guard, activate_existing_panel, broadcast_config_sync, load_res_icon,
+    notify_daemon_panel_state, notify_daemon_rules_changed, request_daemon_flush_live,
+    CLASS_PANEL, RES_ICON_ACTIVE, WM_APP_ACTIVATE_INSTANCE, WM_APP_DATA_UPDATED,
+    WM_APP_SYNC_CONFIG,
+};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_SETCUEBANNER: u32 = 0x1501;
+const EN_CHANGE: u16 = 0x0300;
+const IDC_RULE_EDIT: usize = 5101;
+const TIMER_LIVE_REFRESH: usize = 10;
+const TIMER_TOAST_CLEAR: usize = 11;
+
+const DEFAULT_W_DIP: f32 = 1040.0;
+const DEFAULT_H_DIP: f32 = 680.0;
+const MIN_W_DIP: f32 = 880.0;
+const MIN_H_DIP: f32 = 580.0;
+
+#[derive(Default)]
+struct RuleEditControl {
+    hwnd: HWND,
+    font: HFONT,
+    font_dpi: i32,
+    bg_brush: HBRUSH,
+    brush_light: bool,
+    visible: bool,
+    is_category_mode: bool,
+    cue_initialized: bool,
+    suppress_change: bool,
+    last_rect_px: (i32, i32, i32, i32),
+}
+
+impl Drop for RuleEditControl {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.font.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.font.0));
+            }
+            if !self.bg_brush.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
+            }
+        }
+    }
+}
+
+impl RuleEditControl {
+    fn colors(light: bool) -> (COLORREF, COLORREF) {
+        if light {
+            // bg #ECEAE3, text #18191C (COLORREF 0x00BBGGRR)
+            (COLORREF(0x00E3EAEC), COLORREF(0x001C1918))
+        } else {
+            // bg #131417, text #ECECEF
+            (COLORREF(0x00171413), COLORREF(0x00EFECEC))
+        }
+    }
+
+    fn ensure_style(&mut self, dpi: f32, light: bool) {
+        let dpi_i = dpi.round() as i32;
+        if self.bg_brush.0.is_null() || self.brush_light != light {
+            unsafe {
+                if !self.bg_brush.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
+                }
+                let (bg, _) = Self::colors(light);
+                self.bg_brush = CreateSolidBrush(bg);
+                self.brush_light = light;
+                if !self.hwnd.0.is_null() {
+                    let _ = InvalidateRect(self.hwnd, None, true);
+                }
+            }
+        }
+        if self.font.0.is_null() || self.font_dpi != dpi_i {
+            unsafe {
+                if !self.font.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(self.font.0));
+                }
+                let height = -((12.5 * dpi / 96.0).round() as i32).max(11);
+                self.font = CreateFontW(
+                    height,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET.0 as u32,
+                    OUT_DEFAULT_PRECIS.0 as u32,
+                    CLIP_DEFAULT_PRECIS.0 as u32,
+                    CLEARTYPE_QUALITY.0 as u32,
+                    (DEFAULT_PITCH.0 | FF_MODERN.0) as u32,
+                    w!("Consolas"),
+                );
+                self.font_dpi = dpi_i;
+                if !self.hwnd.0.is_null() {
+                    let _ = SendMessageW(self.hwnd, WM_SETFONT, WPARAM(self.font.0 as usize), LPARAM(1));
+                }
+            }
+        }
+    }
+
+    fn sync(
+        &mut self,
+        parent: HWND,
+        dpi: f32,
+        light: bool,
+        rect_dip: Option<(f32, f32, f32, f32)>,
+        current_text: &str,
+        is_category_mode: bool,
+    ) {
+        let Some((l, t, r, b)) = rect_dip else {
+            if self.visible && !self.hwnd.0.is_null() {
+                unsafe {
+                    if GetFocus() == self.hwnd {
+                        let _ = SetFocus(parent);
+                    }
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.visible = false;
+            }
+            return;
+        };
+        self.ensure_style(dpi, light);
+        if self.hwnd.0.is_null() {
+            unsafe {
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                let style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+                if let Ok(h) = CreateWindowExW(
+                    Default::default(),
+                    w!("EDIT"),
+                    w!(""),
+                    style,
+                    0,
+                    0,
+                    10,
+                    10,
+                    parent,
+                    HMENU(IDC_RULE_EDIT as *mut core::ffi::c_void),
+                    hinst,
+                    None,
+                ) {
+                    if !self.font.0.is_null() {
+                        let _ = SendMessageW(h, WM_SETFONT, WPARAM(self.font.0 as usize), LPARAM(0));
+                    }
+                    self.hwnd = h;
+                    self.cue_initialized = false;
+                }
+            }
+        }
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        if !self.cue_initialized || self.is_category_mode != is_category_mode {
+            let cue = if is_category_mode {
+                to_wide_null("输入分类名称，如：学习、论文、摸鱼")
+            } else {
+                to_wide_null("进程名 / 域名 / 标题关键词 (如 Code.exe)")
+            };
+            unsafe {
+                let _ = SendMessageW(
+                    self.hwnd,
+                    EM_SETCUEBANNER,
+                    WPARAM(1),
+                    LPARAM(cue.as_ptr() as isize),
+                );
+            }
+            self.is_category_mode = is_category_mode;
+            self.cue_initialized = true;
+        }
+        let scale = (dpi / 96.0).max(1.0);
+        let px = (
+            (l * scale).round() as i32,
+            (t * scale).round() as i32,
+            ((r - l) * scale).round().max(24.0) as i32,
+            ((b - t) * scale).round().max(16.0) as i32,
+        );
+        if !self.visible || self.last_rect_px != px {
+            unsafe {
+                let _ = MoveWindow(self.hwnd, px.0, px.1, px.2, px.3, true);
+            }
+            self.last_rect_px = px;
+        }
+        let needs_text_sync = !self.visible || self.read_text() != current_text;
+        if needs_text_sync {
+            self.suppress_change = true;
+            let w = to_wide_null(current_text);
+            let end = current_text.encode_utf16().count();
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd, PCWSTR(w.as_ptr()));
+                let _ = SendMessageW(self.hwnd, EM_SETSEL, WPARAM(end), LPARAM(end as isize));
+            }
+            self.suppress_change = false;
+        }
+        if !self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = SetFocus(self.hwnd);
+            }
+            self.visible = true;
+        }
+    }
+
+    fn read_text(&self) -> String {
+        if self.hwnd.0.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let len = GetWindowTextLengthW(self.hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let got = GetWindowTextW(self.hwnd, &mut buf);
+            String::from_utf16_lossy(&buf[..got as usize])
+        }
+    }
+}
+
+/// Modal file-save request deferred until `PANEL` `RefCell` borrow is released,
+/// preventing re-entrant borrow panics during `GetSaveFileNameW`'s nested Win32 modal loop.
+enum PendingSaveDialog {
+    Markdown {
+        owner: HWND,
+        default_name: String,
+        content: String,
+    },
+    CardPng {
+        owner: HWND,
+        default_name: String,
+        scope: ReportScope,
+        theme: ThemeMode,
+    },
+    CardSvg {
+        owner: HWND,
+        default_name: String,
+        content: String,
+    },
+    DayJson {
+        owner: HWND,
+        default_name: String,
+        content: String,
+    },
+}
+
+/// Snapshot of child `EDIT` layout extracted during `paint_now()` and applied OUTSIDE `PANEL`
+/// borrow so synchronous `WM_COMMAND(EN_CHANGE)` from `SetWindowTextW` never re-enters `PANEL`.
+struct RuleEditSyncRequest {
+    parent: HWND,
+    dpi: f32,
+    light: bool,
+    rect_dip: Option<(f32, f32, f32, f32)>,
+    pattern: String,
+    is_category_mode: bool,
+}
+
+struct PanelHostState {
+    hwnd: HWND,
+    factories: D2DFactories,
+    fonts: Fonts,
+    surface: Option<WindowSurface>,
+    view: PanelView,
+    snapshot: DashboardSnapshot,
+    store: DataStore,
+    current_date: NaiveDate,
+    is_demo: bool,
+    self_test: bool,
+    tracking_mouse: bool,
+    ribbon_captured: bool,
+    toast_until: Option<Instant>,
+    icon_big: HICON,
+    icon_sm: HICON,
+    cursor_arrow: HCURSOR,
+    cursor_hand: HCURSOR,
+}
+
+impl Drop for PanelHostState {
+    fn drop(&mut self) {
+        self.view.icon_cache.clear();
+        self.surface.take();
+        unsafe {
+            if !self.icon_big.0.is_null() {
+                let _ = DestroyIcon(self.icon_big);
+            }
+            if !self.icon_sm.0.is_null() && self.icon_sm != self.icon_big {
+                let _ = DestroyIcon(self.icon_sm);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static PANEL: RefCell<Option<PanelHostState>> = const { RefCell::new(None) };
+    static RULE_EDIT: RefCell<RuleEditControl> = RefCell::new(RuleEditControl::default());
+}
+
+fn with_panel<R>(f: impl FnOnce(&mut PanelHostState) -> R) -> Option<R> {
+    PANEL.with(|cell| {
+        let mut borrow = cell.try_borrow_mut().ok()?;
+        borrow.as_mut().map(f)
+    })
+}
+
+fn with_rule_edit<R>(f: impl FnOnce(&mut RuleEditControl) -> R) -> Option<R> {
+    RULE_EDIT.with(|cell| {
+        let mut borrow = cell.try_borrow_mut().ok()?;
+        Some(f(&mut borrow))
+    })
+}
+
+/// Executes any deferred modal Save File dialog strictly outside `PANEL`'s `RefCell` borrow.
+/// Canceling the dialog (`None`) returns cleanly without writing any file.
+fn run_pending_save_dialog(dialog: PendingSaveDialog) {
+    match dialog {
+        PendingSaveDialog::Markdown {
+            owner,
+            default_name,
+            content,
+        } => {
+            let Some(path) = prompt_save_file(owner, &default_name, "Markdown (*.md)", "md") else {
+                return;
+            };
+            let msg = if std::fs::write(&path, &content).is_ok() {
+                format!("已保存日报：{}", path.display())
+            } else {
+                "保存 Markdown 失败".to_string()
+            };
+            with_panel(|p| p.show_toast(msg));
+        }
+        PendingSaveDialog::CardPng {
+            owner,
+            default_name,
+            scope,
+            theme,
+        } => {
+            let Some(path) = prompt_save_file(owner, &default_name, "PNG Image (*.png)", "png")
+            else {
+                return;
+            };
+            with_panel(|p| {
+                match PanelView::export_focus_card_png(
+                    &p.factories,
+                    &p.fonts,
+                    &p.snapshot,
+                    scope,
+                    theme,
+                    p.view.privacy_mode,
+                    path.clone(),
+                ) {
+                    Ok(()) => p.show_toast(format!("已保存高清卡片：{}", path.display())),
+                    Err(_) => p.show_toast("导出 PNG 分享卡失败"),
+                }
+            });
+        }
+        PendingSaveDialog::CardSvg {
+            owner,
+            default_name,
+            content,
+        } => {
+            let Some(path) = prompt_save_file(owner, &default_name, "SVG Image (*.svg)", "svg")
+            else {
+                return;
+            };
+            let msg = if std::fs::write(&path, &content).is_ok() {
+                format!("已保存矢量 SVG：{}", path.display())
+            } else {
+                "导出 SVG 失败".to_string()
+            };
+            with_panel(|p| p.show_toast(msg));
+        }
+        PendingSaveDialog::DayJson {
+            owner,
+            default_name,
+            content,
+        } => {
+            let Some(path) = prompt_save_file(owner, &default_name, "JSON (*.json)", "json")
+            else {
+                return;
+            };
+            let msg = if std::fs::write(&path, &content).is_ok() {
+                format!("已导出 JSON：{}", path.display())
+            } else {
+                "导出 JSON 失败".to_string()
+            };
+            with_panel(|p| p.show_toast(msg));
+        }
+    }
+}
+
+impl PanelHostState {
+    fn dpi(&self) -> f32 {
+        (window_dpi_scale(self.hwnd) * 96.0).max(96.0)
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn arm_toast_timer(&mut self) {
+        self.toast_until = Some(Instant::now() + Duration::from_millis(2200));
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_TOAST_CLEAR, 2300, None);
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.view.set_toast(msg);
+        self.arm_toast_timer();
+        self.invalidate();
+    }
+
+    fn sync_dwm_frame(&self) {
+        let th = theme_for(self.view.theme_mode);
+        apply_win11_frame(self.hwnd, th.is_dark, th.caption_colorref);
+    }
+
+    fn reclassify_live_segment_in_memory(snap: &mut DashboardSnapshot) {
+        let engine = RuleEngine::from_config(snap.rules.clone());
+        if let Some(live) = &mut snap.live {
+            if let Some(seg) = &mut live.current_segment {
+                let res = engine.classify(seg);
+                seg.cat = Some(res.category);
+                if res.project.is_some() {
+                    seg.proj = res.project;
+                }
+            }
+        }
+    }
+
+    fn reload_date(&mut self, date: NaiveDate, include_rhythm: bool) {
+        let today = if self.is_demo {
+            default_demo_date()
+        } else {
+            Local::now().date_naive()
+        };
+        let clamped = if date > today { today } else { date };
+        self.current_date = clamped;
+        let theme = self.view.theme_mode;
+        let privacy = self.view.privacy_mode;
+        if self.is_demo {
+            let edited_rules = self.snapshot.rules.clone();
+            let edited_collector = self.snapshot.config.collector.clone();
+            let mut snap = if !edited_rules.rules.is_empty() || !edited_rules.projects.is_empty() {
+                build_demo_snapshot_with_rules(clamped, theme, privacy, edited_rules)
+            } else {
+                build_demo_snapshot(clamped, theme, privacy)
+            };
+            snap.config.collector = edited_collector;
+            Self::reclassify_live_segment_in_memory(&mut snap);
+            self.snapshot = snap;
+        } else {
+            let prev_rhythm = if include_rhythm {
+                None
+            } else {
+                Some(self.snapshot.rhythm.clone())
+            };
+            let mut snap = self.store.load_dashboard_snapshot(clamped, include_rhythm);
+            if let Some(r) = prev_rhythm {
+                snap.rhythm = r;
+            }
+            snap.config.theme = theme;
+            snap.config.privacy_mode = privacy;
+            Self::reclassify_live_segment_in_memory(&mut snap);
+            self.snapshot = snap;
+        }
+        self.invalidate();
+    }
+
+    fn persist_config_and_sync(&mut self) {
+        self.snapshot.config.theme = self.view.theme_mode;
+        self.snapshot.config.privacy_mode = self.view.privacy_mode;
+        if !self.is_demo && !self.self_test {
+            let _ = self.store.save_config(&self.snapshot.config);
+            broadcast_config_sync(self.hwnd);
+        }
+    }
+
+    fn paint_now(&mut self) -> Option<RuleEditSyncRequest> {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        let dpi = self.dpi();
+
+        let need_create = self.surface.is_none();
+        if need_create {
+            self.surface = WindowSurface::new(&self.factories, self.hwnd, w, h, dpi).ok();
+        } else if let Some(s) = &mut self.surface {
+            if !s.matches(w, h, dpi) && s.resize(w, h, dpi).is_err() {
+                self.surface = WindowSurface::new(&self.factories, self.hwnd, w, h, dpi).ok();
+            }
+        }
+
+        let Some(mut surf) = self.surface.take() else {
+            return None;
+        };
+        let res = self.view.render_to_hwnd(
+            &self.factories,
+            &self.fonts,
+            &mut surf,
+            self.hwnd,
+            dpi,
+            &self.snapshot,
+        );
+        match res {
+            Ok(()) => {
+                self.surface = Some(surf);
+            }
+            Err(e) if is_recreate_target_err(&e) => {
+                self.view.icon_cache.clear_bitmaps();
+                drop(surf);
+                if let Ok(mut fresh) = WindowSurface::new(&self.factories, self.hwnd, w, h, dpi) {
+                    let _ = self.view.render_to_hwnd(
+                        &self.factories,
+                        &self.fonts,
+                        &mut fresh,
+                        self.hwnd,
+                        dpi,
+                        &self.snapshot,
+                    );
+                    self.surface = Some(fresh);
+                }
+            }
+            Err(_) => {
+                self.surface = Some(surf);
+            }
+        }
+        if !self.self_test {
+            let edit_rect = if self.view.active_tab == DashboardTab::Projects
+                && self.view.ui.active_text_editor_open()
+            {
+                self.view
+                    .ui
+                    .rule_editor_edit_rect
+                    .map(|r| (r.left, r.top, r.right, r.bottom))
+            } else {
+                None
+            };
+            return Some(RuleEditSyncRequest {
+                parent: self.hwnd,
+                dpi,
+                light: self.view.theme_mode.is_light(),
+                rect_dip: edit_rect,
+                pattern: self.view.ui.rule_editor_pattern.clone(),
+                is_category_mode: self.view.ui.cat_editor_open,
+            });
+        }
+        None
+    }
+
+    fn handle_action(
+        &mut self,
+        action: PanelAction,
+        ui_set_toast: bool,
+    ) -> Option<PendingSaveDialog> {
+        match action {
+            PanelAction::None => {}
+            PanelAction::Redraw => self.invalidate(),
+            PanelAction::NavigatePrevDay => {
+                if let Some(prev) = self.current_date.checked_sub_days(Days::new(1)) {
+                    self.reload_date(prev, false);
+                }
+            }
+            PanelAction::NavigateNextDay => {
+                if let Some(next) = self.current_date.checked_add_days(Days::new(1)) {
+                    self.reload_date(next, false);
+                }
+            }
+            PanelAction::JumpToday => {
+                let today = if self.is_demo {
+                    default_demo_date()
+                } else {
+                    Local::now().date_naive()
+                };
+                self.reload_date(today, false);
+            }
+            PanelAction::JumpToDate(date_str) => {
+                if let Ok(d) = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
+                    self.view.set_tab(DashboardTab::Today);
+                    self.reload_date(d, false);
+                }
+            }
+            PanelAction::ToggleTheme => {
+                // `PanelView` already flipped `self.view.theme_mode` before returning this action.
+                self.sync_dwm_frame();
+                self.persist_config_and_sync();
+                let name = if self.view.theme_mode.is_light() {
+                    "已切换至浅色纸感主题"
+                } else {
+                    "已切换至深色工作室主题"
+                };
+                self.show_toast(name);
+            }
+            PanelAction::TogglePrivacy => {
+                // `PanelView::toggle_privacy_action()` already flipped `privacy_mode` & set styled toast.
+                self.persist_config_and_sync();
+                self.arm_toast_timer();
+                self.invalidate();
+            }
+            PanelAction::RefreshData => {
+                if !self.is_demo && !self.self_test {
+                    let _ = request_daemon_flush_live();
+                }
+                self.reload_date(self.current_date, true);
+                self.show_toast("已刷新本地轨迹数据");
+            }
+            PanelAction::CopyMarkdown(md) => {
+                let payload = if md.is_empty() {
+                    let mut r = Redactor::new(self.view.privacy_mode, self.snapshot.config.language);
+                    generate_markdown_report(
+                        &self.snapshot.day,
+                        &self.snapshot.rhythm,
+                        ReportScope::Daily,
+                        ReportVerbosity::Compact,
+                        &mut r,
+                        self.snapshot.config.language,
+                    )
+                } else {
+                    md
+                };
+                if copy_text_to_clipboard(&payload) {
+                    self.show_toast("✓ 已复制 Markdown 日报到剪贴板");
+                } else {
+                    self.show_toast("复制失败：无法访问系统剪贴板");
+                }
+            }
+            PanelAction::SaveMarkdown(md) => {
+                return Some(PendingSaveDialog::Markdown {
+                    owner: self.hwnd,
+                    default_name: format!("daydial-report-{}.md", self.snapshot.date),
+                    content: md,
+                });
+            }
+            PanelAction::ExportCardPng { scope, theme } => {
+                return Some(PendingSaveDialog::CardPng {
+                    owner: self.hwnd,
+                    default_name: format!("daydial-card-{}.png", self.snapshot.date),
+                    scope,
+                    theme,
+                });
+            }
+            PanelAction::ExportCardSvg { scope, theme } => {
+                let mut card = build_focus_card_data_with_rules(
+                    &self.snapshot.day,
+                    &self.snapshot.rhythm,
+                    &self.snapshot.rules,
+                    scope,
+                    self.view.privacy_mode,
+                );
+                if self.view.privacy_mode {
+                    let mut r = Redactor::new(true, self.snapshot.config.language);
+                    card = r.redact_focus_card(&card);
+                }
+                let svg = render_focus_card_svg(&card, theme);
+                return Some(PendingSaveDialog::CardSvg {
+                    owner: self.hwnd,
+                    default_name: format!("daydial-card-{}.svg", self.snapshot.date),
+                    content: svg,
+                });
+            }
+            PanelAction::ExportDayJson => {
+                let mut r = Redactor::new(self.view.privacy_mode, self.snapshot.config.language);
+                let json = export_day_json(&self.snapshot.day, &mut r);
+                return Some(PendingSaveDialog::DayJson {
+                    owner: self.hwnd,
+                    default_name: format!("daydial-{}.json", self.snapshot.date),
+                    content: json,
+                });
+            }
+            PanelAction::SaveConfig(cfg) => {
+                let prev_uia = self.snapshot.config.collector.enable_browser_uia;
+                let prev_afk = self.snapshot.config.collector.idle_timeout_secs;
+                let prev_titles = self.snapshot.config.collector.record_window_titles;
+                let prev_goal = self.snapshot.config.collector.daily_deep_goal_secs;
+                self.snapshot.config = cfg;
+                self.view.theme_mode = self.snapshot.config.theme;
+                self.view.privacy_mode = self.snapshot.config.privacy_mode;
+                self.sync_dwm_frame();
+                self.persist_config_and_sync();
+                if self.snapshot.config.collector.daily_deep_goal_secs != prev_goal {
+                    self.reload_date(self.current_date, true);
+                    let hrs = (self.snapshot.config.collector.daily_deep_goal_secs / 3600).max(1);
+                    self.show_toast(format!("已将每日深度目标调整为 {hrs} 小时"));
+                } else if self.snapshot.config.collector.enable_browser_uia != prev_uia {
+                    if self.snapshot.config.collector.enable_browser_uia {
+                        self.show_toast("已开启浏览器地址栏域名读取（仅主机名，立即生效）");
+                    } else {
+                        self.show_toast("已关闭浏览器地址栏域名读取");
+                    }
+                } else if self.snapshot.config.collector.record_window_titles != prev_titles {
+                    if self.snapshot.config.collector.record_window_titles {
+                        self.show_toast("已开启窗口标题记录");
+                    } else {
+                        self.show_toast("已关闭原始窗口标题落盘（仍保留本地规则识别）");
+                    }
+                } else if self.snapshot.config.collector.idle_timeout_secs != prev_afk {
+                    let mins = (self.snapshot.config.collector.idle_timeout_secs / 60).max(1);
+                    self.show_toast(format!("已保存离开判定阈值（{mins} 分钟）"));
+                } else if ui_set_toast {
+                    self.arm_toast_timer();
+                    self.invalidate();
+                } else {
+                    self.show_toast("配置已保存");
+                }
+            }
+            PanelAction::SaveRules(rules) => {
+                let prev_cats = self.snapshot.rules.categories.clone();
+                let inferred_toast = if !ui_set_toast {
+                    if rules.categories.len() > prev_cats.len() {
+                        rules
+                            .categories
+                            .iter()
+                            .find(|c| !prev_cats.iter().any(|p| p.id == c.id))
+                            .map(|c| format!("已创建自定义分类「{}」并实时重算", c.name))
+                            .unwrap_or_else(|| "已创建自定义分类并实时重算".to_string())
+                    } else if rules.categories.len() < prev_cats.len() {
+                        "已删除自定义分类并实时重算".to_string()
+                    } else if rules.categories != prev_cats {
+                        "已更新分类配置并实时重算".to_string()
+                    } else {
+                        "已保存规则并实时重算".to_string()
+                    }
+                } else {
+                    String::new()
+                };
+                self.snapshot.rules = rules;
+                let mut save_ok = true;
+                if !self.is_demo && !self.self_test {
+                    save_ok = self.store.save_rules(&self.snapshot.rules).is_ok();
+                    if save_ok {
+                        let _ = notify_daemon_rules_changed();
+                    }
+                }
+                self.reload_date(self.current_date, true);
+                let has_live_ui_toast = ui_set_toast
+                    && self.view.toast_text.is_some()
+                    && self
+                        .view
+                        .ui
+                        .toast_until
+                        .is_none_or(|u| u > Instant::now());
+                if !save_ok {
+                    self.show_toast("保存规则文件失败，请检查数据目录权限");
+                } else if has_live_ui_toast {
+                    self.arm_toast_timer();
+                    self.invalidate();
+                } else {
+                    self.show_toast(inferred_toast);
+                }
+            }
+            PanelAction::OpenDataDir => {
+                let _ = self.store.ensure_dirs();
+                open_folder_in_explorer(&self.store.dir().root);
+            }
+            PanelAction::ToggleAutostart => {
+                let next = !is_autostart_enabled();
+                if set_autostart_enabled(next) {
+                    self.snapshot.config.autostart = next;
+                    self.persist_config_and_sync();
+                    if next {
+                        self.show_toast("已开启开机自启");
+                    } else {
+                        self.show_toast("已关闭开机自启");
+                    }
+                } else {
+                    self.show_toast("无法更新开机自启设置");
+                }
+            }
+            PanelAction::SwitchToDemo | PanelAction::OpenDemo => {
+                self.is_demo = true;
+                self.snapshot.rules = Default::default();
+                self.reload_date(default_demo_date(), true);
+                self.show_toast("已载入 20 周演示数据（零写入）");
+            }
+            PanelAction::ClosePanel => unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    self.hwnd,
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
+        }
+        None
+    }
+}
+
+fn centered_window_rect_for_work(work: RECT, dpi: f32) -> (i32, i32, i32, i32) {
+    let scale = (dpi / 96.0).max(1.0);
+    let avail_w = (work.right - work.left).max(640);
+    let avail_h = (work.bottom - work.top).max(480);
+    let ww = ((DEFAULT_W_DIP * scale).round() as i32).min((avail_w as f32 * 0.92) as i32);
+    let wh = ((DEFAULT_H_DIP * scale).round() as i32).min((avail_h as f32 * 0.90) as i32);
+    let wx = work.left + (avail_w - ww) / 2;
+    let wy = work.top + (avail_h - wh) / 2;
+    (wx, wy, ww, wh)
+}
+
+unsafe extern "system" fn panel_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                let scale = window_dpi_scale(hwnd).max(1.0);
+                mmi.ptMinTrackSize.x = (MIN_W_DIP * scale).round() as i32;
+                mmi.ptMinTrackSize.y = (MIN_H_DIP * scale).round() as i32;
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            with_panel(|p| p.invalidate());
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                let suggested = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            with_panel(|p| p.invalidate());
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            if let Some((dpi, light)) = with_panel(|p| (p.dpi(), p.view.theme_mode.is_light())) {
+                if let Some((bg, fg, brush)) = with_rule_edit(|ed| {
+                    ed.ensure_style(dpi, light);
+                    let (bg, fg) = RuleEditControl::colors(light);
+                    (bg, fg, ed.bg_brush)
+                }) {
+                    let _ = SetTextColor(hdc, fg);
+                    let _ = SetBkColor(hdc, bg);
+                    return LRESULT(brush.0 as isize);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            if id == IDC_RULE_EDIT && code == EN_CHANGE {
+                let updated = with_rule_edit(|ed| {
+                    if ed.suppress_change {
+                        None
+                    } else {
+                        Some(ed.read_text())
+                    }
+                })
+                .flatten();
+                if let Some(text) = updated {
+                    with_panel(|p| {
+                        p.view.ui.rule_editor_pattern = text;
+                    });
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let sync_req = with_panel(|p| p.paint_now()).flatten();
+            let _ = EndPaint(hwnd, &ps);
+            if let Some(req) = sync_req {
+                with_rule_edit(|ed| {
+                    ed.sync(
+                        req.parent,
+                        req.dpi,
+                        req.light,
+                        req.rect_dip,
+                        &req.pattern,
+                        req.is_category_mode,
+                    );
+                });
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) == 1 {
+                // HTCLIENT: reflect interactive hover hit-test cleanly with IDC_HAND vs IDC_ARROW
+                let cur = with_panel(|p| {
+                    if p.view.cursor_is_hand() {
+                        p.cursor_hand
+                    } else {
+                        p.cursor_arrow
+                    }
+                });
+                if let Some(c) = cur {
+                    if !c.0.is_null() {
+                        let _ = SetCursor(c);
+                        return LRESULT(1);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_panel(|p| {
+                if !p.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    p.tracking_mouse = true;
+                }
+                let scale = (p.dpi() / 96.0).max(1.0);
+                if p.view.on_mouse_move(x_px / scale, y_px / scale, &p.snapshot) {
+                    p.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_panel(|p| {
+                p.tracking_mouse = false;
+                if p.view.hovered_timeline_idx.take().is_some()
+                    || p.view.hovered_heatmap_date.take().is_some()
+                {
+                    p.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let (captured, pending) = with_panel(|p| {
+                let scale = (p.dpi() / 96.0).max(1.0);
+                let x_dip = x_px / scale;
+                let y_dip = y_px / scale;
+                if p.view.on_mouse_down(x_dip, y_dip) {
+                    p.ribbon_captured = true;
+                    p.invalidate();
+                    return (true, None);
+                }
+                let prev_toast = p.view.toast_text.clone();
+                let prev_until = p.view.ui.toast_until;
+                let act = p.view.on_click(x_dip, y_dip, &p.snapshot);
+                let ui_set_toast = p.view.toast_text.is_some()
+                    && (p.view.toast_text != prev_toast || p.view.ui.toast_until != prev_until);
+                (false, p.handle_action(act, ui_set_toast))
+            })
+            .unwrap_or((false, None));
+            if captured {
+                let _ = SetCapture(hwnd);
+            } else if let Some(dialog) = pending {
+                run_pending_save_dialog(dialog);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let (was_captured, pending) = with_panel(|p| {
+                if !p.ribbon_captured {
+                    return (false, None);
+                }
+                p.ribbon_captured = false;
+                let scale = (p.dpi() / 96.0).max(1.0);
+                let prev_toast = p.view.toast_text.clone();
+                let prev_until = p.view.ui.toast_until;
+                let act = p.view.on_mouse_up(x_px / scale, y_px / scale, &p.snapshot);
+                let ui_set_toast = p.view.toast_text.is_some()
+                    && (p.view.toast_text != prev_toast || p.view.ui.toast_until != prev_until);
+                (true, p.handle_action(act, ui_set_toast))
+            })
+            .unwrap_or((false, None));
+            if was_captured {
+                let _ = ReleaseCapture();
+            }
+            if let Some(dialog) = pending {
+                run_pending_save_dialog(dialog);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with_panel(|p| {
+                if p.ribbon_captured || p.view.ui.timeline_dragging {
+                    p.ribbon_captured = false;
+                    p.view.ui.timeline_dragging = false;
+                    p.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            with_panel(|p| {
+                if p.view.on_wheel(delta) {
+                    p.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let pending = with_panel(|p| {
+                let prev_toast = p.view.toast_text.clone();
+                let prev_until = p.view.ui.toast_until;
+                let act = p.view.on_key_down(vk, ctrl, &p.snapshot);
+                let ui_set_toast = p.view.toast_text.is_some()
+                    && (p.view.toast_text != prev_toast || p.view.ui.toast_until != prev_until);
+                p.handle_action(act, ui_set_toast)
+            })
+            .flatten();
+            if let Some(dialog) = pending {
+                run_pending_save_dialog(dialog);
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) != 0 {
+                with_panel(|p| {
+                    if !p.is_demo && !p.self_test && p.current_date == Local::now().date_naive() {
+                        p.reload_date(p.current_date, false);
+                    }
+                });
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_TOAST_CLEAR {
+                let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
+                with_panel(|p| {
+                    if p.toast_until.is_some_and(|t| Instant::now() >= t) {
+                        p.toast_until = None;
+                        p.view.toast_text = None;
+                        p.invalidate();
+                    }
+                });
+            } else if wparam.0 == TIMER_LIVE_REFRESH {
+                with_panel(|p| {
+                    if !p.is_demo && p.current_date == Local::now().date_naive() {
+                        p.reload_date(p.current_date, false);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_APP_SYNC_CONFIG => {
+            with_panel(|p| {
+                if !p.is_demo {
+                    let cfg = p.store.load_config();
+                    p.view.theme_mode = cfg.theme;
+                    p.view.privacy_mode = cfg.privacy_mode;
+                    p.snapshot.config = cfg;
+                    p.sync_dwm_frame();
+                    p.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_DATA_UPDATED => {
+            with_panel(|p| {
+                if !p.is_demo && p.current_date == Local::now().date_naive() {
+                    p.reload_date(p.current_date, false);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_ACTIVATE_INSTANCE => {
+            let tab = DashboardTab::from_u8(wparam.0 as u8);
+            with_panel(|p| {
+                p.view.set_tab(tab);
+                p.invalidate();
+            });
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let is_self_test = with_panel(|p| p.self_test).unwrap_or(false);
+            if !is_self_test {
+                let _ = notify_daemon_panel_state(false);
+            }
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_LIVE_REFRESH);
+            let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn run_panel(opts: &AppOptions) -> i32 {
+    run_panel_internal(opts, false)
+}
+
+/// Invoked as an out-of-process child by `--self-test` to measure honest cold/warm open latency,
+/// render all 4 views × dual themes × privacy mode, report peak Private Bytes, and exit cleanly.
+pub fn run_panel_self_test(opts: &AppOptions) -> i32 {
+    run_panel_internal(opts, true)
+}
+
+fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
+    enable_dpi_awareness();
+
+    let _guard = if !self_test {
+        match acquire_panel_guard(opts.allow_multiple) {
+            Ok(g) => g,
+            Err(()) => {
+                let _ = activate_existing_panel(opts.tab);
+                return 0;
+            }
+        }
+    } else {
+        None
+    };
+
+    let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+    let store_bg = DataStore::new(dir.clone());
+    let demo = opts.demo;
+    let opt_date = opts.date;
+    let opt_theme = opts.theme;
+    let opt_privacy = opts.privacy;
+
+    // Overlapped cold start: load data on a background thread while the UI thread initializes
+    // Direct2D / DirectWrite / Fonts / Win32 HWND / Win11 DWM frame!
+    let load_thread = std::thread::spawn(move || {
+        let cfg = store_bg.load_config();
+        let theme = opt_theme.unwrap_or(cfg.theme);
+        let privacy = opt_privacy.unwrap_or(cfg.privacy_mode);
+        let date = opt_date.unwrap_or_else(|| {
+            if demo {
+                default_demo_date()
+            } else {
+                Local::now().date_naive()
+            }
+        });
+        let snap = if demo {
+            build_demo_snapshot(date, theme, privacy)
+        } else {
+            let mut s = store_bg.load_dashboard_snapshot(date, true);
+            s.config.theme = theme;
+            s.config.privacy_mode = privacy;
+            s.config.autostart = is_autostart_enabled();
+            s
+        };
+        (date, snap)
+    });
+
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+
+    let init_res = (|| -> windows::core::Result<(D2DFactories, Fonts)> {
+        let f = D2DFactories::new()?;
+        let fnt = Fonts::new(&f)?;
+        fnt.prewarm(&f)?;
+        Ok((f, fnt))
+    })();
+    let Ok((factories, fonts)) = init_res else {
+        if com_ok {
+            unsafe { CoUninitialize() };
+        }
+        return 1;
+    };
+
+    let (current_date, snapshot) = load_thread.join().unwrap_or_else(|_| {
+        let d = default_demo_date();
+        (d, build_demo_snapshot(d, ThemeMode::Paper, false))
+    });
+
+    let init_theme = snapshot.config.theme;
+    let init_privacy = snapshot.config.privacy_mode;
+    let target_work = if let Some((cx, cy)) = get_cursor_pos() {
+        monitor_index_and_desc_for_point(cx, cy).1.work
+    } else {
+        get_work_area(snapshot.config.capsule.monitor_index)
+    };
+    let (twcx, twcy) = monitor_work_center(target_work);
+    let target_dpi = dpi_for_point(twcx, twcy).max(96.0);
+    let target_dpi_u32 = target_dpi.round() as u32;
+
+    unsafe {
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            if com_ok {
+                CoUninitialize();
+            }
+            return 1;
+        };
+        let big_w = GetSystemMetricsForDpi(SM_CXICON, target_dpi_u32).max(32);
+        let big_h = GetSystemMetricsForDpi(SM_CYICON, target_dpi_u32).max(32);
+        let sm_w = GetSystemMetricsForDpi(SM_CXSMICON, target_dpi_u32).max(16);
+        let sm_h = GetSystemMetricsForDpi(SM_CYSMICON, target_dpi_u32).max(16);
+        let icon_big = load_res_icon(RES_ICON_ACTIVE, big_w, big_h);
+        let icon_sm = {
+            let s = load_res_icon(RES_ICON_ACTIVE, sm_w, sm_h);
+            if s.0.is_null() { icon_big } else { s }
+        };
+        let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let hand = LoadCursorW(None, IDC_HAND).unwrap_or(arrow);
+
+        let cls = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(panel_wndproc),
+            hInstance: hinst.into(),
+            hIcon: icon_big,
+            hIconSm: icon_sm,
+            hCursor: arrow,
+            lpszClassName: CLASS_PANEL,
+            ..Default::default()
+        };
+        RegisterClassExW(&cls);
+
+        let (wx, wy, ww, wh) = centered_window_rect_for_work(target_work, target_dpi);
+        let title = if demo {
+            w!("DayDial — Focus Chronometer (Demo)")
+        } else {
+            w!("DayDial")
+        };
+        let Ok(hwnd) = CreateWindowExW(
+            Default::default(),
+            CLASS_PANEL,
+            title,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            wx,
+            wy,
+            ww,
+            wh,
+            None,
+            None,
+            hinst,
+            None,
+        ) else {
+            if com_ok {
+                CoUninitialize();
+            }
+            return 1;
+        };
+
+        let th = theme_for(init_theme);
+        apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
+
+        let state = PanelHostState {
+            hwnd,
+            factories,
+            fonts,
+            surface: None,
+            view: PanelView::new(opts.tab, init_theme, init_privacy),
+            snapshot,
+            store: DataStore::new(dir),
+            current_date,
+            is_demo: demo,
+            self_test,
+            tracking_mouse: false,
+            ribbon_captured: false,
+            toast_until: None,
+            icon_big,
+            icon_sm,
+            cursor_arrow: arrow,
+            cursor_hand: hand,
+        };
+        PANEL.with(|cell| *cell.borrow_mut() = Some(state));
+
+        let _ = ShowWindow(hwnd, if self_test { SW_SHOWNOACTIVATE } else { SW_SHOW });
+        if !self_test {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let _ = InvalidateRect(hwnd, None, false);
+        let _ = UpdateWindow(hwnd);
+
+        if self_test {
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "SELF_TEST_PANEL_READY");
+            let _ = out.flush();
+
+            let mut views_rendered = 1usize;
+            if !opts.self_test_quick {
+                with_panel(|p| {
+                    for theme in [ThemeMode::Paper, ThemeMode::Obsidian] {
+                        for privacy in [false, true] {
+                            for tab in DashboardTab::ALL {
+                                p.view.theme_mode = theme;
+                                p.view.privacy_mode = privacy;
+                                p.view.set_tab(tab);
+                                let _ = p.paint_now();
+                                views_rendered += 1;
+                            }
+                        }
+                    }
+                });
+            }
+            let panel_priv_mb = read_self_private_mb();
+            let _ = writeln!(
+                out,
+                "SELF_TEST_PANEL_OK views_rendered={views_rendered} panel_priv_mb={panel_priv_mb:.1}"
+            );
+            let _ = out.flush();
+
+            let _ = DestroyWindow(hwnd);
+            PANEL.with(|cell| *cell.borrow_mut() = None);
+            RULE_EDIT.with(|cell| *cell.borrow_mut() = RuleEditControl::default());
+            if com_ok {
+                CoUninitialize();
+            }
+            return 0;
+        }
+
+        let _ = notify_daemon_panel_state(true);
+        if !demo {
+            let _ = request_daemon_flush_live();
+            let _ = SetTimer(hwnd, TIMER_LIVE_REFRESH, 5_000, None);
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_KEYDOWN {
+                let is_rule_edit =
+                    with_rule_edit(|ed| !ed.hwnd.0.is_null() && msg.hwnd == ed.hwnd)
+                        .unwrap_or(false);
+                if is_rule_edit {
+                    let vk = msg.wParam.0 as u16;
+                    if vk == VK_ESCAPE.0 {
+                        with_panel(|p| {
+                            p.view.ui.close_inline_editors();
+                            let _ = SetFocus(p.hwnd);
+                            p.invalidate();
+                        });
+                        continue;
+                    }
+                    if vk == VK_RETURN.0 {
+                        let latest_text = with_rule_edit(|ed| ed.read_text());
+                        let pending = with_panel(|p| {
+                            if let Some(text) = latest_text {
+                                p.view.ui.rule_editor_pattern = text;
+                            }
+                            let hit = if p.view.ui.cat_editor_open {
+                                HitId::CategoryEditorSave
+                            } else if p.view.ui.rule_editor_open {
+                                HitId::RuleEditorSave
+                            } else {
+                                return None;
+                            };
+                            let prev_toast = p.view.toast_text.clone();
+                            let prev_until = p.view.ui.toast_until;
+                            let act =
+                                panel_projects::handle_click(&hit, &p.snapshot, &mut p.view.ui);
+                            if !p.view.ui.active_text_editor_open() {
+                                let _ = SetFocus(p.hwnd);
+                            }
+                            let ui_set_toast = p.view.toast_text.is_some()
+                                && (p.view.toast_text != prev_toast
+                                    || p.view.ui.toast_until != prev_until);
+                            p.handle_action(act, ui_set_toast)
+                        })
+                        .flatten();
+                        if let Some(dialog) = pending {
+                            run_pending_save_dialog(dialog);
+                        }
+                        continue;
+                    }
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        PANEL.with(|cell| *cell.borrow_mut() = None);
+        RULE_EDIT.with(|cell| *cell.borrow_mut() = RuleEditControl::default());
+        if com_ok {
+            CoUninitialize();
+        }
+    }
+
+    0
+}

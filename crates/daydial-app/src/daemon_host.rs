@@ -1,0 +1,1793 @@
+//! Ultra-lean resident daemon host (`daydial.exe` default mode).
+//!
+//! STRICT MEMORY INVARIANT:
+//!   NEVER imports or calls `daydial_ui::d2d`, `daydial_ui::widgets`, or `daydial_ui::panel`.
+//!   Zero `d2d1.dll`, `dwrite.dll`, `d3d10warp.dll`, `windowscodecs.dll` loaded -> 4–5 MB RAM.
+
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use daydial_collector::{CollectorHandle, CollectorOptions};
+use daydial_core::model::{
+    AppConfig, CapsuleStatus, DashboardTab, DockAnchor, LiveCapsuleState, ReportScope,
+    ReportVerbosity,
+};
+use daydial_core::privacy::Redactor;
+use daydial_core::report::generate_markdown_report;
+use daydial_core::storage::{DataDir, DataStore};
+use daydial_ui::capsule::{
+    CapsuleAction, CapsuleDragTracker, CapsuleRenderer, DragReleaseOutcome, PILL_H_MINI_DIP,
+    PILL_H_STD_DIP, PILL_W_MIN_DIP, SHADOW_PAD_DIP, TOOLTIP_H_DIP, TOOLTIP_W_DIP,
+};
+use daydial_ui::platform::{
+    clamp_pos_to_monitor_work, compact_heap_and_trim_working_set, compute_dock_pos,
+    compute_top_peek_pos, copy_text_to_clipboard, dpi_for_point, enable_dpi_awareness,
+    get_monitors, is_autostart_enabled, is_pill_top_docked, monitor_index_and_desc_for_point,
+    monitor_index_and_desc_for_point_in_list, monitor_work_center, open_folder_in_explorer,
+    reclamp_capsule_to_monitor_with_index, register_taskbar_created_msg, set_autostart_enabled,
+    MonitorDesc, TrayIcon,
+};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect,
+    IsWindowVisible, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, HICON,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+use crate::cli::{fmt_duration, AppOptions};
+use crate::ipc::{
+    acquire_daemon_guard, activate_existing_daemon, broadcast_config_sync, load_res_icon,
+    notify_panel_data_updated, open_or_focus_panel, toggle_panel, PanelSpawnArgs, CLASS_CAPSULE,
+    RES_ICON_ACTIVE, RES_ICON_IDLE, RES_ICON_PRIVACY, WM_APP_ACTIVATE_INSTANCE,
+    WM_APP_COLLECTOR_EVENT, WM_APP_DATA_UPDATED, WM_APP_FLUSH_LIVE, WM_APP_PANEL_STATE,
+    WM_APP_SHUTDOWN, WM_APP_SYNC_CONFIG, WM_APP_SYNC_RULES, WM_APP_TOGGLE_PAUSE, WM_APP_TRAY,
+};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_CAPSULE_TICK: usize = 1;
+const TIMER_HOVER_TOOLTIP: usize = 2;
+const TIMER_TOP_AUTO_HIDE: usize = 3;
+const TOP_AUTO_HIDE_EXPANDED_POLL_MS: u32 = 80;
+const TOP_AUTO_HIDE_COLLAPSED_POLL_MS: u32 = 120;
+const TOP_AUTO_HIDE_COLLAPSE_GRACE: Duration = Duration::from_millis(320);
+const PANEL_LIVE_NOTIFY_MIN_GAP: Duration = Duration::from_millis(1500);
+
+/// Pure fullscreen classifier excluding Windows Desktop, Taskbar, DayDial's own windows,
+/// and ordinary maximized windows so the capsule never vanishes falsely.
+fn is_true_fullscreen_rect(
+    class_name: &str,
+    win: RECT,
+    mon: RECT,
+    work: RECT,
+    has_caption: bool,
+) -> bool {
+    if matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "DayDialCapsuleClass"
+            | "DayDialPanelClass"
+            | "TraceCapsuleClass"
+            | "TracePanelClass"
+    ) {
+        return false;
+    }
+    let covers_monitor =
+        win.left <= mon.left && win.top <= mon.top && win.right >= mon.right && win.bottom >= mon.bottom;
+    if !covers_monitor {
+        return false;
+    }
+    let taskbar_autohidden = mon.left == work.left
+        && mon.top == work.top
+        && mon.right == work.right
+        && mon.bottom == work.bottom;
+    if taskbar_autohidden {
+        !has_caption
+    } else {
+        // Non-autohide taskbar: an ordinary maximized window stops at `work.bottom`,
+        // so covering full `mon` indicates true borderless/F11/D3D fullscreen.
+        !has_caption || win.bottom >= mon.bottom
+    }
+}
+
+fn is_fullscreen_on_same_monitor(
+    same_monitor: bool,
+    class_name: &str,
+    win: RECT,
+    mon: RECT,
+    work: RECT,
+    has_caption: bool,
+) -> bool {
+    if !same_monitor {
+        return false;
+    }
+    is_true_fullscreen_rect(class_name, win, mon, work, has_caption)
+}
+
+fn is_true_fullscreen_app_active(capsule_hwnd: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == capsule_hwnd {
+            return false;
+        }
+        let hmon_fg = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let hmon_cap = MonitorFromWindow(capsule_hwnd, MONITOR_DEFAULTTONEAREST);
+        let same_monitor = hmon_fg == hmon_cap;
+        if !same_monitor {
+            return false;
+        }
+        let mut cls_buf = [0u16; 128];
+        let len = GetClassNameW(fg, &mut cls_buf) as usize;
+        let class_name = String::from_utf16_lossy(&cls_buf[..len.min(cls_buf.len())]);
+        let mut win_rc = RECT::default();
+        if GetWindowRect(fg, &mut win_rc).is_err() {
+            return false;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if !GetMonitorInfoW(hmon_fg, &mut mi).as_bool() {
+            return false;
+        }
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+        is_fullscreen_on_same_monitor(
+            same_monitor,
+            &class_name,
+            win_rc,
+            mi.rcMonitor,
+            mi.rcWork,
+            has_caption,
+        )
+    }
+}
+
+/// Computes hover tooltip position clamped strictly inside the capsule's live monitor work area.
+fn compute_tooltip_pos_for_work(
+    work: RECT,
+    capsule_pos: (i32, i32),
+    capsule_px_size: (i32, i32),
+    tip_w: i32,
+    tip_h: i32,
+    shadow_px: i32,
+    scale: f32,
+) -> (i32, i32) {
+    let gap = (8.0 * scale).round() as i32;
+    let (pw, ph) = capsule_px_size;
+    let cap_vis_top = capsule_pos.1 + shadow_px;
+    let cap_vis_bot = capsule_pos.1 + ph - shadow_px;
+    let cap_vis_cx = capsule_pos.0 + pw / 2;
+
+    let raw_x = cap_vis_cx - tip_w / 2;
+    let raw_y = if cap_vis_bot + gap + (tip_h - shadow_px * 2) <= work.bottom {
+        cap_vis_bot + gap - shadow_px
+    } else {
+        cap_vis_top - gap - (tip_h - shadow_px)
+    };
+    clamp_pos_to_monitor_work(work, raw_x, raw_y, tip_w, tip_h, shadow_px)
+}
+
+/// Flicker-free hysteresis state machine for top-edge auto-hide (`top_auto_hide`).
+///
+/// Key invariants:
+/// - Caches the full expanded screen rect (`expanded_rect`) and pixel size (`expanded_px_size`)
+///   so expanding/collapsing never jumps sideways or miscalculates geometry from the 96×9 peek bar.
+/// - While collapsed, a lightweight 120 ms screen-coordinate poll wakes the capsule whenever the
+///   pointer enters `[expanded_rect.left - 16, expanded_rect.right + 16] × [mon.top, mon.top + 8]`,
+///   so transparent pixels or overlapping windows can NEVER leave the capsule permanently stuck.
+/// - `WM_MOUSELEAVE` NEVER collapses the capsule; instead an 80 ms screen-coordinate poll checks
+///   an inflated keep-open rect extending past `mon.top` and enforces a 320 ms leave grace.
+/// - Never collapses while dragging, displaying the hover tooltip, or showing a context menu.
+#[derive(Debug, Default, Clone)]
+struct TopAutoHideState {
+    expanded: bool,
+    expanded_px_size: (i32, i32),
+    expanded_rect: Option<RECT>,
+    leave_since: Option<Instant>,
+}
+
+impl TopAutoHideState {
+    fn reset(&mut self) {
+        self.expanded = false;
+        self.leave_since = None;
+    }
+
+    fn expand(&mut self) -> bool {
+        self.leave_since = None;
+        if !self.expanded {
+            self.expanded = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expand_trigger_rect(expanded_rect: RECT, monitor_top: i32, scale: f32) -> RECT {
+        let pad_x = (16.0 * scale).round() as i32;
+        let strip_h = (8.0 * scale).round() as i32;
+        RECT {
+            left: expanded_rect.left - pad_x,
+            top: monitor_top - 2,
+            right: expanded_rect.right + pad_x,
+            bottom: monitor_top + strip_h,
+        }
+    }
+
+    fn is_cursor_in_expand_trigger_zone(
+        cursor: (i32, i32),
+        expanded_rect: RECT,
+        monitor_top: i32,
+        scale: f32,
+    ) -> bool {
+        let r = Self::expand_trigger_rect(expanded_rect, monitor_top, scale);
+        cursor.0 >= r.left && cursor.0 <= r.right && cursor.1 >= r.top && cursor.1 <= r.bottom
+    }
+
+    fn poll_should_expand(&self, cursor: (i32, i32), monitor_top: i32, scale: f32) -> bool {
+        if self.expanded {
+            return false;
+        }
+        let Some(exp_rect) = self.expanded_rect else {
+            return false;
+        };
+        Self::is_cursor_in_expand_trigger_zone(cursor, exp_rect, monitor_top, scale)
+    }
+
+    fn keep_open_rect(expanded_rect: RECT, work_top: i32, scale: f32) -> RECT {
+        let pad_x = (14.0 * scale).round() as i32;
+        let pad_bot = (16.0 * scale).round() as i32;
+        let top_over = (4.0 * scale).round() as i32;
+        RECT {
+            left: expanded_rect.left - pad_x,
+            top: work_top.min(expanded_rect.top) - top_over,
+            right: expanded_rect.right + pad_x,
+            bottom: expanded_rect.bottom + pad_bot,
+        }
+    }
+
+    fn is_cursor_in_keep_open_zone(
+        cursor: (i32, i32),
+        expanded_rect: RECT,
+        work_top: i32,
+        scale: f32,
+    ) -> bool {
+        let r = Self::keep_open_rect(expanded_rect, work_top, scale);
+        cursor.0 >= r.left && cursor.0 <= r.right && cursor.1 >= r.top && cursor.1 <= r.bottom
+    }
+
+    fn poll_should_collapse(
+        &mut self,
+        cursor: (i32, i32),
+        work_top: i32,
+        scale: f32,
+        now: Instant,
+        frozen: bool,
+    ) -> bool {
+        if !self.expanded {
+            self.leave_since = None;
+            return false;
+        }
+        if frozen {
+            self.leave_since = None;
+            return false;
+        }
+        let Some(exp_rect) = self.expanded_rect else {
+            return false;
+        };
+        if Self::is_cursor_in_keep_open_zone(cursor, exp_rect, work_top, scale) {
+            self.leave_since = None;
+            return false;
+        }
+        let since = *self.leave_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= TOP_AUTO_HIDE_COLLAPSE_GRACE {
+            self.expanded = false;
+            self.leave_since = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct DaemonState {
+    hwnd: HWND,
+    tooltip_hwnd: HWND,
+    tooltip_visible: bool,
+    store: DataStore,
+    config: AppConfig,
+    collector: Option<CollectorHandle>,
+    renderer: CapsuleRenderer,
+    capsule: LiveCapsuleState,
+    tray: Option<TrayIcon>,
+    icon_active: HICON,
+    icon_privacy: HICON,
+    icon_idle: HICON,
+    taskbar_created_msg: u32,
+    allow_multiple: bool,
+    portable: bool,
+    demo: bool,
+    pos: (i32, i32),
+    hovered: bool,
+    tracking_mouse: bool,
+    menu_open: bool,
+    drag: CapsuleDragTracker,
+    top_auto_hide: TopAutoHideState,
+    last_rendered_peek: Option<bool>,
+    last_panel_notify: Option<Instant>,
+    fullscreen_hidden: bool,
+    dpi: f32,
+}
+
+impl Drop for DaemonState {
+    fn drop(&mut self) {
+        if let Some(mut t) = self.tray.take() {
+            t.remove();
+        }
+        if let Some(c) = self.collector.take() {
+            c.shutdown();
+        }
+        unsafe {
+            for ic in [self.icon_active, self.icon_privacy, self.icon_idle] {
+                if !ic.0.is_null() {
+                    let _ = DestroyIcon(ic);
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static DAEMON: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
+}
+
+fn with_daemon<R>(f: impl FnOnce(&mut DaemonState) -> R) -> Option<R> {
+    DAEMON.with(|cell| {
+        let mut borrow = cell.try_borrow_mut().ok()?;
+        borrow.as_mut().map(f)
+    })
+}
+
+/// Runs the native context menu strictly OUTSIDE the `DAEMON` `RefCell` borrow so
+/// re-entrant Win32 messages (`WM_TIMER`, `WM_APP_COLLECTOR_EVENT`, `WM_MOUSEMOVE`)
+/// arriving inside `TrackPopupMenu`'s modal loop can never panic across FFI.
+fn show_context_menu_outside_borrow() {
+    let menu_params = with_daemon(|d| {
+        d.hide_tooltip();
+        d.menu_open = true;
+        d.top_auto_hide.leave_since = None;
+        let pause_rem = d
+            .collector
+            .as_ref()
+            .and_then(|c| c.pause_remaining_secs());
+        (
+            d.hwnd,
+            d.config.capsule.clone(),
+            d.config.theme,
+            d.config.privacy_mode,
+            is_autostart_enabled(),
+            d.capsule.tracking_paused,
+            pause_rem,
+        )
+    });
+    let Some((hwnd, cap_cfg, theme, privacy, autostart, paused, pause_rem)) = menu_params else {
+        return;
+    };
+    let action = CapsuleRenderer::show_context_menu_with_pause(
+        hwnd,
+        &cap_cfg,
+        theme,
+        privacy,
+        autostart,
+        paused,
+        pause_rem,
+    );
+    with_daemon(|d| {
+        d.menu_open = false;
+        d.top_auto_hide.leave_since = None;
+        if let Some(act) = action {
+            d.handle_menu_action(act);
+        }
+    });
+}
+
+impl DaemonState {
+    fn spawn_args(&self, tab: DashboardTab) -> PanelSpawnArgs {
+        PanelSpawnArgs {
+            tab,
+            date: None,
+            demo: self.demo,
+            theme: Some(self.config.theme),
+            privacy: Some(self.config.privacy_mode),
+            portable: self.portable,
+            data_dir: Some(self.store.dir().root.clone()),
+            allow_multiple: self.allow_multiple,
+        }
+    }
+
+    fn is_top_auto_hide_active(&self) -> bool {
+        if !self.config.capsule.top_auto_hide
+            || !self.config.capsule.visible
+            || self.config.capsule.tray_hover_mode
+            || self.fullscreen_hidden
+        {
+            return false;
+        }
+        let (_, mon) = self.resolve_live_monitor();
+        let scale = (self.dpi / 96.0).max(1.0);
+        let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
+        is_pill_top_docked(
+            mon.work,
+            self.config.capsule.dock_anchor,
+            self.config.capsule.custom_pos,
+            shadow_px,
+            scale,
+        )
+    }
+
+    fn is_top_peek_collapsed(&self) -> bool {
+        self.is_top_auto_hide_active() && !self.top_auto_hide.expanded && !self.drag.dragging
+    }
+
+    /// Resolves the capsule's live `(monitor_index, MonitorDesc)` from its actual screen coordinates
+    /// (when custom-positioned or actively dragged), falling back to `config.capsule.monitor_index`.
+    fn resolve_live_monitor(&self) -> (usize, MonitorDesc) {
+        let mons = get_monitors();
+        let (ew, eh) = self.resolved_expanded_px_size();
+        if self.drag.dragging {
+            let (pw, ph) = self.renderer.last_px_size();
+            let w = if pw > 0 { pw } else { ew };
+            let h = if ph > 0 { ph } else { eh };
+            return monitor_index_and_desc_for_point_in_list(
+                &mons,
+                self.pos.0 + w / 2,
+                self.pos.1 + h / 2,
+            );
+        }
+        if let Some((cx, cy)) = self.config.capsule.custom_pos {
+            return monitor_index_and_desc_for_point_in_list(&mons, cx + ew / 2, cy + eh / 2);
+        }
+        if let Some(m) = mons.get(self.config.capsule.monitor_index) {
+            return (self.config.capsule.monitor_index, *m);
+        }
+        (
+            0,
+            mons.first().copied().unwrap_or(MonitorDesc {
+                monitor: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                work: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                },
+            }),
+        )
+    }
+
+    fn active_monitor_top(&self) -> i32 {
+        let (_, mon) = self.resolve_live_monitor();
+        mon.work.top
+    }
+
+    fn assert_capsule_zorder(&self, ensure_shown: bool) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let z = if self.config.capsule.topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            let _ = SetWindowPos(self.hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if ensure_shown {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    fn stop_top_auto_hide_timer(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_TOP_AUTO_HIDE);
+            }
+        }
+    }
+
+    fn sync_top_auto_hide_timer(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        if !self.is_top_auto_hide_active() {
+            self.stop_top_auto_hide_timer();
+            return;
+        }
+        let interval = if self.top_auto_hide.expanded {
+            TOP_AUTO_HIDE_EXPANDED_POLL_MS
+        } else {
+            TOP_AUTO_HIDE_COLLAPSED_POLL_MS
+        };
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_TOP_AUTO_HIDE, interval, None);
+        }
+    }
+
+    fn expand_top_auto_hide(&mut self) {
+        if !self.is_top_auto_hide_active() {
+            return;
+        }
+        let newly_expanded = self.top_auto_hide.expand();
+        self.sync_top_auto_hide_timer();
+        if newly_expanded {
+            self.assert_capsule_zorder(true);
+            self.redraw_capsule();
+        }
+    }
+
+    fn resolved_expanded_px_size(&self) -> (i32, i32) {
+        if self.top_auto_hide.expanded_px_size.0 > 0 && self.top_auto_hide.expanded_px_size.1 > 0 {
+            return self.top_auto_hide.expanded_px_size;
+        }
+        let scale = (self.dpi / 96.0).max(1.0);
+        let w_dip = if self.config.capsule.compact {
+            PILL_W_MIN_DIP
+        } else {
+            244.0
+        };
+        let h_dip = if self.config.capsule.compact {
+            PILL_H_MINI_DIP
+        } else {
+            PILL_H_STD_DIP
+        };
+        (
+            ((w_dip + SHADOW_PAD_DIP * 2.0) * scale).round() as i32,
+            ((h_dip + SHADOW_PAD_DIP * 2.0) * scale).round() as i32,
+        )
+    }
+
+    fn compute_dock_position(
+        &mut self,
+        px_w: i32,
+        px_h: i32,
+        collapsed_peek: bool,
+    ) -> (i32, i32) {
+        let (_, mon) = self.resolve_live_monitor();
+        let work = mon.work;
+        let scale = (self.dpi / 96.0).max(1.0);
+        let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
+        let (exp_w, exp_h) = if !collapsed_peek && px_w > 0 && px_h > 0 {
+            (px_w, px_h)
+        } else {
+            self.resolved_expanded_px_size()
+        };
+        let expanded_pos = if let Some((cx, cy)) = self.config.capsule.custom_pos {
+            clamp_pos_to_monitor_work(work, cx, cy, exp_w, exp_h, shadow_px)
+        } else {
+            compute_dock_pos(
+                work,
+                self.config.capsule.dock_anchor,
+                exp_w,
+                exp_h,
+                shadow_px,
+                scale,
+            )
+        };
+        self.top_auto_hide.expanded_rect = Some(RECT {
+            left: expanded_pos.0 + shadow_px,
+            top: expanded_pos.1 + shadow_px,
+            right: expanded_pos.0 + exp_w - shadow_px,
+            bottom: expanded_pos.1 + exp_h - shadow_px,
+        });
+        if collapsed_peek {
+            let peek_w = (daydial_ui::capsule::PEEK_W_DIP * scale).round() as i32;
+            let (px, py) = compute_top_peek_pos(work, expanded_pos, exp_w, peek_w, shadow_px);
+            return (px, py);
+        }
+        expanded_pos
+    }
+
+    fn redraw_capsule(&mut self) {
+        if self.hwnd.0.is_null()
+            || !self.config.capsule.visible
+            || self.config.capsule.tray_hover_mode
+            || self.fullscreen_hidden
+        {
+            return;
+        }
+        self.capsule.privacy_mode = self.config.privacy_mode;
+        let peek = self.is_top_peek_collapsed();
+        let (w, h) = if peek {
+            self.resolved_expanded_px_size()
+        } else {
+            let (lw, lh) = self.renderer.last_px_size();
+            if lw > 0 && lh > 0 && self.last_rendered_peek == Some(false) {
+                (lw, lh)
+            } else {
+                self.resolved_expanded_px_size()
+            }
+        };
+        if !self.drag.dragging {
+            self.pos = self.compute_dock_position(w, h, peek);
+        }
+        if let Ok((nw, nh)) = self.renderer.present_to_hwnd(
+            self.hwnd,
+            self.pos,
+            &self.capsule,
+            &self.config.capsule,
+            self.config.theme,
+            self.dpi,
+            self.hovered,
+            peek,
+        ) {
+            self.last_rendered_peek = Some(peek);
+            if !peek {
+                self.top_auto_hide.expanded_px_size = (nw, nh);
+                if (nw != w || nh != h) && !self.drag.dragging {
+                    self.pos = self.compute_dock_position(nw, nh, false);
+                    let _ = self.renderer.present_to_hwnd(
+                        self.hwnd,
+                        self.pos,
+                        &self.capsule,
+                        &self.config.capsule,
+                        self.config.theme,
+                        self.dpi,
+                        self.hovered,
+                        false,
+                    );
+                } else {
+                    let scale = (self.dpi / 96.0).max(1.0);
+                    let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
+                    self.top_auto_hide.expanded_rect = Some(RECT {
+                        left: self.pos.0 + shadow_px,
+                        top: self.pos.1 + shadow_px,
+                        right: self.pos.0 + nw - shadow_px,
+                        bottom: self.pos.1 + nh - shadow_px,
+                    });
+                }
+            }
+        }
+    }
+
+    fn sync_tray_icon_and_tip(&mut self) {
+        let desired_icon = if self.config.privacy_mode {
+            self.icon_privacy
+        } else if self.capsule.tracking_paused
+            || matches!(self.capsule.status, CapsuleStatus::Idle | CapsuleStatus::Paused)
+        {
+            self.icon_idle
+        } else {
+            self.icon_active
+        };
+        let label = if self.config.privacy_mode {
+            "隐私脱敏已开启".to_string()
+        } else if self.capsule.label.is_empty() {
+            "DayDial".to_string()
+        } else {
+            self.capsule.label.clone()
+        };
+        let tip = format!(
+            "DayDial · {} · 今日 {} (深度 {})",
+            label,
+            fmt_duration(self.capsule.today_active_secs),
+            fmt_duration(self.capsule.today_deep_secs)
+        );
+        if let Some(tray) = &mut self.tray {
+            if !desired_icon.0.is_null() {
+                tray.update_icon(desired_icon);
+            }
+            tray.update_tooltip(&tip);
+        }
+    }
+
+    fn sync_visibility_and_topmost(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            if self.config.capsule.visible && !self.config.capsule.tray_hover_mode {
+                self.fullscreen_hidden = false;
+                self.assert_capsule_zorder(true);
+                self.redraw_capsule();
+                self.sync_top_auto_hide_timer();
+                let _ = SetTimer(self.hwnd, TIMER_CAPSULE_TICK, 5_000, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_CAPSULE_TICK);
+                let _ = KillTimer(self.hwnd, TIMER_TOP_AUTO_HIDE);
+                self.top_auto_hide.reset();
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    fn save_config_and_broadcast(&self) {
+        let _ = self.store.save_config(&self.config);
+        broadcast_config_sync(self.hwnd);
+    }
+
+    fn handle_menu_action(&mut self, action: CapsuleAction) {
+        match action {
+            CapsuleAction::OpenDashboard => {
+                let args = self.spawn_args(DashboardTab::Today);
+                let _ = open_or_focus_panel(&args);
+            }
+            CapsuleAction::CopyDailyMarkdown => {
+                let today = Local::now().date_naive();
+                let snap = self.store.load_dashboard_snapshot(today, false);
+                let mut redactor = Redactor::new(self.config.privacy_mode, self.config.language);
+                let md = generate_markdown_report(
+                    &snap.day,
+                    &snap.rhythm,
+                    ReportScope::Daily,
+                    ReportVerbosity::Compact,
+                    &mut redactor,
+                    self.config.language,
+                );
+                let _ = copy_text_to_clipboard(&md);
+            }
+            CapsuleAction::TogglePrivacy => {
+                self.config.privacy_mode = !self.config.privacy_mode;
+                self.capsule.privacy_mode = self.config.privacy_mode;
+                self.save_config_and_broadcast();
+                self.sync_tray_icon_and_tip();
+                self.redraw_capsule();
+            }
+            CapsuleAction::SetDock(anchor) => {
+                let (live_idx, live_mon) = self.resolve_live_monitor();
+                let (wcx, wcy) = monitor_work_center(live_mon.work);
+                self.config.capsule.monitor_index = live_idx;
+                self.dpi = dpi_for_point(wcx, wcy).max(96.0);
+                self.config.capsule.dock_anchor = anchor;
+                self.config.capsule.custom_pos = None;
+                self.config.capsule.visible = true;
+                self.config.capsule.tray_hover_mode = false;
+                self.fullscreen_hidden = false;
+                self.top_auto_hide.reset();
+                self.top_auto_hide.expanded_px_size = (0, 0);
+                self.stop_top_auto_hide_timer();
+                self.save_config_and_broadcast();
+                self.sync_visibility_and_topmost();
+            }
+            CapsuleAction::ToggleTopAutoHide => {
+                self.config.capsule.top_auto_hide = !self.config.capsule.top_auto_hide;
+                let (live_idx, live_mon) = self.resolve_live_monitor();
+                let (wcx, wcy) = monitor_work_center(live_mon.work);
+                self.config.capsule.monitor_index = live_idx;
+                self.dpi = dpi_for_point(wcx, wcy).max(96.0);
+                if self.config.capsule.top_auto_hide {
+                    let scale = (self.dpi / 96.0).max(1.0);
+                    let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
+                    let top_margin = (4.0 * scale).round() as i32;
+                    if !is_pill_top_docked(
+                        live_mon.work,
+                        self.config.capsule.dock_anchor,
+                        self.config.capsule.custom_pos,
+                        shadow_px,
+                        scale,
+                    ) {
+                        if let Some((cx, _)) = self.config.capsule.custom_pos {
+                            self.config.capsule.custom_pos =
+                                Some((cx, live_mon.work.top + top_margin - shadow_px));
+                        } else {
+                            self.config.capsule.dock_anchor = match self.config.capsule.dock_anchor {
+                                DockAnchor::BottomLeft => DockAnchor::TopLeft,
+                                DockAnchor::BottomRight => DockAnchor::TopRight,
+                                other => {
+                                    if other.is_top() {
+                                        other
+                                    } else {
+                                        DockAnchor::TopCenter
+                                    }
+                                }
+                            };
+                        }
+                    }
+                }
+                self.top_auto_hide.reset();
+                self.save_config_and_broadcast();
+                self.assert_capsule_zorder(true);
+                self.redraw_capsule();
+                self.sync_top_auto_hide_timer();
+            }
+            CapsuleAction::ToggleCompact => {
+                self.config.capsule.compact = !self.config.capsule.compact;
+                self.top_auto_hide.expanded_px_size = (0, 0);
+                self.save_config_and_broadcast();
+                self.redraw_capsule();
+            }
+            CapsuleAction::ToggleHideFullscreen => {
+                self.config.capsule.hide_on_fullscreen = !self.config.capsule.hide_on_fullscreen;
+                if !self.config.capsule.hide_on_fullscreen && self.fullscreen_hidden {
+                    self.fullscreen_hidden = false;
+                    self.sync_visibility_and_topmost();
+                }
+                self.save_config_and_broadcast();
+            }
+            CapsuleAction::ToggleTheme => {
+                self.config.theme = self.config.theme.toggle();
+                self.save_config_and_broadcast();
+                self.redraw_capsule();
+            }
+            CapsuleAction::ToggleCapsuleVisible => {
+                self.config.capsule.visible = !self.config.capsule.visible;
+                if self.config.capsule.visible {
+                    self.config.capsule.tray_hover_mode = false;
+                    self.fullscreen_hidden = false;
+                    self.top_auto_hide.reset();
+                    if let Some((cx, cy)) = self.config.capsule.custom_pos {
+                        let (pw, ph) = self.resolved_expanded_px_size();
+                        let (clamped, mon_idx, mon_dpi) =
+                            reclamp_capsule_to_monitor_with_index(cx, cy, pw, ph, None);
+                        self.config.capsule.custom_pos = Some(clamped);
+                        self.config.capsule.monitor_index = mon_idx;
+                        self.dpi = mon_dpi;
+                    }
+                }
+                self.save_config_and_broadcast();
+                self.sync_visibility_and_topmost();
+            }
+            CapsuleAction::ToggleAutostart => {
+                let next = !is_autostart_enabled();
+                if set_autostart_enabled(next) {
+                    self.config.autostart = next;
+                    self.save_config_and_broadcast();
+                }
+            }
+            CapsuleAction::PauseForMinutes(mins) => {
+                self.capsule.tracking_paused = true;
+                self.capsule.status = CapsuleStatus::Paused;
+                self.capsule.streak_secs = mins.saturating_mul(60);
+                if let Some(c) = &self.collector {
+                    c.pause_for(Some(Duration::from_secs(u64::from(mins) * 60)));
+                }
+                self.sync_tray_icon_and_tip();
+                self.redraw_capsule();
+            }
+            CapsuleAction::PauseIndefinite => {
+                self.capsule.tracking_paused = true;
+                self.capsule.status = CapsuleStatus::Paused;
+                self.capsule.streak_secs = 0;
+                if let Some(c) = &self.collector {
+                    c.pause_for(None);
+                }
+                self.sync_tray_icon_and_tip();
+                self.redraw_capsule();
+            }
+            CapsuleAction::ResumeTracking => {
+                self.capsule.tracking_paused = false;
+                if let Some(c) = &self.collector {
+                    c.resume();
+                }
+                self.sync_tray_icon_and_tip();
+                self.redraw_capsule();
+            }
+            CapsuleAction::TogglePause => {
+                if self.capsule.tracking_paused {
+                    self.capsule.tracking_paused = false;
+                    if let Some(c) = &self.collector {
+                        c.resume();
+                    }
+                } else {
+                    self.capsule.tracking_paused = true;
+                    self.capsule.status = CapsuleStatus::Paused;
+                    self.capsule.streak_secs = 0;
+                    if let Some(c) = &self.collector {
+                        c.pause_for(None);
+                    }
+                }
+                self.sync_tray_icon_and_tip();
+                self.redraw_capsule();
+            }
+            CapsuleAction::OpenDataDir => {
+                let _ = self.store.ensure_dirs();
+                open_folder_in_explorer(&self.store.dir().root);
+            }
+            CapsuleAction::Quit => unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    self.hwnd,
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
+        }
+    }
+
+    fn hide_tooltip(&mut self) {
+        unsafe {
+            if !self.hwnd.0.is_null() {
+                let _ = KillTimer(self.hwnd, TIMER_HOVER_TOOLTIP);
+            }
+            if self.tooltip_visible && !self.tooltip_hwnd.0.is_null() {
+                let _ = ShowWindow(self.tooltip_hwnd, SW_HIDE);
+            }
+        }
+        self.tooltip_visible = false;
+    }
+
+    fn show_tooltip_now(&mut self) {
+        if self.tooltip_hwnd.0.is_null()
+            || !self.hovered
+            || self.drag.dragging
+            || self.capsule.panel_open
+            || self.is_top_peek_collapsed()
+        {
+            return;
+        }
+        let (_, mon) = self.resolve_live_monitor();
+        let scale = (self.dpi / 96.0).max(1.0);
+        let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
+        let tip_w = ((TOOLTIP_W_DIP + SHADOW_PAD_DIP * 2.0) * scale).round() as i32;
+        let tip_h = ((TOOLTIP_H_DIP + SHADOW_PAD_DIP * 2.0) * scale).round() as i32;
+        let cap_px_size = self.renderer.last_px_size();
+        let pos = compute_tooltip_pos_for_work(
+            mon.work,
+            self.pos,
+            cap_px_size,
+            tip_w,
+            tip_h,
+            shadow_px,
+            scale,
+        );
+        if self
+            .renderer
+            .present_tooltip_to_hwnd(
+                self.tooltip_hwnd,
+                pos,
+                &self.capsule,
+                self.config.theme,
+                self.dpi,
+            )
+            .is_ok()
+        {
+            unsafe {
+                let _ = ShowWindow(self.tooltip_hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.tooltip_visible = true;
+        }
+    }
+}
+
+unsafe extern "system" fn capsule_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let taskbar_msg = with_daemon(|d| d.taskbar_created_msg).unwrap_or(0);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        with_daemon(|d| {
+            let icon = if d.config.privacy_mode {
+                d.icon_privacy
+            } else {
+                d.icon_active
+            };
+            d.tray = Some(TrayIcon::new(hwnd, icon, "DayDial", WM_APP_TRAY));
+            d.sync_tray_icon_and_tip();
+        });
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_APP_TRAY => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            match ev {
+                WM_LBUTTONUP => {
+                    let args = with_daemon(|d| {
+                        // Also self-heal capsule visibility/z-order if stuck behind desktop/overlays
+                        if d.config.capsule.visible
+                            && !d.config.capsule.tray_hover_mode
+                            && !d.fullscreen_hidden
+                        {
+                            d.assert_capsule_zorder(true);
+                            d.redraw_capsule();
+                            d.sync_top_auto_hide_timer();
+                        }
+                        d.spawn_args(DashboardTab::Today)
+                    });
+                    if let Some(a) = args {
+                        let _ = toggle_panel(&a);
+                    }
+                }
+                WM_RBUTTONUP => {
+                    show_context_menu_outside_borrow();
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_COLLECTOR_EVENT => {
+            let should_notify_panel = with_daemon(|d| {
+                if let Some(c) = &d.collector {
+                    let prev_open = d.capsule.panel_open;
+                    d.capsule = c.latest_capsule();
+                    d.capsule.panel_open = prev_open;
+                    d.capsule.privacy_mode = d.config.privacy_mode;
+                }
+                d.sync_tray_icon_and_tip();
+                d.redraw_capsule();
+                if d.tooltip_visible {
+                    d.show_tooltip_now();
+                }
+                if d.capsule.panel_open {
+                    let now = Instant::now();
+                    let due = d
+                        .last_panel_notify
+                        .is_none_or(|t| now.saturating_duration_since(t) >= PANEL_LIVE_NOTIFY_MIN_GAP);
+                    if due {
+                        d.last_panel_notify = Some(now);
+                        return true;
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+            if should_notify_panel {
+                let _ = notify_panel_data_updated();
+            }
+            LRESULT(0)
+        }
+        WM_APP_SYNC_CONFIG => {
+            with_daemon(|d| {
+                d.config = d.store.load_config();
+                if let Some(c) = &d.collector {
+                    c.reload_config(d.config.clone());
+                }
+                if !d.is_top_auto_hide_active() {
+                    d.top_auto_hide.reset();
+                    d.stop_top_auto_hide_timer();
+                }
+                d.capsule.privacy_mode = d.config.privacy_mode;
+                d.sync_tray_icon_and_tip();
+                d.sync_visibility_and_topmost();
+            });
+            LRESULT(0)
+        }
+        WM_APP_SYNC_RULES => {
+            with_daemon(|d| {
+                let rules = d.store.load_rules();
+                if let Some(c) = &d.collector {
+                    c.reload_rules(rules);
+                }
+                d.sync_tray_icon_and_tip();
+                d.redraw_capsule();
+            });
+            LRESULT(0)
+        }
+        WM_APP_PANEL_STATE => {
+            let open = wparam.0 != 0;
+            with_daemon(|d| {
+                d.capsule.panel_open = open;
+                if open {
+                    d.hide_tooltip();
+                }
+                d.redraw_capsule();
+            });
+            LRESULT(0)
+        }
+        WM_APP_FLUSH_LIVE => {
+            with_daemon(|d| {
+                if let Some(c) = &d.collector {
+                    c.flush_now();
+                }
+            });
+            let _ = notify_panel_data_updated();
+            LRESULT(0)
+        }
+        WM_APP_TOGGLE_PAUSE => {
+            with_daemon(|d| d.handle_menu_action(CapsuleAction::TogglePause));
+            LRESULT(0)
+        }
+        WM_APP_ACTIVATE_INSTANCE => {
+            let tab = DashboardTab::from_u8(wparam.0 as u8);
+            let args = with_daemon(|d| d.spawn_args(tab));
+            if let Some(a) = args {
+                let _ = open_or_focus_panel(&a);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SHUTDOWN => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_HOVER_TOOLTIP => {
+            let _ = KillTimer(hwnd, TIMER_HOVER_TOOLTIP);
+            with_daemon(|d| d.show_tooltip_now());
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_TOP_AUTO_HIDE => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            with_daemon(|d| {
+                if !d.is_top_auto_hide_active() {
+                    d.top_auto_hide.reset();
+                    d.stop_top_auto_hide_timer();
+                    return;
+                }
+                let mon_top = d.active_monitor_top();
+                let scale = (d.dpi / 96.0).max(1.0);
+                if !d.top_auto_hide.expanded {
+                    if d.top_auto_hide.poll_should_expand((pt.x, pt.y), mon_top, scale) {
+                        d.expand_top_auto_hide();
+                    }
+                    return;
+                }
+                let frozen = d.drag.dragging || d.menu_open || (d.tooltip_visible && d.hovered);
+                if d.top_auto_hide.poll_should_collapse(
+                    (pt.x, pt.y),
+                    mon_top,
+                    scale,
+                    Instant::now(),
+                    frozen,
+                ) {
+                    d.hovered = false;
+                    d.hide_tooltip();
+                    d.assert_capsule_zorder(true);
+                    d.redraw_capsule();
+                    d.sync_top_auto_hide_timer();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_CAPSULE_TICK => {
+            with_daemon(|d| {
+                if d.config.capsule.hide_on_fullscreen {
+                    let fs = is_true_fullscreen_app_active(hwnd);
+                    if fs != d.fullscreen_hidden {
+                        d.fullscreen_hidden = fs;
+                        if fs {
+                            d.top_auto_hide.reset();
+                            d.stop_top_auto_hide_timer();
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            }
+                        } else {
+                            d.assert_capsule_zorder(true);
+                            d.sync_top_auto_hide_timer();
+                        }
+                    }
+                } else if d.fullscreen_hidden {
+                    d.fullscreen_hidden = false;
+                    d.assert_capsule_zorder(true);
+                    d.sync_top_auto_hide_timer();
+                }
+                // Self-heal Win+D / unlock / z-order burial while visible and not fullscreen-hidden
+                if d.config.capsule.visible
+                    && !d.config.capsule.tray_hover_mode
+                    && !d.fullscreen_hidden
+                {
+                    let vis = unsafe { IsWindowVisible(hwnd).as_bool() };
+                    if !vis || d.config.capsule.topmost {
+                        d.assert_capsule_zorder(!vis);
+                    }
+                }
+                if let Some(c) = &d.collector {
+                    let prev_open = d.capsule.panel_open;
+                    d.capsule = c.latest_capsule();
+                    d.capsule.panel_open = prev_open;
+                    d.capsule.privacy_mode = d.config.privacy_mode;
+                }
+                d.redraw_capsule();
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            with_daemon(|d| {
+                if !d.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    d.tracking_mouse = true;
+                }
+                if d.is_top_auto_hide_active() {
+                    if !d.top_auto_hide.expanded {
+                        d.expand_top_auto_hide();
+                    } else {
+                        d.top_auto_hide.leave_since = None;
+                    }
+                }
+                if let Some(new_pos) = d.drag.update((pt.x, pt.y)) {
+                    let (_, drag_mon) = monitor_index_and_desc_for_point(pt.x, pt.y);
+                    let new_dpi = dpi_for_point(pt.x, pt.y).max(96.0);
+                    if (new_dpi - d.dpi).abs() > 0.5 {
+                        d.dpi = new_dpi;
+                        d.top_auto_hide.expanded_px_size = (0, 0);
+                    }
+                    let scale = (d.dpi / 96.0).max(1.0);
+                    let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
+                    let (pw, ph) = d.renderer.last_px_size();
+                    d.pos = clamp_pos_to_monitor_work(
+                        drag_mon.work,
+                        new_pos.0,
+                        new_pos.1,
+                        pw,
+                        ph,
+                        shadow_px,
+                    );
+                    d.redraw_capsule();
+                    return;
+                }
+                if !d.hovered {
+                    d.hovered = true;
+                    d.redraw_capsule();
+                    if !d.capsule.panel_open {
+                        let _ = SetTimer(hwnd, TIMER_HOVER_TOOLTIP, 450, None);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_daemon(|d| {
+                d.tracking_mouse = false;
+                d.hide_tooltip();
+                // NEVER collapse top-auto-hide on WM_MOUSELEAVE (resizing peek -> expanded or
+                // resting the pointer on the top monitor edge fires synthetic WM_MOUSELEAVE).
+                // Collapse is handled exclusively by TIMER_TOP_AUTO_HIDE with screen-coordinate
+                // hysteresis and a 320 ms leave grace.
+                if d.hovered {
+                    d.hovered = false;
+                    d.redraw_capsule();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetCapture(hwnd);
+            with_daemon(|d| {
+                d.hide_tooltip();
+                d.drag.begin((pt.x, pt.y), d.pos);
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            let clicked = with_daemon(|d| {
+                let (pw, ph) = d.renderer.last_px_size();
+                let cx = d.pos.0 + pw / 2;
+                let cy = d.pos.1 + ph / 2;
+                let (drop_idx, drop_mon) = monitor_index_and_desc_for_point(cx, cy);
+                let drop_dpi = dpi_for_point(cx, cy).max(96.0);
+                if (drop_dpi - d.dpi).abs() > 0.5 {
+                    d.dpi = drop_dpi;
+                    d.top_auto_hide.expanded_px_size = (0, 0);
+                }
+                let scale = (d.dpi / 96.0).max(1.0);
+                let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
+                match d.drag.finish(drop_mon.work, d.pos, pw, ph, shadow_px, scale) {
+                    DragReleaseOutcome::Clicked => Some(d.spawn_args(DashboardTab::Today)),
+                    DragReleaseOutcome::Moved {
+                        snapped_anchor,
+                        custom_pos,
+                    } => {
+                        d.config.capsule.monitor_index = drop_idx;
+                        if let Some(anchor) = snapped_anchor {
+                            d.config.capsule.dock_anchor = anchor;
+                            d.config.capsule.custom_pos = None;
+                        } else {
+                            d.config.capsule.custom_pos = custom_pos;
+                        }
+                        if !d.is_top_auto_hide_active() {
+                            d.top_auto_hide.reset();
+                            d.stop_top_auto_hide_timer();
+                        } else {
+                            d.sync_top_auto_hide_timer();
+                        }
+                        d.save_config_and_broadcast();
+                        d.redraw_capsule();
+                        None
+                    }
+                    DragReleaseOutcome::None => None,
+                }
+            })
+            .flatten();
+            if let Some(args) = clicked {
+                let _ = toggle_panel(&args);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            show_context_menu_outside_borrow();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            with_daemon(|d| {
+                let (pw, ph) = d.resolved_expanded_px_size();
+                if let Some((cx, cy)) = d.config.capsule.custom_pos {
+                    let (clamped, rescued_idx, rescued_dpi) =
+                        reclamp_capsule_to_monitor_with_index(cx, cy, pw, ph, None);
+                    d.config.capsule.custom_pos = Some(clamped);
+                    d.config.capsule.monitor_index = rescued_idx;
+                    d.dpi = rescued_dpi;
+                    d.pos = clamped;
+                } else {
+                    let (rescued_pos, rescued_idx, rescued_dpi) =
+                        reclamp_capsule_to_monitor_with_index(
+                            d.pos.0,
+                            d.pos.1,
+                            pw,
+                            ph,
+                            Some(d.config.capsule.dock_anchor),
+                        );
+                    d.config.capsule.monitor_index = rescued_idx;
+                    d.dpi = rescued_dpi;
+                    d.pos = rescued_pos;
+                }
+                d.top_auto_hide.expanded_px_size = (0, 0);
+                if d.config.capsule.visible
+                    && !d.config.capsule.tray_hover_mode
+                    && !d.fullscreen_hidden
+                {
+                    d.assert_capsule_zorder(true);
+                    d.redraw_capsule();
+                    d.sync_top_auto_hide_timer();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            with_daemon(|d| {
+                d.dpi = new_dpi.max(96.0);
+                d.top_auto_hide.expanded_px_size = (0, 0);
+                d.redraw_capsule();
+            });
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                with_daemon(|d| {
+                    if let Some(c) = &d.collector {
+                        c.flush_now();
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_CAPSULE_TICK);
+            let _ = KillTimer(hwnd, TIMER_HOVER_TOOLTIP);
+            let _ = KillTimer(hwnd, TIMER_TOP_AUTO_HIDE);
+            with_daemon(|d| {
+                if !d.tooltip_hwnd.0.is_null() {
+                    let _ = DestroyWindow(d.tooltip_hwnd);
+                    d.tooltip_hwnd = HWND::default();
+                }
+                if let Some(mut t) = d.tray.take() {
+                    t.remove();
+                }
+                if let Some(c) = d.collector.take() {
+                    c.shutdown();
+                }
+            });
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn run_daemon(opts: &AppOptions) -> i32 {
+    enable_dpi_awareness();
+
+    let _guard = match acquire_daemon_guard(opts.allow_multiple) {
+        Ok(g) => g,
+        Err(()) => {
+            // Already running: activate/open panel instead of spawning a second daemon!
+            let _ = activate_existing_daemon(opts.tab);
+            return 0;
+        }
+    };
+
+    let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+    let store = DataStore::new(dir);
+    let _ = store.ensure_dirs();
+
+    let mut config = store.load_config();
+    if let Some(t) = opts.theme {
+        config.theme = t;
+    }
+    if let Some(p) = opts.privacy {
+        config.privacy_mode = p;
+    }
+    if let Some(d) = opts.dock {
+        config.capsule.dock_anchor = d;
+        config.capsule.custom_pos = None;
+        config.capsule.tray_hover_mode = false;
+    }
+    if let Some(v) = opts.top_auto_hide {
+        config.capsule.top_auto_hide = v;
+    }
+    if let Some(v) = opts.tray_hover {
+        config.capsule.tray_hover_mode = v;
+    }
+    if let Some(v) = opts.compact_capsule {
+        config.capsule.compact = v;
+    }
+    if opts.no_ui {
+        config.capsule.visible = false;
+    }
+    let rules = store.load_rules();
+
+    unsafe {
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return 1;
+        };
+        let sys_dpi = GetDpiForSystem().max(96);
+        let sm_w = GetSystemMetricsForDpi(SM_CXSMICON, sys_dpi).max(16);
+        let sm_h = GetSystemMetricsForDpi(SM_CYSMICON, sys_dpi).max(16);
+        let icon_active = load_res_icon(RES_ICON_ACTIVE, sm_w, sm_h);
+        let icon_privacy = load_res_icon(RES_ICON_PRIVACY, sm_w, sm_h);
+        let icon_idle = load_res_icon(RES_ICON_IDLE, sm_w, sm_h);
+        let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+
+        let cls = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(capsule_wndproc),
+            hInstance: hinst.into(),
+            hIcon: icon_active,
+            hIconSm: icon_active,
+            hCursor: arrow,
+            lpszClassName: CLASS_CAPSULE,
+            ..Default::default()
+        };
+        RegisterClassExW(&cls);
+
+        let ex = WS_EX_LAYERED
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE
+            | if config.capsule.topmost {
+                WS_EX_TOPMOST
+            } else {
+                Default::default()
+            };
+        let Ok(hwnd) = CreateWindowExW(
+            ex,
+            CLASS_CAPSULE,
+            w!("DayDial Focus Capsule"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            hinst,
+            None,
+        ) else {
+            return 1;
+        };
+
+        let taskbar_created_msg = register_taskbar_created_msg();
+        let tray = if !opts.no_ui {
+            let init_icon = if config.privacy_mode {
+                icon_privacy
+            } else {
+                icon_active
+            };
+            Some(TrayIcon::new(hwnd, init_icon, "DayDial", WM_APP_TRAY))
+        } else {
+            None
+        };
+
+        let collector = CollectorHandle::start(CollectorOptions {
+            data_dir: store.dir().clone(),
+            config: config.clone(),
+            rules,
+            notify_hwnd: Some(hwnd.0 as isize),
+            notify_msg: WM_APP_COLLECTOR_EVENT,
+            panel_data_msg: WM_APP_DATA_UPDATED,
+        })
+        .ok();
+
+        let tooltip_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+
+        let (init_mon_idx, init_mon) = {
+            let mons = get_monitors();
+            if let Some((cx, cy)) = config.capsule.custom_pos {
+                monitor_index_and_desc_for_point_in_list(&mons, cx + 100, cy + 20)
+            } else if let Some(m) = mons.get(config.capsule.monitor_index) {
+                (config.capsule.monitor_index, *m)
+            } else {
+                monitor_index_and_desc_for_point_in_list(&mons, 0, 0)
+            }
+        };
+        config.capsule.monitor_index = init_mon_idx;
+        let (init_wcx, init_wcy) = monitor_work_center(init_mon.work);
+        let dpi = dpi_for_point(init_wcx, init_wcy).max(96.0);
+        let state = DaemonState {
+            hwnd,
+            tooltip_hwnd,
+            tooltip_visible: false,
+            store,
+            config,
+            collector,
+            renderer: CapsuleRenderer::new(),
+            capsule: LiveCapsuleState::default(),
+            tray,
+            icon_active,
+            icon_privacy,
+            icon_idle,
+            taskbar_created_msg,
+            allow_multiple: opts.allow_multiple,
+            portable: opts.portable,
+            demo: opts.demo,
+            pos: (0, 0),
+            hovered: false,
+            tracking_mouse: false,
+            menu_open: false,
+            drag: CapsuleDragTracker::default(),
+            top_auto_hide: TopAutoHideState::default(),
+            last_rendered_peek: None,
+            last_panel_notify: None,
+            fullscreen_hidden: false,
+            dpi,
+        };
+
+        DAEMON.with(|cell| *cell.borrow_mut() = Some(state));
+        with_daemon(|d| {
+            d.sync_tray_icon_and_tip();
+            d.sync_visibility_and_topmost();
+        });
+        compact_heap_and_trim_working_set();
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        DAEMON.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_expanded_rect() -> RECT {
+        RECT {
+            left: 840,
+            top: 4,
+            right: 1084,
+            bottom: 36,
+        }
+    }
+
+    #[test]
+    fn top_auto_hide_stays_rock_solid_when_pointer_rests_on_top_edge() {
+        let mut st = TopAutoHideState {
+            expanded: false,
+            expanded_px_size: (264, 52),
+            expanded_rect: Some(sample_expanded_rect()),
+            leave_since: None,
+        };
+        let t0 = Instant::now();
+        assert!(st.expand());
+        // Pointer resting at very top edge (y = 0, above expanded pill's top = 4) must NEVER collapse.
+        for ms in [0u64, 80, 160, 400, 1000] {
+            let collapsed = st.poll_should_collapse(
+                (960, 0),
+                0,
+                1.0,
+                t0 + Duration::from_millis(ms),
+                false,
+            );
+            assert!(!collapsed, "must stay expanded while pointer rests at y=0 (ms={ms})");
+            assert!(st.expanded);
+            assert!(st.leave_since.is_none());
+        }
+    }
+
+    #[test]
+    fn top_auto_hide_enforces_320ms_collapse_grace_and_resets_on_reentry() {
+        let mut st = TopAutoHideState {
+            expanded: true,
+            expanded_px_size: (264, 52),
+            expanded_rect: Some(sample_expanded_rect()),
+            leave_since: None,
+        };
+        let t0 = Instant::now();
+        // Cursor leaves keep-open rect -> grace timer starts, must NOT collapse immediately.
+        assert!(!st.poll_should_collapse((960, 120), 0, 1.0, t0, false));
+        assert!(!st.poll_should_collapse((960, 120), 0, 1.0, t0 + Duration::from_millis(240), false));
+        assert!(st.expanded);
+
+        // Cursor re-enters keep-open zone -> grace timer resets cleanly.
+        assert!(!st.poll_should_collapse((960, 20), 0, 1.0, t0 + Duration::from_millis(280), false));
+        assert!(st.leave_since.is_none());
+
+        // Cursor leaves again and stays outside >= 320 ms -> collapses cleanly.
+        let t1 = t0 + Duration::from_millis(300);
+        assert!(!st.poll_should_collapse((960, 120), 0, 1.0, t1, false));
+        assert!(!st.poll_should_collapse((960, 120), 0, 1.0, t1 + Duration::from_millis(319), false));
+        assert!(st.poll_should_collapse((960, 120), 0, 1.0, t1 + Duration::from_millis(320), false));
+        assert!(!st.expanded);
+    }
+
+    #[test]
+    fn top_auto_hide_never_collapses_while_frozen_for_menu_drag_or_tooltip() {
+        let mut st = TopAutoHideState {
+            expanded: true,
+            expanded_px_size: (264, 52),
+            expanded_rect: Some(sample_expanded_rect()),
+            leave_since: None,
+        };
+        let t0 = Instant::now();
+        // Cursor far away (e.g. clicking a context menu item) while frozen=true -> never collapses.
+        assert!(!st.poll_should_collapse((400, 500), 0, 1.0, t0, true));
+        assert!(!st.poll_should_collapse((400, 500), 0, 1.0, t0 + Duration::from_secs(2), true));
+        assert!(st.expanded);
+        assert!(st.leave_since.is_none());
+    }
+
+    #[test]
+    fn top_auto_hide_collapsed_cursor_zone_wakes_reliably_even_above_transparent_pixels() {
+        let st = TopAutoHideState {
+            expanded: false,
+            expanded_px_size: (264, 52),
+            expanded_rect: Some(sample_expanded_rect()),
+            leave_since: None,
+        };
+        // Exact top edge anywhere across [840 - 16, 1084 + 16] x [-2, 8] wakes collapsed capsule
+        assert!(st.poll_should_expand((960, 0), 0, 1.0));
+        assert!(st.poll_should_expand((824, 4), 0, 1.0));
+        assert!(st.poll_should_expand((1100, 8), 0, 1.0));
+        // Below top strip or outside horizontal band does NOT spuriously expand
+        assert!(!st.poll_should_expand((960, 18), 0, 1.0));
+        assert!(!st.poll_should_expand((700, 0), 0, 1.0));
+        assert!(!st.poll_should_expand((1200, 0), 0, 1.0));
+    }
+
+    #[test]
+    fn fullscreen_classifier_excludes_desktop_shell_own_and_maximized_windows() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let max_win = RECT { left: -8, top: -8, right: 1928, bottom: 1048 };
+
+        // Desktop, Taskbar, DayDial own windows -> NEVER hide capsule
+        assert!(!is_true_fullscreen_rect("Progman", full, mon, work, false));
+        assert!(!is_true_fullscreen_rect("WorkerW", full, mon, work, false));
+        assert!(!is_true_fullscreen_rect("Shell_TrayWnd", full, mon, work, false));
+        assert!(!is_true_fullscreen_rect("DayDialPanelClass", full, mon, work, false));
+        assert!(!is_true_fullscreen_rect("TracePanelClass", full, mon, work, false));
+        // Ordinary maximized window stops at work area -> NEVER hide
+        assert!(!is_true_fullscreen_rect("Chrome_WidgetWin_1", max_win, mon, work, true));
+        // Maximized window with taskbar auto-hidden still has caption -> NEVER hide
+        assert!(!is_true_fullscreen_rect("Chrome_WidgetWin_1", full, mon, mon, true));
+        // True borderless/F11/D3D fullscreen game or video -> hides capsule cleanly on SAME monitor
+        assert!(is_fullscreen_on_same_monitor(
+            true,
+            "Chrome_WidgetWin_1",
+            full,
+            mon,
+            work,
+            false
+        ));
+        assert!(is_fullscreen_on_same_monitor(
+            true,
+            "UnrealWindow",
+            full,
+            mon,
+            mon,
+            false
+        ));
+        // Fullscreen app on a DIFFERENT monitor must NEVER hide the capsule!
+        assert!(!is_fullscreen_on_same_monitor(
+            false,
+            "UnrealWindow",
+            full,
+            mon,
+            mon,
+            false
+        ));
+    }
+
+    #[test]
+    fn vertically_staggered_monitor2_top_auto_hide_wakeup_and_tooltip_flip() {
+        // Monitor 2 staggered above primary: x=1920..3840, work y=-300..740
+        let mon2_work = RECT {
+            left: 1920,
+            top: -300,
+            right: 3840,
+            bottom: 740,
+        };
+        let mut st = TopAutoHideState::default();
+        let exp = RECT {
+            left: 2770,
+            top: -296,
+            right: 2990,
+            bottom: -260,
+        };
+        st.expanded_rect = Some(exp);
+
+        // Pointer enters Monitor 2 top wakeup strip at y = -298 (negative Y!) -> expands
+        assert!(st.poll_should_expand((2880, -298), mon2_work.top, 1.0));
+        // Pointer on Monitor 0 top edge (y = 2) -> does NOT trigger Monitor 2 capsule
+        assert!(!st.poll_should_expand((960, 2), mon2_work.top, 1.0));
+
+        // Expand and verify resting on Monitor 2's top edge stays open
+        assert!(st.expand());
+        let t0 = Instant::now();
+        assert!(!st.poll_should_collapse((2880, -300), mon2_work.top, 1.0, t0, false));
+
+        // Hover tooltip for top-docked capsule on Monitor 2 appears BELOW capsule inside mon2_work
+        let tip_below = compute_tooltip_pos_for_work(
+            mon2_work,
+            (2760, -306),
+            (240, 56),
+            288,
+            96,
+            10,
+            1.0,
+        );
+        assert!(tip_below.0 >= mon2_work.left - 10 && tip_below.0 + 288 <= mon2_work.right + 10);
+        // Visible top (`tip_below.1 + shadow_px`) sits 8px below capsule visible bottom (-260)
+        assert!(tip_below.1 + 10 > -260 && tip_below.1 + 96 - 10 <= mon2_work.bottom);
+
+        // Hover tooltip for bottom-docked capsule on Monitor 2 flips ABOVE capsule using mon2_work.bottom (740)
+        let tip_above = compute_tooltip_pos_for_work(
+            mon2_work,
+            (2760, 740 - 46),
+            (240, 56),
+            288,
+            96,
+            10,
+            1.0,
+        );
+        assert!(tip_above.1 < 740 - 46, "tooltip should flip above bottom-docked capsule on Monitor 2");
+        assert!(tip_above.1 >= mon2_work.top - 10);
+    }
+}

@@ -1,0 +1,1073 @@
+//! Frozen core domain model, serialization schemas, configuration, rules,
+//! analytics view models, and inter-crate DTOs for DayDial.
+//!
+//! Zero Win32 dependencies — shared identically by `daydial-core`, `daydial-collector`,
+//! `daydial-ui`, and `daydial-app`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Canonical 7 active semantic categories + `IdleAfk` gap (aligned with `docs/DESIGN.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    DeepFocus,
+    Engineering,
+    DesignWriting,
+    ResearchWeb,
+    CommsChat,
+    MediaMeeting,
+    #[default]
+    Uncategorized,
+    IdleAfk,
+}
+
+impl Category {
+    pub const ALL_ACTIVE: [Category; 7] = [
+        Category::DeepFocus,
+        Category::Engineering,
+        Category::DesignWriting,
+        Category::ResearchWeb,
+        Category::CommsChat,
+        Category::MediaMeeting,
+        Category::Uncategorized,
+    ];
+
+    pub const ALL: [Category; 8] = [
+        Category::DeepFocus,
+        Category::Engineering,
+        Category::DesignWriting,
+        Category::ResearchWeb,
+        Category::CommsChat,
+        Category::MediaMeeting,
+        Category::Uncategorized,
+        Category::IdleAfk,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::DeepFocus => "deep_focus",
+            Self::Engineering => "engineering",
+            Self::DesignWriting => "design_writing",
+            Self::ResearchWeb => "research_web",
+            Self::CommsChat => "comms_chat",
+            Self::MediaMeeting => "media_meeting",
+            Self::Uncategorized => "uncategorized",
+            Self::IdleAfk => "idle_afk",
+        }
+    }
+
+    /// Canonical built-in category string ID (alias of `Category::id`).
+    pub const fn builtin_id(self) -> &'static str {
+        self.id()
+    }
+
+    /// Strict parser returning `Some(Category)` only for known built-in IDs
+    /// (returns `None` for custom category IDs such as `"cat-study"`).
+    pub fn from_builtin_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "deep_focus" => Some(Self::DeepFocus),
+            "engineering" => Some(Self::Engineering),
+            "design_writing" => Some(Self::DesignWriting),
+            "research_web" => Some(Self::ResearchWeb),
+            "comms_chat" => Some(Self::CommsChat),
+            "media_meeting" => Some(Self::MediaMeeting),
+            "uncategorized" => Some(Self::Uncategorized),
+            "idle_afk" => Some(Self::IdleAfk),
+            _ => None,
+        }
+    }
+
+    pub fn from_id(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "deep_focus" | "deepfocus" | "focus" => Self::DeepFocus,
+            "engineering" | "coding" | "code" | "dev" => Self::Engineering,
+            "design_writing" | "design" | "writing" | "docs" => Self::DesignWriting,
+            "research_web" | "research" | "browser" | "web" => Self::ResearchWeb,
+            "comms_chat" | "comms" | "chat" | "communication" => Self::CommsChat,
+            "media_meeting" | "media" | "meeting" | "video" => Self::MediaMeeting,
+            "idle_afk" | "idle" | "afk" | "locked" => Self::IdleAfk,
+            _ => Self::Uncategorized,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::DeepFocus => "深度专注",
+            Self::Engineering => "工程与代码",
+            Self::DesignWriting => "设计与写作",
+            Self::ResearchWeb => "调研与浏览",
+            Self::CommsChat => "沟通与消息",
+            Self::MediaMeeting => "会议与影音",
+            Self::Uncategorized => "未分类",
+            Self::IdleAfk => "离开 / 锁屏",
+        }
+    }
+
+    pub const fn short_zh(self) -> &'static str {
+        match self {
+            Self::DeepFocus => "深度",
+            Self::Engineering => "工程",
+            Self::DesignWriting => "设计",
+            Self::ResearchWeb => "调研",
+            Self::CommsChat => "沟通",
+            Self::MediaMeeting => "会议",
+            Self::Uncategorized => "其他",
+            Self::IdleAfk => "离开",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::DeepFocus => "Deep Focus",
+            Self::Engineering => "Engineering",
+            Self::DesignWriting => "Design & Writing",
+            Self::ResearchWeb => "Research & Web",
+            Self::CommsChat => "Comms & Chat",
+            Self::MediaMeeting => "Media & Meeting",
+            Self::Uncategorized => "Uncategorized",
+            Self::IdleAfk => "Idle / AFK",
+        }
+    }
+
+    /// True if this category counts toward focus work & deep-focus blocks.
+    pub const fn is_focus(self) -> bool {
+        matches!(
+            self,
+            Self::DeepFocus | Self::Engineering | Self::DesignWriting | Self::ResearchWeb
+        )
+    }
+
+    /// Default distraction classification when no explicit rule override is set.
+    pub const fn is_default_distraction(self) -> bool {
+        matches!(self, Self::CommsChat)
+    }
+
+    pub const fn is_idle(self) -> bool {
+        matches!(self, Self::IdleAfk)
+    }
+
+    /// Cycles across assignable active categories in View 3 quick-assign UI.
+    pub const fn next_assignable(self) -> Self {
+        match self {
+            Self::Engineering => Self::DesignWriting,
+            Self::DesignWriting => Self::ResearchWeb,
+            Self::ResearchWeb => Self::CommsChat,
+            Self::CommsChat => Self::MediaMeeting,
+            Self::MediaMeeting => Self::DeepFocus,
+            Self::DeepFocus => Self::Uncategorized,
+            Self::Uncategorized | Self::IdleAfk => Self::Engineering,
+        }
+    }
+}
+
+/// Curated 8 Swiss dual-theme swatch keys for built-in and custom categories
+/// (plus `"muted"` for `uncategorized`).
+pub const CATEGORY_COLOR_KEYS: [&str; 8] = [
+    "steel", "amber", "violet", "coral", "slate", "emerald", "teal", "indigo",
+];
+
+/// Focus scoring role of a category (controls Deep Focus eligibility vs distraction).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusRole {
+    /// Eligible for Deep Focus blocks (`>= deep_focus_min_secs`) and `deep_focus_secs`.
+    Deep,
+    /// Normal active time (neither deep-focus anchor nor distraction penalty).
+    #[default]
+    Neutral,
+    /// Distraction / interruption (counts toward `distraction_secs` & `focus_interruptions`).
+    Distraction,
+}
+
+impl FocusRole {
+    pub const ALL: [FocusRole; 3] = [Self::Deep, Self::Neutral, Self::Distraction];
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Deep => "计入深度专注",
+            Self::Neutral => "常规活跃",
+            Self::Distraction => "计入分心打断",
+        }
+    }
+
+    pub const fn short_zh(self) -> &'static str {
+        match self {
+            Self::Deep => "深度",
+            Self::Neutral => "常规",
+            Self::Distraction => "分心",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Deep => Self::Neutral,
+            Self::Neutral => Self::Distraction,
+            Self::Distraction => Self::Deep,
+        }
+    }
+}
+
+/// Editable built-in or user-created category definition (`rules.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryDef {
+    pub id: String,
+    pub name: String,
+    pub short_name: String,
+    pub color_key: String,
+    #[serde(default)]
+    pub focus_role: FocusRole,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+/// Collector activity & AFK state recorded per segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentState {
+    #[default]
+    Active,
+    PassiveMedia,
+    Meeting,
+    Idle,
+    Locked,
+    Sleep,
+}
+
+impl SegmentState {
+    pub const fn is_counted_active(self) -> bool {
+        matches!(self, Self::Active | Self::PassiveMedia | Self::Meeting)
+    }
+
+    pub const fn is_away(self) -> bool {
+        matches!(self, Self::Idle | Self::Locked | Self::Sleep)
+    }
+
+    pub const fn is_passive_or_meeting(self) -> bool {
+        matches!(self, Self::PassiveMedia | Self::Meeting)
+    }
+}
+
+/// High-level AFK state reported by the 3-signal AFK state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AfkState {
+    #[default]
+    Active,
+    PassiveMedia,
+    Idle,
+    Locked,
+}
+
+/// Provenance of extracted browser domain/site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainSource {
+    Title,
+    Uia,
+}
+
+/// UI color theme (`Paper` = Light Warm Paper & Ink, `Obsidian` = Dark Amber-Emerald Studio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Paper,
+    Obsidian,
+}
+
+impl ThemeMode {
+    pub const fn is_light(self) -> bool {
+        matches!(self, Self::Paper)
+    }
+
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Obsidian)
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Paper => Self::Obsidian,
+            Self::Obsidian => Self::Paper,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Paper => "paper",
+            Self::Obsidian => "obsidian",
+        }
+    }
+}
+
+/// Screen dock preset for the floating resident Focus Capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DockAnchor {
+    TopCenter,
+    #[default]
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+}
+
+impl DockAnchor {
+    pub const ALL: [DockAnchor; 5] = [
+        Self::TopCenter,
+        Self::TopRight,
+        Self::TopLeft,
+        Self::BottomRight,
+        Self::BottomLeft,
+    ];
+
+    pub const fn is_top(self) -> bool {
+        matches!(self, Self::TopCenter | Self::TopRight | Self::TopLeft)
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top-center" | "top_center" | "top" | "tc" => Some(Self::TopCenter),
+            "top-right" | "top_right" | "tr" => Some(Self::TopRight),
+            "top-left" | "top_left" | "tl" => Some(Self::TopLeft),
+            "bottom-right" | "bottom_right" | "br" => Some(Self::BottomRight),
+            "bottom-left" | "bottom_left" | "bl" => Some(Self::BottomLeft),
+            _ => None,
+        }
+    }
+
+    pub const fn menu_label_zh(self) -> &'static str {
+        match self {
+            Self::TopCenter => "顶部居中 (灵动岛)",
+            Self::TopRight => "顶部右上 (避让窗口按钮)",
+            Self::TopLeft => "顶部左上",
+            Self::BottomRight => "右下角",
+            Self::BottomLeft => "左下角",
+        }
+    }
+}
+
+/// UI/Report language selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageMode {
+    #[default]
+    Auto,
+    Zh,
+    En,
+}
+
+/// Dashboard view tabs (`1`..`4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum DashboardTab {
+    #[default]
+    Today = 0,
+    Rhythm = 1,
+    Projects = 2,
+    Share = 3,
+}
+
+impl DashboardTab {
+    pub const ALL: [DashboardTab; 4] = [Self::Today, Self::Rhythm, Self::Projects, Self::Share];
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Rhythm,
+            2 => Self::Projects,
+            3 => Self::Share,
+            _ => Self::Today,
+        }
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "today" | "1" => Some(Self::Today),
+            "rhythm" | "heatmap" | "2" => Some(Self::Rhythm),
+            "projects" | "rules" | "3" => Some(Self::Projects),
+            "share" | "reports" | "report" | "4" => Some(Self::Share),
+            _ => None,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Today => "今日",
+            Self::Rhythm => "节律",
+            Self::Projects => "项目与规则",
+            Self::Share => "报告与分享",
+        }
+    }
+}
+
+/// Raw activity observation pushed by `daydial-collector` into `daydial-core::merger::SessionMerger`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawWindowSample {
+    pub ts_unix_secs: i64,
+    pub monotonic_ms: u64,
+    pub app_exe: String,
+    pub app_name: String,
+    pub title: String,
+    pub project_hint: Option<String>,
+    pub domain: Option<String>,
+    pub domain_source: Option<DomainSource>,
+    pub category_hint: Option<Category>,
+    pub is_browser: bool,
+    pub is_fullscreen: bool,
+    pub is_media_or_meeting: bool,
+    pub state: SegmentState,
+}
+
+/// Persisted append-only daily event log line (`events/YYYY-MM-DD.jsonl`, Schema v1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivitySegment {
+    pub v: u8,
+    pub s: i64,
+    pub e: i64,
+    pub app: String,
+    pub name: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proj: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src: Option<DomainSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cat: Option<Category>,
+    pub state: SegmentState,
+}
+
+impl ActivitySegment {
+    pub const SCHEMA_VERSION: u8 = 1;
+
+    pub fn duration_secs(&self) -> u32 {
+        self.e.saturating_sub(self.s).clamp(0, u32::MAX as i64) as u32
+    }
+}
+
+/// Rule-evaluated segment ready for analytics & timeline rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedSegment {
+    pub segment: ActivitySegment,
+    pub category: Category,
+    pub category_id: Option<String>,
+    pub focus_role: FocusRole,
+    pub project: Option<String>,
+    pub is_distraction: bool,
+}
+
+/// Atomic live bridge written to `<data_dir>/live_state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveState {
+    pub v: u8,
+    pub pid: u32,
+    pub updated_at: i64,
+    pub date: String,
+    pub afk_state: AfkState,
+    pub tracking_paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_segment: Option<ActivitySegment>,
+    pub current_focus_streak_secs: u32,
+    pub today_active_secs: u32,
+    pub today_deep_secs: u32,
+    pub today_longest_deep_secs: u32,
+    pub today_switches: u32,
+    pub today_focus_score: u8,
+}
+
+impl Default for LiveState {
+    fn default() -> Self {
+        Self {
+            v: 1,
+            pid: 0,
+            updated_at: 0,
+            date: String::new(),
+            afk_state: AfkState::Active,
+            tracking_paused: false,
+            current_segment: None,
+            current_focus_streak_secs: 0,
+            today_active_secs: 0,
+            today_deep_secs: 0,
+            today_longest_deep_secs: 0,
+            today_switches: 0,
+            today_focus_score: 0,
+        }
+    }
+}
+
+/// Live visual status of the resident Focus Capsule (`docs/DESIGN.md` Section 3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CapsuleStatus {
+    DeepFocus,
+    #[default]
+    Shallow,
+    MeetingMedia,
+    Idle,
+    PrivacyLocked,
+    Paused,
+}
+
+/// Compact snapshot consumed by `daydial-ui::capsule` (zero Direct2D types).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LiveCapsuleState {
+    pub status: CapsuleStatus,
+    pub label: String,
+    pub app_name: String,
+    pub category: Category,
+    pub streak_secs: u32,
+    pub streak_start_hhmm: String,
+    pub today_active_secs: u32,
+    pub today_deep_secs: u32,
+    pub today_longest_deep_secs: u32,
+    pub today_switches: u32,
+    pub today_focus_score: u8,
+    pub privacy_mode: bool,
+    pub tracking_paused: bool,
+    pub panel_open: bool,
+}
+
+/// Floating Focus Capsule configuration (`config.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CapsuleConfig {
+    pub visible: bool,
+    pub topmost: bool,
+    pub dock_anchor: DockAnchor,
+    pub top_auto_hide: bool,
+    pub tray_hover_mode: bool,
+    pub hide_on_fullscreen: bool,
+    pub monitor_index: usize,
+    pub custom_pos: Option<(i32, i32)>,
+    pub compact: bool,
+}
+
+impl Default for CapsuleConfig {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            topmost: true,
+            dock_anchor: DockAnchor::TopRight,
+            top_auto_hide: false,
+            tray_hover_mode: false,
+            hide_on_fullscreen: true,
+            monitor_index: 0,
+            custom_pos: None,
+            compact: false,
+        }
+    }
+}
+
+/// Collector & focus analytics thresholds (`config.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CollectorConfig {
+    pub debounce_ms: u32,
+    pub max_debounce_hold_ms: u32,
+    pub merge_gap_secs: u32,
+    pub min_segment_secs: u32,
+    pub idle_soft_secs: u32,
+    pub idle_timeout_secs: u32,
+    pub media_afk_guard: bool,
+    pub max_passive_media_secs: u32,
+    pub audio_peak_threshold: f32,
+    pub enable_browser_uia: bool,
+    pub uia_dwell_ms: u32,
+    pub deep_focus_min_secs: u32,
+    pub deep_focus_grace_secs: u32,
+    pub checkpoint_secs: u32,
+    #[serde(default = "default_true")]
+    pub record_window_titles: bool,
+    #[serde(default = "default_daily_deep_goal_secs")]
+    pub daily_deep_goal_secs: u32,
+}
+
+fn default_daily_deep_goal_secs() -> u32 {
+    7_200
+}
+
+impl Default for CollectorConfig {
+    fn default() -> Self {
+        Self {
+            debounce_ms: 1500,
+            max_debounce_hold_ms: 5000,
+            merge_gap_secs: 3,
+            min_segment_secs: 2,
+            idle_soft_secs: 60,
+            idle_timeout_secs: 300,
+            media_afk_guard: true,
+            max_passive_media_secs: 7200,
+            audio_peak_threshold: 0.001,
+            enable_browser_uia: false,
+            uia_dwell_ms: 2000,
+            deep_focus_min_secs: 1500, // 25m (aligned with DESIGN.md)
+            deep_focus_grace_secs: 90,
+            checkpoint_secs: 15,
+            record_window_titles: true,
+            daily_deep_goal_secs: default_daily_deep_goal_secs(), // 2h daily streak goal
+        }
+    }
+}
+
+/// Top-level user configuration (`<data_dir>/config.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub v: u8,
+    pub theme: ThemeMode,
+    pub privacy_mode: bool,
+    pub capsule: CapsuleConfig,
+    pub collector: CollectorConfig,
+    pub autostart: bool,
+    pub language: LanguageMode,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            v: 1,
+            theme: ThemeMode::Paper,
+            privacy_mode: false,
+            capsule: CapsuleConfig::default(),
+            collector: CollectorConfig::default(),
+            autostart: false,
+            language: LanguageMode::Auto,
+        }
+    }
+}
+
+/// Zero-regex rule definition (`<data_dir>/rules.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchRule {
+    pub id: String,
+    pub priority: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub match_app: Vec<String>,
+    #[serde(default)]
+    pub match_domain: Vec<String>,
+    #[serde(default)]
+    pub match_title_contains: Vec<String>,
+    pub assign_category: Category,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_distraction: Option<bool>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Project metadata & privacy sensitivity (`rules.json` / View 3A).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMeta {
+    pub name: String,
+    pub category: Category,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+/// Full rule & project mapping file (`<data_dir>/rules.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RulesConfig {
+    pub v: u8,
+    #[serde(default)]
+    pub categories: Vec<CategoryDef>,
+    pub rules: Vec<MatchRule>,
+    pub projects: Vec<ProjectMeta>,
+    pub project_aliases: BTreeMap<String, Vec<String>>,
+    pub ignore_apps: Vec<String>,
+}
+
+impl Default for RulesConfig {
+    fn default() -> Self {
+        Self {
+            v: 1,
+            categories: Vec::new(),
+            rules: Vec::new(),
+            projects: Vec::new(),
+            project_aliases: BTreeMap::new(),
+            ignore_apps: vec![
+                "LockApp.exe".into(),
+                "SearchHost.exe".into(),
+                "ShellExperienceHost.exe".into(),
+                "StartMenuExperienceHost.exe".into(),
+                "ScreenClippingHost.exe".into(),
+                "daydial.exe".into(),
+                "trace.exe".into(),
+            ],
+        }
+    }
+}
+
+// ============================================================================
+// Analytics, Cache & Dashboard View Models
+// ============================================================================
+
+/// Contiguous uninterrupted deep-focus span (`>= deep_focus_min_secs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepFocusBlock {
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub start_sod: u32, // seconds since local midnight [0..86400]
+    pub end_sod: u32,
+    pub focus_secs: u32,
+    pub total_span_secs: u32,
+    pub primary_project: Option<String>,
+    pub primary_category: Category,
+    pub interruption_count: u16,
+}
+
+/// Renderable block along View 1's Full-Day Precision Timeline Ribbon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineBlock {
+    pub start_sod: u32,
+    pub end_sod: u32,
+    pub duration_secs: u32,
+    pub category: Category,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    pub state: SegmentState,
+    pub app_name: String,
+    pub app_exe: String,
+    pub project: Option<String>,
+    pub domain: Option<String>,
+    pub title_sample: String,
+    pub is_deep_focus: bool,
+    pub is_distraction: bool,
+    pub switches_inside: u16,
+}
+
+/// Individual tick on View 1's Seismograph Switch Strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchTick {
+    pub sod: u32,
+    pub is_distraction: bool,
+}
+
+/// Cross-app aggregated project row for View 1 left card & View 3A.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectBreakdown {
+    pub name: String,
+    pub category: Category,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    pub total_secs: u32,
+    pub deep_secs: u32,
+    pub share_pct: u8,
+    pub switches: u32,
+    pub sources: Vec<String>, // e.g. ["VS Code", "终端", "GitHub"]
+    pub sensitive: bool,
+}
+
+/// App & activity row for View 1 right card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppBreakdown {
+    pub app_exe: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    pub category: Category,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    pub total_secs: u32,
+    pub avg_span_secs: u32,
+    pub switches: u32,
+    pub is_distraction: bool,
+    pub is_passive_media: bool,
+    pub top_hint: String, // top title/domain/file hint (hidden in Privacy Mode)
+    pub project: Option<String>,
+}
+
+/// Complete single-day diagnostic summary (`View 1: Today`, CLI `today`, daily report).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DaySummary {
+    pub date: String, // YYYY-MM-DD
+    pub active_secs: u32,
+    pub prev_day_delta_secs: Option<i32>,
+    pub focus_work_secs: u32,
+    pub deep_focus_secs: u32,
+    pub away_secs: u32,
+    pub passive_media_secs: u32,
+    pub meeting_secs: u32,
+    pub distraction_secs: u32,
+    pub longest_deep: Option<DeepFocusBlock>,
+    pub deep_blocks: Vec<DeepFocusBlock>,
+    pub context_switches: u32,
+    pub focus_interruptions: u32,
+    pub intra_project_hops: u32,
+    pub avg_focus_span_secs: u32,
+    pub focus_score: u8,
+    pub score_deep_share_pts: u8,
+    pub score_span_pts: u8,
+    pub score_calm_pts: u8,
+    pub category_secs: BTreeMap<Category, u32>,
+    #[serde(default)]
+    pub category_id_secs: BTreeMap<String, u32>,
+    pub timeline: Vec<TimelineBlock>,
+    pub switch_ticks: Vec<SwitchTick>,
+    pub projects: Vec<ProjectBreakdown>,
+    pub apps: Vec<AppBreakdown>,
+    pub hourly_active_secs: [u32; 24],
+    pub hourly_deep_secs: [u32; 24],
+    pub hourly_switches: [u16; 24],
+}
+
+/// Compact per-day persisted cache row (`cache/daily_summaries.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DailyCacheEntry {
+    pub file_len: u64,
+    pub mtime_secs: i64,
+    pub active_secs: u32,
+    pub focus_work_secs: u32,
+    pub deep_focus_secs: u32,
+    pub passive_media_secs: u32,
+    pub meeting_secs: u32,
+    pub distraction_secs: u32,
+    pub longest_deep_secs: u32,
+    pub longest_deep_start_sod: u32,
+    pub longest_deep_end_sod: u32,
+    pub context_switches: u32,
+    pub avg_focus_span_secs: u32,
+    pub focus_score: u8,
+    pub hourly_active_secs: [u32; 24],
+    pub hourly_deep_secs: [u32; 24],
+    pub category_secs: BTreeMap<Category, u32>,
+    pub top_projects: Vec<(String, u32)>,
+    /// Compact 24-bucket dominant category silhouette for View 2 Day Spotlight mini ribbon.
+    #[serde(default)]
+    pub mini_ribbon: Vec<(u32, u32, Category)>,
+}
+
+/// Full daily summary cache file (`cache/daily_summaries.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DailyCache {
+    pub v: u8,
+    pub rules_hash: String,
+    pub days: BTreeMap<String, DailyCacheEntry>,
+}
+
+/// One day cell inside View 2's 20-week (140-day) Focus Intensity Heatmap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeatmapDay {
+    pub date: String,
+    pub weekday_mon0: u8, // 0 = Mon .. 6 = Sun
+    pub active_secs: u32,
+    pub deep_focus_secs: u32,
+    pub longest_deep_secs: u32,
+    pub longest_deep_start_sod: u32,
+    pub longest_deep_end_sod: u32,
+    pub context_switches: u32,
+    pub focus_score: u8,
+    pub intensity_level: u8, // 0..=4
+    pub top_projects: Vec<(String, u32)>,
+    pub mini_ribbon: Vec<(u32, u32, Category)>,
+}
+
+/// Average hourly focus distribution bucket (`0..24`) for View 2 Chronotype chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ChronotypeHour {
+    pub hour: u8,
+    pub avg_active_mins: u16,
+    pub avg_deep_mins: u16,
+    pub avg_switches_x10: u16, // fixed-point tenths (e.g. 21 = 2.1 switches)
+}
+
+/// One ISO-week stacked column in View 2's 8-week Deep vs Fragmentation chart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeeklyTrendPoint {
+    pub iso_week_label: String, // e.g. "W48"
+    pub date_range: String,     // e.g. "11/23–11/29"
+    pub deep_secs: u32,
+    pub normal_secs: u32,
+    pub distraction_secs: u32,
+    pub focus_score: u8,
+    pub delta_score: Option<i8>,
+}
+
+/// Complete 20-week Rhythm & Chronotype rollup (`View 2: Rhythm`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RhythmSummary {
+    pub anchor_date: String,
+    pub start_date: String,
+    pub current_streak_days: u32,
+    pub longest_streak_days: u32,
+    pub personal_best: Option<HeatmapDay>,
+    pub golden_window_start_hour: u8,
+    pub golden_window_end_hour: u8,
+    pub golden_window_focus_pct: u8,
+    pub total_active_secs: u32,
+    pub total_deep_secs: u32,
+    pub avg_daily_active_secs: u32,
+    pub heatmap: Vec<HeatmapDay>,
+    pub chronotype: [ChronotypeHour; 24],
+    pub weekly_trends: Vec<WeeklyTrendPoint>,
+}
+
+impl Default for RhythmSummary {
+    fn default() -> Self {
+        Self {
+            anchor_date: String::new(),
+            start_date: String::new(),
+            current_streak_days: 0,
+            longest_streak_days: 0,
+            personal_best: None,
+            golden_window_start_hour: 9,
+            golden_window_end_hour: 12,
+            golden_window_focus_pct: 0,
+            total_active_secs: 0,
+            total_deep_secs: 0,
+            avg_daily_active_secs: 0,
+            heatmap: Vec::new(),
+            chronotype: [ChronotypeHour::default(); 24],
+            weekly_trends: Vec::new(),
+        }
+    }
+}
+
+/// Scope & verbosity for View 4 Reports & Share Cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReportScope {
+    #[default]
+    Daily,
+    Weekly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReportVerbosity {
+    #[default]
+    Compact,
+    Detailed,
+}
+
+/// Unified render model for BOTH View 4 Direct2D/WIC Share Card AND `card_svg` SVG output.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FocusCardData {
+    pub scope: ReportScope,
+    pub date_label: String, // e.g. "2026-12-01 · 周二"
+    pub active_secs: u32,
+    pub deep_focus_secs: u32,
+    pub deep_pct: u8,
+    pub longest_deep_secs: u32,
+    pub longest_deep_window: String, // e.g. "10:15–11:42"
+    pub focus_score: u8,
+    pub context_switches: u32,
+    pub privacy_mode: bool,
+    pub timeline_blocks: Vec<TimelineBlock>,
+    pub deep_blocks: Vec<DeepFocusBlock>,
+    pub top_projects: Vec<(String, Category, u32, u8)>, // (display_name, cat, secs, pct)
+    /// Parallel `category_id` list matching `top_projects` (for custom category swatch lookup).
+    pub top_project_category_ids: Vec<Option<String>>,
+    /// Map of `category_id -> color_key` (e.g. `"cat-study" -> "teal"`) for rendering custom colors.
+    pub category_colors: BTreeMap<String, String>,
+}
+
+/// Aggregation window for View 1 (`日 | 周 | 月`) and multi-day rollups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeriodScope {
+    #[default]
+    Day,
+    Week,
+    Month,
+}
+
+impl PeriodScope {
+    pub const ALL: [PeriodScope; 3] = [Self::Day, Self::Week, Self::Month];
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Day => "日",
+            Self::Week => "周",
+            Self::Month => "月",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Day => "Day",
+            Self::Week => "Week",
+            Self::Month => "Month",
+        }
+    }
+}
+
+/// One daily vertical bar inside a Week or Month aggregated rollup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodBar {
+    pub date: String,
+    pub label: String,
+    pub active_secs: u32,
+    pub deep_secs: u32,
+    pub distraction_secs: u32,
+    pub is_today: bool,
+}
+
+/// Aggregated multi-day summary (`Week` = calendar Mon–Sun, `Month` = calendar month).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PeriodSummary {
+    pub scope: PeriodScope,
+    pub start_date: String,
+    pub end_date: String,
+    pub days_count: u32,
+    pub active_days: u32,
+    pub active_secs: u32,
+    pub deep_focus_secs: u32,
+    pub away_secs: u32,
+    pub context_switches: u32,
+    pub focus_interruptions: u32,
+    pub longest_deep_block: Option<DeepFocusBlock>,
+    pub longest_deep_date: Option<String>,
+    pub daily_bars: Vec<PeriodBar>,
+    pub projects: Vec<ProjectBreakdown>,
+    pub apps: Vec<AppBreakdown>,
+}
+
+/// Single matching historical activity record returned by `storage::search_history`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub date: String,
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub duration_secs: u32,
+    pub app: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub title: String,
+}
+
+/// Master snapshot passed into `daydial-ui::panel` and CLI renderers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DashboardSnapshot {
+    pub date: String,
+    pub day: DaySummary,
+    pub rhythm: RhythmSummary,
+    pub rules: RulesConfig,
+    pub config: AppConfig,
+    pub live: Option<LiveState>,
+    pub is_demo: bool,
+    pub data_dir_display: String,
+    #[serde(default)]
+    pub period_week: Option<PeriodSummary>,
+    #[serde(default)]
+    pub period_month: Option<PeriodSummary>,
+    #[serde(default)]
+    pub app_paths: BTreeMap<String, String>,
+}

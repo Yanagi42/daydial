@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/daydial-core",
+    "crates/daydial-collector",
+    "crates/daydial-ui",
+    "crates/daydial-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+memchr = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+windows = "0.58"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.chrono]
+opt-level = 3

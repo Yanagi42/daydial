@@ -1,0 +1,3184 @@
+//! View 3: Projects & Rules — Auto-detected Projects Gallery, Interactive Category & Distraction
+//! Rules Table with inline Rule Editor Drawer, and Privacy / Opt-in Browser UIA Settings.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use daydial_core::model::{
+    Category, CategoryDef, DashboardSnapshot, DomainSource, FocusRole, MatchRule, ProjectMeta,
+    CATEGORY_COLOR_KEYS,
+};
+use daydial_core::privacy::Redactor;
+use daydial_core::rules::{
+    create_custom_category, default_builtin_rules, default_categories, delete_custom_category,
+    ensure_builtin_categories, remove_ignored_app, reset_builtin_category, resolve_category,
+    update_category,
+};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+
+use crate::d2d::{
+    draw_text, fill_circle, fill_round_rect, hit_rect, pop_clip, push_clip, rect_f, stroke_circle,
+    stroke_round_rect, D2DFactories, DashFonts,
+};
+use crate::panel::PanelAction;
+use crate::theme::{palette_label_zh, ColorF, Theme};
+use crate::widgets::{
+    draw_card, draw_ghost_button, draw_h_divider, draw_inset_well, draw_lock_icon, draw_pill_badge,
+    draw_primary_button, draw_scrollbar, draw_secondary_button, draw_segmented_control,
+    draw_toggle_switch, draw_tooltip_card, fmt_duration, CategoryPickerState, CategoryPickerTarget,
+    HitId, HitRegistry, PanelUiState, ProjectsRightMode, TooltipLine,
+};
+
+const GUTTER: f32 = 12.0;
+const HIT_RULE_ROW_EDIT: u32 = 301;
+
+thread_local! {
+    /// Cached screen rects of rendered category pills for exact Floating Category Picker anchoring.
+    static PROJECT_PILL_RECTS: RefCell<HashMap<usize, D2D_RECT_F>> = RefCell::new(HashMap::new());
+    static RULE_PILL_RECTS: RefCell<HashMap<usize, D2D_RECT_F>> = RefCell::new(HashMap::new());
+}
+
+#[derive(Debug, Clone)]
+struct ProjectViewRow {
+    name: String,
+    category: Category,
+    category_id: Option<String>,
+    sensitive: bool,
+    recent_secs: u32,
+    sources: Vec<String>,
+}
+
+fn make_seeded_redactor(snapshot: &DashboardSnapshot, privacy_mode: bool) -> Redactor {
+    let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
+    if privacy_mode {
+        let day_names: Vec<&str> = snapshot.day.projects.iter().map(|p| p.name.as_str()).collect();
+        redactor.seed_projects(day_names);
+        let cfg_names: Vec<&str> = snapshot
+            .rules
+            .projects
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        redactor.seed_projects(cfg_names);
+    }
+    redactor
+}
+
+/// Deterministic merged project list shared identically by `render` and `handle_click`.
+fn collect_projects_view(snapshot: &DashboardSnapshot) -> Vec<ProjectViewRow> {
+    let recent_days = if snapshot.rhythm.heatmap.len() >= 7 {
+        &snapshot.rhythm.heatmap[snapshot.rhythm.heatmap.len() - 7..]
+    } else {
+        &snapshot.rhythm.heatmap[..]
+    };
+
+    let seven_day_secs = |name: &str| -> u32 {
+        recent_days
+            .iter()
+            .flat_map(|d| d.top_projects.iter())
+            .filter(|(p, _)| p.eq_ignore_ascii_case(name))
+            .map(|(_, s)| *s)
+            .sum()
+    };
+
+    let mut rows: Vec<ProjectViewRow> = Vec::new();
+
+    for p in &snapshot.day.projects {
+        let meta = snapshot
+            .rules
+            .projects
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(&p.name));
+        let category = meta.map(|m| m.category).unwrap_or(p.category);
+        let category_id = meta
+            .and_then(|m| m.category_id.clone())
+            .or_else(|| p.category_id.clone());
+        let sensitive = meta.map(|m| m.sensitive).unwrap_or(p.sensitive);
+        let recent = seven_day_secs(&p.name).max(p.total_secs);
+        rows.push(ProjectViewRow {
+            name: p.name.clone(),
+            category,
+            category_id,
+            sensitive,
+            recent_secs: recent,
+            sources: p.sources.clone(),
+        });
+    }
+
+    for m in &snapshot.rules.projects {
+        if rows.iter().any(|r| r.name.eq_ignore_ascii_case(&m.name)) {
+            continue;
+        }
+        let recent = seven_day_secs(&m.name);
+        rows.push(ProjectViewRow {
+            name: m.name.clone(),
+            category: m.category,
+            category_id: m.category_id.clone(),
+            sensitive: m.sensitive,
+            recent_secs: recent,
+            sources: m.aliases.clone(),
+        });
+    }
+
+    rows
+}
+
+fn rule_effective_distraction(rules: &daydial_core::model::RulesConfig, rule: &MatchRule) -> bool {
+    rule.mark_distraction.unwrap_or_else(|| {
+        resolve_category(rules, rule.assign_category, rule.category_id.as_deref()).focus_role
+            == FocusRole::Distraction
+    })
+}
+
+fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Redactor) -> String {
+    if !rule.match_domain.is_empty() {
+        let first = &rule.match_domain[0];
+        let shown = if privacy_mode && !rule.builtin {
+            redactor.domain(first)
+        } else {
+            first.clone()
+        };
+        if !rule.match_title_contains.is_empty() {
+            let t = if privacy_mode && !rule.builtin {
+                "<已脱敏>".to_string()
+            } else {
+                rule.match_title_contains[0].clone()
+            };
+            format!("{shown} · {t}")
+        } else if rule.match_domain.len() > 1 {
+            format!("域名 {shown} +{}", rule.match_domain.len() - 1)
+        } else {
+            format!("域名 {shown}")
+        }
+    } else if !rule.match_title_contains.is_empty() {
+        if privacy_mode && !rule.builtin {
+            "标题 <已脱敏关键词>".to_string()
+        } else {
+            format!("标题 \"{}\"", rule.match_title_contains[0])
+        }
+    } else if !rule.match_app.is_empty() {
+        let first = &rule.match_app[0];
+        if rule.match_app.len() > 1 {
+            format!("{first} +{}", rule.match_app.len() - 1)
+        } else {
+            first.clone()
+        }
+    } else {
+        rule.id.clone()
+    }
+}
+
+fn rule_raw_pattern(rule: &MatchRule) -> String {
+    if let Some(d) = rule.match_domain.first() {
+        d.clone()
+    } else if let Some(t) = rule.match_title_contains.first() {
+        t.clone()
+    } else if let Some(a) = rule.match_app.first() {
+        a.clone()
+    } else {
+        rule.id.clone()
+    }
+}
+
+/// Finds the latest verifiable Browser UIA hostname (preferring explicit `DomainSource::Uia`
+/// on `live.current_segment`, falling back to the latest recorded non-demo browser domain
+/// in `day.timeline` after the user switches back to the DayDial panel to inspect).
+fn find_recent_uia_domain(snapshot: &DashboardSnapshot) -> Option<String> {
+    if let Some(seg) = snapshot
+        .live
+        .as_ref()
+        .and_then(|l| l.current_segment.as_ref())
+    {
+        if seg.src == Some(DomainSource::Uia) {
+            if let Some(dom) = seg.dom.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(dom.to_string());
+            }
+        }
+    }
+    if !snapshot.is_demo {
+        for blk in snapshot.day.timeline.iter().rev() {
+            if let Some(dom) = blk.domain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(dom.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_builtin_rule_modified(rule: &MatchRule, defaults: &HashMap<String, MatchRule>) -> bool {
+    let Some(orig) = defaults.get(&rule.id) else {
+        return false;
+    };
+    rule.enabled != orig.enabled
+        || rule.assign_category != orig.assign_category
+        || rule.category_id != orig.category_id
+        || rule.assign_project != orig.assign_project
+        || rule.mark_distraction != orig.mark_distraction
+        || rule.match_app != orig.match_app
+        || rule.match_domain != orig.match_domain
+        || rule.match_title_contains != orig.match_title_contains
+}
+
+fn is_builtin_category_modified(
+    cat: &CategoryDef,
+    defaults: &HashMap<String, CategoryDef>,
+) -> bool {
+    let Some(orig) = defaults.get(&cat.id) else {
+        return false;
+    };
+    cat.name != orig.name || cat.color_key != orig.color_key || cat.focus_role != orig.focus_role
+}
+
+/// Builds the live Browser UIA verification caption & whether it should render in Alpine Emerald.
+fn uia_status_caption(
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    redactor: &mut Redactor,
+) -> (String, bool) {
+    if !snapshot.config.collector.enable_browser_uia {
+        return ("仅提取主机名，不记录 URL 路径与参数".to_string(), false);
+    }
+    if let Some(dom) = find_recent_uia_domain(snapshot) {
+        let shown = if privacy_mode {
+            redactor.domain(&dom)
+        } else {
+            dom
+        };
+        return (format!("最近地址栏识别: {shown}（仅主机名）"), true);
+    }
+    ("切回浏览器停留 ≥2s 后显示识别到的主机名".to_string(), false)
+}
+
+struct HoverTooltip {
+    anchor_x: f32,
+    anchor_y: f32,
+    lines: Vec<TooltipLine>,
+}
+
+fn is_builtin_ignored_app(exe: &str) -> bool {
+    matches!(
+        exe.trim().to_ascii_lowercase().as_str(),
+        "" | "lockapp.exe"
+            | "searchhost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "screenclippinghost.exe"
+            | "trace.exe"
+            | "daydial.exe"
+    )
+}
+
+fn user_ignored_apps(snapshot: &DashboardSnapshot) -> Vec<String> {
+    snapshot
+        .rules
+        .ignore_apps
+        .iter()
+        .filter(|a| !is_builtin_ignored_app(a))
+        .cloned()
+        .collect()
+}
+
+fn known_project_names(snapshot: &DashboardSnapshot) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |name: &str| {
+        let t = name.trim();
+        if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    };
+    for p in &snapshot.day.projects {
+        push_unique(&p.name);
+    }
+    for p in &snapshot.rules.projects {
+        push_unique(&p.name);
+    }
+    for k in snapshot.rules.project_aliases.keys() {
+        push_unique(k);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    body: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let bw = (body.right - body.left).max(320.0);
+    let bh = (body.bottom - body.top).max(260.0);
+
+    let ignored = user_ignored_apps(snapshot);
+    let has_ignored = !ignored.is_empty();
+    let left_w = (bw * 0.42).floor().clamp(340.0, 420.0);
+    let right_w = (bw - left_w - GUTTER).max(320.0);
+    let settings_h = match (bh < 540.0, has_ignored) {
+        (true, false) => 226.0,
+        (true, true) => 252.0,
+        (false, false) => 244.0,
+        (false, true) => 272.0,
+    };
+    let proj_h = (bh - settings_h - GUTTER).max(150.0);
+
+    let proj_rect = rect_f(body.left, body.top, left_w, proj_h);
+    let settings_rect = rect_f(body.left, proj_rect.bottom + GUTTER, left_w, settings_h);
+    let rules_rect = rect_f(body.left + left_w + GUTTER, body.top, right_w, bh);
+
+    let mut redactor = make_seeded_redactor(snapshot, privacy_mode);
+
+    // Card 3A: Auto-Detected Projects Gallery
+    let lock_tip = draw_projects_gallery(
+        factories,
+        rt,
+        fonts,
+        theme,
+        proj_rect,
+        snapshot,
+        privacy_mode,
+        &mut redactor,
+        ui,
+        hits,
+    );
+
+    // Card 3B: Collector & Data Hygiene Settings
+    draw_privacy_settings_card(
+        factories,
+        rt,
+        fonts,
+        theme,
+        settings_rect,
+        snapshot,
+        privacy_mode,
+        &ignored,
+        &mut redactor,
+        ui,
+        hits,
+    );
+
+    // Card 3C: Rules Studio & Custom Category Manager
+    draw_rules_studio_card(
+        rt,
+        fonts,
+        theme,
+        rules_rect,
+        snapshot,
+        privacy_mode,
+        &mut redactor,
+        ui,
+        hits,
+    );
+
+    // Topmost padlock hover tooltip (suppressed while Floating Category Picker Popover is open)
+    if ui.cat_picker.is_none() {
+        if let Some(tip) = lock_tip {
+            draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_projects_gallery(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    redactor: &mut Redactor,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) -> Option<HoverTooltip> {
+    draw_card(rt, r, 10.0, theme);
+    PROJECT_PILL_RECTS.with(|m| m.borrow_mut().clear());
+
+    let cw = r.right - r.left;
+    let header_h = 38.0;
+    let rows = collect_projects_view(snapshot);
+
+    draw_text(
+        rt,
+        "已识别项目",
+        &fonts.ui_section,
+        rect_f(r.left + 16.0, r.top + 8.0, 120.0, 22.0),
+        theme.text,
+    );
+
+    draw_h_divider(rt, r.left + 1.0, r.right - 1.0, r.top + header_h, theme.border);
+
+    let vp = rect_f(
+        r.left + 8.0,
+        r.top + header_h + 6.0,
+        cw - 16.0,
+        (r.bottom - r.top - header_h - 12.0).max(40.0),
+    );
+    let view_h = vp.bottom - vp.top;
+
+    if rows.is_empty() {
+        draw_text(
+            rt,
+            "使用编辑器或设计工具后将自动聚合跨应用项目",
+            &fonts.ui_small_center,
+            vp,
+            theme.muted,
+        );
+        return None;
+    }
+
+    let row_h = 54.0;
+    let content_h = rows.len() as f32 * row_h;
+    let max_scroll = (content_h - view_h).max(0.0);
+    ui.project_list_scroll = ui.project_list_scroll.clamp(0.0, max_scroll);
+
+    let sb_pad = if content_h > view_h + 1.0 { 9.0 } else { 0.0 };
+    let row_w = (vp.right - vp.left - sb_pad).max(160.0);
+    let mouse_in_vp = ui.cat_picker.is_none()
+        && ui
+            .mouse_dip
+            .map(|(mx, my)| hit_rect(&vp, mx, my))
+            .unwrap_or(false);
+
+    let mut lock_tip: Option<HoverTooltip> = None;
+
+    push_clip(rt, vp);
+    for (idx, row) in rows.iter().enumerate() {
+        let ry = vp.top + idx as f32 * row_h - ui.project_list_scroll;
+        if ry + row_h < vp.top || ry > vp.bottom {
+            continue;
+        }
+        let rr = rect_f(vp.left, ry, row_w, row_h - 4.0);
+        let is_hov = mouse_in_vp && ui.is_hovered(&rr);
+        if is_hov {
+            fill_round_rect(rt, rr, 6.0, theme.hover);
+        }
+
+        let cat_def = resolve_category(
+            &snapshot.rules,
+            row.category,
+            row.category_id.as_deref(),
+        );
+        let cat_col = theme.palette_color(&cat_def.color_key);
+        let cat_soft = theme.palette_soft(&cat_def.color_key);
+        let cat_fg = theme.palette_text(&cat_def.color_key);
+        fill_round_rect(rt, rect_f(rr.left + 8.0, rr.top + 11.5, 7.0, 7.0), 2.0, cat_col);
+
+        // Right-aligned fixed controls on Line 1: [Lock] <- [7d Dur] <- [Cat Pill]
+        let lock_w = 24.0;
+        let lock_r = rect_f(rr.right - 6.0 - lock_w, rr.top + 6.0, lock_w, 20.0);
+        let lock_hov = mouse_in_vp && ui.is_hovered(&lock_r);
+        let lock_active = row.sensitive || privacy_mode;
+        if lock_active {
+            fill_round_rect(rt, lock_r, 4.5, theme.amber_soft);
+            stroke_round_rect(rt, lock_r, 4.5, theme.amber.with_alpha(0.55), 0.9);
+        } else if lock_hov {
+            fill_round_rect(rt, lock_r, 4.5, theme.surface_subtle);
+            stroke_round_rect(rt, lock_r, 4.5, theme.border, 0.8);
+        }
+        draw_lock_icon(
+            factories,
+            rt,
+            lock_r.left + lock_w * 0.5,
+            lock_r.top + 10.5,
+            0.85,
+            if lock_active {
+                theme.amber_text
+            } else if lock_hov {
+                theme.text
+            } else {
+                theme.muted
+            },
+        );
+        if lock_r.top >= vp.top - 2.0 && lock_r.bottom <= vp.bottom + 2.0 {
+            hits.push(lock_r, HitId::ProjectToggleSensitive(idx));
+            if lock_hov {
+                let tip_txt = if row.sensitive {
+                    "脱敏模式下强制匿名此项目（点击取消标记）"
+                } else {
+                    "点击标记为敏感项目（脱敏模式下强制匿名）"
+                };
+                lock_tip = Some(HoverTooltip {
+                    anchor_x: lock_r.left,
+                    anchor_y: lock_r.bottom + 6.0,
+                    lines: vec![TooltipLine::muted(tip_txt)],
+                });
+            }
+        }
+
+        let dur_w = 54.0;
+        let dur_x = lock_r.left - 6.0 - dur_w;
+        draw_text(
+            rt,
+            &fmt_duration(row.recent_secs),
+            &fonts.mono_small_right,
+            rect_f(dur_x, rr.top + 6.0, dur_w, 20.0),
+            theme.sub,
+        );
+
+        let cat_lbl = format!("{} ▾", cat_def.short_name);
+        let cat_w = (factories.measure_text_width(&cat_lbl, &fonts.ui_micro) + 14.0)
+            .clamp(48.0, 74.0);
+        let cat_r = rect_f(dur_x - 6.0 - cat_w, rr.top + 7.0, cat_w, 18.0);
+        let is_picker_open = matches!(
+            &ui.cat_picker,
+            Some(CategoryPickerState {
+                target: CategoryPickerTarget::Project(p),
+                ..
+            }) if p.eq_ignore_ascii_case(&row.name)
+        );
+        let cat_hov = mouse_in_vp && ui.is_hovered(&cat_r);
+        draw_pill_badge(
+            rt,
+            fonts,
+            cat_r,
+            &cat_lbl,
+            if cat_hov || is_picker_open {
+                cat_col.with_alpha(if theme.is_dark { 0.28 } else { 0.20 })
+            } else {
+                cat_soft
+            },
+            cat_fg,
+            if is_picker_open {
+                Some(theme.accent)
+            } else if cat_hov {
+                Some(cat_col.with_alpha(0.6))
+            } else {
+                None
+            },
+        );
+        PROJECT_PILL_RECTS.with(|m| {
+            m.borrow_mut().insert(idx, cat_r);
+        });
+        if cat_r.top >= vp.top - 2.0 && cat_r.bottom <= vp.bottom + 2.0 {
+            hits.push(cat_r, HitId::ProjectCycleCat(idx));
+        }
+
+        // Line 1 Left: Project Name (strictly redacted to alias when Privacy Mode ON!)
+        let disp_name = redactor.project(&row.name);
+        let name_x = rr.left + 21.0;
+        let name_w = (cat_r.left - 6.0 - name_x).max(40.0);
+        draw_text(
+            rt,
+            &disp_name,
+            &fonts.ui_reg_semi,
+            rect_f(name_x, rr.top + 6.0, name_w, 20.0),
+            if privacy_mode {
+                theme.amber_text
+            } else {
+                theme.text
+            },
+        );
+
+        // Line 2: Contributing cross-app sources (scrubbed in Privacy Mode)
+        let mut scrubbed_sources: Vec<String> = Vec::new();
+        for src in &row.sources {
+            let s = redactor.source_chip(src);
+            if !s.is_empty() && !scrubbed_sources.contains(&s) {
+                scrubbed_sources.push(s);
+            }
+        }
+        let meta_line = if privacy_mode {
+            if scrubbed_sources.is_empty() {
+                "隐私脱敏已生效".to_string()
+            } else {
+                scrubbed_sources.join(" · ")
+            }
+        } else if scrubbed_sources.is_empty() {
+            if row.sensitive {
+                "已标记敏感项目".to_string()
+            } else {
+                "—".to_string()
+            }
+        } else {
+            scrubbed_sources.join(" · ")
+        };
+        draw_text(
+            rt,
+            &meta_line,
+            &fonts.ui_micro,
+            rect_f(name_x, rr.top + 29.0, (rr.right - 8.0 - name_x).max(60.0), 15.0),
+            theme.muted,
+        );
+    }
+    pop_clip(rt);
+
+    draw_scrollbar(
+        rt,
+        rect_f(vp.right - 5.0, vp.top, 5.0, view_h),
+        content_h,
+        view_h,
+        ui.project_list_scroll,
+        theme,
+    );
+
+    lock_tip
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_privacy_settings_card(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    ignored_apps: &[String],
+    redactor: &mut Redactor,
+    ui: &PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    draw_card(rt, r, 10.0, theme);
+
+    let cw = r.right - r.left;
+    let pad = 16.0;
+    let header_h = 32.0;
+    let footer_h = 28.0;
+
+    draw_text(
+        rt,
+        "采集设置",
+        &fonts.ui_section,
+        rect_f(r.left + pad, r.top + 6.0, 120.0, 20.0),
+        theme.text,
+    );
+    draw_h_divider(rt, r.left + 1.0, r.right - 1.0, r.top + header_h, theme.border);
+
+    let sw_w = 36.0;
+    let sw_h = 18.0;
+    let sw_x = r.right - pad - sw_w;
+    let left_w = (sw_x - 10.0 - (r.left + pad)).max(120.0);
+
+    // Measure live Browser UIA status caption dynamically so every row shares an equal vertical rhythm
+    let (uia_caption, uia_verified) = uia_status_caption(snapshot, privacy_mode, redactor);
+    let cap_w = (cw - pad * 2.0).max(160.0);
+    let cap_h = if factories.measure_text_width(&uia_caption, &fonts.ui_micro) <= cap_w - 2.0 {
+        14.0
+    } else {
+        26.0
+    };
+
+    let has_ignored = !ignored_apps.is_empty();
+    let h1 = 19.0 + cap_h;
+    let h2 = 20.0;
+    let h3 = 20.0;
+    let h4 = 21.0;
+    let h5 = 21.0;
+    let h6 = if has_ignored { 21.0 } else { 0.0 };
+    let foot_top = r.bottom - footer_h;
+    let sum_h = h1 + h2 + h3 + h4 + h5 + h6;
+    let num_gaps = if has_ignored { 5.0 } else { 4.0 };
+    let interior_h = (foot_top - (r.top + header_h)).max(sum_h + 12.0);
+    let outer_pad = if interior_h - sum_h >= 44.0 { 10.0 } else { 7.0 };
+    let row_gap = ((interior_h - sum_h - outer_pad * 2.0) / num_gaps).max(4.0);
+
+    // Row 1: Opt-in Browser UIA Domain Reader
+    let r1_y = (r.top + header_h + outer_pad).floor();
+    draw_text(
+        rt,
+        "浏览器地址栏域名识别",
+        &fonts.ui_reg_semi,
+        rect_f(r.left + pad, r1_y, left_w, 18.0),
+        theme.text,
+    );
+    let uia_on = snapshot.config.collector.enable_browser_uia;
+    let uia_sw_r = rect_f(sw_x, r1_y, sw_w, sw_h);
+    draw_toggle_switch(rt, uia_sw_r, uia_on, ui.is_hovered(&uia_sw_r), theme);
+    hits.push(uia_sw_r, HitId::ToggleBrowserUia);
+
+    draw_text(
+        rt,
+        &uia_caption,
+        &fonts.ui_micro_wrap,
+        rect_f(r.left + pad, r1_y + 19.0, cap_w, cap_h + 2.0),
+        if uia_verified {
+            theme.accent
+        } else {
+            theme.muted
+        },
+    );
+
+    draw_h_divider(
+        rt,
+        r.left + pad,
+        r.right - pad,
+        r1_y + h1 + row_gap * 0.5,
+        theme.grid,
+    );
+
+    // Row 2: Record Window Titles toggle (optional title-less privacy hygiene!)
+    let r2_y = (r1_y + h1 + row_gap).floor();
+    draw_text(
+        rt,
+        "记录窗口标题",
+        &fonts.ui_small,
+        rect_f(r.left + pad, r2_y, 82.0, 20.0),
+        theme.text,
+    );
+    let rec_titles = snapshot.config.collector.record_window_titles;
+    if !rec_titles && left_w >= 156.0 {
+        draw_text(
+            rt,
+            "关闭时仅记应用名",
+            &fonts.ui_micro,
+            rect_f(r.left + pad + 84.0, r2_y + 1.0, (left_w - 84.0).max(60.0), 18.0),
+            theme.muted,
+        );
+    }
+    let rec_sw_r = rect_f(sw_x, r2_y + 1.0, sw_w, sw_h);
+    draw_toggle_switch(rt, rec_sw_r, rec_titles, ui.is_hovered(&rec_sw_r), theme);
+    hits.push(rec_sw_r, HitId::SettingsToggleRecordTitles);
+
+    draw_h_divider(
+        rt,
+        r.left + pad,
+        r.right - pad,
+        r2_y + h2 + row_gap * 0.5,
+        theme.grid,
+    );
+
+    // Row 3: Media & Meeting AFK Guard
+    let r3_y = (r2_y + h2 + row_gap).floor();
+    draw_text(
+        rt,
+        "影音与会议防误判离开",
+        &fonts.ui_small,
+        rect_f(r.left + pad, r3_y, left_w, 20.0),
+        theme.text,
+    );
+    let afk_guard_r = rect_f(sw_x, r3_y + 1.0, sw_w, sw_h);
+    draw_toggle_switch(
+        rt,
+        afk_guard_r,
+        snapshot.config.collector.media_afk_guard,
+        ui.is_hovered(&afk_guard_r),
+        theme,
+    );
+    hits.push(afk_guard_r, HitId::ToggleMediaAfkGuard);
+
+    draw_h_divider(
+        rt,
+        r.left + pad,
+        r.right - pad,
+        r3_y + h3 + row_gap * 0.5,
+        theme.grid,
+    );
+
+    // Row 4: Configurable Daily Deep-Focus Streak Goal (`1h | 2h | 3h`)
+    let r4_y = (r3_y + h3 + row_gap).floor();
+    let seg_w = 112.0;
+    draw_text(
+        rt,
+        "每日深度目标",
+        &fonts.ui_small,
+        rect_f(
+            r.left + pad,
+            r4_y + 1.0,
+            (cw - pad * 2.0 - seg_w - 8.0).max(80.0),
+            19.0,
+        ),
+        theme.text,
+    );
+    let goal_secs = snapshot.config.collector.daily_deep_goal_secs;
+    let active_goal_idx = if goal_secs <= 3_600 {
+        0
+    } else if goal_secs <= 7_200 {
+        1
+    } else {
+        2
+    };
+    let goal_r = rect_f(r.right - pad - seg_w, r4_y, seg_w, 21.0);
+    let goal_segs = draw_segmented_control(
+        rt,
+        fonts,
+        theme,
+        goal_r,
+        &["1h", "2h", "3h"],
+        active_goal_idx,
+        ui.mouse_dip,
+    );
+    if goal_segs.len() == 3 {
+        hits.push(goal_segs[0], HitId::SettingsDeepGoal(3_600));
+        hits.push(goal_segs[1], HitId::SettingsDeepGoal(7_200));
+        hits.push(goal_segs[2], HitId::SettingsDeepGoal(10_800));
+    }
+
+    draw_h_divider(
+        rt,
+        r.left + pad,
+        r.right - pad,
+        r4_y + h4 + row_gap * 0.5,
+        theme.grid,
+    );
+
+    // Row 5: AFK Idle Timeout Segmented Control
+    let r5_y = (r4_y + h4 + row_gap).floor();
+    draw_text(
+        rt,
+        "离开超时",
+        &fonts.ui_small,
+        rect_f(
+            r.left + pad,
+            r5_y + 1.0,
+            (cw - pad * 2.0 - seg_w - 8.0).max(80.0),
+            19.0,
+        ),
+        theme.text,
+    );
+    let afk_secs = snapshot.config.collector.idle_timeout_secs;
+    let active_timeout_idx = if afk_secs <= 180 {
+        0
+    } else if afk_secs <= 300 {
+        1
+    } else {
+        2
+    };
+    let timeout_r = rect_f(r.right - pad - seg_w, r5_y, seg_w, 21.0);
+    let segs = draw_segmented_control(
+        rt,
+        fonts,
+        theme,
+        timeout_r,
+        &["3m", "5m", "10m"],
+        active_timeout_idx,
+        ui.mouse_dip,
+    );
+    if segs.len() == 3 {
+        hits.push(segs[0], HitId::SetAfkTimeout(180));
+        hits.push(segs[1], HitId::SetAfkTimeout(300));
+        hits.push(segs[2], HitId::SetAfkTimeout(600));
+    }
+
+    // Row 6 (conditional): Removable User-Ignored App Chips (`已忽略: <app> ×`)
+    if has_ignored {
+        draw_h_divider(
+            rt,
+            r.left + pad,
+            r.right - pad,
+            r5_y + h5 + row_gap * 0.5,
+            theme.grid,
+        );
+        let r6_y = (r5_y + h5 + row_gap).floor();
+        draw_text(
+            rt,
+            "已忽略",
+            &fonts.ui_micro,
+            rect_f(r.left + pad, r6_y + 2.0, 42.0, 17.0),
+            theme.muted,
+        );
+        let mut cx = r.left + pad + 44.0;
+        let max_x = r.right - pad;
+        let mut shown = 0usize;
+        for exe in ignored_apps {
+            let short = exe
+                .strip_suffix(".exe")
+                .or_else(|| exe.strip_suffix(".EXE"))
+                .unwrap_or(exe);
+            let disp = if privacy_mode {
+                format!("应用-{} ×", shown + 1)
+            } else {
+                format!("{short} ×")
+            };
+            let w_chip = (factories.measure_text_width(&disp, &fonts.ui_micro) + 12.0).clamp(44.0, 112.0);
+            let remaining = ignored_apps.len().saturating_sub(shown + 1);
+            let reserve_more = if remaining > 0 { 26.0 } else { 0.0 };
+            if cx + w_chip + reserve_more > max_x && shown > 0 {
+                draw_text(
+                    rt,
+                    &format!("+{}", ignored_apps.len() - shown),
+                    &fonts.ui_micro,
+                    rect_f(cx + 2.0, r6_y + 2.0, 24.0, 17.0),
+                    theme.muted,
+                );
+                break;
+            }
+            let cr = rect_f(cx, r6_y + 1.0, w_chip.min(max_x - cx), 19.0);
+            let hov = ui.is_hovered(&cr);
+            draw_pill_badge(
+                rt,
+                fonts,
+                cr,
+                &disp,
+                if hov { theme.danger_soft } else { theme.surface_subtle },
+                if hov { theme.danger } else { theme.sub },
+                Some(if hov { theme.danger.with_alpha(0.55) } else { theme.border }),
+            );
+            hits.push(cr, HitId::SettingsRemoveIgnoredApp(exe.clone()));
+            cx += w_chip + 5.0;
+            shown += 1;
+        }
+    }
+
+    // Quiet Bottom Data Dir Footer
+    draw_h_divider(rt, r.left + 1.0, r.right - 1.0, foot_top, theme.border);
+    let dir_shown = redactor.path(&snapshot.data_dir_display);
+    let open_w = 62.0;
+    let open_r = rect_f(r.right - pad - open_w, foot_top + 3.0, open_w, 22.0);
+    let open_hov = ui.is_hovered(&open_r);
+    if open_hov {
+        fill_round_rect(rt, open_r, 4.0, theme.accent_soft);
+    }
+    draw_text(
+        rt,
+        "打开目录 ›",
+        &fonts.ui_small_center,
+        open_r,
+        if open_hov { theme.accent } else { theme.sub },
+    );
+    hits.push(open_r, HitId::OpenDataDir);
+
+    draw_text(
+        rt,
+        &dir_shown,
+        &fonts.mono_small,
+        rect_f(
+            r.left + pad,
+            foot_top + 4.0,
+            (open_r.left - 8.0 - (r.left + pad)).max(80.0),
+            20.0,
+        ),
+        theme.muted,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rules_studio_card(
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    redactor: &mut Redactor,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    draw_card(rt, r, 10.0, theme);
+
+    let pad = 16.0;
+    let header_h = 40.0;
+
+    // Header Left: Clean 2-way segmented switcher (`规则列表` | `分类管理`)
+    let mode_w = 148.0;
+    let mode_r = rect_f(r.left + pad, r.top + 8.0, mode_w, 24.0);
+    let mode_idx = match ui.projects_right_mode {
+        ProjectsRightMode::Rules => 0,
+        ProjectsRightMode::Categories => 1,
+    };
+    let mode_segs = draw_segmented_control(
+        rt,
+        fonts,
+        theme,
+        mode_r,
+        &["规则列表", "分类管理"],
+        mode_idx,
+        ui.mouse_dip,
+    );
+    if mode_segs.len() == 2 {
+        hits.push(mode_segs[0], HitId::ProjectsRightMode(ProjectsRightMode::Rules));
+        hits.push(
+            mode_segs[1],
+            HitId::ProjectsRightMode(ProjectsRightMode::Categories),
+        );
+    }
+
+    // Header Right CTA (`+ 添加规则` in Rules mode; `+ 新建分类` in Categories mode)
+    let add_w = 80.0;
+    let add_r = rect_f(r.right - pad - add_w, r.top + 8.0, add_w, 24.0);
+    match ui.projects_right_mode {
+        ProjectsRightMode::Rules => {
+            draw_ghost_button(
+                rt,
+                fonts,
+                theme,
+                add_r,
+                if ui.rule_editor_open {
+                    "收起编辑"
+                } else {
+                    "+ 添加规则"
+                },
+                ui.rule_editor_open,
+                ui.is_hovered(&add_r),
+            );
+            hits.push(add_r, HitId::ToggleRuleEditor);
+
+            draw_rules_mode_body(
+                rt,
+                fonts,
+                theme,
+                r,
+                header_h,
+                snapshot,
+                privacy_mode,
+                redactor,
+                ui,
+                hits,
+            );
+        }
+        ProjectsRightMode::Categories => {
+            draw_ghost_button(
+                rt,
+                fonts,
+                theme,
+                add_r,
+                if ui.cat_editor_open {
+                    "收起编辑"
+                } else {
+                    "+ 新建分类"
+                },
+                ui.cat_editor_open,
+                ui.is_hovered(&add_r),
+            );
+            hits.push(add_r, HitId::CategoryAddNew);
+
+            draw_categories_mode_body(
+                rt,
+                fonts,
+                theme,
+                r,
+                header_h,
+                snapshot,
+                ui,
+                hits,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rules_mode_body(
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    header_h: f32,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    redactor: &mut Redactor,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    RULE_PILL_RECTS.with(|m| m.borrow_mut().clear());
+    let cw = r.right - r.left;
+    let pad = 16.0;
+
+    // Filter Chip Row (`y = 40..68`)
+    let chip_y = r.top + header_h + 2.0;
+    let mut cx = r.left + pad;
+    let filter_chips: [(&str, Option<Category>, bool, f32); 7] = [
+        ("全部", None, false, 40.0),
+        ("工程", Some(Category::Engineering), false, 40.0),
+        ("设计", Some(Category::DesignWriting), false, 40.0),
+        ("调研", Some(Category::ResearchWeb), false, 40.0),
+        ("沟通", Some(Category::CommsChat), false, 40.0),
+        ("会议", Some(Category::MediaMeeting), false, 40.0),
+        ("分心", None, true, 44.0),
+    ];
+    for (lbl, cat_opt, is_dist_chip, w_chip) in filter_chips {
+        if cx + w_chip > r.right - pad {
+            break;
+        }
+        let cr = rect_f(cx, chip_y, w_chip, 20.0);
+        let is_act = if is_dist_chip {
+            ui.rule_distraction_only
+        } else {
+            !ui.rule_distraction_only && ui.rule_cat_filter == cat_opt
+        };
+        let is_hov = ui.is_hovered(&cr);
+        let (bg, fg, border) = if is_act {
+            if is_dist_chip {
+                (
+                    theme.danger_soft,
+                    theme.danger,
+                    Some(theme.danger.with_alpha(0.55)),
+                )
+            } else if let Some(c) = cat_opt {
+                (
+                    theme.category_def_soft(&snapshot.rules, c, None),
+                    theme.category_def_text(&snapshot.rules, c, None),
+                    Some(theme.category_def_color(&snapshot.rules, c, None).with_alpha(0.55)),
+                )
+            } else {
+                (
+                    theme.accent_soft,
+                    theme.accent,
+                    Some(theme.accent.with_alpha(0.55)),
+                )
+            }
+        } else if is_hov {
+            (theme.hover, theme.text, Some(theme.border))
+        } else {
+            (theme.surface_subtle, theme.sub, None)
+        };
+        draw_pill_badge(rt, fonts, cr, lbl, bg, fg, border);
+        hits.push(
+            cr,
+            if is_dist_chip {
+                HitId::RuleFilterDistraction
+            } else {
+                HitId::RuleFilterCat(cat_opt)
+            },
+        );
+        cx += w_chip + 5.0;
+    }
+
+    let mut cur_y = chip_y + 26.0;
+    draw_h_divider(rt, r.left + 1.0, r.right - 1.0, cur_y, theme.border);
+    cur_y += 1.0;
+
+    // Collapsible Inline Rule Editor Drawer
+    if ui.rule_editor_open {
+        let drawer_h = 84.0;
+        let dr = rect_f(r.left + 12.0, cur_y + 7.0, cw - 24.0, drawer_h - 10.0);
+        draw_inset_well(rt, dr, 7.0, theme);
+        fill_round_rect(
+            rt,
+            rect_f(dr.left + 1.0, dr.top + 6.0, 3.0, dr.bottom - dr.top - 12.0),
+            1.5,
+            theme.accent,
+        );
+
+        let r1_y = dr.top + 8.0;
+        draw_text(
+            rt,
+            "匹配",
+            &fonts.ui_micro,
+            rect_f(dr.left + 12.0, r1_y, 32.0, 24.0),
+            theme.muted,
+        );
+
+        let dist_w = 64.0;
+        let cat_w = 96.0;
+        let dist_r = rect_f(dr.right - 10.0 - dist_w, r1_y, dist_w, 24.0);
+        let cat_r = rect_f(dist_r.left - 6.0 - cat_w, r1_y, cat_w, 24.0);
+        let input_x = dr.left + 44.0;
+        let input_w = (cat_r.left - 8.0 - input_x).max(90.0);
+        let input_r = rect_f(input_x, r1_y, input_w, 24.0);
+
+        fill_round_rect(rt, input_r, 5.0, theme.surface);
+        stroke_round_rect(rt, input_r, 5.0, theme.accent.with_alpha(0.5), 1.0);
+        ui.rule_editor_edit_rect = Some(input_r);
+
+        let pat_disp = if ui.rule_editor_pattern.trim().is_empty() {
+            "输入进程名 / 域名 / 关键词 (如 Code.exe)"
+        } else {
+            ui.rule_editor_pattern.as_str()
+        };
+        draw_text(
+            rt,
+            pat_disp,
+            &fonts.mono_small,
+            rect_f(input_r.left + 8.0, input_r.top, input_w - 14.0, 24.0),
+            if ui.rule_editor_pattern.trim().is_empty() {
+                theme.muted
+            } else {
+                theme.text
+            },
+        );
+
+        // Category cycle button in editor (cycles across ALL built-in & custom categories!)
+        let edef = resolve_category(
+            &snapshot.rules,
+            ui.rule_editor_cat,
+            ui.rule_editor_cat_id.as_deref(),
+        );
+        let ecat_col = theme.palette_color(&edef.color_key);
+        let ecat_soft = theme.palette_soft(&edef.color_key);
+        let ecat_fg = theme.palette_text(&edef.color_key);
+        draw_pill_badge(
+            rt,
+            fonts,
+            cat_r,
+            &format!("{} ▾", edef.name),
+            ecat_soft,
+            ecat_fg,
+            Some(ecat_col.with_alpha(0.55)),
+        );
+        hits.push(cat_r, HitId::RuleEditorCycleCat);
+
+        // Distraction toggle in editor
+        let (d_bg, d_fg, d_bd) = if ui.rule_editor_distraction {
+            (
+                theme.danger_soft,
+                theme.danger,
+                Some(theme.danger.with_alpha(0.6)),
+            )
+        } else {
+            (theme.surface, theme.sub, Some(theme.border))
+        };
+        draw_pill_badge(
+            rt,
+            fonts,
+            dist_r,
+            if ui.rule_editor_distraction {
+                "分心打断"
+            } else {
+                "正常专注"
+            },
+            d_bg,
+            d_fg,
+            d_bd,
+        );
+        hits.push(dist_r, HitId::RuleEditorToggleDistraction);
+
+        // Drawer Row 2: Project Binding selector + short hint + Cancel / Save CTA
+        let r2_y = dr.top + 40.0;
+        let save_w = 80.0;
+        let cancel_w = 52.0;
+        let save_r = rect_f(dr.right - 10.0 - save_w, r2_y, save_w, 25.0);
+        let cancel_r = rect_f(save_r.left - 6.0 - cancel_w, r2_y, cancel_w, 25.0);
+
+        draw_text(
+            rt,
+            "项目",
+            &fonts.ui_micro,
+            rect_f(dr.left + 12.0, r2_y + 1.0, 30.0, 23.0),
+            theme.muted,
+        );
+        let proj_pill_w = if cw < 500.0 { 104.0 } else { 120.0 };
+        let proj_pill_r = rect_f(dr.left + 44.0, r2_y + 1.0, proj_pill_w, 23.0);
+        let proj_hov = ui.is_hovered(&proj_pill_r);
+        let has_proj = !ui.rule_editor_project.trim().is_empty();
+        let proj_disp = if has_proj {
+            format!("{} ▾", redactor.project(ui.rule_editor_project.trim()))
+        } else {
+            "自动提取 ▾".to_string()
+        };
+        draw_pill_badge(
+            rt,
+            fonts,
+            proj_pill_r,
+            &proj_disp,
+            if has_proj {
+                theme.accent_soft
+            } else if proj_hov {
+                theme.hover
+            } else {
+                theme.surface
+            },
+            if has_proj {
+                if privacy_mode {
+                    theme.amber_text
+                } else {
+                    theme.accent
+                }
+            } else if proj_hov {
+                theme.text
+            } else {
+                theme.sub
+            },
+            Some(if has_proj {
+                theme.accent.with_alpha(0.50)
+            } else {
+                theme.border
+            }),
+        );
+        hits.push(proj_pill_r, HitId::RuleEditorCycleProject);
+
+        let hint_x = proj_pill_r.right + 10.0;
+        let hint_w = cancel_r.left - 8.0 - hint_x;
+        if hint_w >= 80.0 {
+            draw_text(
+                rt,
+                if hint_w >= 175.0 {
+                    "支持 .exe / 域名 / 标题关键词"
+                } else {
+                    ".exe / 域名 / 标题"
+                },
+                &fonts.ui_micro,
+                rect_f(hint_x, r2_y + 1.0, hint_w, 23.0),
+                theme.muted,
+            );
+        }
+        draw_secondary_button(
+            rt,
+            fonts,
+            theme,
+            cancel_r,
+            "取消",
+            ui.is_hovered(&cancel_r),
+        );
+        draw_primary_button(
+            rt,
+            fonts,
+            theme,
+            save_r,
+            "保存规则",
+            ui.is_hovered(&save_r),
+        );
+        hits.push(cancel_r, HitId::RuleEditorCancel);
+        hits.push(save_r, HitId::RuleEditorSave);
+
+        cur_y += drawer_h + 2.0;
+        draw_h_divider(rt, r.left + 1.0, r.right - 1.0, cur_y, theme.border);
+        cur_y += 1.0;
+    } else if !ui.cat_editor_open {
+        ui.rule_editor_edit_rect = None;
+    }
+
+    // Table Column Layout (responsive for 1040 down to 880)
+    let table_x = r.left + 12.0;
+    let table_w = (cw - 24.0).max(260.0);
+    let col_act = 44.0;
+    let col_dist = 74.0;
+    let col_proj = if table_w < 470.0 { 70.0 } else { 90.0 };
+    let col_cat = if table_w < 470.0 { 88.0 } else { 108.0 };
+    let col_pat = (table_w - col_cat - col_proj - col_dist - col_act - 8.0).max(110.0);
+
+    let x_pat = table_x + 4.0;
+    let x_cat = x_pat + col_pat;
+    let x_proj = x_cat + col_cat;
+    let x_dist = x_proj + col_proj;
+    let x_act = x_dist + col_dist;
+
+    // Table Column Header Row
+    let th_h = 26.0;
+    fill_round_rect(
+        rt,
+        rect_f(r.left + 1.0, cur_y, cw - 2.0, th_h),
+        0.0,
+        theme.surface_subtle.with_alpha(0.65),
+    );
+    draw_text(
+        rt,
+        "匹配条件",
+        &fonts.ui_micro,
+        rect_f(x_pat, cur_y, col_pat, th_h),
+        theme.muted,
+    );
+    draw_text(
+        rt,
+        "所属分类",
+        &fonts.ui_micro,
+        rect_f(x_cat, cur_y, col_cat, th_h),
+        theme.muted,
+    );
+    draw_text(
+        rt,
+        "关联项目",
+        &fonts.ui_micro,
+        rect_f(x_proj, cur_y, col_proj, th_h),
+        theme.muted,
+    );
+    draw_text(
+        rt,
+        "分心标记",
+        &fonts.ui_micro,
+        rect_f(x_dist, cur_y, col_dist, th_h),
+        theme.muted,
+    );
+    draw_text(
+        rt,
+        "操作",
+        &fonts.ui_micro_center,
+        rect_f(x_act, cur_y, col_act, th_h),
+        theme.muted,
+    );
+    draw_h_divider(rt, r.left + 1.0, r.right - 1.0, cur_y + th_h, theme.border);
+
+    let status_h = 28.0;
+    let status_y = r.bottom - status_h;
+    let raw_top = cur_y + th_h + 2.0;
+    let raw_h = (status_y - raw_top - 2.0).max(40.0);
+
+    // Quantize row_h + viewport height to an exact integer count of complete rows so the bottom
+    // visible row is NEVER horizontally sliced above the footer divider at any height/drawer state.
+    let vis_rows = (raw_h / 37.5).floor().max(1.0);
+    let row_h = (raw_h / vis_rows).floor().clamp(36.0, 42.0);
+    let fitted_h = (vis_rows * row_h).min(raw_h);
+    let vp_top = (raw_top + (raw_h - fitted_h) * 0.5).floor();
+    let vp = rect_f(r.left + 8.0, vp_top, cw - 16.0, fitted_h);
+    let view_h = vp.bottom - vp.top;
+
+    // Filter & Sort Rules (custom rules first, then built-ins by priority descending)
+    let mut visible_rules: Vec<(usize, &MatchRule)> = snapshot
+        .rules
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| {
+            if ui.rule_distraction_only {
+                return rule_effective_distraction(&snapshot.rules, rule);
+            }
+            if let Some(c) = ui.rule_cat_filter {
+                return rule.assign_category == c;
+            }
+            true
+        })
+        .collect();
+    visible_rules.sort_by(|a, b| {
+        a.1.builtin
+            .cmp(&b.1.builtin)
+            .then_with(|| b.1.priority.cmp(&a.1.priority))
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+
+    let content_h = visible_rules.len() as f32 * row_h;
+    let max_scroll = (content_h - view_h).max(0.0);
+    ui.rules_scroll = ui.rules_scroll.clamp(0.0, max_scroll);
+
+    let mouse_in_vp = ui
+        .mouse_dip
+        .map(|(mx, my)| hit_rect(&vp, mx, my))
+        .unwrap_or(false);
+
+    if visible_rules.is_empty() {
+        draw_text(
+            rt,
+            "当前筛选条件下暂无规则",
+            &fonts.ui_small_center,
+            vp,
+            theme.muted,
+        );
+    } else {
+        let builtin_defaults: HashMap<String, MatchRule> = default_builtin_rules()
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+
+        push_clip(rt, vp);
+        for (vis_idx, (orig_idx, rule)) in visible_rules.iter().enumerate() {
+            let ry = vp.top + vis_idx as f32 * row_h - ui.rules_scroll;
+            if ry + row_h <= vp.top + 0.5 || ry >= vp.bottom - 0.5 {
+                continue;
+            }
+            let rr = rect_f(vp.left, ry, vp.right - vp.left - 8.0, row_h - 1.0);
+            let is_hov = mouse_in_vp && ui.is_hovered(&rr);
+            if is_hov {
+                fill_round_rect(rt, rr, 5.0, theme.hover);
+            }
+            // Omit trailing hairline on the bottommost complete row touching the footer boundary
+            if ry + row_h < vp.bottom - 1.0 {
+                draw_h_divider(rt, rr.left + 4.0, rr.right - 4.0, ry + row_h - 1.0, theme.grid);
+            }
+
+            let row_visible_for_hit = ry + 4.0 >= vp.top && ry + row_h - 4.0 <= vp.bottom;
+            let text_y = ry + (row_h - 22.0) * 0.5;
+            let pill_y = ry + (row_h - 21.0) * 0.5;
+
+            // Col 1: Pattern + quiet unboxed `自定义` label on custom rules ONLY (clickable to edit!)
+            let tag_reserve = if rule.builtin { 6.0 } else { 42.0 };
+            let pat_txt = format_rule_pattern(rule, privacy_mode, redactor);
+            let pat_hit = rect_f(x_pat, ry + 4.0, col_pat - 6.0, row_h - 8.0);
+            draw_text(
+                rt,
+                &pat_txt,
+                &fonts.mono_small,
+                rect_f(x_pat, text_y, (col_pat - tag_reserve - 4.0).max(50.0), 22.0),
+                if rule.enabled { theme.text } else { theme.muted },
+            );
+            if !rule.builtin {
+                draw_text(
+                    rt,
+                    "自定义",
+                    &fonts.ui_micro_right,
+                    rect_f(x_pat + col_pat - 42.0, text_y, 36.0, 22.0),
+                    theme.muted,
+                );
+            }
+            if row_visible_for_hit {
+                hits.push(pat_hit, HitId::Custom(HIT_RULE_ROW_EDIT, *orig_idx));
+            }
+
+            // Col 2: Clickable Category Pill (opens Floating Category Picker Popover!)
+            let rdef = resolve_category(
+                &snapshot.rules,
+                rule.assign_category,
+                rule.category_id.as_deref(),
+            );
+            let cat_col = theme.palette_color(&rdef.color_key);
+            let cat_soft = theme.palette_soft(&rdef.color_key);
+            let cat_fg = theme.palette_text(&rdef.color_key);
+            let cat_lbl = if col_cat < 98.0 {
+                format!("{} ▾", rdef.short_name)
+            } else {
+                format!("{} ▾", rdef.name)
+            };
+            let cat_r = rect_f(x_cat, pill_y, col_cat - 8.0, 21.0);
+            let is_picker_open = matches!(
+                &ui.cat_picker,
+                Some(CategoryPickerState {
+                    target: CategoryPickerTarget::Rule(rid),
+                    ..
+                }) if rid == &rule.id
+            );
+            let cat_hov = mouse_in_vp && ui.is_hovered(&cat_r);
+            draw_pill_badge(
+                rt,
+                fonts,
+                cat_r,
+                &cat_lbl,
+                if cat_hov || is_picker_open {
+                    cat_col.with_alpha(if theme.is_dark { 0.28 } else { 0.20 })
+                } else {
+                    cat_soft
+                },
+                cat_fg,
+                if is_picker_open {
+                    Some(theme.accent)
+                } else if cat_hov {
+                    Some(cat_col.with_alpha(0.6))
+                } else {
+                    None
+                },
+            );
+            if row_visible_for_hit {
+                RULE_PILL_RECTS.with(|m| {
+                    m.borrow_mut().insert(*orig_idx, cat_r);
+                });
+                hits.push(cat_r, HitId::RuleCycleCat(*orig_idx));
+            }
+
+            // Col 3: Assigned Project (strictly redacted in Privacy Mode!)
+            let (proj_txt, proj_col) = match rule.assign_project.as_deref() {
+                Some(p) if !p.is_empty() => (
+                    redactor.project(p),
+                    if privacy_mode {
+                        theme.amber_text
+                    } else {
+                        theme.text
+                    },
+                ),
+                _ => ("—".to_string(), theme.muted),
+            };
+            draw_text(
+                rt,
+                &proj_txt,
+                &fonts.ui_small,
+                rect_f(x_proj, text_y, col_proj - 6.0, 22.0),
+                proj_col,
+            );
+
+            // Col 4: Distraction Pill ONLY when active (quiet `+ 分心` on hover when inactive — zero `[正常]` spam!)
+            let is_dist = rule_effective_distraction(&snapshot.rules, rule);
+            let dist_r = rect_f(x_dist, pill_y, col_dist - 8.0, 21.0);
+            let dist_hov = mouse_in_vp && ui.is_hovered(&dist_r);
+            if is_dist {
+                draw_pill_badge(
+                    rt,
+                    fonts,
+                    dist_r,
+                    "分心",
+                    theme.danger_soft,
+                    theme.danger,
+                    Some(theme.danger.with_alpha(if dist_hov { 0.85 } else { 0.50 })),
+                );
+            } else if is_hov || dist_hov {
+                if dist_hov {
+                    fill_round_rect(rt, dist_r, 4.5, theme.surface_subtle);
+                }
+                draw_text(
+                    rt,
+                    "+ 分心",
+                    &fonts.ui_micro_center,
+                    dist_r,
+                    if dist_hov { theme.text } else { theme.muted },
+                );
+            }
+            if row_visible_for_hit {
+                hits.push(dist_r, HitId::RuleToggleDistraction(*orig_idx));
+            }
+
+            // Col 5: Delete (custom) or Reset (ONLY when built-in rule was actually modified!)
+            let show_act = !rule.builtin || is_builtin_rule_modified(rule, &builtin_defaults);
+            if show_act {
+                let act_r = rect_f(x_act, pill_y, col_act - 4.0, 21.0);
+                let act_hov = mouse_in_vp && ui.is_hovered(&act_r);
+                if act_hov {
+                    fill_round_rect(
+                        rt,
+                        act_r,
+                        4.5,
+                        if rule.builtin {
+                            theme.surface_subtle
+                        } else {
+                            theme.danger_soft
+                        },
+                    );
+                }
+                let act_fg: ColorF = if rule.builtin {
+                    if act_hov { theme.text } else { theme.muted }
+                } else if act_hov {
+                    theme.danger
+                } else {
+                    theme.sub
+                };
+                draw_text(
+                    rt,
+                    if rule.builtin { "还原" } else { "删除" },
+                    &fonts.ui_micro_center,
+                    act_r,
+                    act_fg,
+                );
+                if row_visible_for_hit {
+                    hits.push(act_r, HitId::RuleDeleteOrReset(*orig_idx));
+                }
+            }
+        }
+        pop_clip(rt);
+
+        draw_scrollbar(
+            rt,
+            rect_f(vp.right - 5.0, vp.top, 5.0, view_h),
+            content_h,
+            view_h,
+            ui.rules_scroll,
+            theme,
+        );
+    }
+
+    // Quiet Bottom Status Bar
+    draw_h_divider(rt, r.left + 1.0, r.right - 1.0, status_y, theme.border);
+    let total_cnt = snapshot.rules.rules.len();
+    let custom_cnt = snapshot.rules.rules.iter().filter(|x| !x.builtin).count();
+    let foot_txt = if custom_cnt > 0 {
+        format!("{total_cnt} 条规则 · 自定义 {custom_cnt} 条")
+    } else {
+        format!("{total_cnt} 条规则")
+    };
+    draw_text(
+        rt,
+        &foot_txt,
+        &fonts.ui_micro,
+        rect_f(r.left + pad, status_y + 4.0, cw - pad * 2.0, 20.0),
+        theme.muted,
+    );
+}
+
+fn focus_role_pill_style(role: FocusRole, hovered: bool, theme: &Theme) -> (ColorF, ColorF, Option<ColorF>) {
+    match role {
+        FocusRole::Deep => (
+            if hovered {
+                theme.accent.with_alpha(if theme.is_dark { 0.28 } else { 0.20 })
+            } else {
+                theme.accent_soft
+            },
+            theme.accent,
+            Some(theme.accent.with_alpha(if hovered { 0.85 } else { 0.50 })),
+        ),
+        FocusRole::Neutral => (
+            if hovered {
+                theme.hover
+            } else {
+                theme.surface_subtle
+            },
+            if hovered { theme.text } else { theme.sub },
+            Some(theme.border),
+        ),
+        FocusRole::Distraction => (
+            if hovered {
+                theme.danger.with_alpha(if theme.is_dark { 0.28 } else { 0.20 })
+            } else {
+                theme.danger_soft
+            },
+            theme.danger,
+            Some(theme.danger.with_alpha(if hovered { 0.85 } else { 0.55 })),
+        ),
+    }
+}
+
+fn category_rule_ref_count(snapshot: &DashboardSnapshot, cat: &CategoryDef) -> (usize, usize) {
+    let rules_cnt = snapshot
+        .rules
+        .rules
+        .iter()
+        .filter(|rule| {
+            resolve_category(&snapshot.rules, rule.assign_category, rule.category_id.as_deref())
+                .id
+                .eq_ignore_ascii_case(&cat.id)
+        })
+        .count();
+    let proj_cnt = snapshot
+        .rules
+        .projects
+        .iter()
+        .filter(|proj| {
+            resolve_category(&snapshot.rules, proj.category, proj.category_id.as_deref())
+                .id
+                .eq_ignore_ascii_case(&cat.id)
+        })
+        .count();
+    (rules_cnt, proj_cnt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_categories_mode_body(
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    header_h: f32,
+    snapshot: &DashboardSnapshot,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let cw = r.right - r.left;
+    let pad = 16.0;
+
+    let mut cur_y = r.top + header_h;
+    draw_h_divider(rt, r.left + 1.0, r.right - 1.0, cur_y, theme.border);
+    cur_y += 1.0;
+
+    let cats: Vec<CategoryDef> = if snapshot.rules.categories.is_empty() {
+        default_categories()
+    } else {
+        snapshot.rules.categories.clone()
+    };
+
+    // Collapsible Inline Category Editor Drawer (create custom OR edit any built-in/custom category)
+    if ui.cat_editor_open {
+        let drawer_h = 114.0;
+        let dr = rect_f(r.left + 12.0, cur_y + 7.0, cw - 24.0, drawer_h - 10.0);
+        let dr_w = dr.right - dr.left;
+        draw_inset_well(rt, dr, 7.0, theme);
+
+        // Left vertical accent rail reflects the live selected color swatch!
+        let rail_col = theme.palette_color(&ui.cat_editor_color);
+        fill_round_rect(
+            rt,
+            rect_f(dr.left + 1.0, dr.top + 6.0, 3.0, dr.bottom - dr.top - 12.0),
+            1.5,
+            rail_col,
+        );
+
+        // Row 1: Name Input + 3-way FocusRole segmented switcher
+        let r1_y = dr.top + 8.0;
+        draw_text(
+            rt,
+            "名称",
+            &fonts.ui_micro,
+            rect_f(dr.left + 12.0, r1_y, 30.0, 24.0),
+            theme.muted,
+        );
+
+        let role_w = if dr_w < 468.0 { 192.0 } else { 210.0 };
+        let role_r = rect_f(dr.right - 10.0 - role_w, r1_y, role_w, 24.0);
+        let role_idx = match ui.cat_editor_role {
+            FocusRole::Deep => 0,
+            FocusRole::Neutral => 1,
+            FocusRole::Distraction => 2,
+        };
+        let role_segs = draw_segmented_control(
+            rt,
+            fonts,
+            theme,
+            role_r,
+            &["深度专注", "常规活跃", "分心打断"],
+            role_idx,
+            ui.mouse_dip,
+        );
+        if role_segs.len() == 3 {
+            hits.push(role_segs[0], HitId::CategoryEditorRole(FocusRole::Deep));
+            hits.push(role_segs[1], HitId::CategoryEditorRole(FocusRole::Neutral));
+            hits.push(
+                role_segs[2],
+                HitId::CategoryEditorRole(FocusRole::Distraction),
+            );
+        }
+
+        let input_x = dr.left + 44.0;
+        let input_w = (role_r.left - 8.0 - input_x).max(96.0);
+        let input_r = rect_f(input_x, r1_y, input_w, 24.0);
+        fill_round_rect(rt, input_r, 5.0, theme.surface);
+        stroke_round_rect(rt, input_r, 5.0, theme.accent.with_alpha(0.55), 1.0);
+        // Reuse shared native Win32 EDIT rect so panel_host overlays seamless IME text entry!
+        ui.rule_editor_edit_rect = Some(input_r);
+
+        let name_disp = if ui.rule_editor_pattern.trim().is_empty() {
+            "输入分类名称，如：学习、论文、摸鱼"
+        } else {
+            ui.rule_editor_pattern.as_str()
+        };
+        draw_text(
+            rt,
+            name_disp,
+            &fonts.ui_small,
+            rect_f(input_r.left + 8.0, input_r.top, input_w - 14.0, 24.0),
+            if ui.rule_editor_pattern.trim().is_empty() {
+                theme.muted
+            } else {
+                theme.text
+            },
+        );
+
+        // Row 2: 8 Swiss Color Swatches + Live Swatch Label + Edit Mode Tag
+        let r2_y = dr.top + 40.0;
+        draw_text(
+            rt,
+            "色标",
+            &fonts.ui_micro,
+            rect_f(dr.left + 12.0, r2_y, 30.0, 24.0),
+            theme.muted,
+        );
+
+        let sw_start_x = dr.left + 53.0;
+        let sw_step = 26.0;
+        let sw_cy = r2_y + 12.0;
+        for (i, key) in CATEGORY_COLOR_KEYS.iter().enumerate() {
+            let cx = sw_start_x + i as f32 * sw_step;
+            let sw_hit = rect_f(cx - 11.0, sw_cy - 11.0, 22.0, 22.0);
+            let is_sel = ui.cat_editor_color.eq_ignore_ascii_case(key);
+            let is_hov = ui.is_hovered(&sw_hit);
+            let col = theme.palette_color(key);
+            if is_sel {
+                stroke_circle(rt, cx, sw_cy, 10.0, theme.text, 1.6);
+                fill_circle(rt, cx, sw_cy, 7.0, col);
+            } else {
+                if is_hov {
+                    stroke_circle(rt, cx, sw_cy, 10.0, theme.sub.with_alpha(0.65), 1.1);
+                }
+                fill_circle(rt, cx, sw_cy, 7.5, col);
+            }
+            hits.push(sw_hit, HitId::CategoryEditorColor((*key).to_string()));
+        }
+
+        let meta_x = sw_start_x + CATEGORY_COLOR_KEYS.len() as f32 * sw_step + 4.0;
+        let mode_tag = if let Some(ref eid) = ui.cat_editor_id {
+            let is_builtin = cats
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(eid))
+                .map(|c| c.builtin)
+                .unwrap_or(false);
+            if is_builtin { "编辑内置" } else { "编辑自定义" }
+        } else {
+            "新建自定义"
+        };
+        let mode_tag_w = 66.0;
+        let mode_tag_r = rect_f(dr.right - 10.0 - mode_tag_w, r2_y + 3.0, mode_tag_w, 18.0);
+        draw_pill_badge(
+            rt,
+            fonts,
+            mode_tag_r,
+            mode_tag,
+            theme.palette_soft(&ui.cat_editor_color),
+            theme.palette_text(&ui.cat_editor_color),
+            Some(rail_col.with_alpha(0.45)),
+        );
+        let lbl_avail = mode_tag_r.left - 8.0 - meta_x;
+        if lbl_avail >= 48.0 {
+            draw_text(
+                rt,
+                &format!("色系: {}", palette_label_zh(&ui.cat_editor_color)),
+                &fonts.ui_micro,
+                rect_f(meta_x, r2_y, lbl_avail, 24.0),
+                theme.sub,
+            );
+        }
+
+        // Row 3: FocusRole Explanation Micro-Hint + Cancel / Save CTA
+        let r3_y = dr.top + 71.0;
+        let save_w = 80.0;
+        let cancel_w = 52.0;
+        let save_r = rect_f(dr.right - 10.0 - save_w, r3_y, save_w, 25.0);
+        let cancel_r = rect_f(save_r.left - 6.0 - cancel_w, r3_y, cancel_w, 25.0);
+
+        let role_hint = match ui.cat_editor_role {
+            FocusRole::Deep => "深度专注：计入深度专注时长、占比与连续专注段",
+            FocusRole::Neutral => "常规活跃：计入活跃时长，不触发分心打断计数",
+            FocusRole::Distraction => "分心打断：计入分心打断统计并标红提示",
+        };
+        draw_text(
+            rt,
+            role_hint,
+            &fonts.ui_micro,
+            rect_f(
+                dr.left + 12.0,
+                r3_y,
+                (cancel_r.left - 10.0 - (dr.left + 12.0)).max(80.0),
+                24.0,
+            ),
+            theme.muted,
+        );
+        draw_secondary_button(
+            rt,
+            fonts,
+            theme,
+            cancel_r,
+            "取消",
+            ui.is_hovered(&cancel_r),
+        );
+        draw_primary_button(
+            rt,
+            fonts,
+            theme,
+            save_r,
+            "保存分类",
+            ui.is_hovered(&save_r),
+        );
+        hits.push(cancel_r, HitId::CategoryEditorCancel);
+        hits.push(save_r, HitId::CategoryEditorSave);
+
+        cur_y += drawer_h + 2.0;
+        draw_h_divider(rt, r.left + 1.0, r.right - 1.0, cur_y, theme.border);
+        cur_y += 1.0;
+    } else if !ui.rule_editor_open {
+        ui.rule_editor_edit_rect = None;
+    }
+
+    // Categories Table Column Layout (responsive 1040 -> 880)
+    let table_x = r.left + 12.0;
+    let table_w = (cw - 24.0).max(260.0);
+    let col_act = 88.0;
+    let col_refs = if table_w < 470.0 { 62.0 } else { 82.0 };
+    let col_role = if table_w < 470.0 { 82.0 } else { 90.0 };
+    let col_name = (table_w - col_role - col_refs - col_act - 8.0).max(140.0);
+
+    let x_name = table_x + 4.0;
+    let x_role = x_name + col_name;
+    let x_refs = x_role + col_role;
+    let x_act = x_refs + col_refs;
+
+    // Table Header Row
+    let th_h = 26.0;
+    fill_round_rect(
+        rt,
+        rect_f(r.left + 1.0, cur_y, cw - 2.0, th_h),
+        0.0,
+        theme.surface_subtle.with_alpha(0.65),
+    );
+    draw_text(
+        rt,
+        "分类名称",
+        &fonts.ui_micro,
+        rect_f(x_name, cur_y, col_name, th_h),
+        theme.muted,
+    );
+    draw_text(
+        rt,
+        "专注属性",
+        &fonts.ui_micro,
+        rect_f(x_role, cur_y, col_role, th_h),
+        theme.muted,
+    );
+    draw_text(
+        rt,
+        "关联规则",
+        &fonts.ui_micro,
+        rect_f(x_refs, cur_y, col_refs, th_h),
+        theme.muted,
+    );
+    draw_text(
+        rt,
+        "操作",
+        &fonts.ui_micro_center,
+        rect_f(x_act, cur_y, col_act, th_h),
+        theme.muted,
+    );
+    draw_h_divider(rt, r.left + 1.0, r.right - 1.0, cur_y + th_h, theme.border);
+
+    let status_h = 28.0;
+    let status_y = r.bottom - status_h;
+    let raw_top = cur_y + th_h + 2.0;
+    let raw_h = (status_y - raw_top - 2.0).max(40.0);
+
+    // Exact integer row fitting so bottom row is NEVER half-sliced above status bar
+    let vis_rows = (raw_h / 39.0).floor().max(1.0);
+    let row_h = (raw_h / vis_rows).floor().clamp(37.0, 44.0);
+    let fitted_h = (vis_rows * row_h).min(raw_h);
+    let vp_top = (raw_top + (raw_h - fitted_h) * 0.5).floor();
+    let vp = rect_f(r.left + 8.0, vp_top, cw - 16.0, fitted_h);
+    let view_h = vp.bottom - vp.top;
+
+    let content_h = cats.len() as f32 * row_h;
+    let max_scroll = (content_h - view_h).max(0.0);
+    ui.categories_scroll = ui.categories_scroll.clamp(0.0, max_scroll);
+
+    let mouse_in_vp = ui
+        .mouse_dip
+        .map(|(mx, my)| hit_rect(&vp, mx, my))
+        .unwrap_or(false);
+
+    let default_cat_map: HashMap<String, CategoryDef> = default_categories()
+        .into_iter()
+        .map(|c| (c.id.clone(), c))
+        .collect();
+
+    push_clip(rt, vp);
+    for (vis_idx, cat) in cats.iter().enumerate() {
+        let ry = vp.top + vis_idx as f32 * row_h - ui.categories_scroll;
+        if ry + row_h <= vp.top + 0.5 || ry >= vp.bottom - 0.5 {
+            continue;
+        }
+        let rr = rect_f(vp.left, ry, vp.right - vp.left - 8.0, row_h - 1.0);
+        let is_editing = ui.cat_editor_open
+            && ui
+                .cat_editor_id
+                .as_deref()
+                .is_some_and(|eid| eid.eq_ignore_ascii_case(&cat.id));
+        let is_hov = mouse_in_vp && ui.is_hovered(&rr);
+        if is_editing {
+            fill_round_rect(rt, rr, 5.0, theme.accent_soft);
+            fill_round_rect(
+                rt,
+                rect_f(rr.left + 1.0, rr.top + 6.0, 2.5, rr.bottom - rr.top - 12.0),
+                1.25,
+                theme.accent,
+            );
+        } else if is_hov {
+            fill_round_rect(rt, rr, 5.0, theme.hover);
+        }
+        if ry + row_h < vp.bottom - 1.0 {
+            draw_h_divider(rt, rr.left + 4.0, rr.right - 4.0, ry + row_h - 1.0, theme.grid);
+        }
+
+        let row_visible_for_hit = ry + 4.0 >= vp.top && ry + row_h - 4.0 <= vp.bottom;
+        let text_y = ry + (row_h - 22.0) * 0.5;
+        let pill_y = ry + (row_h - 21.0) * 0.5;
+
+        // Col 1: 10px Color Dot + Category Name + quiet unboxed `自定义` label on custom categories only
+        let dot_col = theme.palette_color(&cat.color_key);
+        fill_circle(rt, x_name + 7.0, ry + row_h * 0.5, 5.0, dot_col);
+
+        let tag_reserve = if cat.builtin { 6.0 } else { 42.0 };
+        let name_x = x_name + 19.0;
+        let name_w = (x_name + col_name - tag_reserve - 4.0 - name_x).max(60.0);
+        draw_text(
+            rt,
+            &cat.name,
+            &fonts.ui_reg_semi,
+            rect_f(name_x, text_y, name_w, 22.0),
+            theme.text,
+        );
+        if !cat.builtin {
+            draw_text(
+                rt,
+                "自定义",
+                &fonts.ui_micro_right,
+                rect_f(x_name + col_name - 42.0, text_y, 36.0, 22.0),
+                theme.muted,
+            );
+        }
+        if row_visible_for_hit {
+            let name_hit = rect_f(x_name, ry + 4.0, col_name - 6.0, row_h - 8.0);
+            hits.push(name_hit, HitId::CategoryEditRow(cat.id.clone()));
+        }
+
+        // Col 2: Interactive FocusRole Pill (1-click cycle Deep -> Neutral -> Distraction)
+        let role_r = rect_f(x_role, pill_y, col_role - 8.0, 21.0);
+        let role_hov = mouse_in_vp && ui.is_hovered(&role_r);
+        let (rbg, rfg, rbd) = focus_role_pill_style(cat.focus_role, role_hov, theme);
+        draw_pill_badge(
+            rt,
+            fonts,
+            role_r,
+            cat.focus_role.label_zh(),
+            rbg,
+            rfg,
+            rbd,
+        );
+        if row_visible_for_hit {
+            hits.push(role_r, HitId::CategoryCycleRole(cat.id.clone()));
+        }
+
+        // Col 3: Associated Rules & Projects Count
+        let (rcnt, pcnt) = category_rule_ref_count(snapshot, cat);
+        let refs_txt = if pcnt > 0 && col_refs >= 76.0 {
+            format!("{rcnt}条 · {pcnt}项")
+        } else {
+            format!("{rcnt} 条")
+        };
+        draw_text(
+            rt,
+            &refs_txt,
+            &fonts.mono_small,
+            rect_f(x_refs, text_y, col_refs - 6.0, 22.0),
+            if rcnt > 0 || pcnt > 0 {
+                theme.sub
+            } else {
+                theme.muted
+            },
+        );
+
+        // Col 4: Edit + Delete (custom) / Reset (ONLY when built-in category was modified!)
+        let btn_w = 40.0;
+        let edit_r = rect_f(x_act + 2.0, pill_y, btn_w, 21.0);
+        let act2_r = rect_f(edit_r.right + 4.0, pill_y, btn_w, 21.0);
+        let edit_hov = mouse_in_vp && ui.is_hovered(&edit_r);
+        let act2_hov = mouse_in_vp && ui.is_hovered(&act2_r);
+
+        if edit_hov || is_editing {
+            fill_round_rect(
+                rt,
+                edit_r,
+                4.5,
+                if is_editing {
+                    theme.accent_soft
+                } else {
+                    theme.surface_subtle
+                },
+            );
+        }
+        draw_text(
+            rt,
+            "编辑",
+            &fonts.ui_micro_center,
+            edit_r,
+            if is_editing {
+                theme.accent
+            } else if edit_hov {
+                theme.text
+            } else {
+                theme.sub
+            },
+        );
+        if row_visible_for_hit {
+            hits.push(edit_r, HitId::CategoryEditRow(cat.id.clone()));
+        }
+
+        let show_act2 = !cat.builtin || is_builtin_category_modified(cat, &default_cat_map);
+        if show_act2 {
+            if act2_hov {
+                fill_round_rect(
+                    rt,
+                    act2_r,
+                    4.5,
+                    if cat.builtin {
+                        theme.surface_subtle
+                    } else {
+                        theme.danger_soft
+                    },
+                );
+            }
+            let act2_fg: ColorF = if cat.builtin {
+                if act2_hov { theme.text } else { theme.muted }
+            } else if act2_hov {
+                theme.danger
+            } else {
+                theme.sub
+            };
+            draw_text(
+                rt,
+                if cat.builtin { "还原" } else { "删除" },
+                &fonts.ui_micro_center,
+                act2_r,
+                act2_fg,
+            );
+            if row_visible_for_hit {
+                hits.push(
+                    act2_r,
+                    if cat.builtin {
+                        HitId::CategoryReset(cat.id.clone())
+                    } else {
+                        HitId::CategoryDelete(cat.id.clone())
+                    },
+                );
+            }
+        }
+    }
+    pop_clip(rt);
+
+    draw_scrollbar(
+        rt,
+        rect_f(vp.right - 5.0, vp.top, 5.0, view_h),
+        content_h,
+        view_h,
+        ui.categories_scroll,
+        theme,
+    );
+
+    // Quiet Bottom Status Bar
+    draw_h_divider(rt, r.left + 1.0, r.right - 1.0, status_y, theme.border);
+    let custom_cnt = cats.iter().filter(|c| !c.builtin).count();
+    let foot_txt = if custom_cnt > 0 {
+        format!("{} 个分类 · 自定义 {custom_cnt} 个", cats.len())
+    } else {
+        format!("{} 个分类", cats.len())
+    };
+    draw_text(
+        rt,
+        &foot_txt,
+        &fonts.ui_micro,
+        rect_f(r.left + pad, status_y + 4.0, cw - pad * 2.0, 20.0),
+        theme.muted,
+    );
+}
+
+fn pick_next_custom_color(snapshot: &DashboardSnapshot) -> String {
+    // Prefer fresh accent swatches (emerald / teal / indigo) before cycling built-in hues
+    let preferred = [
+        "emerald", "teal", "indigo", "amber", "violet", "steel", "coral", "slate",
+    ];
+    for key in preferred {
+        let used = snapshot
+            .rules
+            .categories
+            .iter()
+            .any(|c| c.color_key.eq_ignore_ascii_case(key));
+        if !used {
+            return key.to_string();
+        }
+    }
+    "emerald".to_string()
+}
+
+pub fn handle_click(
+    hit: &HitId,
+    snapshot: &DashboardSnapshot,
+    ui: &mut PanelUiState,
+) -> PanelAction {
+    match hit {
+        HitId::ProjectsRightMode(mode) => {
+            if ui.projects_right_mode != *mode {
+                ui.projects_right_mode = *mode;
+                ui.close_cat_picker();
+                ui.close_inline_editors();
+            }
+            PanelAction::Redraw
+        }
+        HitId::AddProject => {
+            ui.close_cat_picker();
+            ui.projects_right_mode = ProjectsRightMode::Rules;
+            ui.cat_editor_open = false;
+            ui.cat_editor_id = None;
+            ui.rule_editor_open = true;
+            if ui.rule_editor_pattern.trim().is_empty() {
+                ui.rule_editor_pattern = "example.exe".to_string();
+            }
+            if ui.rule_editor_cat_id.is_none() {
+                ui.rule_editor_cat_id = Some(ui.rule_editor_cat.builtin_id().to_string());
+            }
+            PanelAction::Redraw
+        }
+        HitId::ProjectCycleCat(idx) => {
+            let rows = collect_projects_view(snapshot);
+            let Some(row) = rows.get(*idx) else {
+                return PanelAction::None;
+            };
+            let cur_def = resolve_category(
+                &snapshot.rules,
+                row.category,
+                row.category_id.as_deref(),
+            );
+            let anchor = PROJECT_PILL_RECTS
+                .with(|m| m.borrow().get(idx).copied())
+                .unwrap_or_else(|| rect_f(280.0, 140.0, 72.0, 20.0));
+            ui.close_inline_editors();
+            ui.cat_picker = Some(CategoryPickerState {
+                target: CategoryPickerTarget::Project(row.name.clone()),
+                anchor,
+                current_cat_id: cur_def.id,
+            });
+            PanelAction::Redraw
+        }
+        HitId::ProjectToggleSensitive(idx) => {
+            let rows = collect_projects_view(snapshot);
+            let Some(row) = rows.get(*idx) else {
+                return PanelAction::None;
+            };
+            let mut next_rules = snapshot.rules.clone();
+            if let Some(meta) = next_rules
+                .projects
+                .iter_mut()
+                .find(|m| m.name.eq_ignore_ascii_case(&row.name))
+            {
+                meta.sensitive = !meta.sensitive;
+            } else {
+                next_rules.projects.push(ProjectMeta {
+                    name: row.name.clone(),
+                    category: row.category,
+                    category_id: row.category_id.clone(),
+                    sensitive: !row.sensitive,
+                    aliases: Vec::new(),
+                });
+            }
+            ui.close_cat_picker();
+            ui.close_inline_editors();
+            PanelAction::SaveRules(next_rules)
+        }
+        HitId::ToggleBrowserUia => {
+            let mut cfg = snapshot.config.clone();
+            cfg.collector.enable_browser_uia = !cfg.collector.enable_browser_uia;
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::ToggleMediaAfkGuard => {
+            let mut cfg = snapshot.config.clone();
+            cfg.collector.media_afk_guard = !cfg.collector.media_afk_guard;
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SetAfkTimeout(secs) => {
+            let mut cfg = snapshot.config.clone();
+            cfg.collector.idle_timeout_secs = *secs;
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SettingsDeepGoal(secs) => {
+            let mut cfg = snapshot.config.clone();
+            cfg.collector.daily_deep_goal_secs = (*secs).max(600);
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SettingsToggleRecordTitles => {
+            let mut cfg = snapshot.config.clone();
+            cfg.collector.record_window_titles = !cfg.collector.record_window_titles;
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SettingsRemoveIgnoredApp(exe) => {
+            let mut next_rules = snapshot.rules.clone();
+            if remove_ignored_app(&mut next_rules, exe) {
+                return PanelAction::SaveRules(next_rules);
+            }
+            PanelAction::None
+        }
+        HitId::OpenDataDir => PanelAction::OpenDataDir,
+        HitId::RuleFilterCat(cat) => {
+            ui.rule_cat_filter = *cat;
+            ui.rule_distraction_only = false;
+            ui.rules_scroll = 0.0;
+            PanelAction::Redraw
+        }
+        HitId::RuleFilterDistraction => {
+            ui.rule_distraction_only = !ui.rule_distraction_only;
+            if ui.rule_distraction_only {
+                ui.rule_cat_filter = None;
+            }
+            ui.rules_scroll = 0.0;
+            PanelAction::Redraw
+        }
+        HitId::ToggleRuleEditor => {
+            let next = !ui.rule_editor_open;
+            ui.close_cat_picker();
+            ui.cat_editor_open = false;
+            ui.cat_editor_id = None;
+            ui.rule_editor_open = next;
+            if next {
+                if ui.rule_editor_cat_id.is_none() {
+                    ui.rule_editor_cat_id = Some(ui.rule_editor_cat.builtin_id().to_string());
+                }
+            } else {
+                ui.rule_editor_edit_rect = None;
+            }
+            PanelAction::Redraw
+        }
+        HitId::Custom(HIT_RULE_ROW_EDIT, orig_idx) => {
+            if let Some(rule) = snapshot.rules.rules.get(*orig_idx) {
+                ui.close_cat_picker();
+                ui.cat_editor_open = false;
+                ui.cat_editor_id = None;
+                ui.projects_right_mode = ProjectsRightMode::Rules;
+                ui.rule_editor_open = true;
+                ui.rule_editor_pattern = rule_raw_pattern(rule);
+                let rdef = resolve_category(
+                    &snapshot.rules,
+                    rule.assign_category,
+                    rule.category_id.as_deref(),
+                );
+                ui.rule_editor_cat =
+                    Category::from_builtin_id(&rdef.id).unwrap_or(rule.assign_category);
+                ui.rule_editor_cat_id = Some(rdef.id);
+                ui.rule_editor_distraction = rule_effective_distraction(&snapshot.rules, rule);
+                ui.rule_editor_project = rule.assign_project.clone().unwrap_or_default();
+                return PanelAction::Redraw;
+            }
+            PanelAction::None
+        }
+        HitId::RuleEditorCycleCat => {
+            let cats = if snapshot.rules.categories.is_empty() {
+                default_categories()
+            } else {
+                snapshot.rules.categories.clone()
+            };
+            if cats.is_empty() {
+                ui.rule_editor_cat = ui.rule_editor_cat.next_assignable();
+                ui.rule_editor_cat_id = Some(ui.rule_editor_cat.builtin_id().to_string());
+            } else {
+                let cur_id = ui
+                    .rule_editor_cat_id
+                    .as_deref()
+                    .unwrap_or_else(|| ui.rule_editor_cat.builtin_id());
+                let cur_idx = cats
+                    .iter()
+                    .position(|c| c.id.eq_ignore_ascii_case(cur_id))
+                    .unwrap_or(0);
+                let next = &cats[(cur_idx + 1) % cats.len()];
+                ui.rule_editor_cat_id = Some(next.id.clone());
+                ui.rule_editor_cat =
+                    Category::from_builtin_id(&next.id).unwrap_or(Category::Uncategorized);
+                ui.rule_editor_distraction = next.focus_role == FocusRole::Distraction;
+            }
+            PanelAction::Redraw
+        }
+        HitId::RuleEditorCycleProject => {
+            let projects = known_project_names(snapshot);
+            if projects.is_empty() {
+                ui.rule_editor_project.clear();
+            } else {
+                let cur = ui.rule_editor_project.trim();
+                if cur.is_empty() {
+                    ui.rule_editor_project = projects[0].clone();
+                } else if let Some(pos) = projects.iter().position(|p| p.eq_ignore_ascii_case(cur)) {
+                    if pos + 1 < projects.len() {
+                        ui.rule_editor_project = projects[pos + 1].clone();
+                    } else {
+                        ui.rule_editor_project.clear();
+                    }
+                } else {
+                    ui.rule_editor_project = projects[0].clone();
+                }
+            }
+            PanelAction::Redraw
+        }
+        HitId::RuleEditorToggleDistraction => {
+            ui.rule_editor_distraction = !ui.rule_editor_distraction;
+            PanelAction::Redraw
+        }
+        HitId::RuleEditorCancel => {
+            ui.rule_editor_open = false;
+            ui.rule_editor_cat_id = None;
+            ui.rule_editor_edit_rect = None;
+            PanelAction::Redraw
+        }
+        HitId::RuleEditorSave => {
+            let pat = ui.rule_editor_pattern.trim().to_string();
+            if pat.is_empty() {
+                ui.rule_editor_open = false;
+                ui.rule_editor_cat_id = None;
+                ui.rule_editor_edit_rect = None;
+                return PanelAction::Redraw;
+            }
+            let lower = pat.to_ascii_lowercase();
+            let (match_app, match_domain, match_title) = if lower.ends_with(".exe") {
+                (vec![pat.clone()], Vec::new(), Vec::new())
+            } else if !pat.contains(' ') && pat.contains('.') {
+                (Vec::new(), vec![pat.clone()], Vec::new())
+            } else {
+                (Vec::new(), Vec::new(), vec![pat.clone()])
+            };
+            let slug: String = lower
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .take(28)
+                .collect();
+            let id = format!("user-{slug}");
+            let edef = resolve_category(
+                &snapshot.rules,
+                ui.rule_editor_cat,
+                ui.rule_editor_cat_id.as_deref(),
+            );
+            let assign_cat = Category::from_builtin_id(&edef.id).unwrap_or(ui.rule_editor_cat);
+            let new_rule = MatchRule {
+                id: id.clone(),
+                priority: 1000,
+                enabled: true,
+                builtin: false,
+                match_app,
+                match_domain,
+                match_title_contains: match_title,
+                assign_category: assign_cat,
+                category_id: Some(edef.id),
+                assign_project: if ui.rule_editor_project.trim().is_empty() {
+                    None
+                } else {
+                    Some(ui.rule_editor_project.trim().to_string())
+                },
+                mark_distraction: Some(ui.rule_editor_distraction),
+            };
+            let mut next_rules = snapshot.rules.clone();
+            ensure_builtin_categories(&mut next_rules);
+            if let Some(slot) = next_rules.rules.iter_mut().find(|r| r.id == id) {
+                *slot = new_rule;
+            } else {
+                next_rules.rules.push(new_rule);
+            }
+            ui.rule_editor_pattern.clear();
+            ui.rule_editor_project.clear();
+            ui.rule_editor_cat_id = None;
+            ui.rule_editor_open = false;
+            ui.rule_editor_edit_rect = None;
+            PanelAction::SaveRules(next_rules)
+        }
+        HitId::RuleCycleCat(orig_idx) => {
+            let Some(rule) = snapshot.rules.rules.get(*orig_idx) else {
+                return PanelAction::None;
+            };
+            let cur_def = resolve_category(
+                &snapshot.rules,
+                rule.assign_category,
+                rule.category_id.as_deref(),
+            );
+            let anchor = RULE_PILL_RECTS
+                .with(|m| m.borrow().get(orig_idx).copied())
+                .unwrap_or_else(|| rect_f(680.0, 200.0, 96.0, 21.0));
+            ui.close_inline_editors();
+            ui.cat_picker = Some(CategoryPickerState {
+                target: CategoryPickerTarget::Rule(rule.id.clone()),
+                anchor,
+                current_cat_id: cur_def.id,
+            });
+            PanelAction::Redraw
+        }
+        HitId::RuleToggleDistraction(orig_idx) => {
+            let mut next_rules = snapshot.rules.clone();
+            if let Some(r) = next_rules.rules.get_mut(*orig_idx) {
+                r.enabled = true;
+                let cur = rule_effective_distraction(&snapshot.rules, r);
+                r.mark_distraction = Some(!cur);
+                ui.close_cat_picker();
+                ui.close_inline_editors();
+                return PanelAction::SaveRules(next_rules);
+            }
+            PanelAction::None
+        }
+        HitId::RuleDeleteOrReset(orig_idx) => {
+            let mut next_rules = snapshot.rules.clone();
+            if let Some(r) = next_rules.rules.get(*orig_idx).cloned() {
+                if !r.builtin {
+                    next_rules.rules.remove(*orig_idx);
+                    return PanelAction::SaveRules(next_rules);
+                } else if let Some(orig) = default_builtin_rules().into_iter().find(|d| d.id == r.id)
+                {
+                    next_rules.rules[*orig_idx] = orig;
+                    return PanelAction::SaveRules(next_rules);
+                }
+            }
+            PanelAction::None
+        }
+        HitId::CategoryAddNew => {
+            if ui.cat_editor_open && ui.cat_editor_id.is_none() {
+                ui.cat_editor_open = false;
+                ui.rule_editor_pattern.clear();
+                ui.rule_editor_edit_rect = None;
+            } else {
+                ui.close_cat_picker();
+                ui.rule_editor_open = false;
+                ui.rule_editor_cat_id = None;
+                ui.projects_right_mode = ProjectsRightMode::Categories;
+                ui.cat_editor_open = true;
+                ui.cat_editor_id = None;
+                ui.rule_editor_pattern.clear();
+                ui.cat_editor_color = pick_next_custom_color(snapshot);
+                ui.cat_editor_role = FocusRole::Deep;
+            }
+            PanelAction::Redraw
+        }
+        HitId::CategoryEditRow(cat_id) => {
+            let cats = if snapshot.rules.categories.is_empty() {
+                default_categories()
+            } else {
+                snapshot.rules.categories.clone()
+            };
+            if let Some(cat) = cats.into_iter().find(|c| c.id.eq_ignore_ascii_case(cat_id)) {
+                ui.close_cat_picker();
+                ui.rule_editor_open = false;
+                ui.rule_editor_cat_id = None;
+                ui.projects_right_mode = ProjectsRightMode::Categories;
+                ui.cat_editor_open = true;
+                ui.cat_editor_id = Some(cat.id);
+                ui.rule_editor_pattern = cat.name;
+                ui.cat_editor_color = cat.color_key;
+                ui.cat_editor_role = cat.focus_role;
+                return PanelAction::Redraw;
+            }
+            PanelAction::None
+        }
+        HitId::CategoryEditorColor(color_key) => {
+            ui.cat_editor_color = color_key.clone();
+            PanelAction::Redraw
+        }
+        HitId::CategoryEditorRole(role) => {
+            ui.cat_editor_role = *role;
+            PanelAction::Redraw
+        }
+        HitId::CategoryEditorCancel => {
+            ui.cat_editor_open = false;
+            ui.cat_editor_id = None;
+            ui.rule_editor_pattern.clear();
+            ui.rule_editor_edit_rect = None;
+            PanelAction::Redraw
+        }
+        HitId::CategoryEditorSave => {
+            let name = ui.rule_editor_pattern.trim().to_string();
+            if name.is_empty() && ui.cat_editor_id.is_none() {
+                ui.cat_editor_open = false;
+                ui.rule_editor_pattern.clear();
+                ui.rule_editor_edit_rect = None;
+                return PanelAction::Redraw;
+            }
+            let mut next_rules = snapshot.rules.clone();
+            ensure_builtin_categories(&mut next_rules);
+            if let Some(edit_id) = ui.cat_editor_id.clone() {
+                update_category(
+                    &mut next_rules,
+                    &edit_id,
+                    &name,
+                    &ui.cat_editor_color,
+                    ui.cat_editor_role,
+                );
+            } else {
+                create_custom_category(
+                    &mut next_rules,
+                    &name,
+                    &ui.cat_editor_color,
+                    ui.cat_editor_role,
+                );
+            }
+            ui.cat_editor_open = false;
+            ui.cat_editor_id = None;
+            ui.rule_editor_pattern.clear();
+            ui.rule_editor_edit_rect = None;
+            PanelAction::SaveRules(next_rules)
+        }
+        HitId::CategoryCycleRole(cat_id) => {
+            let mut next_rules = snapshot.rules.clone();
+            ensure_builtin_categories(&mut next_rules);
+            let existing = next_rules
+                .categories
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(cat_id))
+                .cloned();
+            if let Some(cat) = existing {
+                let next_role = cat.focus_role.next();
+                update_category(
+                    &mut next_rules,
+                    &cat.id,
+                    &cat.name,
+                    &cat.color_key,
+                    next_role,
+                );
+                if ui
+                    .cat_editor_id
+                    .as_deref()
+                    .is_some_and(|eid| eid.eq_ignore_ascii_case(&cat.id))
+                {
+                    ui.cat_editor_role = next_role;
+                }
+                return PanelAction::SaveRules(next_rules);
+            }
+            PanelAction::None
+        }
+        HitId::CategoryDelete(cat_id) => {
+            let mut next_rules = snapshot.rules.clone();
+            ensure_builtin_categories(&mut next_rules);
+            if delete_custom_category(&mut next_rules, cat_id) {
+                if ui
+                    .cat_editor_id
+                    .as_deref()
+                    .is_some_and(|eid| eid.eq_ignore_ascii_case(cat_id))
+                {
+                    ui.cat_editor_open = false;
+                    ui.cat_editor_id = None;
+                    ui.rule_editor_pattern.clear();
+                    ui.rule_editor_edit_rect = None;
+                }
+                return PanelAction::SaveRules(next_rules);
+            }
+            PanelAction::None
+        }
+        HitId::CategoryReset(cat_id) => {
+            let mut next_rules = snapshot.rules.clone();
+            ensure_builtin_categories(&mut next_rules);
+            if reset_builtin_category(&mut next_rules, cat_id) {
+                if ui
+                    .cat_editor_id
+                    .as_deref()
+                    .is_some_and(|eid| eid.eq_ignore_ascii_case(cat_id))
+                {
+                    ui.cat_editor_open = false;
+                    ui.cat_editor_id = None;
+                    ui.rule_editor_pattern.clear();
+                    ui.rule_editor_edit_rect = None;
+                }
+                return PanelAction::SaveRules(next_rules);
+            }
+            PanelAction::None
+        }
+        _ => PanelAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daydial_core::demo::{build_demo_snapshot, default_demo_date};
+    use daydial_core::model::{ActivitySegment, LiveState, SegmentState, ThemeMode};
+
+    #[test]
+    fn uia_status_caption_covers_off_waiting_live_and_privacy_redaction() {
+        let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        snap.is_demo = false;
+        snap.day.timeline.clear();
+        snap.live = None;
+
+        // 1. OFF by default
+        snap.config.collector.enable_browser_uia = false;
+        let mut r_off = Redactor::new(false, snap.config.language);
+        let (cap_off, verified_off) = uia_status_caption(&snap, false, &mut r_off);
+        assert!(!verified_off);
+        assert!(cap_off.contains("仅提取主机名"));
+
+        // 2. ON, waiting for first browser dwell
+        snap.config.collector.enable_browser_uia = true;
+        let mut r_wait = Redactor::new(false, snap.config.language);
+        let (cap_wait, verified_wait) = uia_status_caption(&snap, false, &mut r_wait);
+        assert!(!verified_wait);
+        assert!(cap_wait.contains("切回浏览器停留"));
+
+        // 3. ON, live DomainSource::Uia detected (visible when P OFF, redacted when P ON)
+        snap.live = Some(LiveState {
+            current_segment: Some(ActivitySegment {
+                v: 1,
+                s: 100,
+                e: 130,
+                app: "chrome.exe".into(),
+                name: "Chrome".into(),
+                title: "Rust Programming Language".into(),
+                proj: None,
+                dom: Some("rust-lang.org".into()),
+                src: Some(DomainSource::Uia),
+                cat: Some(Category::ResearchWeb),
+                state: SegmentState::Active,
+            }),
+            ..LiveState::default()
+        });
+        let mut r_live = Redactor::new(false, snap.config.language);
+        let (cap_live, verified_live) = uia_status_caption(&snap, false, &mut r_live);
+        assert!(verified_live);
+        assert!(cap_live.contains("rust-lang.org"));
+        assert!(cap_live.contains("仅主机名"));
+
+        let mut r_priv = Redactor::new(true, snap.config.language);
+        let (cap_priv, verified_priv) = uia_status_caption(&snap, true, &mut r_priv);
+        assert!(verified_priv);
+        assert!(!cap_priv.contains("rust-lang.org"), "UIA domain leaked under Privacy Mode");
+        assert!(cap_priv.contains("site-01"));
+    }
+
+    #[test]
+    fn project_and_rule_category_clicks_open_picker_and_clear_stale_editor_state() {
+        let snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        let mut ui = PanelUiState::default();
+        ui.rule_editor_open = true;
+
+        // Clicking a project category pill opens the unified Floating Category Picker & clears editor
+        let act = handle_click(&HitId::ProjectCycleCat(0), &snap, &mut ui);
+        assert_eq!(act, PanelAction::Redraw);
+        assert!(!ui.rule_editor_open);
+        let first_name = collect_projects_view(&snap)[0].name.clone();
+        match ui.cat_picker.as_ref() {
+            Some(picker) => {
+                assert_eq!(picker.target, CategoryPickerTarget::Project(first_name));
+                assert!(!picker.current_cat_id.is_empty());
+            }
+            None => panic!("expected cat_picker to open on ProjectCycleCat"),
+        }
+
+        // Clicking a rule row opens drawer with domain prioritized over browser exe & closes picker
+        let github_rule_idx = snap
+            .rules
+            .rules
+            .iter()
+            .position(|r| r.id == "user-demo-daydial-github")
+            .expect("demo github rule");
+        let open_act = handle_click(&HitId::Custom(HIT_RULE_ROW_EDIT, github_rule_idx), &snap, &mut ui);
+        assert_eq!(open_act, PanelAction::Redraw);
+        assert!(ui.rule_editor_open);
+        assert!(ui.cat_picker.is_none());
+        assert_eq!(ui.rule_editor_pattern, "github.com");
+        assert!(ui.rule_editor_cat_id.is_some());
+
+        // Clicking RuleCycleCat opens the Floating Category Picker & clears stale editor state
+        let cycle_act = handle_click(&HitId::RuleCycleCat(github_rule_idx), &snap, &mut ui);
+        assert_eq!(cycle_act, PanelAction::Redraw);
+        assert!(!ui.rule_editor_open);
+        match ui.cat_picker.as_ref() {
+            Some(picker) => {
+                assert_eq!(
+                    picker.target,
+                    CategoryPickerTarget::Rule("user-demo-daydial-github".to_string())
+                );
+            }
+            None => panic!("expected cat_picker to open on RuleCycleCat"),
+        }
+    }
+
+    #[test]
+    fn category_manager_crud_lifecycle_and_rule_editor_custom_cycle() {
+        let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        let mut ui = PanelUiState::default();
+
+        // 1. Switch to Categories mode & open inline Category Editor
+        assert_eq!(
+            handle_click(&HitId::ProjectsRightMode(ProjectsRightMode::Categories), &snap, &mut ui),
+            PanelAction::Redraw
+        );
+        assert_eq!(ui.projects_right_mode, ProjectsRightMode::Categories);
+        assert_eq!(handle_click(&HitId::CategoryAddNew, &snap, &mut ui), PanelAction::Redraw);
+        assert!(ui.cat_editor_open);
+        assert!(ui.cat_editor_id.is_none());
+
+        // 2. Create a custom category ("学习", emerald, Deep)
+        ui.rule_editor_pattern = "学习".into();
+        handle_click(&HitId::CategoryEditorColor("emerald".into()), &snap, &mut ui);
+        handle_click(&HitId::CategoryEditorRole(FocusRole::Deep), &snap, &mut ui);
+        let custom_id = match handle_click(&HitId::CategoryEditorSave, &snap, &mut ui) {
+            PanelAction::SaveRules(rules) => {
+                let created = rules
+                    .categories
+                    .iter()
+                    .find(|c| c.name == "学习")
+                    .expect("custom category saved");
+                assert_eq!(created.color_key, "emerald");
+                assert_eq!(created.focus_role, FocusRole::Deep);
+                assert!(!created.builtin);
+                let id = created.id.clone();
+                snap.rules = rules;
+                id
+            }
+            other => panic!("expected SaveRules on CategoryEditorSave, got {other:?}"),
+        };
+        assert!(!ui.cat_editor_open);
+
+        // 3. Cycle FocusRole on custom category (Deep -> Neutral)
+        match handle_click(&HitId::CategoryCycleRole(custom_id.clone()), &snap, &mut ui) {
+            PanelAction::SaveRules(rules) => {
+                let updated = rules
+                    .categories
+                    .iter()
+                    .find(|c| c.id == custom_id)
+                    .expect("custom category present");
+                assert_eq!(updated.focus_role, FocusRole::Neutral);
+                snap.rules = rules;
+            }
+            other => panic!("expected SaveRules on CategoryCycleRole, got {other:?}"),
+        }
+
+        // 4. Edit built-in category ("research_web") & then reset it back to factory defaults
+        assert_eq!(
+            handle_click(&HitId::CategoryEditRow("research_web".into()), &snap, &mut ui),
+            PanelAction::Redraw
+        );
+        assert!(ui.cat_editor_open);
+        assert_eq!(ui.cat_editor_id.as_deref(), Some("research_web"));
+        ui.rule_editor_pattern = "文献调研".into();
+        handle_click(&HitId::CategoryEditorColor("indigo".into()), &snap, &mut ui);
+        match handle_click(&HitId::CategoryEditorSave, &snap, &mut ui) {
+            PanelAction::SaveRules(rules) => {
+                let edited = rules
+                    .categories
+                    .iter()
+                    .find(|c| c.id == "research_web")
+                    .expect("builtin category present");
+                assert_eq!(edited.name, "文献调研");
+                assert_eq!(edited.color_key, "indigo");
+                snap.rules = rules;
+            }
+            other => panic!("expected SaveRules on builtin edit, got {other:?}"),
+        }
+        match handle_click(&HitId::CategoryReset("research_web".into()), &snap, &mut ui) {
+            PanelAction::SaveRules(rules) => {
+                let reset = rules
+                    .categories
+                    .iter()
+                    .find(|c| c.id == "research_web")
+                    .expect("builtin category present");
+                assert_eq!(reset.name, "调研与浏览");
+                assert_eq!(reset.color_key, "violet");
+                snap.rules = rules;
+            }
+            other => panic!("expected SaveRules on CategoryReset, got {other:?}"),
+        }
+
+        // 5. Rule Editor cycles through custom categories cleanly
+        ui.rule_editor_open = true;
+        ui.rule_editor_cat_id = Some("engineering".into());
+        let mut saw_custom = false;
+        for _ in 0..snap.rules.categories.len() + 2 {
+            handle_click(&HitId::RuleEditorCycleCat, &snap, &mut ui);
+            if ui.rule_editor_cat_id.as_deref() == Some(custom_id.as_str()) {
+                saw_custom = true;
+                break;
+            }
+        }
+        assert!(saw_custom, "RuleEditorCycleCat should reach custom category");
+
+        // 6. Delete custom category
+        match handle_click(&HitId::CategoryDelete(custom_id.clone()), &snap, &mut ui) {
+            PanelAction::SaveRules(rules) => {
+                assert!(
+                    !rules.categories.iter().any(|c| c.id == custom_id),
+                    "deleted custom category must be removed"
+                );
+            }
+            other => panic!("expected SaveRules on CategoryDelete, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn categories_manager_and_drawer_render_cleanly_light_dark_and_880() {
+        let factories = crate::d2d::D2DFactories::new().expect("d2d init");
+        let fonts = crate::d2d::Fonts::new(&factories).expect("fonts init");
+        let mut snap_light = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        let study = create_custom_category(&mut snap_light.rules, "学习与阅读", "emerald", FocusRole::Deep);
+        let _break_cat =
+            create_custom_category(&mut snap_light.rules, "摸鱼刷视频", "coral", FocusRole::Distraction);
+        if let Some(r) = snap_light.rules.rules.first_mut() {
+            r.category_id = Some(study.id.clone());
+        }
+        let mut snap_dark = snap_light.clone();
+        snap_dark.config.theme = ThemeMode::Obsidian;
+
+        let save_shot = |view: &mut crate::panel::PanelView,
+                         snap: &DashboardSnapshot,
+                         w: f32,
+                         h: f32,
+                         dpi: f32,
+                         file: &str| {
+            let scale = dpi / 96.0;
+            let (out_path, keep) = match std::env::var("DAYDIAL_AUDIT_DIR") {
+                Ok(dir) if !dir.trim().is_empty() => (std::path::PathBuf::from(dir).join(file), true),
+                _ => (
+                    std::env::temp_dir().join(format!("daydial_cat_{}_{file}", std::process::id())),
+                    false,
+                ),
+            };
+            crate::d2d::render_offscreen_png(
+                &factories,
+                (w * scale).round() as u32,
+                (h * scale).round() as u32,
+                dpi,
+                &out_path,
+                |rt| {
+                    view.render_to_target(&factories, rt, &fonts, w, h, snap);
+                },
+            )
+            .expect("render category manager shot");
+            let bytes = std::fs::read(&out_path).expect("read png");
+            assert!(bytes.len() > 2048);
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            if !keep {
+                let _ = std::fs::remove_file(&out_path);
+            }
+        };
+
+        // Light 1040x680: Categories mode with inline create drawer open
+        let mut v_light = crate::panel::PanelView::new(
+            daydial_core::model::DashboardTab::Projects,
+            ThemeMode::Paper,
+            false,
+        );
+        v_light.ui.projects_right_mode = ProjectsRightMode::Categories;
+        v_light.ui.cat_editor_open = true;
+        v_light.ui.rule_editor_pattern = "论文与复习".into();
+        v_light.ui.cat_editor_color = "teal".into();
+        v_light.ui.cat_editor_role = FocusRole::Deep;
+        save_shot(&mut v_light, &snap_light, 1040.0, 680.0, 144.0, "v3-cats-light.png");
+
+        // Dark 1040x680: Categories mode editing custom category
+        let mut v_dark = crate::panel::PanelView::new(
+            daydial_core::model::DashboardTab::Projects,
+            ThemeMode::Obsidian,
+            false,
+        );
+        v_dark.ui.projects_right_mode = ProjectsRightMode::Categories;
+        v_dark.ui.cat_editor_open = true;
+        v_dark.ui.cat_editor_id = Some(study.id.clone());
+        v_dark.ui.rule_editor_pattern = study.name.clone();
+        v_dark.ui.cat_editor_color = study.color_key.clone();
+        v_dark.ui.cat_editor_role = study.focus_role;
+        save_shot(&mut v_dark, &snap_dark, 1040.0, 680.0, 144.0, "v3-cats-dark.png");
+
+        // Responsive 880x580: Categories mode with drawer open
+        let mut v_min = crate::panel::PanelView::new(
+            daydial_core::model::DashboardTab::Projects,
+            ThemeMode::Paper,
+            false,
+        );
+        v_min.ui.projects_right_mode = ProjectsRightMode::Categories;
+        v_min.ui.cat_editor_open = true;
+        v_min.ui.rule_editor_pattern = "考研数学".into();
+        v_min.ui.cat_editor_color = "indigo".into();
+        v_min.ui.cat_editor_role = FocusRole::Deep;
+        save_shot(&mut v_min, &snap_light, 880.0, 580.0, 96.0, "min-880-cats.png");
+
+        // Light 1040x680: Rules mode with Floating Category Picker Popover open over a rule pill
+        let mut v_pick = crate::panel::PanelView::new(
+            daydial_core::model::DashboardTab::Projects,
+            ThemeMode::Paper,
+            false,
+        );
+        save_shot(&mut v_pick, &snap_light, 1040.0, 680.0, 144.0, "v3-rules-pre.png");
+        let _ = handle_click(&HitId::RuleCycleCat(0), &snap_light, &mut v_pick.ui);
+        assert!(v_pick.ui.cat_picker.is_some());
+        save_shot(&mut v_pick, &snap_light, 1040.0, 680.0, 144.0, "v3-rules-picker.png");
+    }
+
+    #[test]
+    fn projects_view_renders_live_uia_verified_banner_cleanly() {
+        let factories = crate::d2d::D2DFactories::new().expect("d2d init");
+        let fonts = crate::d2d::Fonts::new(&factories).expect("fonts init");
+        let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        snap.config.collector.enable_browser_uia = true;
+        snap.live = Some(LiveState {
+            current_segment: Some(ActivitySegment {
+                v: 1,
+                s: 100,
+                e: 130,
+                app: "chrome.exe".into(),
+                name: "Chrome".into(),
+                title: "Rust Programming Language".into(),
+                proj: None,
+                dom: Some("rust-lang.org".into()),
+                src: Some(DomainSource::Uia),
+                cat: Some(Category::ResearchWeb),
+                state: SegmentState::Active,
+            }),
+            ..LiveState::default()
+        });
+
+        let mut view = crate::panel::PanelView::new(
+            daydial_core::model::DashboardTab::Projects,
+            ThemeMode::Paper,
+            false,
+        );
+        let (out_path, keep) = match std::env::var("DAYDIAL_AUDIT_DIR") {
+            Ok(dir) if !dir.trim().is_empty() => (std::path::PathBuf::from(dir).join("v3-uia-live.png"), true),
+            _ => (
+                std::env::temp_dir().join(format!("daydial_v3_uia_{}.png", std::process::id())),
+                false,
+            ),
+        };
+        crate::d2d::render_offscreen_png(&factories, 1560, 1020, 144.0, &out_path, |rt| {
+            view.render_to_target(&factories, rt, &fonts, 1040.0, 680.0, &snap);
+        })
+        .expect("render View 3 UIA live shot");
+        let bytes = std::fs::read(&out_path).expect("read png");
+        assert!(bytes.len() > 2048);
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        if !keep {
+            let _ = std::fs::remove_file(&out_path);
+        }
+    }
+
+    #[test]
+    fn settings_hygiene_and_rule_project_binding_work_and_render_cleanly() {
+        let factories = crate::d2d::D2DFactories::new().expect("d2d init");
+        let fonts = crate::d2d::Fonts::new(&factories).expect("fonts init");
+        let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        snap.rules.ignore_apps.push("WeChat.exe".into());
+        snap.rules.ignore_apps.push("Steam.exe".into());
+
+        let mut ui = PanelUiState::default();
+
+        // 1. SettingsToggleRecordTitles
+        match handle_click(&HitId::SettingsToggleRecordTitles, &snap, &mut ui) {
+            PanelAction::SaveConfig(cfg) => {
+                assert!(!cfg.collector.record_window_titles);
+                snap.config = cfg;
+            }
+            other => panic!("expected SaveConfig, got {other:?}"),
+        }
+
+        // 2. SettingsDeepGoal (3h = 10_800s)
+        match handle_click(&HitId::SettingsDeepGoal(10_800), &snap, &mut ui) {
+            PanelAction::SaveConfig(cfg) => {
+                assert_eq!(cfg.collector.daily_deep_goal_secs, 10_800);
+                snap.config = cfg;
+            }
+            other => panic!("expected SaveConfig, got {other:?}"),
+        }
+
+        // 3. SettingsRemoveIgnoredApp
+        match handle_click(&HitId::SettingsRemoveIgnoredApp("Steam.exe".into()), &snap, &mut ui) {
+            PanelAction::SaveRules(rules) => {
+                assert!(!rules.ignore_apps.iter().any(|a| a.eq_ignore_ascii_case("Steam.exe")));
+                assert!(rules.ignore_apps.iter().any(|a| a.eq_ignore_ascii_case("WeChat.exe")));
+            }
+            other => panic!("expected SaveRules, got {other:?}"),
+        }
+
+        // 4. RuleEditorCycleProject cycles through known projects and saves assign_project
+        ui.rule_editor_open = true;
+        ui.rule_editor_pattern = "acme-tracker.dev".into();
+        assert!(ui.rule_editor_project.is_empty());
+        assert_eq!(handle_click(&HitId::RuleEditorCycleProject, &snap, &mut ui), PanelAction::Redraw);
+        let bound_proj = ui.rule_editor_project.clone();
+        assert!(!bound_proj.is_empty(), "cycling should pick first known project");
+        match handle_click(&HitId::RuleEditorSave, &snap, &mut ui) {
+            PanelAction::SaveRules(rules) => {
+                let saved = rules
+                    .rules
+                    .iter()
+                    .find(|r| r.id == "user-acme-tracker-dev")
+                    .expect("saved custom rule");
+                assert_eq!(saved.assign_project.as_deref(), Some(bound_proj.as_str()));
+            }
+            other => panic!("expected SaveRules, got {other:?}"),
+        }
+
+        // 5. Render View 3 with ignored apps, 3h goal, record_window_titles=false, and Rule Editor open
+        let save_shot = |view: &mut crate::panel::PanelView,
+                         s: &DashboardSnapshot,
+                         w: f32,
+                         h: f32,
+                         dpi: f32,
+                         file: &str| {
+            let scale = dpi / 96.0;
+            let (out_path, keep) = match std::env::var("DAYDIAL_AUDIT_DIR") {
+                Ok(dir) if !dir.trim().is_empty() => (std::path::PathBuf::from(dir).join(file), true),
+                _ => (
+                    std::env::temp_dir().join(format!("daydial_hyg_{}_{file}", std::process::id())),
+                    false,
+                ),
+            };
+            crate::d2d::render_offscreen_png(
+                &factories,
+                (w * scale).round() as u32,
+                (h * scale).round() as u32,
+                dpi,
+                &out_path,
+                |rt| {
+                    view.render_to_target(&factories, rt, &fonts, w, h, s);
+                },
+            )
+            .expect("render hygiene shot");
+            let bytes = std::fs::read(&out_path).expect("read png");
+            assert!(bytes.len() > 2048);
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            if !keep {
+                let _ = std::fs::remove_file(&out_path);
+            }
+        };
+
+        let mut v3l = crate::panel::PanelView::new(
+            daydial_core::model::DashboardTab::Projects,
+            ThemeMode::Paper,
+            false,
+        );
+        v3l.ui.rule_editor_open = true;
+        v3l.ui.rule_editor_pattern = "linear.app".into();
+        v3l.ui.rule_editor_project = bound_proj.clone();
+        save_shot(&mut v3l, &snap, 1040.0, 680.0, 144.0, "v3-hygiene-light.png");
+
+        let mut snap_dark = snap.clone();
+        snap_dark.config.theme = ThemeMode::Obsidian;
+        let mut v3d = crate::panel::PanelView::new(
+            daydial_core::model::DashboardTab::Projects,
+            ThemeMode::Obsidian,
+            false,
+        );
+        v3d.ui.rule_editor_open = true;
+        v3d.ui.rule_editor_pattern = "linear.app".into();
+        v3d.ui.rule_editor_project = bound_proj.clone();
+        save_shot(&mut v3d, &snap_dark, 1040.0, 680.0, 144.0, "v3-hygiene-dark.png");
+
+        let mut v3min = crate::panel::PanelView::new(
+            daydial_core::model::DashboardTab::Projects,
+            ThemeMode::Paper,
+            false,
+        );
+        v3min.ui.rule_editor_open = true;
+        v3min.ui.rule_editor_pattern = "linear.app".into();
+        v3min.ui.rule_editor_project = bound_proj;
+        save_shot(&mut v3min, &snap, 880.0, 580.0, 96.0, "min-880-hygiene.png");
+
+        // 6. Also render Rhythm Light with 3h dynamic daily goal subtitle!
+        let mut v2g = crate::panel::PanelView::new(
+            daydial_core::model::DashboardTab::Rhythm,
+            ThemeMode::Paper,
+            false,
+        );
+        save_shot(&mut v2g, &snap, 1040.0, 680.0, 144.0, "v2-goal-3h.png");
+    }
+}

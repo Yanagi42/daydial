@@ -1,0 +1,15 @@
+//! `daydial-core`: Pure-Rust domain model, storage, session debouncing/merging,
+//! rule engine, deep-focus & fragmentation analytics, privacy redaction,
+//! Markdown reports, SVG Focus Card generator, and deterministic `--demo` dataset.
+
+pub mod analytics;
+pub mod card_svg;
+pub mod demo;
+pub mod merger;
+pub mod model;
+pub mod privacy;
+pub mod report;
+pub mod rules;
+pub mod storage;
+
+pub use model::*;

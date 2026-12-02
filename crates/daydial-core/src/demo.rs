@@ -1,0 +1,1594 @@
+//! Deterministic SplitMix64 Universe-Showcase `--demo` dataset generator.
+//!
+//! Generates 140 days (20 weeks) of hyper-realistic software engineer / creator rhythm
+//! anchored on `2026-12-01` (Tuesday) by default, never reading or writing `<data_dir>`.
+//! Every Today metric, Deep Focus Block, Seismograph switch tick, 20-week Heatmap cell,
+//! Chronotype curve, and 8-week trend flows through the real `RuleEngine` + `analytics` pipeline.
+
+use std::collections::BTreeMap;
+
+use chrono::{Datelike, Duration, NaiveDate};
+
+use crate::analytics::{
+    analyze_day, compute_period_summary, compute_rhythm_summary, deep_ratio_pct, period_date_range,
+};
+use crate::merger::local_day_start_unix;
+use crate::model::{
+    ActivitySegment, AfkState, AppBreakdown, AppConfig, CapsuleStatus, Category, DailyCache,
+    DailyCacheEntry, DashboardSnapshot, DaySummary, DeepFocusBlock, DomainSource, LiveCapsuleState,
+    LiveState, MatchRule, PeriodScope, PeriodSummary, ProjectBreakdown, ProjectMeta, RulesConfig,
+    SegmentState, ThemeMode,
+};
+use crate::rules::{default_rules_config, RuleEngine};
+
+pub const DEFAULT_DEMO_DATE: (i32, u32, u32) = (2026, 12, 1);
+
+pub fn default_demo_date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(DEFAULT_DEMO_DATE.0, DEFAULT_DEMO_DATE.1, DEFAULT_DEMO_DATE.2)
+        .expect("valid default demo date")
+}
+
+/// Zero-dependency deterministic SplitMix64 PRNG.
+#[derive(Debug, Clone)]
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn range_u32(&mut self, lo: u32, hi_inclusive: u32) -> u32 {
+        if hi_inclusive <= lo {
+            return lo;
+        }
+        let span = (hi_inclusive - lo) as u64 + 1;
+        lo + (self.next_u64() % span) as u32
+    }
+
+    fn chance(&mut self, pct: u32) -> bool {
+        (self.next_u64() % 100) < pct as u64
+    }
+}
+
+/// Curated demo `RulesConfig` (built-in rulebook + realistic custom rules + 4 projects + aliases)
+/// so View 3 (`项目与规则`) looks rich and authentic immediately in `--demo` mode.
+pub fn build_demo_rules_config() -> RulesConfig {
+    let mut cfg = default_rules_config();
+
+    cfg.projects = vec![
+        ProjectMeta {
+            name: "daydial-rs".into(),
+            category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            sensitive: true,
+            aliases: vec![
+                "daydial-core".into(),
+                "daydial-ui".into(),
+                "daydial-collector".into(),
+            ],
+        },
+        ProjectMeta {
+            name: "Q4-架构设计".into(),
+            category: Category::DesignWriting,
+            category_id: Some("design_writing".into()),
+            sensitive: true,
+            aliases: vec!["q4-architecture-rfc".into(), "DayDial UI".into()],
+        },
+        ProjectMeta {
+            name: "gauge".into(),
+            category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            sensitive: false,
+            aliases: vec!["gauge-rs".into()],
+        },
+        ProjectMeta {
+            name: "byteatlas".into(),
+            category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            sensitive: false,
+            aliases: vec!["byte-atlas".into()],
+        },
+    ];
+
+    cfg.project_aliases.insert(
+        "daydial-rs".into(),
+        vec![
+            "daydial-core".into(),
+            "daydial-ui".into(),
+            "daydial-collector".into(),
+        ],
+    );
+    cfg.project_aliases.insert(
+        "Q4-架构设计".into(),
+        vec!["q4-architecture-rfc".into(), "DayDial UI".into()],
+    );
+    cfg.project_aliases
+        .insert("gauge".into(), vec!["gauge-rs".into()]);
+    cfg.project_aliases
+        .insert("byteatlas".into(), vec!["byte-atlas".into()]);
+
+    cfg.rules.push(MatchRule {
+        id: "user-demo-daydial-github".into(),
+        priority: 1000,
+        enabled: true,
+        builtin: false,
+        match_app: vec!["msedge.exe".into(), "chrome.exe".into()],
+        match_domain: vec!["github.com".into()],
+        match_title_contains: vec!["daydial-rs".into()],
+        assign_category: Category::Engineering,
+        category_id: Some("engineering".into()),
+        assign_project: Some("daydial-rs".into()),
+        mark_distraction: Some(false),
+    });
+    cfg.rules.push(MatchRule {
+        id: "user-demo-bili-rustconf".into(),
+        priority: 980,
+        enabled: true,
+        builtin: false,
+        match_app: vec!["msedge.exe".into()],
+        match_domain: vec!["bilibili.com".into()],
+        match_title_contains: vec!["RustConf".into()],
+        assign_category: Category::MediaMeeting,
+        category_id: Some("media_meeting".into()),
+        assign_project: Some("daydial-rs".into()),
+        mark_distraction: Some(false),
+    });
+    cfg.rules.push(MatchRule {
+        id: "user-demo-zhihu-distraction".into(),
+        priority: 950,
+        enabled: true,
+        builtin: false,
+        match_app: vec![],
+        match_domain: vec!["zhihu.com".into()],
+        match_title_contains: vec![],
+        assign_category: Category::ResearchWeb,
+        category_id: Some("research_web".into()),
+        assign_project: None,
+        mark_distraction: Some(true),
+    });
+
+    cfg
+}
+
+/// Build the compelling, believable Today (`anchor`) activity timeline:
+/// - Morning 87m deep architecture sprint (`09:42–11:09`) on `daydial` (VS Code <-> Terminal <-> Docs)
+/// - Midday code/docs flow on `gauge` & `byteatlas` (`11:22–12:12 · 50m`)
+/// - Clean lunch lock-screen gap (`12:12–13:26`)
+/// - Weekly sync meeting (`13:26–14:10 · 44m`, `Meeting` hatched block)
+/// - Afternoon realistic WeChat/Feishu chat interrupt cluster (`14:10–14:48`)
+/// - Afternoon 64m deep build block (`14:52–15:56`) on `Q4-架构设计` & `daydial`
+/// - Passive tech talk (`16:08–16:28`, `PassiveMedia`)
+/// - Ongoing active 47m sprint (`16:52–17:39`) matching live Focus Capsule + evening AFK gap
+pub fn build_demo_today_segments(anchor: NaiveDate) -> Vec<ActivitySegment> {
+    let d0 = local_day_start_unix(anchor);
+
+    let at = |hh: i64, mm: i64| -> i64 { d0 + hh * 3600 + mm * 60 };
+    let seg = |s: i64,
+               e: i64,
+               app: &str,
+               name: &str,
+               title: &str,
+               proj: Option<&str>,
+               dom: Option<&str>,
+               state: SegmentState|
+     -> ActivitySegment {
+        ActivitySegment {
+            v: 1,
+            s,
+            e,
+            app: app.into(),
+            name: name.into(),
+            title: title.into(),
+            proj: proj.map(Into::into),
+            dom: dom.map(Into::into),
+            src: dom.map(|_| DomainSource::Title),
+            cat: None,
+            state,
+        }
+    };
+
+    vec![
+        // 08:42–09:16 (34m): Morning warmup & PR triage on daydial (Deep Focus Block #1)
+        seg(
+            at(8, 42),
+            at(9, 0),
+            "Code.exe",
+            "VS Code",
+            "lib.rs - daydial-rs - Visual Studio Code",
+            Some("daydial-rs"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(9, 0),
+            at(9, 10),
+            "msedge.exe",
+            "Edge",
+            "Pull Request #42: Direct2D Software HwndRT - daydial-rs · GitHub",
+            Some("daydial-rs"),
+            Some("github.com"),
+            SegmentState::Active,
+        ),
+        seg(
+            at(9, 10),
+            at(9, 16),
+            "WindowsTerminal.exe",
+            "Windows Terminal",
+            "git status && cargo check — daydial-rs",
+            Some("daydial-rs"),
+            None,
+            SegmentState::Active,
+        ),
+        // 09:16–09:24 (8m): Morning messages check
+        seg(
+            at(9, 16),
+            at(9, 21),
+            "WeChat.exe",
+            "微信",
+            "微信",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(9, 21),
+            at(9, 24),
+            "Feishu.exe",
+            "飞书",
+            "核心研发群 - 飞书",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        // 09:24–09:38 (14m): Morning architecture notes
+        seg(
+            at(9, 24),
+            at(9, 38),
+            "Obsidian.exe",
+            "Obsidian",
+            "daydial-architecture.md - Q4-架构设计 - Obsidian",
+            Some("Q4-架构设计"),
+            None,
+            SegmentState::Active,
+        ),
+        // 09:38–09:42 (4m): Quick coffee stretch
+        seg(
+            at(9, 38),
+            at(9, 42),
+            "__system__",
+            "System",
+            "",
+            None,
+            None,
+            SegmentState::Idle,
+        ),
+        // === 09:42–11:09 (87m!): HERO MORNING DEEP ARCHITECTURE SPRINT on daydial ===
+        // Intra-project tool hops (VS Code <-> Windows Terminal <-> Edge Learn/Docs.rs) stay ONE unbroken 87m block!
+        seg(
+            at(9, 42),
+            at(10, 14),
+            "Code.exe",
+            "VS Code",
+            "analytics.rs - daydial-rs - Visual Studio Code",
+            Some("daydial-rs"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(10, 14),
+            at(10, 25),
+            "WindowsTerminal.exe",
+            "Windows Terminal",
+            "cargo test -p daydial-core — daydial-rs",
+            Some("daydial-rs"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(10, 25),
+            at(10, 36),
+            "msedge.exe",
+            "Edge",
+            "ID2D1Factory::CreateWicBitmapRenderTarget - Microsoft Learn",
+            Some("daydial-rs"),
+            Some("learn.microsoft.com"),
+            SegmentState::Active,
+        ),
+        seg(
+            at(10, 36),
+            at(10, 59),
+            "Code.exe",
+            "VS Code",
+            "d2d.rs - daydial-rs - Visual Studio Code",
+            Some("daydial-rs"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(10, 59),
+            at(11, 9),
+            "WindowsTerminal.exe",
+            "Windows Terminal",
+            "cargo build --release — daydial-rs",
+            Some("daydial-rs"),
+            None,
+            SegmentState::Active,
+        ),
+        // 11:09–11:16 (7m): Post-sprint chat check + 6m coffee gap
+        seg(
+            at(11, 9),
+            at(11, 13),
+            "WeChat.exe",
+            "微信",
+            "微信",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(11, 13),
+            at(11, 16),
+            "Feishu.exe",
+            "飞书",
+            "设计评审讨论 - 飞书",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(11, 16),
+            at(11, 22),
+            "__system__",
+            "System",
+            "",
+            None,
+            None,
+            SegmentState::Idle,
+        ),
+        // 11:22–12:12 (50m): Midday code & docs flow on gauge & byteatlas (Deep Focus Block #3)
+        seg(
+            at(11, 22),
+            at(11, 44),
+            "Code.exe",
+            "VS Code",
+            "pill.rs - gauge - Visual Studio Code",
+            Some("gauge"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(11, 44),
+            at(11, 52),
+            "WindowsTerminal.exe",
+            "Windows Terminal",
+            "cargo test --release — gauge",
+            Some("gauge"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(11, 52),
+            at(12, 2),
+            "msedge.exe",
+            "Edge",
+            "memchr::memchr_iter - Docs.rs",
+            Some("byteatlas"),
+            Some("docs.rs"),
+            SegmentState::Active,
+        ),
+        seg(
+            at(12, 2),
+            at(12, 12),
+            "Code.exe",
+            "VS Code",
+            "index_scan.rs - byteatlas - Visual Studio Code",
+            Some("byteatlas"),
+            None,
+            SegmentState::Active,
+        ),
+        // 12:12–13:26 (74m): Clean Lunch Lock-Screen Gap
+        seg(
+            at(12, 12),
+            at(13, 26),
+            "__system__",
+            "System",
+            "",
+            None,
+            None,
+            SegmentState::Locked,
+        ),
+        // 13:26–14:10 (44m): Weekly Architecture Sync Meeting (Audio/Meeting Guard)
+        seg(
+            at(13, 26),
+            at(14, 10),
+            "wemeetapp.exe",
+            "腾讯会议",
+            "周会同步 · Q4 桌面端性能里程碑",
+            None,
+            None,
+            SegmentState::Meeting,
+        ),
+        // 14:10–14:48 (38m): Realistic Afternoon Chat & Context-Switch Cluster (Seismograph ticks!)
+        seg(
+            at(14, 10),
+            at(14, 15),
+            "WeChat.exe",
+            "微信",
+            "微信",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(14, 15),
+            at(14, 19),
+            "Figma.exe",
+            "Figma",
+            "DayDial Chronometer UI v2 — Q4-架构设计",
+            Some("Q4-架构设计"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(14, 19),
+            at(14, 23),
+            "Feishu.exe",
+            "飞书",
+            "产品群 - 飞书",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(14, 23),
+            at(14, 27),
+            "msedge.exe",
+            "Edge",
+            "daydial-rs/issues · GitHub",
+            Some("daydial-rs"),
+            Some("github.com"),
+            SegmentState::Active,
+        ),
+        seg(
+            at(14, 27),
+            at(14, 30),
+            "WeChat.exe",
+            "微信",
+            "微信",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(14, 30),
+            at(14, 34),
+            "Obsidian.exe",
+            "Obsidian",
+            "meeting-notes.md - Q4-架构设计 - Obsidian",
+            Some("Q4-架构设计"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(14, 34),
+            at(14, 38),
+            "Slack.exe",
+            "Slack",
+            "#desktop-perf - Slack",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(14, 38),
+            at(14, 42),
+            "msedge.exe",
+            "Edge",
+            "Rust Direct2D 字体抗锯齿实战 - 知乎",
+            None,
+            Some("zhihu.com"),
+            SegmentState::Active,
+        ),
+        seg(
+            at(14, 42),
+            at(14, 45),
+            "WeChat.exe",
+            "微信",
+            "微信",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(14, 45),
+            at(14, 48),
+            "Feishu.exe",
+            "飞书",
+            "发布清单确认 - 飞书",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        // 14:48–14:52 (4m): Quick reset before afternoon sprint
+        seg(
+            at(14, 48),
+            at(14, 52),
+            "__system__",
+            "System",
+            "",
+            None,
+            None,
+            SegmentState::Idle,
+        ),
+        // === 14:52–15:56 (64m!): AFTERNOON DEEP BUILD BLOCK ===
+        seg(
+            at(14, 52),
+            at(15, 24),
+            "Figma.exe",
+            "Figma",
+            "Shareable Focus Card 3:2 Layout — Q4-架构设计",
+            Some("Q4-架构设计"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(15, 24),
+            at(15, 38),
+            "Obsidian.exe",
+            "Obsidian",
+            "design-tokens.md - Q4-架构设计 - Obsidian",
+            Some("Q4-架构设计"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(15, 38),
+            at(15, 56),
+            "Code.exe",
+            "VS Code",
+            "card_svg.rs - daydial-rs - Visual Studio Code",
+            Some("daydial-rs"),
+            None,
+            SegmentState::Active,
+        ),
+        // 15:56–16:08 (12m): Afternoon break
+        seg(
+            at(15, 56),
+            at(16, 8),
+            "__system__",
+            "System",
+            "",
+            None,
+            None,
+            SegmentState::Idle,
+        ),
+        // 16:08–16:26 (18m): Passive Tech Talk (WASAPI Media Guard)
+        seg(
+            at(16, 8),
+            at(16, 26),
+            "msedge.exe",
+            "Edge",
+            "RustConf: Zero-Allocation Native Windows UI - 哔哩哔哩",
+            Some("daydial-rs"),
+            Some("bilibili.com"),
+            SegmentState::PassiveMedia,
+        ),
+        // 16:26–16:46 (20m): byteatlas storage query benchmark
+        seg(
+            at(16, 26),
+            at(16, 39),
+            "Code.exe",
+            "VS Code",
+            "compact_store.rs - byteatlas - Visual Studio Code",
+            Some("byteatlas"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(16, 39),
+            at(16, 46),
+            "WindowsTerminal.exe",
+            "Windows Terminal",
+            "cargo bench — byteatlas",
+            Some("byteatlas"),
+            None,
+            SegmentState::Active,
+        ),
+        // 16:46–16:52 (6m): Brief chat wrap-up
+        seg(
+            at(16, 46),
+            at(16, 49),
+            "WeChat.exe",
+            "微信",
+            "微信",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(16, 49),
+            at(16, 52),
+            "Feishu.exe",
+            "飞书",
+            "研发群 - 飞书",
+            None,
+            None,
+            SegmentState::Active,
+        ),
+        // === 16:52–17:39 (47m): ONGOING DEEP FOCUS SPRINT (matches Live Focus Capsule 47m!) ===
+        seg(
+            at(16, 52),
+            at(17, 23),
+            "Code.exe",
+            "VS Code",
+            "panel.rs - daydial-rs - Visual Studio Code",
+            Some("daydial-rs"),
+            None,
+            SegmentState::Active,
+        ),
+        seg(
+            at(17, 23),
+            at(17, 39),
+            "WindowsTerminal.exe",
+            "Windows Terminal",
+            "cargo test --workspace — daydial-rs",
+            Some("daydial-rs"),
+            None,
+            SegmentState::Active,
+        ),
+        // 17:39–18:15 (36m): Clean evening AFK gap
+        seg(
+            at(17, 39),
+            at(18, 15),
+            "__system__",
+            "System",
+            "",
+            None,
+            None,
+            SegmentState::Idle,
+        ),
+    ]
+}
+
+/// Build 139 deterministic historical `DailyCacheEntry` days (20 weeks ending at `anchor - 1`)
+/// using fixed-seed SplitMix64 so the 20-week Heatmap, 24h Chronotype peak curve,
+/// 12-day current streak, 19-day longest streak, and `anchor - 13` Personal Best day
+/// (`2026-11-18 · 6h 15m · score 92 · 112m`) look extraordinary!
+fn build_demo_historical_cache(anchor: NaiveDate, rules_hash: &str) -> DailyCache {
+    let mut rng = SplitMix64::new(0x5452_4143_455F_4445);
+    let mut days = BTreeMap::new();
+
+    let project_pool = ["daydial-rs", "Q4-架构设计", "gauge", "byteatlas"];
+
+    // Generate offsets 139 down to 1 (chronological order for deterministic RNG sequence)
+    for offset in (1..=139i64).rev() {
+        let d = anchor - Duration::days(offset);
+        let ds = d.format("%Y-%m-%d").to_string();
+        let wk = d.weekday().num_days_from_monday(); // 0=Mon..6=Sun
+        let is_weekend = wk >= 5;
+
+        // Special curated milestones aligned with docs/DESIGN.md:
+        // - offset == 13 (2026-11-18 Wed when anchor=2026-12-01): Personal Best day!
+        if offset == 13 {
+            days.insert(ds, build_personal_best_entry());
+            continue;
+        }
+        // - offset == 12: Rest day so current streak is cleanly 12 days (offset 11..=0)!
+        if offset == 12 {
+            days.insert(ds, DailyCacheEntry::default());
+            continue;
+        }
+
+        // Guarantee an iconic 19-day longest streak in offsets 42..=60,
+        // and the active 12-day streak in offsets 1..=11 (plus anchor = 12).
+        let in_current_streak = offset <= 11;
+        let in_best_streak = (42..=60).contains(&offset);
+        let force_rest = offset == 41 || offset == 61;
+
+        if force_rest {
+            days.insert(ds, DailyCacheEntry::default());
+            continue;
+        }
+
+        // Organic weekend rest (~45% quiet weekends when not inside a streak)
+        if is_weekend && !in_current_streak && !in_best_streak && rng.chance(48) {
+            // Either totally quiet L0 or light 30-70m reading/tinkering
+            if rng.chance(60) {
+                days.insert(ds, DailyCacheEntry::default());
+                continue;
+            }
+        }
+
+        // Slight upward focus progression over the 20 weeks (earlier weeks more fragmented)
+        let week_progress = (140 - offset) as f64 / 140.0; // 0.0 -> 1.0
+
+        let (active_mins, deep_ratio_pct, switches) = if in_current_streak {
+            let act = if is_weekend {
+                rng.range_u32(195, 290)
+            } else {
+                rng.range_u32(340, 465)
+            };
+            let deep_pct = rng.range_u32(58, 74);
+            let sw = rng.range_u32(18, 36);
+            (act, deep_pct, sw)
+        } else if in_best_streak {
+            let act = if is_weekend {
+                rng.range_u32(190, 280)
+            } else {
+                rng.range_u32(350, 455)
+            };
+            let deep_pct = rng.range_u32(56, 72);
+            let sw = rng.range_u32(20, 38);
+            (act, deep_pct, sw)
+        } else if is_weekend {
+            let act = rng.range_u32(70, 210);
+            let deep_pct = rng.range_u32(30, 58);
+            let sw = rng.range_u32(8, 22);
+            (act, deep_pct, sw)
+        } else {
+            // Regular weekday: Tue-Thu strongest, Mon/Fri slightly lighter
+            let base_lo = if (1..=3).contains(&wk) { 310 } else { 260 };
+            let base_hi = if (1..=3).contains(&wk) { 455 } else { 410 };
+            let act = rng.range_u32(base_lo, base_hi);
+            let deep_lo = (42.0 + week_progress * 14.0) as u32;
+            let deep_hi = (66.0 + week_progress * 10.0) as u32;
+            let deep_pct = rng.range_u32(deep_lo, deep_hi);
+            let sw_hi = (56.0 - week_progress * 16.0) as u32;
+            let sw = rng.range_u32(22, sw_hi.max(26));
+            (act, deep_pct, sw)
+        };
+
+        let active_secs = active_mins * 60;
+        let mut deep_focus_secs = ((active_secs as u64 * deep_ratio_pct as u64) / 100) as u32;
+        if in_current_streak || in_best_streak {
+            // Ensure >= 2h15m so streaks strictly satisfy >= 2h threshold
+            deep_focus_secs = deep_focus_secs.max(8_100).min(active_secs.saturating_sub(1800));
+        }
+        // Keep Personal Best (22_500s) uniquely unbeaten!
+        deep_focus_secs = deep_focus_secs.min(20_400);
+
+        let distraction_secs = ((active_secs as u64 * rng.range_u32(6, 15) as u64) / 100) as u32;
+        let meeting_secs = if is_weekend {
+            0
+        } else if rng.chance(65) {
+            rng.range_u32(25, 65) * 60
+        } else {
+            0
+        };
+        let passive_media_secs = if rng.chance(45) {
+            rng.range_u32(15, 35) * 60
+        } else {
+            0
+        };
+        let focus_work_secs = active_secs
+            .saturating_sub(distraction_secs)
+            .saturating_sub(meeting_secs)
+            .max(deep_focus_secs);
+
+        let longest_deep_mins = if deep_focus_secs >= 1500 {
+            rng.range_u32(42, 96)
+                .min((deep_focus_secs / 60).saturating_sub(5).max(25))
+        } else {
+            0
+        };
+        let longest_deep_secs = longest_deep_mins * 60;
+        let start_min = rng.range_u32(9 * 60 + 5, 10 * 60 + 25);
+        let longest_deep_start_sod = start_min * 60;
+        let longest_deep_end_sod = (longest_deep_start_sod + longest_deep_secs).min(86_340);
+
+        let avg_focus_span_secs = if deep_focus_secs >= 1500 {
+            rng.range_u32(16, 36) * 60
+        } else {
+            rng.range_u32(8, 16) * 60
+        };
+
+        let (focus_score, _, _, _) = crate::analytics::compute_focus_score(
+            active_secs,
+            deep_focus_secs,
+            avg_focus_span_secs,
+            switches,
+        );
+
+        // Realistic 24h Chronotype distribution peaking 09:00–12:00 & 15:00–17:30
+        let (hourly_active_secs, hourly_deep_secs) =
+            synthesize_hourly_profile(active_secs, deep_focus_secs, is_weekend, &mut rng);
+
+        // Category breakdown
+        let mut category_secs = BTreeMap::new();
+        let eng = (focus_work_secs as u64 * 58 / 100) as u32;
+        let des = (focus_work_secs as u64 * 24 / 100) as u32;
+        let res = focus_work_secs.saturating_sub(eng).saturating_sub(des);
+        category_secs.insert(Category::Engineering, eng);
+        category_secs.insert(Category::DesignWriting, des);
+        category_secs.insert(Category::ResearchWeb, res);
+        category_secs.insert(Category::CommsChat, distraction_secs);
+        if meeting_secs + passive_media_secs > 0 {
+            category_secs.insert(Category::MediaMeeting, meeting_secs + passive_media_secs);
+        }
+
+        // Top 3 projects rotated cleanly
+        let p0 = project_pool[(offset as usize) % 2]; // alternate primary between daydial & Q4-架构设计
+        let p1 = project_pool[1 - ((offset as usize) % 2)];
+        let p2 = project_pool[2 + ((offset as usize) % 2)];
+        let s0 = (active_secs as u64 * rng.range_u32(42, 56) as u64 / 100) as u32;
+        let s1 = (active_secs as u64 * rng.range_u32(20, 30) as u64 / 100) as u32;
+        let s2 = active_secs.saturating_sub(s0).saturating_sub(s1).min(s1);
+        let top_projects = vec![(p0.into(), s0), (p1.into(), s1), (p2.into(), s2)];
+
+        // Crisp mini ribbon silhouette for View 2 Day Spotlight
+        let mini_ribbon = vec![
+            (9 * 3600, 9 * 3600 + 25 * 60, Category::Engineering),
+            (
+                longest_deep_start_sod,
+                longest_deep_end_sod,
+                Category::Engineering,
+            ),
+            (11 * 3600 + 20 * 60, 12 * 3600 + 5 * 60, Category::ResearchWeb),
+            (13 * 3600 + 30 * 60, 14 * 3600 + 15 * 60, Category::MediaMeeting),
+            (14 * 3600 + 20 * 60, 14 * 3600 + 45 * 60, Category::CommsChat),
+            (15 * 3600, 16 * 3600 + 15 * 60, Category::DesignWriting),
+            (16 * 3600 + 30 * 60, 17 * 3600 + 35 * 60, Category::Engineering),
+        ];
+
+        days.insert(
+            ds,
+            DailyCacheEntry {
+                file_len: 48_000,
+                mtime_secs: 0,
+                active_secs,
+                focus_work_secs,
+                deep_focus_secs,
+                passive_media_secs,
+                meeting_secs,
+                distraction_secs,
+                longest_deep_secs,
+                longest_deep_start_sod,
+                longest_deep_end_sod,
+                context_switches: switches,
+                avg_focus_span_secs,
+                focus_score: focus_score.min(89), // keep PB 92 uniquely highest
+                hourly_active_secs,
+                hourly_deep_secs,
+                category_secs,
+                top_projects,
+                mini_ribbon,
+            },
+        );
+    }
+
+    DailyCache {
+        v: 1,
+        rules_hash: rules_hash.to_string(),
+        days,
+    }
+}
+
+/// Iconic Personal Best day (`2026-11-18` Wednesday in default demo):
+/// `6h 15m` deep focus, score `92`, longest uninterrupted block `112m (09:20–11:12)`.
+fn build_personal_best_entry() -> DailyCacheEntry {
+    let mut ha = [0u32; 24];
+    let mut hd = [0u32; 24];
+    ha[8] = 1800;
+    hd[8] = 1200;
+    ha[9] = 3540;
+    hd[9] = 3420;
+    ha[10] = 3600;
+    hd[10] = 3600;
+    ha[11] = 3300;
+    hd[11] = 3000;
+    ha[12] = 600;
+    hd[12] = 0;
+    ha[13] = 1800;
+    hd[13] = 1200;
+    ha[14] = 3120;
+    hd[14] = 2400;
+    ha[15] = 3540;
+    hd[15] = 3480;
+    ha[16] = 3480;
+    hd[16] = 3000;
+    ha[17] = 2520;
+    hd[17] = 1200;
+
+    let mut category_secs = BTreeMap::new();
+    category_secs.insert(Category::Engineering, 16_800);
+    category_secs.insert(Category::DesignWriting, 5_700);
+    category_secs.insert(Category::ResearchWeb, 2_400);
+    category_secs.insert(Category::CommsChat, 1_200);
+    category_secs.insert(Category::MediaMeeting, 1_200);
+
+    DailyCacheEntry {
+        file_len: 74_200,
+        mtime_secs: 0,
+        active_secs: 27_300,      // 7h 35m
+        focus_work_secs: 24_900,
+        deep_focus_secs: 22_500,  // 6h 15m!
+        passive_media_secs: 600,
+        meeting_secs: 1_200,
+        distraction_secs: 1_200,
+        longest_deep_secs: 6_720, // 112m!
+        longest_deep_start_sod: 9 * 3600 + 20 * 60,
+        longest_deep_end_sod: 11 * 3600 + 12 * 60,
+        context_switches: 21,
+        avg_focus_span_secs: 2_340,
+        focus_score: 92,
+        hourly_active_secs: ha,
+        hourly_deep_secs: hd,
+        category_secs,
+        top_projects: vec![
+            ("daydial-rs".into(), 14_400),
+            ("gauge".into(), 7_500),
+            ("Q4-架构设计".into(), 4_200),
+        ],
+        mini_ribbon: vec![
+            (8 * 3600 + 30 * 60, 9 * 3600 + 10 * 60, Category::Engineering),
+            (9 * 3600 + 20 * 60, 11 * 3600 + 12 * 60, Category::Engineering),
+            (11 * 3600 + 20 * 60, 12 * 3600 + 10 * 60, Category::ResearchWeb),
+            (13 * 3600 + 30 * 60, 14 * 3600 + 40 * 60, Category::DesignWriting),
+            (15 * 3600, 16 * 3600 + 48 * 60, Category::Engineering),
+            (17 * 3600, 17 * 3600 + 42 * 60, Category::DesignWriting),
+        ],
+    }
+}
+
+fn synthesize_hourly_profile(
+    active_secs: u32,
+    deep_secs: u32,
+    is_weekend: bool,
+    rng: &mut SplitMix64,
+) -> ([u32; 24], [u32; 24]) {
+    // Chronotype weight template: golden morning peak (09–12), lunch dip (12–13),
+    // afternoon flow peak (15–17), calm evenings, silent nights.
+    const ACTIVE_WEIGHTS: [u32; 24] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 45, 92, 100, 88, 22, 58, 76, 94, 86, 62, 24, 10, 14, 8, 0, 0,
+    ];
+    const DEEP_WEIGHTS: [u32; 24] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 28, 95, 100, 90, 5, 20, 42, 84, 78, 45, 10, 0, 8, 0, 0, 0,
+    ];
+
+    let mut ha = [0u32; 24];
+    let mut hd = [0u32; 24];
+
+    let mut w_act = [0u32; 24];
+    let mut w_deep = [0u32; 24];
+    let mut sum_a = 0u64;
+    let mut sum_d = 0u64;
+
+    for h in 0..24 {
+        if ACTIVE_WEIGHTS[h] == 0 {
+            continue;
+        }
+        if is_weekend && (h < 10 || h > 17) {
+            continue;
+        }
+        let jitter_a = rng.range_u32(82, 118);
+        let jitter_d = rng.range_u32(80, 120);
+        w_act[h] = ACTIVE_WEIGHTS[h] * jitter_a / 100;
+        w_deep[h] = DEEP_WEIGHTS[h] * jitter_d / 100;
+        sum_a += w_act[h] as u64;
+        sum_d += w_deep[h] as u64;
+    }
+
+    if sum_a == 0 {
+        return (ha, hd);
+    }
+
+    for h in 0..24 {
+        let a = ((active_secs as u64 * w_act[h] as u64) / sum_a).min(3600) as u32;
+        let d = if sum_d > 0 {
+            ((deep_secs as u64 * w_deep[h] as u64) / sum_d).min(a as u64) as u32
+        } else {
+            0
+        };
+        ha[h] = a;
+        hd[h] = d;
+    }
+
+    (ha, hd)
+}
+
+/// Synthesize a realistic `PeriodSummary` (`Week` or `Month`) for `--demo` mode
+/// from `today` + `cache`, capped at `anchor`.
+pub fn build_demo_period_summary(
+    scope: PeriodScope,
+    anchor: NaiveDate,
+    today: &DaySummary,
+    cache: &DailyCache,
+    rules: &RuleEngine,
+) -> PeriodSummary {
+    build_demo_period_summary_capped(scope, anchor, anchor, today, cache, rules)
+}
+
+/// Synthesize a realistic `PeriodSummary` (`Week` or `Month`) for `--demo` mode
+/// capped at `cap_today` (supports navigating to earlier demo weeks/months).
+pub fn build_demo_period_summary_capped(
+    scope: PeriodScope,
+    anchor: NaiveDate,
+    cap_today: NaiveDate,
+    today: &DaySummary,
+    cache: &DailyCache,
+    rules: &RuleEngine,
+) -> PeriodSummary {
+    let (start_date, end_date) = period_date_range(scope, anchor, cap_today);
+    let mut day_summaries: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
+
+    let mut cur = start_date;
+    while cur <= end_date {
+        let ds = cur.format("%Y-%m-%d").to_string();
+        if ds == today.date {
+            day_summaries.insert(cur, today.clone());
+        } else if let Some(entry) = cache.days.get(&ds) {
+            if entry.active_secs > 0 {
+                day_summaries.insert(cur, synthesize_day_summary_from_cache(cur, entry, rules));
+            }
+        }
+        cur += Duration::days(1);
+    }
+
+    compute_period_summary(scope, anchor, cap_today, &day_summaries, rules)
+}
+
+fn synthesize_day_summary_from_cache(
+    date: NaiveDate,
+    entry: &DailyCacheEntry,
+    rules: &RuleEngine,
+) -> DaySummary {
+    let ds = date.format("%Y-%m-%d").to_string();
+    let d0 = local_day_start_unix(date);
+
+    let longest_deep = if entry.longest_deep_secs > 0 {
+        let primary_project = entry.top_projects.first().map(|(n, _)| n.clone());
+        let primary_category = primary_project
+            .as_deref()
+            .and_then(|p| rules.project_meta(p))
+            .map_or(Category::Engineering, |m| m.category);
+        Some(DeepFocusBlock {
+            start_ts: d0 + entry.longest_deep_start_sod as i64,
+            end_ts: d0 + entry.longest_deep_end_sod as i64,
+            start_sod: entry.longest_deep_start_sod,
+            end_sod: entry.longest_deep_end_sod,
+            focus_secs: entry.longest_deep_secs,
+            total_span_secs: entry.longest_deep_secs,
+            primary_project,
+            primary_category,
+            interruption_count: 0,
+        })
+    } else {
+        None
+    };
+
+    let deep_ratio = if entry.active_secs > 0 {
+        entry.deep_focus_secs as f64 / entry.active_secs as f64
+    } else {
+        0.0
+    };
+
+    let projects: Vec<ProjectBreakdown> = entry
+        .top_projects
+        .iter()
+        .filter(|(_, s)| *s > 0)
+        .map(|(name, secs)| {
+            let secs = *secs;
+            let meta = rules.project_meta(name);
+            let category = meta.map_or(Category::Engineering, |m| m.category);
+            let category_id = meta
+                .and_then(|m| m.category_id.clone())
+                .or_else(|| Some(category.builtin_id().to_string()));
+            let sources = if category == Category::DesignWriting {
+                vec!["Figma".into(), "Obsidian".into()]
+            } else {
+                vec!["VS Code".into(), "终端".into(), "GitHub".into()]
+            };
+            ProjectBreakdown {
+                name: name.clone(),
+                category,
+                category_id,
+                total_secs: secs,
+                deep_secs: ((secs as f64 * deep_ratio).round() as u32).min(secs),
+                share_pct: deep_ratio_pct(secs, entry.active_secs),
+                switches: (entry.context_switches / 5).max(1),
+                sources,
+                sensitive: rules.is_project_sensitive(name),
+            }
+        })
+        .collect();
+
+    let primary_proj = entry.top_projects.first().map(|(n, _)| n.clone());
+    let eng_proj = entry
+        .top_projects
+        .iter()
+        .find(|(n, _)| {
+            rules
+                .project_meta(n)
+                .map_or(true, |m| m.category == Category::Engineering)
+        })
+        .map(|(n, _)| n.clone())
+        .or_else(|| primary_proj.clone());
+    let design_proj = entry
+        .top_projects
+        .iter()
+        .find(|(n, _)| n.contains("架构"))
+        .map(|(n, _)| n.clone())
+        .or_else(|| primary_proj.clone());
+
+    let eng_secs = entry.category_secs.get(&Category::Engineering).copied().unwrap_or(0);
+    let des_secs = entry.category_secs.get(&Category::DesignWriting).copied().unwrap_or(0);
+    let res_secs = entry.category_secs.get(&Category::ResearchWeb).copied().unwrap_or(0);
+    let chat_secs = entry.category_secs.get(&Category::CommsChat).copied().unwrap_or(0);
+    let media_secs = entry.category_secs.get(&Category::MediaMeeting).copied().unwrap_or(0);
+
+    let candidates: [(&str, &str, Option<&str>, Option<&str>, u32, bool); 7] = [
+        (
+            "Code.exe",
+            "VS Code",
+            None,
+            eng_proj.as_deref(),
+            (eng_secs * 68) / 100,
+            false,
+        ),
+        (
+            "WindowsTerminal.exe",
+            "Windows Terminal",
+            None,
+            eng_proj.as_deref(),
+            eng_secs.saturating_sub((eng_secs * 68) / 100),
+            false,
+        ),
+        (
+            "Obsidian.exe",
+            "Obsidian",
+            None,
+            design_proj.as_deref(),
+            (des_secs * 55) / 100,
+            false,
+        ),
+        (
+            "Figma.exe",
+            "Figma",
+            None,
+            design_proj.as_deref(),
+            des_secs.saturating_sub((des_secs * 55) / 100),
+            false,
+        ),
+        (
+            "msedge.exe",
+            "Edge · Docs.rs",
+            Some("docs.rs"),
+            None,
+            res_secs,
+            false,
+        ),
+        ("WeChat.exe", "微信", None, None, chat_secs, false),
+        ("wemeetapp.exe", "腾讯会议", None, None, media_secs, true),
+    ];
+
+    let mut apps = Vec::new();
+    for (exe, display, dom, proj, secs, is_passive) in candidates {
+        if secs == 0 || rules.is_ignored_app(exe) {
+            continue;
+        }
+        let probe = ActivitySegment {
+            v: 1,
+            s: d0,
+            e: d0 + secs as i64,
+            app: exe.into(),
+            name: display.into(),
+            title: display.into(),
+            proj: proj.map(Into::into),
+            dom: dom.map(Into::into),
+            src: dom.map(|_| DomainSource::Title),
+            cat: None,
+            state: if is_passive {
+                SegmentState::Meeting
+            } else {
+                SegmentState::Active
+            },
+        };
+        let cls = rules.classify(&probe);
+        apps.push(AppBreakdown {
+            app_exe: exe.into(),
+            display_name: display.into(),
+            domain: dom.map(Into::into),
+            category: cls.category,
+            category_id: cls.category_id,
+            total_secs: secs,
+            avg_span_secs: (secs / 3).max(120),
+            switches: if cls.is_distraction { 4 } else { 2 },
+            is_distraction: cls.is_distraction,
+            is_passive_media: is_passive,
+            top_hint: String::new(),
+            project: cls.project,
+        });
+    }
+    apps.sort_by(|a, b| b.total_secs.cmp(&a.total_secs));
+
+    DaySummary {
+        date: ds,
+        active_secs: entry.active_secs,
+        focus_work_secs: entry.focus_work_secs,
+        deep_focus_secs: entry.deep_focus_secs,
+        away_secs: 4_500,
+        passive_media_secs: entry.passive_media_secs,
+        meeting_secs: entry.meeting_secs,
+        distraction_secs: entry.distraction_secs,
+        longest_deep: longest_deep.clone(),
+        deep_blocks: longest_deep.into_iter().collect(),
+        context_switches: entry.context_switches,
+        focus_interruptions: if entry.distraction_secs > 0 {
+            (entry.context_switches / 4).max(2)
+        } else {
+            0
+        },
+        avg_focus_span_secs: entry.avg_focus_span_secs,
+        focus_score: entry.focus_score,
+        category_secs: entry.category_secs.clone(),
+        projects,
+        apps,
+        hourly_active_secs: entry.hourly_active_secs,
+        hourly_deep_secs: entry.hourly_deep_secs,
+        ..DaySummary::default()
+    }
+}
+
+/// Build the complete deterministic `--demo` `DashboardSnapshot` anchored at `anchor`
+/// (typically `default_demo_date()` = `2026-12-01`).
+pub fn build_demo_snapshot(
+    anchor: NaiveDate,
+    theme: ThemeMode,
+    privacy_mode: bool,
+) -> DashboardSnapshot {
+    build_demo_snapshot_with_rules(anchor, theme, privacy_mode, build_demo_rules_config())
+}
+
+/// Build a `--demo` `DashboardSnapshot` evaluated against caller-supplied `RulesConfig`
+/// so live rule/category edits in View 3 immediately reclassify demo segments without resetting.
+pub fn build_demo_snapshot_with_rules(
+    anchor: NaiveDate,
+    theme: ThemeMode,
+    privacy_mode: bool,
+    rules: RulesConfig,
+) -> DashboardSnapshot {
+    let mut config = AppConfig::default();
+    config.theme = theme;
+    config.privacy_mode = privacy_mode;
+
+    let engine = RuleEngine::from_config(rules.clone());
+
+    let today_segments = build_demo_today_segments(anchor);
+    let mut day = analyze_day(anchor, &today_segments, &engine, &config.collector);
+
+    let cache = build_demo_historical_cache(anchor, engine.rules_hash());
+    let prev_key = (anchor - Duration::days(1)).format("%Y-%m-%d").to_string();
+    if let Some(prev_entry) = cache.days.get(&prev_key) {
+        if prev_entry.active_secs > 0 {
+            day.prev_day_delta_secs = Some(day.active_secs as i32 - prev_entry.active_secs as i32);
+        }
+    }
+
+    let rhythm = compute_rhythm_summary(anchor, &cache, &day, &config.collector);
+    let period_week = Some(build_demo_period_summary(
+        PeriodScope::Week,
+        anchor,
+        &day,
+        &cache,
+        &engine,
+    ));
+    let period_month = Some(build_demo_period_summary(
+        PeriodScope::Month,
+        anchor,
+        &day,
+        &cache,
+        &engine,
+    ));
+
+    let d0 = local_day_start_unix(anchor);
+    let live = LiveState {
+        v: 1,
+        pid: 4096,
+        updated_at: d0 + 17 * 3600 + 39 * 60,
+        date: anchor.format("%Y-%m-%d").to_string(),
+        afk_state: AfkState::Active,
+        tracking_paused: false,
+        current_segment: Some(ActivitySegment {
+            v: 1,
+            s: d0 + 16 * 3600 + 52 * 60,
+            e: d0 + 17 * 3600 + 39 * 60,
+            app: "Code.exe".into(),
+            name: "VS Code".into(),
+            title: "panel.rs - daydial-rs - Visual Studio Code".into(),
+            proj: Some("daydial-rs".into()),
+            dom: None,
+            src: None,
+            cat: Some(Category::Engineering),
+            state: SegmentState::Active,
+        }),
+        current_focus_streak_secs: 47 * 60,
+        today_active_secs: day.active_secs,
+        today_deep_secs: day.deep_focus_secs,
+        today_longest_deep_secs: day.longest_deep.as_ref().map_or(0, |b| b.focus_secs),
+        today_switches: day.context_switches,
+        today_focus_score: day.focus_score,
+    };
+
+    DashboardSnapshot {
+        date: anchor.format("%Y-%m-%d").to_string(),
+        day,
+        rhythm,
+        rules,
+        config,
+        live: Some(live),
+        is_demo: true,
+        data_dir_display: "%LOCALAPPDATA%\\DayDial (Demo)".to_string(),
+        period_week,
+        period_month,
+        app_paths: BTreeMap::new(),
+    }
+}
+
+/// Build all 6 realistic `LiveCapsuleState` showcases for Shot 09 (`09-capsule-states-sheet.png`
+/// in `docs/DESIGN.md`): Deep Focus, Shallow/Building, Meeting/Media Guard, Idle, Privacy Lock, Paused.
+pub fn build_demo_capsule_states() -> Vec<LiveCapsuleState> {
+    let snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+    let active = snap.day.active_secs;
+    let deep = snap.day.deep_focus_secs;
+    let longest = snap.day.longest_deep.as_ref().map_or(5220, |b| b.focus_secs);
+    let switches = snap.day.context_switches;
+    let score = snap.day.focus_score;
+
+    vec![
+        // 1. Deep Focus (>= 25m emerald pulse)
+        LiveCapsuleState {
+            status: CapsuleStatus::DeepFocus,
+            label: "daydial-rs".into(),
+            app_name: "VS Code".into(),
+            category: Category::Engineering,
+            streak_secs: 47 * 60,
+            streak_start_hhmm: "16:52".into(),
+            today_active_secs: active,
+            today_deep_secs: deep,
+            today_longest_deep_secs: longest,
+            today_switches: switches,
+            today_focus_score: score,
+            privacy_mode: false,
+            tracking_paused: false,
+            panel_open: false,
+        },
+        // 2. Shallow / Building (< 25m chronograph amber dot)
+        LiveCapsuleState {
+            status: CapsuleStatus::Shallow,
+            label: "Q4-架构设计".into(),
+            app_name: "Figma".into(),
+            category: Category::DesignWriting,
+            streak_secs: 12 * 60,
+            streak_start_hhmm: "14:52".into(),
+            today_active_secs: active,
+            today_deep_secs: deep,
+            today_longest_deep_secs: longest,
+            today_switches: switches,
+            today_focus_score: score,
+            privacy_mode: false,
+            tracking_paused: false,
+            panel_open: false,
+        },
+        // 3. Passive Media / Meeting Guard (steel blue hollow ring)
+        LiveCapsuleState {
+            status: CapsuleStatus::MeetingMedia,
+            label: "腾讯会议".into(),
+            app_name: "腾讯会议".into(),
+            category: Category::MediaMeeting,
+            streak_secs: 34 * 60,
+            streak_start_hhmm: "13:26".into(),
+            today_active_secs: active,
+            today_deep_secs: deep,
+            today_longest_deep_secs: longest,
+            today_switches: switches,
+            today_focus_score: score,
+            privacy_mode: false,
+            tracking_paused: false,
+            panel_open: false,
+        },
+        // 4. Idle / AFK (quiet hollow stone ring)
+        LiveCapsuleState {
+            status: CapsuleStatus::Idle,
+            label: "待机".into(),
+            app_name: "System".into(),
+            category: Category::IdleAfk,
+            streak_secs: 0,
+            streak_start_hhmm: String::new(),
+            today_active_secs: active,
+            today_deep_secs: deep,
+            today_longest_deep_secs: longest,
+            today_switches: switches,
+            today_focus_score: score,
+            privacy_mode: false,
+            tracking_paused: false,
+            panel_open: false,
+        },
+        // 5. Privacy Lock Active (P) — zero private project/title leak
+        LiveCapsuleState {
+            status: CapsuleStatus::PrivacyLocked,
+            label: "项目 A".into(),
+            app_name: "VS Code".into(),
+            category: Category::Engineering,
+            streak_secs: 47 * 60,
+            streak_start_hhmm: "16:52".into(),
+            today_active_secs: active,
+            today_deep_secs: deep,
+            today_longest_deep_secs: longest,
+            today_switches: switches,
+            today_focus_score: score,
+            privacy_mode: true,
+            tracking_paused: false,
+            panel_open: false,
+        },
+        // 6. Tracking Paused
+        LiveCapsuleState {
+            status: CapsuleStatus::Paused,
+            label: "已暂停".into(),
+            app_name: "DayDial".into(),
+            category: Category::Uncategorized,
+            streak_secs: 0,
+            streak_start_hhmm: String::new(),
+            today_active_secs: active,
+            today_deep_secs: deep,
+            today_longest_deep_secs: longest,
+            today_switches: switches,
+            today_focus_score: score,
+            privacy_mode: false,
+            tracking_paused: true,
+            panel_open: false,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analytics::{build_focus_card_data, format_time_window};
+    use crate::card_svg::render_focus_card_svg;
+    use crate::model::{LanguageMode, ReportScope, ReportVerbosity};
+    use crate::privacy::Redactor;
+    use crate::report::generate_markdown_report;
+
+    #[test]
+    fn demo_dataset_is_deterministic_and_hits_all_showcase_invariants() {
+        let anchor = default_demo_date();
+        let s1 = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        let s2 = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+
+        // Bit-for-bit determinism
+        assert_eq!(s1.day, s2.day);
+        assert_eq!(s1.rhythm, s2.rhythm);
+        assert!(s1.is_demo);
+
+        // Compelling Today metrics
+        assert!(s1.day.active_secs >= 6 * 3600);
+        assert!(s1.day.deep_focus_secs >= 4 * 3600);
+        assert!(s1.day.focus_score >= 78);
+        assert!(s1.day.meeting_secs >= 40 * 60);
+        assert!(s1.day.passive_media_secs >= 15 * 60);
+        assert!(s1.day.away_secs >= 90 * 60);
+        assert!(s1.day.intra_project_hops >= 5);
+        assert!(s1.day.focus_interruptions >= 4);
+
+        // Iconic morning 09:42–11:09 · 87m Deep Focus block on `daydial-rs`
+        let best = s1.day.longest_deep.as_ref().expect("longest deep block");
+        assert_eq!(best.focus_secs, 87 * 60);
+        assert_eq!(format_time_window(best.start_sod, best.end_sod), "09:42–11:09");
+        assert_eq!(best.primary_project.as_deref(), Some("daydial-rs"));
+
+        // All 4 showcase projects present
+        let proj_names: Vec<&str> = s1.day.projects.iter().map(|p| p.name.as_str()).collect();
+        assert!(proj_names.contains(&"daydial-rs"));
+        assert!(proj_names.contains(&"Q4-架构设计"));
+        assert!(proj_names.contains(&"gauge"));
+        assert!(proj_names.contains(&"byteatlas"));
+
+        // 20-week Rhythm invariants
+        assert_eq!(s1.rhythm.heatmap.len(), 140);
+        assert_eq!(s1.rhythm.weekly_trends.len(), 8);
+        assert_eq!(s1.rhythm.current_streak_days, 12);
+        assert!(s1.rhythm.longest_streak_days >= 19);
+        assert_eq!(s1.rhythm.golden_window_start_hour, 9);
+        assert_eq!(s1.rhythm.golden_window_end_hour, 12);
+        let pb = s1.rhythm.personal_best.as_ref().expect("personal best");
+        assert_eq!(pb.date, "2026-11-18");
+        assert_eq!(pb.deep_focus_secs, 22_500);
+        assert_eq!(pb.focus_score, 92);
+
+        // Period Week & Month demo rollups populated cleanly
+        let week = s1.period_week.as_ref().expect("demo period_week");
+        assert_eq!(week.scope, PeriodScope::Week);
+        assert_eq!(week.daily_bars.len(), 7);
+        assert_eq!(week.start_date, "2026-11-30");
+        assert_eq!(week.end_date, "2026-12-01");
+        assert_eq!(week.active_days, 2);
+        assert!(week.active_secs > s1.day.active_secs);
+        assert!(!week.projects.is_empty());
+        assert!(!week.apps.is_empty());
+
+        let month = s1.period_month.as_ref().expect("demo period_month");
+        assert_eq!(month.scope, PeriodScope::Month);
+        assert_eq!(month.daily_bars.len(), 31);
+        assert_eq!(month.start_date, "2026-12-01");
+        assert_eq!(month.end_date, "2026-12-01");
+        assert_eq!(month.active_secs, s1.day.active_secs);
+
+        // 6 Focus Capsule showcase states
+        let capsules = build_demo_capsule_states();
+        assert_eq!(capsules.len(), 6);
+        assert_eq!(capsules[0].status, CapsuleStatus::DeepFocus);
+        assert_eq!(capsules[4].status, CapsuleStatus::PrivacyLocked);
+        assert!(capsules[4].privacy_mode);
+    }
+
+    #[test]
+    fn demo_end_to_end_privacy_audit_across_snapshot_report_and_svg_card() {
+        let snap = build_demo_snapshot(default_demo_date(), ThemeMode::Obsidian, true);
+
+        let mut redactor = Redactor::new(true, LanguageMode::Zh);
+        let red_snap = redactor.redact_snapshot(&snap);
+
+        let mut r_md = Redactor::new(true, LanguageMode::Zh);
+        let md_daily = generate_markdown_report(
+            &snap.day,
+            &snap.rhythm,
+            ReportScope::Daily,
+            ReportVerbosity::Detailed,
+            &mut r_md,
+            LanguageMode::Zh,
+        );
+        let md_weekly = generate_markdown_report(
+            &snap.day,
+            &snap.rhythm,
+            ReportScope::Weekly,
+            ReportVerbosity::Detailed,
+            &mut r_md,
+            LanguageMode::Zh,
+        );
+
+        let card_data = build_focus_card_data(&snap.day, &snap.rhythm, ReportScope::Daily, true);
+        let svg_dark = render_focus_card_svg(&card_data, ThemeMode::Obsidian);
+
+        let combined = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            serde_json::to_string(&red_snap.day).unwrap(),
+            serde_json::to_string(&red_snap.rhythm).unwrap(),
+            serde_json::to_string(&red_snap.period_week).unwrap(),
+            serde_json::to_string(&red_snap.period_month).unwrap(),
+            md_daily,
+            md_weekly,
+            svg_dark,
+        )
+        .to_lowercase();
+
+        for secret in [
+            "daydial-rs",
+            "q4-架构设计",
+            "gauge",
+            "byteatlas",
+            "github.com",
+            "learn.microsoft.com",
+            "docs.rs",
+            "bilibili.com",
+            "zhihu.com",
+            "analytics.rs",
+            "card_svg.rs",
+            "周会同步",
+        ] {
+            assert!(
+                !combined.contains(secret),
+                "DEMO PRIVACY AUDIT FAILED: `{secret}` leaked!"
+            );
+        }
+    }
+}

@@ -1,0 +1,1665 @@
+//! Zero-clap synchronous CLI parser and formatters (`today`, `summary`, `report`, `status`,
+//! `export`, `search`, `purge`, `doctor`) with pipe-aware `AttachConsole(ATTACH_PARENT_PROCESS)`
+//! UTF-8 stdout handling.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use chrono::{Local, NaiveDate, TimeZone};
+use daydial_core::analytics::{build_focus_card_data_with_rules, deep_ratio_pct};
+use daydial_core::card_svg::render_focus_card_svg;
+use daydial_core::demo::{build_demo_snapshot, build_demo_today_segments, default_demo_date};
+use daydial_core::model::{
+    ActivitySegment, DashboardSnapshot, DashboardTab, DockAnchor, DomainSource, LanguageMode,
+    LiveState, ReportScope, ReportVerbosity, ThemeMode,
+};
+use daydial_core::privacy::Redactor;
+use daydial_core::report::{
+    export_day_json, export_segments_csv, format_duration, generate_markdown_report,
+};
+use daydial_core::rules::resolve_category;
+use daydial_core::storage::{
+    purge_app, purge_before_days, purge_date, search_history, DataDir, DataStore,
+};
+use daydial_ui::platform::{copy_text_to_clipboard, is_autostart_enabled};
+
+use crate::ipc::{is_daemon_running, is_panel_running};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportFormat {
+    Json,
+    Csv,
+    Markdown,
+    Svg,
+    Png,
+}
+
+impl ExportFormat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "json" => Some(Self::Json),
+            "csv" => Some(Self::Csv),
+            "md" | "markdown" => Some(Self::Markdown),
+            "svg" => Some(Self::Svg),
+            "png" => Some(Self::Png),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    Today,
+    Summary { days: u32 },
+    Report {
+        scope: ReportScope,
+        verbosity: ReportVerbosity,
+        copy: bool,
+        out: Option<PathBuf>,
+    },
+    Status,
+    Export {
+        format: ExportFormat,
+        scope: ReportScope,
+        out: Option<PathBuf>,
+    },
+    Search {
+        query: String,
+        days: u32,
+    },
+    Purge {
+        app: Option<String>,
+        date: Option<NaiveDate>,
+        before_days: Option<u32>,
+    },
+    Doctor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunMode {
+    Daemon,
+    Panel,
+    Cli(CliCommand),
+    SelfTest,
+    SelfTestPanel,
+    Capture,
+    Help,
+    Version,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppOptions {
+    pub mode: RunMode,
+    pub tab: DashboardTab,
+    pub date: Option<NaiveDate>,
+    pub demo: bool,
+    pub theme: Option<ThemeMode>,
+    pub privacy: Option<bool>,
+    pub dock: Option<DockAnchor>,
+    pub top_auto_hide: Option<bool>,
+    pub tray_hover: Option<bool>,
+    pub compact_capsule: Option<bool>,
+    pub portable: bool,
+    pub data_dir: Option<PathBuf>,
+    pub capture_dir: Option<PathBuf>,
+    pub capture_scale: f32,
+    pub allow_multiple: bool,
+    pub self_test_quick: bool,
+    pub json: bool,
+    pub no_ui: bool,
+}
+
+impl Default for AppOptions {
+    fn default() -> Self {
+        Self {
+            mode: RunMode::Daemon,
+            tab: DashboardTab::Today,
+            date: None,
+            demo: false,
+            theme: None,
+            privacy: None,
+            dock: None,
+            top_auto_hide: None,
+            tray_hover: None,
+            compact_capsule: None,
+            portable: false,
+            data_dir: None,
+            capture_dir: None,
+            capture_scale: 1.5,
+            allow_multiple: false,
+            self_test_quick: false,
+            json: false,
+            no_ui: false,
+        }
+    }
+}
+
+pub fn parse_args() -> AppOptions {
+    parse_args_from(std::env::args().skip(1))
+}
+
+pub fn parse_args_from<I, S>(iter: I) -> AppOptions
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut opts = AppOptions::default();
+    let mut explicit_mode = false;
+    let mut report_weekly = false;
+    let mut report_verbosity = ReportVerbosity::Compact;
+    let mut report_copy = false;
+    let mut summary_days: u32 = 7;
+    let mut days_explicit: Option<u32> = None;
+    let mut export_format: Option<ExportFormat> = None;
+    let mut export_out: Option<PathBuf> = None;
+    let mut search_terms: Vec<String> = Vec::new();
+    let mut purge_app_arg: Option<String> = None;
+    let mut purge_before_days: Option<u32> = None;
+
+    let mut args = iter.into_iter().map(Into::into).peekable();
+    while let Some(arg) = args.next() {
+        if let Some(v) = arg.strip_prefix("--tab=") {
+            if let Some(t) = DashboardTab::from_cli_str(v) {
+                opts.tab = t;
+            }
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--dock=") {
+            opts.dock = DockAnchor::from_cli_str(v);
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--date=") {
+            opts.date = NaiveDate::parse_from_str(v, "%Y-%m-%d").ok();
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--data-dir=") {
+            opts.data_dir = Some(PathBuf::from(v));
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--capture=")
+            .or_else(|| arg.strip_prefix("--capture-dir="))
+        {
+            opts.mode = RunMode::Capture;
+            explicit_mode = true;
+            opts.capture_dir = Some(PathBuf::from(v));
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--format=") {
+            export_format = ExportFormat::parse(v);
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--out=") {
+            export_out = Some(PathBuf::from(v));
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--svg=") {
+            export_format = Some(ExportFormat::Svg);
+            export_out = Some(PathBuf::from(v));
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--png=") {
+            export_format = Some(ExportFormat::Png);
+            export_out = Some(PathBuf::from(v));
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--days=") {
+            if let Ok(d) = v.parse::<u32>() {
+                let clamped = d.clamp(1, 365);
+                summary_days = clamped;
+                days_explicit = Some(clamped);
+            }
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--app=") {
+            if !v.trim().is_empty() {
+                purge_app_arg = Some(v.trim().to_string());
+            }
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--before=") {
+            if let Ok(d) = v.parse::<u32>() {
+                purge_before_days = Some(d);
+            }
+            continue;
+        }
+
+        match arg.as_str() {
+            "-h" | "--help" => {
+                opts.mode = RunMode::Help;
+                explicit_mode = true;
+            }
+            "-V" | "--version" => {
+                opts.mode = RunMode::Version;
+                explicit_mode = true;
+            }
+            "--panel" => {
+                opts.mode = RunMode::Panel;
+                explicit_mode = true;
+            }
+            "--self-test" => {
+                opts.mode = RunMode::SelfTest;
+                explicit_mode = true;
+            }
+            "--self-test-panel" => {
+                opts.mode = RunMode::SelfTestPanel;
+                explicit_mode = true;
+            }
+            "--self-test-quick" => opts.self_test_quick = true,
+            "--capture" | "--capture-dir" => {
+                opts.mode = RunMode::Capture;
+                explicit_mode = true;
+                if let Some(dir) = args.next() {
+                    opts.capture_dir = Some(PathBuf::from(dir));
+                }
+            }
+            "--scale" => {
+                if let Some(v) = args.next() {
+                    if let Ok(s) = v.parse::<f32>() {
+                        opts.capture_scale = s.clamp(1.0, 3.0);
+                    }
+                }
+            }
+            "--demo" => opts.demo = true,
+            "--light" => opts.theme = Some(ThemeMode::Paper),
+            "--dark" => opts.theme = Some(ThemeMode::Obsidian),
+            "--privacy" | "--redact" => opts.privacy = Some(true),
+            "--no-privacy" | "--no-redact" => opts.privacy = Some(false),
+            "--portable" => opts.portable = true,
+            "--allow-multiple" => opts.allow_multiple = true,
+            "--json" => {
+                opts.json = true;
+                export_format = Some(ExportFormat::Json);
+                if args.peek().is_some_and(|n| !n.starts_with('-')) {
+                    if matches!(opts.mode, RunMode::Cli(CliCommand::Export { .. })) {
+                        if let Some(p) = args.next() {
+                            export_out = Some(PathBuf::from(p));
+                        }
+                    }
+                }
+            }
+            "--no-ui" => opts.no_ui = true,
+            "--mini" => opts.compact_capsule = Some(true),
+            "--compact" => {
+                opts.compact_capsule = Some(true);
+                report_verbosity = ReportVerbosity::Compact;
+            }
+            "--detailed" => report_verbosity = ReportVerbosity::Detailed,
+            "--weekly" | "--week" => {
+                report_weekly = true;
+                summary_days = 7;
+            }
+            "--daily" => report_weekly = false,
+            "--copy" => report_copy = true,
+            "--top-auto-hide" => opts.top_auto_hide = Some(true),
+            "--no-top-auto-hide" => opts.top_auto_hide = Some(false),
+            "--tray-hover" => opts.tray_hover = Some(true),
+            "--no-tray-hover" => opts.tray_hover = Some(false),
+            "--days" => {
+                if let Some(v) = args.next() {
+                    if let Ok(d) = v.parse::<u32>() {
+                        let clamped = d.clamp(1, 365);
+                        summary_days = clamped;
+                        days_explicit = Some(clamped);
+                    }
+                }
+            }
+            "--app" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        purge_app_arg = Some(v.trim().to_string());
+                    }
+                }
+            }
+            "--before" => {
+                if let Some(v) = args.next() {
+                    if let Ok(d) = v.parse::<u32>() {
+                        purge_before_days = Some(d);
+                    }
+                }
+            }
+            "--format" => {
+                if let Some(v) = args.next() {
+                    export_format = ExportFormat::parse(&v);
+                }
+            }
+            "--svg" => {
+                export_format = Some(ExportFormat::Svg);
+                if args.peek().is_some_and(|n| !n.starts_with('-')) {
+                    if let Some(p) = args.next() {
+                        export_out = Some(PathBuf::from(p));
+                    }
+                }
+            }
+            "--png" => {
+                export_format = Some(ExportFormat::Png);
+                if args.peek().is_some_and(|n| !n.starts_with('-')) {
+                    if let Some(p) = args.next() {
+                        export_out = Some(PathBuf::from(p));
+                    }
+                }
+            }
+            "--md" => {
+                export_format = Some(ExportFormat::Markdown);
+                if args.peek().is_some_and(|n| !n.starts_with('-')) {
+                    if let Some(p) = args.next() {
+                        export_out = Some(PathBuf::from(p));
+                    }
+                }
+            }
+            "--csv" => {
+                export_format = Some(ExportFormat::Csv);
+                if args.peek().is_some_and(|n| !n.starts_with('-')) {
+                    if let Some(p) = args.next() {
+                        export_out = Some(PathBuf::from(p));
+                    }
+                }
+            }
+            "--out" | "-o" => {
+                if let Some(p) = args.next() {
+                    export_out = Some(PathBuf::from(p));
+                }
+            }
+            "--data-dir" => {
+                if let Some(dir) = args.next() {
+                    opts.data_dir = Some(PathBuf::from(dir));
+                }
+            }
+            "--tab" => {
+                if let Some(t) = args.next() {
+                    if let Some(parsed) = DashboardTab::from_cli_str(&t) {
+                        opts.tab = parsed;
+                    }
+                }
+            }
+            "--dock" => {
+                if let Some(d) = args.next() {
+                    opts.dock = DockAnchor::from_cli_str(&d);
+                }
+            }
+            "--date" => {
+                if let Some(d) = args.next() {
+                    opts.date = NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok();
+                }
+            }
+            "today" => {
+                opts.mode = RunMode::Cli(CliCommand::Today);
+                explicit_mode = true;
+            }
+            "summary" => {
+                opts.mode = RunMode::Cli(CliCommand::Summary { days: summary_days });
+                explicit_mode = true;
+            }
+            "report" => {
+                opts.mode = RunMode::Cli(CliCommand::Report {
+                    scope: ReportScope::Daily,
+                    verbosity: ReportVerbosity::Compact,
+                    copy: false,
+                    out: None,
+                });
+                explicit_mode = true;
+            }
+            "status" => {
+                opts.mode = RunMode::Cli(CliCommand::Status);
+                explicit_mode = true;
+            }
+            "export" => {
+                opts.mode = RunMode::Cli(CliCommand::Export {
+                    format: ExportFormat::Json,
+                    scope: ReportScope::Daily,
+                    out: None,
+                });
+                explicit_mode = true;
+            }
+            "search" => {
+                opts.mode = RunMode::Cli(CliCommand::Search {
+                    query: String::new(),
+                    days: 30,
+                });
+                explicit_mode = true;
+            }
+            "purge" => {
+                opts.mode = RunMode::Cli(CliCommand::Purge {
+                    app: None,
+                    date: None,
+                    before_days: None,
+                });
+                explicit_mode = true;
+            }
+            "doctor" => {
+                opts.mode = RunMode::Cli(CliCommand::Doctor);
+                explicit_mode = true;
+            }
+            other => {
+                if !other.starts_with('-')
+                    && matches!(opts.mode, RunMode::Cli(CliCommand::Search { .. }))
+                {
+                    search_terms.push(other.to_string());
+                }
+            }
+        }
+    }
+
+    // Apply trailing subcommand modifiers parsed after the subcommand verb.
+    match &mut opts.mode {
+        RunMode::Cli(CliCommand::Summary { days }) => {
+            *days = summary_days;
+        }
+        RunMode::Cli(CliCommand::Report {
+            scope,
+            verbosity,
+            copy,
+            out,
+        }) => {
+            *scope = if report_weekly {
+                ReportScope::Weekly
+            } else {
+                ReportScope::Daily
+            };
+            *verbosity = report_verbosity;
+            *copy = report_copy;
+            *out = export_out;
+        }
+        RunMode::Cli(CliCommand::Export { format, scope, out }) => {
+            if let Some(f) = export_format {
+                *format = f;
+            }
+            *scope = if report_weekly {
+                ReportScope::Weekly
+            } else {
+                ReportScope::Daily
+            };
+            *out = export_out;
+        }
+        RunMode::Cli(CliCommand::Search { query, days }) => {
+            *query = search_terms.join(" ");
+            *days = days_explicit.unwrap_or(30);
+        }
+        RunMode::Cli(CliCommand::Purge {
+            app,
+            date,
+            before_days,
+        }) => {
+            *app = purge_app_arg;
+            *date = opts.date;
+            *before_days = purge_before_days;
+        }
+        RunMode::Daemon if !explicit_mode && opts.demo => {
+            // Running `daydial.exe --demo` directly opens the interactive showcase dashboard!
+            opts.mode = RunMode::Panel;
+        }
+        _ => {}
+    }
+
+    opts
+}
+
+/// Attaches to the parent console ONLY when stdout is not already redirected to a pipe/file,
+/// ensuring both interactive PowerShell/cmd output and redirected pipes work cleanly.
+pub fn attach_console_if_needed() {
+    use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, SetConsoleOutputCP, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        let redirected = GetStdHandle(STD_OUTPUT_HANDLE)
+            .ok()
+            .is_some_and(|h| !h.is_invalid() && GetFileType(h) != FILE_TYPE_UNKNOWN);
+        if !redirected && AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
+            let _ = SetConsoleOutputCP(65001);
+        }
+    }
+}
+
+pub fn fmt_duration(secs: u32) -> String {
+    format_duration(secs)
+}
+
+pub fn fmt_sod_hhmm(sod: u32) -> String {
+    let clamped = sod.min(86_399);
+    format!("{:02}:{:02}", clamped / 3600, (clamped % 3600) / 60)
+}
+
+fn render_hourly_sparkline(hourly_active: &[u32; 24], hourly_deep: &[u32; 24]) -> String {
+    const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let mut s = String::with_capacity(64);
+    for h in 7..23 {
+        let secs = hourly_deep[h].max(hourly_active[h]);
+        let idx = ((secs as f32 / 3600.0).clamp(0.0, 1.0) * 8.0).round() as usize;
+        s.push(BLOCKS[idx.min(8)]);
+    }
+    s
+}
+
+fn load_cli_snapshot(opts: &AppOptions, include_rhythm: bool) -> (DashboardSnapshot, DataStore) {
+    let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+    let store = DataStore::new(dir);
+    let cfg = store.load_config();
+    let theme = opts.theme.unwrap_or(cfg.theme);
+    let privacy = opts.privacy.unwrap_or(cfg.privacy_mode);
+    if opts.demo {
+        let anchor = opts.date.unwrap_or_else(default_demo_date);
+        return (build_demo_snapshot(anchor, theme, privacy), store);
+    }
+    let date = opts.date.unwrap_or_else(|| Local::now().date_naive());
+    let mut snap = store.load_dashboard_snapshot(date, include_rhythm);
+    snap.config.theme = theme;
+    snap.config.privacy_mode = privacy;
+    (snap, store)
+}
+
+fn print_help() {
+    println!(
+        "DayDial v{} — Windows 原生 Rust 极轻自动时间与专注计时器\n\
+\n\
+用法:\n\
+  daydial.exe [选项]                   启动常驻采集守护 + 桌面专注胶囊 + 系统托盘\n\
+  daydial.exe --panel [选项]           打开 Direct2D 四视图仪表盘（关闭即释放 100% 内存）\n\
+  daydial.exe --demo                   直接打开带 20 周演示数据的仪表盘（零写入）\n\
+  daydial.exe <子命令> [选项]          纯本地快速终端查询与导出（零界面，<40 ms）\n\
+\n\
+子命令:\n\
+  today       查看今日活跃时长、深度专注占比、最长连续与项目/应用排行\n\
+  summary     查看近 N 天（默认 7 天，--days N / --week）专注节律汇总\n\
+  report      生成可直接粘贴的 Markdown 日报/周报（--weekly --compact|--detailed --copy）\n\
+  status      检查后台守护进程运行状态、当前连续专注与本地数据目录\n\
+  export      导出 JSON / CSV / Markdown / 矢量 SVG / 高清 PNG 专注分享卡\n\
+              例: daydial export --svg focus.svg --dark --privacy --demo\n\
+  search      本地全文检索近 N 天活动记录（search <关键词> [--days 30] [--privacy] [--json]）\n\
+  purge       原子清理敏感记录（purge --app <exe> | --date <YYYY-MM-DD> | --before <天>）\n\
+  doctor      只读健康诊断（可执行体积、数据目录、守护状态、采集开关与零联网隔离）\n\
+\n\
+常用选项:\n\
+  --demo                               使用内置确定性 20 周演示数据（绝不修改真实数据）\n\
+  --privacy, --redact                  开启零泄露脱敏模式（同步覆盖输出与导出）\n\
+  --light / --dark                     浅色纸感 (Paper) / 深色工作室 (Obsidian) 主题\n\
+  --tab <today|rhythm|projects|share>  打开面板时直达指定视图\n\
+  --date <YYYY-MM-DD>                  查看或导出指定日期\n\
+  --dock <top-center|top-right|top-left|bottom-right|bottom-left>\n\
+  --top-auto-hide / --tray-hover / --mini\n\
+  --portable / --data-dir <目录>       便携目录或自定义本地数据目录\n\
+  --json                               以机器可读 JSON 格式输出\n\
+  --self-test --allow-multiple         运行双进程内存/DLL 隔离/延迟自检\n\
+  --capture <目录> --demo              无头离屏 WIC+D2D 渲染 10 组视觉验测图\n\
+  -h, --help / -V, --version           显示帮助或版本号",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+pub fn run_cli(opts: &AppOptions) -> i32 {
+    attach_console_if_needed();
+    let code = match &opts.mode {
+        RunMode::Version => {
+            println!("daydial {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        RunMode::Help => {
+            print_help();
+            0
+        }
+        RunMode::Cli(CliCommand::Today) => run_today(opts),
+        RunMode::Cli(CliCommand::Summary { days }) => run_summary(opts, *days),
+        RunMode::Cli(CliCommand::Report {
+            scope,
+            verbosity,
+            copy,
+            out,
+        }) => run_report(opts, *scope, *verbosity, *copy, out.as_ref()),
+        RunMode::Cli(CliCommand::Status) => run_status(opts),
+        RunMode::Cli(CliCommand::Export { format, scope, out }) => {
+            run_export(opts, format.clone(), *scope, out.as_ref())
+        }
+        RunMode::Cli(CliCommand::Search { query, days }) => run_search(opts, query, *days),
+        RunMode::Cli(CliCommand::Purge {
+            app,
+            date,
+            before_days,
+        }) => run_purge(opts, app.as_deref(), *date, *before_days),
+        RunMode::Cli(CliCommand::Doctor) => run_doctor(opts),
+        _ => 0,
+    };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    code
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecentDomainInfo {
+    domain: String,
+    source: DomainSource,
+    is_live: bool,
+}
+
+fn find_recent_domain(
+    live: Option<&LiveState>,
+    segments: &[ActivitySegment],
+) -> Option<RecentDomainInfo> {
+    if let Some(seg) = live.and_then(|l| l.current_segment.as_ref()) {
+        if let Some(dom) = seg.dom.as_deref().filter(|d| !d.trim().is_empty()) {
+            if seg.src == Some(DomainSource::Uia) {
+                return Some(RecentDomainInfo {
+                    domain: dom.to_string(),
+                    source: DomainSource::Uia,
+                    is_live: true,
+                });
+            }
+        }
+    }
+    for seg in segments.iter().rev() {
+        if let Some(dom) = seg.dom.as_deref().filter(|d| !d.trim().is_empty()) {
+            if seg.src == Some(DomainSource::Uia) {
+                return Some(RecentDomainInfo {
+                    domain: dom.to_string(),
+                    source: DomainSource::Uia,
+                    is_live: false,
+                });
+            }
+        }
+    }
+    if let Some(seg) = live.and_then(|l| l.current_segment.as_ref()) {
+        if let Some(dom) = seg.dom.as_deref().filter(|d| !d.trim().is_empty()) {
+            return Some(RecentDomainInfo {
+                domain: dom.to_string(),
+                source: seg.src.unwrap_or(DomainSource::Title),
+                is_live: true,
+            });
+        }
+    }
+    for seg in segments.iter().rev() {
+        if let Some(dom) = seg.dom.as_deref().filter(|d| !d.trim().is_empty()) {
+            return Some(RecentDomainInfo {
+                domain: dom.to_string(),
+                source: seg.src.unwrap_or(DomainSource::Title),
+                is_live: false,
+            });
+        }
+    }
+    None
+}
+
+fn format_domain_line(info: &RecentDomainInfo, redactor: &mut Redactor) -> String {
+    let dom = redactor.domain(&info.domain);
+    match (info.source, info.is_live) {
+        (DomainSource::Uia, true) => format!("地址栏域名 (UIA): {dom}"),
+        (DomainSource::Uia, false) => format!("最近地址栏域名 (UIA): {dom}"),
+        (DomainSource::Title, true) => format!("站点域名 (标题): {dom}"),
+        (DomainSource::Title, false) => format!("最近站点域名 (标题): {dom}"),
+    }
+}
+
+fn run_today(opts: &AppOptions) -> i32 {
+    let (snap, store) = load_cli_snapshot(opts, false);
+    let privacy = snap.config.privacy_mode;
+    let mut redactor = Redactor::new(privacy, snap.config.language);
+
+    if opts.json {
+        println!("{}", export_day_json(&snap.day, &mut redactor));
+        return 0;
+    }
+
+    let date = opts.date.unwrap_or_else(|| {
+        if opts.demo {
+            default_demo_date()
+        } else {
+            Local::now().date_naive()
+        }
+    });
+    let segs = if opts.demo {
+        build_demo_today_segments(date)
+    } else {
+        store.read_day_segments(date).unwrap_or_default()
+    };
+    let recent_domain = find_recent_domain(snap.live.as_ref(), &segs);
+
+    let d = &snap.day;
+    let badges = format!(
+        "{}{}",
+        if snap.is_demo { " [DEMO]" } else { "" },
+        if privacy { " [PRIVACY]" } else { "" }
+    );
+    let deep_pct = deep_ratio_pct(d.deep_focus_secs, d.active_secs);
+    let longest_str = match &d.longest_deep {
+        Some(b) => format!(
+            "{}–{} · {}",
+            fmt_sod_hhmm(b.start_sod),
+            fmt_sod_hhmm(b.end_sod),
+            fmt_duration(b.focus_secs)
+        ),
+        None => "—".to_string(),
+    };
+
+    println!("DAYDIAL · {}{}", d.date, badges);
+    println!(
+        "  Active: {:<8} | Deep: {:<8} ({:>2}%) | Longest: {} | Switches: {} (distractions: {})",
+        fmt_duration(d.active_secs),
+        fmt_duration(d.deep_focus_secs),
+        deep_pct,
+        longest_str,
+        d.context_switches,
+        d.focus_interruptions
+    );
+    println!(
+        "  Hours 07..22: [{}]",
+        render_hourly_sparkline(&d.hourly_active_secs, &d.hourly_deep_secs)
+    );
+    if let Some(info) = &recent_domain {
+        println!("  {}", format_domain_line(info, &mut redactor));
+    }
+
+    if !d.projects.is_empty() {
+        println!("\n  Top Projects:");
+        for p in d.projects.iter().take(5) {
+            let name = redactor.project(&p.name);
+            let cat_def = resolve_category(&snap.rules, p.category, p.category_id.as_deref());
+            println!(
+                "    - {:<20} {:>7} ({:>2}%)  deep {:>7}  [{}]",
+                name,
+                fmt_duration(p.total_secs),
+                p.share_pct,
+                fmt_duration(p.deep_secs),
+                cat_def.name
+            );
+        }
+    }
+
+    if !d.apps.is_empty() {
+        println!("\n  Top Apps:");
+        for a in d.apps.iter().take(6) {
+            let app_label = redactor.app_display_name(&a.display_name, a.domain.as_deref());
+            let cat_def = resolve_category(&snap.rules, a.category, a.category_id.as_deref());
+            let tag = if a.is_distraction {
+                format!(" [打断 ×{}]", a.switches)
+            } else if a.is_passive_media {
+                " [影音/会议]".to_string()
+            } else {
+                String::new()
+            };
+            println!(
+                "    - {:<20} {:>7}  {}{}",
+                app_label,
+                fmt_duration(a.total_secs),
+                cat_def.name,
+                tag
+            );
+        }
+    }
+    0
+}
+
+fn run_summary(opts: &AppOptions, days: u32) -> i32 {
+    let (snap, _) = load_cli_snapshot(opts, true);
+    let privacy = snap.config.privacy_mode;
+    let mut redactor = Redactor::new(privacy, snap.config.language);
+    let r = &snap.rhythm;
+
+    if opts.json {
+        let mut out = r.clone();
+        if privacy {
+            for cell in &mut out.heatmap {
+                for (proj, _) in &mut cell.top_projects {
+                    *proj = redactor.project(proj);
+                }
+            }
+            if let Some(pb) = &mut out.personal_best {
+                for (proj, _) in &mut pb.top_projects {
+                    *proj = redactor.project(proj);
+                }
+            }
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+        );
+        return 0;
+    }
+
+    let tail_len = (days as usize).min(r.heatmap.len());
+    let slice = &r.heatmap[r.heatmap.len().saturating_sub(tail_len)..];
+    let sum_active: u32 = slice.iter().map(|c| c.active_secs).sum();
+    let sum_deep: u32 = slice.iter().map(|c| c.deep_focus_secs).sum();
+    let active_days = slice.iter().filter(|c| c.active_secs > 0).count().max(1) as u32;
+    let deep_pct = if sum_active > 0 {
+        ((sum_deep as f64 / sum_active as f64) * 100.0).round() as u32
+    } else {
+        0
+    };
+
+    println!(
+        "DAYDIAL SUMMARY · Last {} days (ending {}){}",
+        days,
+        r.anchor_date,
+        if snap.is_demo { " [DEMO]" } else { "" }
+    );
+    println!(
+        "  Active: {} (avg {}/day) | Deep: {} ({}%) | Streak: {}d (best {}d) | Golden: {:02}:00–{:02}:00",
+        fmt_duration(sum_active),
+        fmt_duration(sum_active / active_days),
+        fmt_duration(sum_deep),
+        deep_pct,
+        r.current_streak_days,
+        r.longest_streak_days,
+        r.golden_window_start_hour,
+        r.golden_window_end_hour
+    );
+    if let Some(pb) = &r.personal_best {
+        println!(
+            "  Personal Best: {} — deep {} (longest {}, active {})",
+            pb.date,
+            fmt_duration(pb.deep_focus_secs),
+            fmt_duration(pb.longest_deep_secs),
+            fmt_duration(pb.active_secs)
+        );
+    }
+    0
+}
+
+fn run_report(
+    opts: &AppOptions,
+    scope: ReportScope,
+    verbosity: ReportVerbosity,
+    copy: bool,
+    out: Option<&PathBuf>,
+) -> i32 {
+    let (snap, _) = load_cli_snapshot(opts, matches!(scope, ReportScope::Weekly));
+    let mut redactor = Redactor::new(snap.config.privacy_mode, snap.config.language);
+    let md = generate_markdown_report(
+        &snap.day,
+        &snap.rhythm,
+        scope,
+        verbosity,
+        &mut redactor,
+        snap.config.language,
+    );
+    if let Some(path) = out {
+        if let Err(e) = std::fs::write(path, &md) {
+            eprintln!("daydial: failed to write {}: {e}", path.display());
+            return 1;
+        }
+    }
+    if copy {
+        let ok = copy_text_to_clipboard(&md);
+        if !ok {
+            eprintln!("daydial: warning — failed to copy to Windows clipboard");
+        }
+    }
+    print!("{md}");
+    if !md.ends_with('\n') {
+        println!();
+    }
+    0
+}
+
+fn run_status(opts: &AppOptions) -> i32 {
+    let (snap, store) = load_cli_snapshot(opts, false);
+    let daemon_running = is_daemon_running();
+    let panel_running = is_panel_running();
+    let live = if opts.demo {
+        snap.live.clone()
+    } else {
+        store.load_live_state()
+    };
+    let date = opts.date.unwrap_or_else(|| {
+        if opts.demo {
+            default_demo_date()
+        } else {
+            Local::now().date_naive()
+        }
+    });
+    let today_segs = if opts.demo {
+        build_demo_today_segments(date)
+    } else {
+        store.read_day_segments(date).unwrap_or_default()
+    };
+    let recent_domain = find_recent_domain(live.as_ref(), &today_segs);
+    let privacy = snap.config.privacy_mode;
+    let mut redactor = Redactor::new(privacy, snap.config.language);
+
+    if opts.json {
+        let mut payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "daemon_running": daemon_running,
+            "panel_running": panel_running,
+            "is_demo": opts.demo,
+            "data_dir": redactor.path(&store.dir().root.display().to_string()),
+            "is_portable": store.dir().is_portable,
+            "privacy_mode": privacy,
+            "browser_uia_enabled": snap.config.collector.enable_browser_uia,
+        });
+        if let Some(info) = &recent_domain {
+            payload["recent_domain"] = serde_json::json!({
+                "domain": redactor.domain(&info.domain),
+                "source": info.source,
+                "is_live": info.is_live,
+            });
+        }
+        if let Some(l) = &live {
+            let mut l_clean = l.clone();
+            if privacy {
+                if let Some(seg) = &mut l_clean.current_segment {
+                    *seg = redactor.redact_segment(seg, seg.cat.unwrap_or_default());
+                }
+            }
+            payload["live"] = serde_json::to_value(l_clean).unwrap_or_default();
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+        return 0;
+    }
+
+    println!("DayDial v{}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "  Daemon:      {} | Panel: {}",
+        if daemon_running {
+            "RUNNING (Local\\DayDialDaemonV1)"
+        } else {
+            "STOPPED"
+        },
+        if panel_running { "OPEN" } else { "CLOSED (0 MB)" }
+    );
+    println!(
+        "  Data Dir:    {} ({})",
+        redactor.path(&store.dir().root.display().to_string()),
+        if store.dir().is_portable {
+            "portable"
+        } else {
+            "local"
+        }
+    );
+    println!(
+        "  Privacy:     {} | Browser UIA: {}",
+        if privacy { "ON" } else { "OFF" },
+        if snap.config.collector.enable_browser_uia {
+            "ON (opt-in)"
+        } else {
+            "OFF (zero-plugin default)"
+        }
+    );
+    if let Some(info) = &recent_domain {
+        println!("  Domain:      {}", format_domain_line(info, &mut redactor));
+    } else if snap.config.collector.enable_browser_uia {
+        println!("  Domain:      地址栏域名 (UIA): 暂未捕获（浏览器驻留 ≥2s 后自动识别主机名）");
+    }
+    if let Some(l) = &live {
+        let cur = l
+            .current_segment
+            .as_ref()
+            .map(|s| {
+                let lbl = s
+                    .proj
+                    .as_deref()
+                    .map(|p| redactor.project(p))
+                    .unwrap_or_else(|| redactor.app_display_name(&s.name, s.dom.as_deref()));
+                format!("{lbl} ({})", fmt_duration(l.current_focus_streak_secs))
+            })
+            .unwrap_or_else(|| "—".to_string());
+        let deep_pct = deep_ratio_pct(l.today_deep_secs, l.today_active_secs);
+        println!(
+            "  Live State:  {:?}{} | Current: {} | Today: {} | Deep: {} ({}%)",
+            l.afk_state,
+            if l.tracking_paused { " [PAUSED]" } else { "" },
+            cur,
+            fmt_duration(l.today_active_secs),
+            fmt_duration(l.today_deep_secs),
+            deep_pct
+        );
+    }
+    0
+}
+
+fn run_export(
+    opts: &AppOptions,
+    format: ExportFormat,
+    scope: ReportScope,
+    out: Option<&PathBuf>,
+) -> i32 {
+    let (snap, store) = load_cli_snapshot(opts, matches!(scope, ReportScope::Weekly));
+    let privacy = snap.config.privacy_mode;
+    let theme = snap.config.theme;
+    let mut redactor = Redactor::new(privacy, snap.config.language);
+
+    match format {
+        ExportFormat::Json => {
+            let content = export_day_json(&snap.day, &mut redactor);
+            write_or_print(out, content.as_bytes())
+        }
+        ExportFormat::Csv => {
+            let date = opts.date.unwrap_or_else(|| {
+                if opts.demo {
+                    default_demo_date()
+                } else {
+                    Local::now().date_naive()
+                }
+            });
+            let segs = if opts.demo {
+                build_demo_today_segments(date)
+            } else {
+                store.read_day_segments(date).unwrap_or_default()
+            };
+            let content = export_segments_csv(&segs, &mut redactor);
+            write_or_print(out, content.as_bytes())
+        }
+        ExportFormat::Markdown => {
+            let content = generate_markdown_report(
+                &snap.day,
+                &snap.rhythm,
+                scope,
+                ReportVerbosity::Detailed,
+                &mut redactor,
+                LanguageMode::Auto,
+            );
+            write_or_print(out, content.as_bytes())
+        }
+        ExportFormat::Svg => {
+            let mut card = build_focus_card_data_with_rules(
+                &snap.day,
+                &snap.rhythm,
+                &snap.rules,
+                scope,
+                privacy,
+            );
+            if privacy {
+                card = redactor.redact_focus_card(&card);
+            }
+            let svg = render_focus_card_svg(&card, theme);
+            write_or_print(out, svg.as_bytes())
+        }
+        ExportFormat::Png => {
+            let Some(path) = out else {
+                eprintln!("daydial export --format png requires --out <path.png> (or --png <path.png>)");
+                return 2;
+            };
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            let com_ok = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                )
+                .is_ok()
+            };
+            let res = (|| -> windows::core::Result<()> {
+                let factories = daydial_ui::d2d::D2DFactories::new()?;
+                let fonts = daydial_ui::d2d::Fonts::new(&factories)?;
+                fonts.prewarm(&factories)?;
+                daydial_ui::PanelView::export_focus_card_png(
+                    &factories,
+                    &fonts,
+                    &snap,
+                    scope,
+                    theme,
+                    privacy,
+                    path.clone(),
+                )
+            })();
+            if com_ok {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+            match res {
+                Ok(()) => {
+                    println!("Exported PNG Focus Card: {}", path.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("daydial: PNG export failed: {e}");
+                    1
+                }
+            }
+        }
+    }
+}
+
+fn fmt_unix_hhmm(ts: i64) -> String {
+    Local
+        .timestamp_opt(ts, 0)
+        .earliest()
+        .map(|dt| dt.format("%H:%M").to_string())
+        .unwrap_or_else(|| "??:??".to_string())
+}
+
+fn run_search(opts: &AppOptions, query: &str, days: u32) -> i32 {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "daydial search: missing <query> (usage: daydial search <keyword> [--days 30] [--privacy] [--json])"
+        );
+        return 2;
+    }
+    let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+    let store = DataStore::new(dir);
+    let cfg = store.load_config();
+    let rules = store.load_rules();
+    let privacy = opts.privacy.unwrap_or(cfg.privacy_mode);
+    let hits = search_history(&store, trimmed, days, &rules, privacy);
+
+    if opts.json {
+        let payload = serde_json::json!({
+            "query": if privacy { "<redacted>" } else { trimmed },
+            "days": days,
+            "privacy_mode": privacy,
+            "count": hits.len(),
+            "hits": hits,
+        });
+        let _ = writeln!(
+            std::io::stdout(),
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+        return 0;
+    }
+
+    let total_secs: u32 = hits.iter().map(|h| h.duration_secs).sum();
+    let badge = if privacy { " [PRIVACY]" } else { "" };
+    let q_disp = if privacy { "<redacted>" } else { trimmed };
+    let _ = writeln!(
+        std::io::stdout(),
+        "DAYDIAL SEARCH · \"{q_disp}\" (last {days}d){badge} — {} hits, total {}",
+        hits.len(),
+        fmt_duration(total_secs)
+    );
+    for h in hits.iter().take(40) {
+        let proj = h
+            .project
+            .as_deref()
+            .map(|p| format!(" [{p}]"))
+            .unwrap_or_default();
+        let dom = h
+            .domain
+            .as_deref()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+        let title_part = if h.title.trim().is_empty() {
+            String::new()
+        } else {
+            let clean: String = h.title.chars().take(60).collect();
+            format!(" — {clean}")
+        };
+        let _ = writeln!(
+            std::io::stdout(),
+            "  {} {}–{} {:>6}  {}{}{}{}",
+            h.date,
+            fmt_unix_hhmm(h.start_unix),
+            fmt_unix_hhmm(h.end_unix),
+            fmt_duration(h.duration_secs),
+            h.display_name,
+            dom,
+            proj,
+            title_part
+        );
+    }
+    if hits.len() > 40 {
+        let _ = writeln!(
+            std::io::stdout(),
+            "  ... and {} more hits (pass --json for full list)",
+            hits.len() - 40
+        );
+    }
+    0
+}
+
+fn run_purge(
+    opts: &AppOptions,
+    app: Option<&str>,
+    date: Option<NaiveDate>,
+    before_days: Option<u32>,
+) -> i32 {
+    if app.is_none() && date.is_none() && before_days.is_none() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "daydial purge: specify at least one target: --app <exe> | --date <YYYY-MM-DD> | --before <days>"
+        );
+        return 2;
+    }
+    let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+    let store = DataStore::new(dir);
+
+    let mut summary = serde_json::Map::new();
+    if let Some(d) = date {
+        match purge_date(&store, d) {
+            Ok(removed) => {
+                summary.insert("date".into(), serde_json::json!(d.format("%Y-%m-%d").to_string()));
+                summary.insert("date_segments_removed".into(), serde_json::json!(removed));
+                if !opts.json {
+                    let _ = writeln!(
+                        std::io::stdout(),
+                        "Purged date {}: {} segments removed",
+                        d.format("%Y-%m-%d"),
+                        removed
+                    );
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "daydial purge --date failed: {e}");
+                return 1;
+            }
+        }
+    }
+    if let Some(exe) = app {
+        match purge_app(&store, exe) {
+            Ok((files, removed)) => {
+                summary.insert("app".into(), serde_json::json!(exe));
+                summary.insert("app_files_modified".into(), serde_json::json!(files));
+                summary.insert("app_segments_removed".into(), serde_json::json!(removed));
+                if !opts.json {
+                    let _ = writeln!(
+                        std::io::stdout(),
+                        "Purged app {}: {} segments removed across {} daily files",
+                        exe, removed, files
+                    );
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "daydial purge --app failed: {e}");
+                return 1;
+            }
+        }
+    }
+    if let Some(keep_days) = before_days {
+        match purge_before_days(&store, keep_days) {
+            Ok(files) => {
+                summary.insert("keep_days".into(), serde_json::json!(keep_days));
+                summary.insert("before_files_removed".into(), serde_json::json!(files));
+                if !opts.json {
+                    let _ = writeln!(
+                        std::io::stdout(),
+                        "Purged history older than {} days: {} daily files removed",
+                        keep_days, files
+                    );
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "daydial purge --before failed: {e}");
+                return 1;
+            }
+        }
+    }
+    if opts.json {
+        let _ = writeln!(
+            std::io::stdout(),
+            "{}",
+            serde_json::to_string_pretty(&serde_json::Value::Object(summary))
+                .unwrap_or_else(|_| "{}".into())
+        );
+    }
+    0
+}
+
+fn run_doctor(opts: &AppOptions) -> i32 {
+    let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+    let store = DataStore::new(dir.clone());
+    let cfg = store.load_config();
+    let rules = store.load_rules();
+    let privacy = opts.privacy.unwrap_or(cfg.privacy_mode);
+    let redactor = Redactor::new(privacy, cfg.language);
+
+    let exe_path = std::env::current_exe().ok();
+    let exe_bytes = exe_path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let exe_mib = exe_bytes as f64 / (1024.0 * 1024.0);
+    let exe_disp = exe_path
+        .as_ref()
+        .map(|p| redactor.path(&p.display().to_string()))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let dir_exists = dir.root.is_dir();
+    let dir_writable = dir_exists
+        && std::fs::metadata(&dir.root)
+            .map(|m| !m.permissions().readonly())
+            .unwrap_or(false);
+    let dates = store.list_event_dates();
+    let total_jsonl_bytes: u64 = dates
+        .iter()
+        .filter_map(|d| std::fs::metadata(dir.event_file_for(*d)).ok())
+        .map(|m| m.len())
+        .sum();
+    let daemon_running = is_daemon_running();
+    let panel_running = is_panel_running();
+    let autostart = is_autostart_enabled();
+    let goal_hours = (cfg.collector.daily_deep_goal_secs as f64 / 3600.0 * 10.0).round() / 10.0;
+
+    if opts.json {
+        let payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "exe_path": exe_disp,
+            "exe_bytes": exe_bytes,
+            "data_dir": redactor.path(&dir.root.display().to_string()),
+            "is_portable": dir.is_portable,
+            "data_dir_exists": dir_exists,
+            "data_dir_writable": dir_writable,
+            "daily_jsonl_files": dates.len(),
+            "daily_jsonl_bytes": total_jsonl_bytes,
+            "daemon_running": daemon_running,
+            "panel_running": panel_running,
+            "autostart": autostart,
+            "enable_browser_uia": cfg.collector.enable_browser_uia,
+            "record_window_titles": cfg.collector.record_window_titles,
+            "daily_deep_goal_secs": cfg.collector.daily_deep_goal_secs,
+            "ignore_apps_count": rules.ignore_apps.len(),
+            "categories_count": rules.categories.len(),
+            "rules_count": rules.rules.len(),
+            "zero_network_local_only": true,
+        });
+        let _ = writeln!(
+            std::io::stdout(),
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+        return 0;
+    }
+
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "DAYDIAL DOCTOR · v{}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(out, "  Binary:       {} ({:.2} MiB)", exe_disp, exe_mib);
+    let _ = writeln!(
+        out,
+        "  Data Dir:     {} ({}, exists={}, writable={})",
+        redactor.path(&dir.root.display().to_string()),
+        if dir.is_portable { "portable" } else { "local" },
+        dir_exists,
+        dir_writable
+    );
+    let _ = writeln!(
+        out,
+        "  History:      {} daily JSONL files ({:.1} KiB)",
+        dates.len(),
+        total_jsonl_bytes as f64 / 1024.0
+    );
+    let _ = writeln!(
+        out,
+        "  Processes:    Daemon {} | Panel {} | Autostart {}",
+        if daemon_running { "RUNNING" } else { "STOPPED" },
+        if panel_running { "OPEN" } else { "CLOSED (0 MB)" },
+        if autostart { "ON" } else { "OFF" }
+    );
+    let _ = writeln!(
+        out,
+        "  Collector:    Browser UIA {} | Record Titles {} | Deep Goal {:.1}h | Ignored Apps {}",
+        if cfg.collector.enable_browser_uia { "ON" } else { "OFF" },
+        if cfg.collector.record_window_titles { "ON" } else { "OFF (title-less)" },
+        goal_hours,
+        rules.ignore_apps.len()
+    );
+    let _ = writeln!(
+        out,
+        "  Isolation:    Pure local, zero network crates/DLLs; daemon loads 0 D2D/DWrite/WARP/WIC DLLs"
+    );
+    0
+}
+
+fn write_or_print(out: Option<&PathBuf>, bytes: &[u8]) -> i32 {
+    if let Some(path) = out {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Err(e) = std::fs::write(path, bytes) {
+            let _ = writeln!(std::io::stderr(), "daydial: failed to write {}: {e}", path.display());
+            return 1;
+        }
+        let _ = writeln!(std::io::stdout(), "Exported: {}", path.display());
+        0
+    } else {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(bytes);
+        if !bytes.ends_with(b"\n") {
+            let _ = out.write_all(b"\n");
+        }
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_subcommands_and_flags() {
+        let o = parse_args_from(["today", "--demo", "--privacy", "--json"]);
+        assert_eq!(o.mode, RunMode::Cli(CliCommand::Today));
+        assert!(o.demo && o.privacy == Some(true) && o.json);
+
+        let o = parse_args_from(["report", "--weekly", "--detailed", "--privacy", "--copy"]);
+        assert_eq!(
+            o.mode,
+            RunMode::Cli(CliCommand::Report {
+                scope: ReportScope::Weekly,
+                verbosity: ReportVerbosity::Detailed,
+                copy: true,
+                out: None,
+            })
+        );
+
+        let o = parse_args_from(["export", "--svg", "out.svg", "--dark", "--privacy"]);
+        assert_eq!(
+            o.mode,
+            RunMode::Cli(CliCommand::Export {
+                format: ExportFormat::Svg,
+                scope: ReportScope::Daily,
+                out: Some(PathBuf::from("out.svg")),
+            })
+        );
+        assert_eq!(o.theme, Some(ThemeMode::Obsidian));
+
+        let o = parse_args_from(["--demo"]);
+        assert_eq!(o.mode, RunMode::Panel);
+        assert!(o.demo);
+
+        let o = parse_args_from(["--capture", "shots", "--demo", "--allow-multiple"]);
+        assert_eq!(o.mode, RunMode::Capture);
+        assert_eq!(o.capture_dir, Some(PathBuf::from("shots")));
+        assert!(o.allow_multiple);
+    }
+
+    #[test]
+    fn export_format_flags_never_swallow_subsequent_flags() {
+        let o = parse_args_from(["export", "--demo", "--md", "--privacy", "--out", "foo.md"]);
+        assert_eq!(
+            o.mode,
+            RunMode::Cli(CliCommand::Export {
+                format: ExportFormat::Markdown,
+                scope: ReportScope::Daily,
+                out: Some(PathBuf::from("foo.md")),
+            })
+        );
+        assert!(o.demo);
+        assert_eq!(o.privacy, Some(true));
+
+        let o = parse_args_from([
+            "export",
+            "--demo",
+            "--svg",
+            "--dark",
+            "--privacy",
+            "--out",
+            "foo.svg",
+        ]);
+        assert_eq!(
+            o.mode,
+            RunMode::Cli(CliCommand::Export {
+                format: ExportFormat::Svg,
+                scope: ReportScope::Daily,
+                out: Some(PathBuf::from("foo.svg")),
+            })
+        );
+        assert_eq!(o.theme, Some(ThemeMode::Obsidian));
+        assert_eq!(o.privacy, Some(true));
+
+        let o = parse_args_from(["export", "--demo", "--json", "--privacy", "--out", "a.json"]);
+        assert_eq!(
+            o.mode,
+            RunMode::Cli(CliCommand::Export {
+                format: ExportFormat::Json,
+                scope: ReportScope::Daily,
+                out: Some(PathBuf::from("a.json")),
+            })
+        );
+        assert_eq!(o.privacy, Some(true));
+    }
+
+    #[test]
+    fn demo_csv_export_is_populated_and_zero_leak_under_privacy() {
+        let segs = build_demo_today_segments(default_demo_date());
+        assert!(segs.len() >= 10, "demo today segments should be populated");
+        let mut r = Redactor::new(true, LanguageMode::Zh);
+        let csv = export_segments_csv(&segs, &mut r);
+        assert!(csv.lines().count() > 10);
+        for secret in ["daydial-rs", "Q4-架构设计", "gauge", "byteatlas", "github.com", "bilibili.com"] {
+            assert!(!csv.contains(secret), "CSV leaked secret '{secret}'");
+        }
+    }
+
+    #[test]
+    fn duration_and_sod_formatting() {
+        assert_eq!(fmt_duration(0), "0m");
+        assert_eq!(fmt_duration(30), "<1m");
+        assert_eq!(fmt_duration(47 * 60), "47m");
+        assert_eq!(fmt_duration(6810), "1h 54m");
+        assert_eq!(fmt_duration(6 * 3600 + 5 * 60), "6h 05m");
+        assert_eq!(fmt_sod_hhmm(10 * 3600 + 15 * 60), "10:15");
+    }
+
+    #[test]
+    fn recent_domain_prefers_uia_and_redacts_under_privacy() {
+        use daydial_core::model::{Category, SegmentState};
+
+        let make_seg = |app: &str, dom: Option<&str>, src: Option<DomainSource>| ActivitySegment {
+            v: 1,
+            s: 1000,
+            e: 1120,
+            app: app.into(),
+            name: app.into(),
+            title: "page".into(),
+            proj: None,
+            dom: dom.map(Into::into),
+            src,
+            cat: Some(Category::ResearchWeb),
+            state: SegmentState::Active,
+        };
+
+        let segs = vec![
+            make_seg("msedge.exe", Some("github.com"), Some(DomainSource::Title)),
+            make_seg("msedge.exe", Some("rust-lang.org"), Some(DomainSource::Uia)),
+            make_seg("WindowsTerminal.exe", None, None),
+        ];
+        // Live window is terminal (user switched to run `daydial status`), recent persisted UIA domain wins!
+        let live_term = LiveState {
+            current_segment: Some(make_seg("WindowsTerminal.exe", None, None)),
+            ..LiveState::default()
+        };
+        let info = find_recent_domain(Some(&live_term), &segs).expect("recent UIA domain");
+        assert_eq!(info.domain, "rust-lang.org");
+        assert_eq!(info.source, DomainSource::Uia);
+        assert!(!info.is_live);
+
+        let mut plain = Redactor::new(false, LanguageMode::Zh);
+        let plain_line = format_domain_line(&info, &mut plain);
+        assert!(plain_line.contains("UIA") && plain_line.contains("rust-lang.org"));
+
+        let mut priv_redactor = Redactor::new(true, LanguageMode::Zh);
+        let priv_line = format_domain_line(&info, &mut priv_redactor);
+        assert!(priv_line.contains("UIA"));
+        assert!(!priv_line.contains("rust-lang.org"), "UIA domain leaked under --privacy: {priv_line}");
+
+        // Live UIA domain takes top priority over persisted segments
+        let live_browser = LiveState {
+            current_segment: Some(make_seg("chrome.exe", Some("docs.rs"), Some(DomainSource::Uia))),
+            ..LiveState::default()
+        };
+        let live_info = find_recent_domain(Some(&live_browser), &segs).expect("live UIA domain");
+        assert_eq!(live_info.domain, "docs.rs");
+        assert!(live_info.is_live);
+    }
+
+    #[test]
+    fn parse_search_purge_and_doctor_subcommands() {
+        let s = parse_args_from(["search", "rust-lang", "--days", "14", "--privacy", "--json"]);
+        assert_eq!(
+            s.mode,
+            RunMode::Cli(CliCommand::Search {
+                query: "rust-lang".into(),
+                days: 14,
+            })
+        );
+        assert_eq!(s.privacy, Some(true));
+        assert!(s.json);
+
+        let s_def = parse_args_from(["search", "daydial"]);
+        assert_eq!(
+            s_def.mode,
+            RunMode::Cli(CliCommand::Search {
+                query: "daydial".into(),
+                days: 30,
+            })
+        );
+
+        let p = parse_args_from([
+            "purge",
+            "--app",
+            "wechat.exe",
+            "--date",
+            "2026-12-01",
+            "--before",
+            "90",
+        ]);
+        assert_eq!(
+            p.mode,
+            RunMode::Cli(CliCommand::Purge {
+                app: Some("wechat.exe".into()),
+                date: NaiveDate::from_ymd_opt(2026, 12, 1),
+                before_days: Some(90),
+            })
+        );
+
+        let d = parse_args_from(["doctor", "--json", "--privacy"]);
+        assert_eq!(d.mode, RunMode::Cli(CliCommand::Doctor));
+        assert!(d.json);
+        assert_eq!(d.privacy, Some(true));
+    }
+
+    #[test]
+    fn cli_search_purge_and_doctor_execute_cleanly_on_temp_store() {
+        use daydial_core::model::{Category, SegmentState};
+
+        let tmp = std::env::temp_dir().join(format!("daydial-app-cli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = DataStore::new(DataDir::resolve(Some(tmp.clone()), false));
+        let today = Local::now().date_naive();
+        let start = Local::now().timestamp() - 600;
+        let seg = ActivitySegment {
+            v: 1,
+            s: start,
+            e: start + 300,
+            app: "secretapp.exe".into(),
+            name: "SecretApp".into(),
+            title: "confidential-roadmap.md".into(),
+            proj: Some("secret-proj".into()),
+            dom: None,
+            src: None,
+            cat: Some(Category::Engineering),
+            state: SegmentState::Active,
+        };
+        store.append_segments(&[seg]).expect("seed segment");
+
+        let mut opts = AppOptions::default();
+        opts.data_dir = Some(tmp.clone());
+        opts.privacy = Some(true);
+        opts.json = true;
+
+        assert_eq!(run_search(&opts, "confidential", 7), 0);
+        assert_eq!(run_doctor(&opts), 0);
+        assert_eq!(run_purge(&opts, Some("secretapp.exe"), None, None), 0);
+        assert!(store.read_day_segments(today).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

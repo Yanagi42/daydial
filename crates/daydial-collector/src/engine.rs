@@ -1,0 +1,2932 @@
+//! Collector engine orchestrator tying `daydial-hook-pump`, `daydial-collector`,
+//! optional `daydial-uia`, UWP unwrapping, 3-signal AFK, zero-plugin title parsing,
+//! 1.5s debounce / 5s anti-starvation / midnight split, and `daydial-core::storage` together.
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
+use daydial_core::analytics::analyze_day;
+use daydial_core::model::{
+    ActivitySegment, AfkState, AppConfig, CapsuleStatus, Category, DomainSource, LiveCapsuleState,
+    LiveState, RulesConfig, SegmentState,
+};
+use daydial_core::rules::RuleEngine;
+use daydial_core::storage::{DataDir, DataStore};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+
+use crate::afk::{AfkAction, AfkMachine, OsClock, OsIdleProbe};
+use crate::hook::{HookPumpHandle, OverflowTracker};
+use crate::title::{build_activity_key, clean_title, fnv1a_64, parse_window_context};
+use crate::traits::{
+    ActivityKey, Clock, CollectorEvent, IdleProbe, ParsedContext, ProcessResolution, RawHwnd,
+    SegmentSink, SessionEventSource, WindowInfo, WindowInspector,
+};
+use crate::uia::UiaReaderHandle;
+use crate::uwp::Win32WindowInspector;
+
+const CHANNEL_CAPACITY: usize = 256;
+const RETROACTIVE_UIA_WINDOW_SECS: i64 = 5;
+const UWP_FOLLOWUP_FIRST_MS: u64 = 300;
+const UWP_FOLLOWUP_SECOND_MS: u64 = 1200;
+const RECORDED_APP_PATHS_CAP: usize = 512;
+
+/// Launch options passed by `daydial-app::daemon_host` when starting the collector service.
+#[derive(Debug, Clone)]
+pub struct CollectorOptions {
+    pub data_dir: DataDir,
+    pub config: AppConfig,
+    pub rules: RulesConfig,
+    /// Resident capsule HWND to notify via `PostMessageW` when `LiveCapsuleState` updates.
+    pub notify_hwnd: Option<RawHwnd>,
+    /// Custom `WM_APP_COLLECTOR_EVENT` message ID for UI wakeup.
+    pub notify_msg: u32,
+    /// Optional `WM_APP_DATA_UPDATED` message ID forwarded to `DayDialPanelClass`.
+    pub panel_data_msg: u32,
+}
+
+// ============================================================================
+// Pure, Headless-Testable `CollectorEngine`
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct ActiveTrack {
+    key: ActivityKey,
+    hwnd: RawHwnd,
+    title_hash: u64,
+    start_unix: i64,
+    last_seen_mono: Duration,
+    segment: ActivitySegment,
+    is_browser: bool,
+    is_media_or_meeting: bool,
+    uwp_unresolved: bool,
+    uia_probed: bool,
+    uia_stable_since_mono: Duration,
+    last_checkpoint_mono: Duration,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCandidate {
+    key: ActivityKey,
+    hwnd: RawHwnd,
+    title_hash: u64,
+    info: WindowInfo,
+    ctx: ParsedContext,
+    cleaned_title: String,
+    first_seen_mono: Duration,
+    candidate_start_unix: i64,
+    deadline_mono: Duration,
+}
+
+#[derive(Debug, Clone)]
+struct RecentCommit {
+    hwnd: RawHwnd,
+    title_hash: u64,
+    committed_at_unix: i64,
+    segment: ActivitySegment,
+}
+
+/// Platform-independent collector core driving debounce, UWP splash re-inspect,
+/// 3-signal AFK, midnight splits, opt-in UIA dwell, and live state projection.
+pub struct CollectorEngine {
+    config: AppConfig,
+    rules: RuleEngine,
+    afk: AfkMachine,
+    paused: bool,
+    /// Optional monotonic deadline for timed pause (`None` = indefinite pause when `paused == true`).
+    paused_until_mono: Option<Duration>,
+    active: Option<ActiveTrack>,
+    pending: Option<PendingCandidate>,
+    recent_commit: Option<RecentCommit>,
+    today_date: NaiveDate,
+    today_committed: Vec<ActivitySegment>,
+    focus_streak_start_unix: Option<i64>,
+    last_live_push_mono: Option<Duration>,
+    /// Active away span `(start_unix, Idle | Locked | Sleep)` recorded on AFK/Lock/DisplayOff
+    /// and committed as a midnight-split `__system__` segment upon resume or shutdown.
+    away_span: Option<(i64, SegmentState)>,
+    /// One-shot follow-up re-inspection timestamps (`+300ms`, `+1200ms`) for UWP splash
+    /// attachment and Start Menu / shell handoff recovery (empty in steady state -> 0% CPU).
+    followup_checks: Vec<Duration>,
+    /// Last HWND returned by `inspector.foreground_hwnd()` for zero-cost drift detection.
+    last_polled_fg_hwnd: Option<RawHwnd>,
+    /// Bounded dedup set of lowercase `exe_basename`s already recorded to `cache/app_paths.json`.
+    recorded_app_paths: HashSet<String>,
+    app_path_recorder: Option<Box<dyn FnMut(&str, &str) + Send>>,
+    uia_trigger: Option<Box<dyn FnMut(RawHwnd, u64, String) + Send>>,
+}
+
+impl CollectorEngine {
+    pub fn new(config: AppConfig, rules: RulesConfig, today: NaiveDate) -> Self {
+        let afk = AfkMachine::new(config.collector.clone());
+        Self {
+            config,
+            rules: RuleEngine::from_config(rules),
+            afk,
+            paused: false,
+            paused_until_mono: None,
+            active: None,
+            pending: None,
+            recent_commit: None,
+            today_date: today,
+            today_committed: Vec::new(),
+            focus_streak_start_unix: None,
+            last_live_push_mono: None,
+            away_span: None,
+            followup_checks: Vec::new(),
+            last_polled_fg_hwnd: None,
+            recorded_app_paths: HashSet::new(),
+            app_path_recorder: None,
+            uia_trigger: None,
+        }
+    }
+
+    /// Pre-seeds known `exe_basename`s (e.g. from `cache/app_paths.json` at daemon startup)
+    /// so steady-state observation performs zero disk I/O for already-cached executables.
+    pub fn seed_recorded_app_paths<I: IntoIterator<Item = String>>(&mut self, keys: I) {
+        for key in keys {
+            if self.recorded_app_paths.len() >= RECORDED_APP_PATHS_CAP {
+                break;
+            }
+            let norm = key.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                self.recorded_app_paths.insert(norm);
+            }
+        }
+    }
+
+    /// Attaches a lazy callback invoked at most once per unseen `exe_basename` when a real
+    /// `ProcessResolution::FullPath` is observed (used to persist `cache/app_paths.json`).
+    pub fn set_app_path_recorder<F>(&mut self, f: Option<F>)
+    where
+        F: FnMut(&str, &str) + Send + 'static,
+    {
+        self.app_path_recorder = f.map(|cb| Box::new(cb) as Box<dyn FnMut(&str, &str) + Send>);
+    }
+
+    /// Seeds already-persisted today segments (e.g. after daemon restart mid-day) so live
+    /// capsule counters match the day's real totals from the first second.
+    pub fn seed_today_segments(&mut self, segments: Vec<ActivitySegment>) {
+        self.today_committed = segments;
+    }
+
+    /// Attaches a callback invoked ONLY when `enable_browser_uia == true` and a browser
+    /// `(hwnd, title_hash)` has dwelled continuously for `>= uia_dwell_ms`.
+    pub fn set_uia_trigger<F>(&mut self, f: Option<F>)
+    where
+        F: FnMut(RawHwnd, u64, String) + Send + 'static,
+    {
+        self.uia_trigger = f.map(|cb| Box::new(cb) as Box<dyn FnMut(RawHwnd, u64, String) + Send>);
+    }
+
+    pub fn afk_state(&self) -> AfkState {
+        self.afk.state()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Remaining timed-pause duration in seconds, or `None` when not paused / paused indefinitely.
+    pub fn pause_remaining_secs(&self, now_mono: Duration) -> Option<u32> {
+        if !self.paused {
+            return None;
+        }
+        let until = self.paused_until_mono?;
+        let rem = until.saturating_sub(now_mono).as_secs();
+        if rem == 0 {
+            None
+        } else {
+            Some(rem.min(u32::MAX as u64) as u32)
+        }
+    }
+
+    /// Pauses collection indefinitely (`duration == None`) or for a fixed duration (`Some(dur)`).
+    pub fn pause_for<S: SegmentSink>(
+        &mut self,
+        duration: Option<Duration>,
+        now_mono: Duration,
+        now_unix: i64,
+        sink: &mut S,
+    ) {
+        self.paused = true;
+        self.paused_until_mono = duration.filter(|d| !d.is_zero()).map(|d| now_mono + d);
+        self.pending = None;
+        self.focus_streak_start_unix = None;
+        self.close_active_at(now_unix, sink);
+        sink.on_flush();
+        self.push_live(now_unix, now_mono, sink);
+    }
+
+    /// Resumes collection immediately (clears any timed pause deadline) and re-probes foreground.
+    pub fn resume_tracking<W: WindowInspector, S: SegmentSink>(
+        &mut self,
+        now_mono: Duration,
+        now_unix: i64,
+        inspector: &mut W,
+        sink: &mut S,
+    ) {
+        let was_paused = self.paused;
+        self.paused = false;
+        self.paused_until_mono = None;
+        if was_paused && !self.afk.is_hard_stopped() {
+            if let Some(fg) = inspector.foreground_hwnd() {
+                self.observe_hwnd(fg, now_mono, now_unix, inspector, sink);
+                return;
+            }
+        }
+        self.push_live(now_unix, now_mono, sink);
+    }
+
+    pub fn active_segment(&self) -> Option<&ActivitySegment> {
+        self.active.as_ref().map(|a| &a.segment)
+    }
+
+    pub fn update_config(&mut self, config: AppConfig) {
+        let was_uia = self.config.collector.enable_browser_uia;
+        let now_uia = config.collector.enable_browser_uia;
+        self.afk.update_config(config.collector.clone());
+        self.config = config;
+        if !was_uia && now_uia {
+            if let Some(act) = &mut self.active {
+                if act.is_browser {
+                    act.uia_probed = false;
+                }
+            }
+        }
+    }
+
+    pub fn set_browser_uia_enabled(&mut self, enabled: bool) {
+        let was_uia = self.config.collector.enable_browser_uia;
+        self.config.collector.enable_browser_uia = enabled;
+        self.afk.update_config(self.config.collector.clone());
+        if !was_uia && enabled {
+            if let Some(act) = &mut self.active {
+                if act.is_browser {
+                    act.uia_probed = false;
+                }
+            }
+        }
+    }
+
+    pub fn is_browser_uia_enabled(&self) -> bool {
+        self.config.collector.enable_browser_uia
+    }
+
+    pub fn update_rules(&mut self, rules: RulesConfig) {
+        self.rules = RuleEngine::from_config(rules);
+    }
+
+    /// Computes next kernel sleep duration for `recv_timeout`:
+    /// returns `None` (`INFINITE` wait -> `0.0%` CPU) when locked/sleeping/indefinitely paused!
+    pub fn next_wait_timeout(&self, now_mono: Duration) -> Option<Duration> {
+        if self.paused {
+            return self.paused_until_mono.map(|until| {
+                until
+                    .saturating_sub(now_mono)
+                    .min(Duration::from_secs(30))
+            });
+        }
+        if self.afk.is_hard_stopped() || self.afk.state() == AfkState::Locked {
+            return None;
+        }
+        let mut best: Option<Duration> = self.afk.next_poll_interval();
+
+        if let Some(&next_fu) = self.followup_checks.iter().min() {
+            let rem = next_fu.saturating_sub(now_mono);
+            best = Some(match best {
+                Some(b) => b.min(rem),
+                None => rem,
+            });
+        }
+
+        if let Some(pend) = &self.pending {
+            let rem = pend.deadline_mono.saturating_sub(now_mono);
+            best = Some(match best {
+                Some(b) => b.min(rem),
+                None => rem,
+            });
+        }
+
+        if self.config.collector.enable_browser_uia {
+            if let Some(act) = &self.active {
+                if act.is_browser && !act.uia_probed {
+                    let dwell = Duration::from_millis(self.config.collector.uia_dwell_ms as u64);
+                    let due = act.uia_stable_since_mono + dwell;
+                    let rem = due.saturating_sub(now_mono);
+                    best = Some(match best {
+                        Some(b) => b.min(rem),
+                        None => rem,
+                    });
+                }
+            }
+        }
+
+        if let Some(act) = &self.active {
+            let cp = Duration::from_secs(self.config.collector.checkpoint_secs.max(5) as u64);
+            let due = act.last_checkpoint_mono + cp;
+            let rem = due.saturating_sub(now_mono);
+            best = Some(match best {
+                Some(b) => b.min(rem),
+                None => rem,
+            });
+        }
+
+        best
+    }
+
+    /// Processes one incoming `CollectorEvent`. Returns `true` if `Shutdown` was received.
+    pub fn handle_event<C, W, I, S>(
+        &mut self,
+        event: CollectorEvent,
+        clock: &C,
+        inspector: &mut W,
+        probe: &mut I,
+        sink: &mut S,
+    ) -> bool
+    where
+        C: Clock,
+        W: WindowInspector,
+        I: IdleProbe,
+        S: SegmentSink,
+    {
+        let now_wall = clock.now_wall();
+        let now_unix = now_wall.timestamp();
+        let now_mono = clock.now_mono();
+        self.roll_day_if_needed(now_wall.date_naive());
+
+        match event {
+            CollectorEvent::ForegroundChanged { hwnd, at_mono }
+            | CollectorEvent::TitleChanged { hwnd, at_mono } => {
+                if self.paused || self.afk.is_hard_stopped() {
+                    return false;
+                }
+                if self.afk.state() == AfkState::Idle {
+                    // Any foreground/title event wakes from Idle immediately if input also occurred
+                    let action = self.afk.evaluate(
+                        clock,
+                        probe,
+                        self.current_is_media_or_meeting(),
+                        self.active.as_ref().map(|a| a.start_unix),
+                    );
+                    self.apply_afk_action(action, now_unix, now_mono, inspector, sink);
+                    if self.afk.state() == AfkState::Idle {
+                        return false;
+                    }
+                }
+                self.afk.note_activity(now_unix, now_mono);
+                self.observe_hwnd(hwnd, at_mono, now_unix, inspector, sink);
+            }
+            CollectorEvent::SessionLocked { .. } => {
+                let idle_secs = self.current_idle_secs(clock, probe);
+                let action = self.afk.on_session_locked(
+                    now_unix,
+                    idle_secs,
+                    self.active.as_ref().map(|a| a.start_unix),
+                );
+                self.apply_afk_action(action, now_unix, now_mono, inspector, sink);
+            }
+            CollectorEvent::SessionUnlocked { .. } => {
+                let action = self.afk.on_session_unlocked(now_unix);
+                self.apply_afk_action(action, now_unix, now_mono, inspector, sink);
+            }
+            CollectorEvent::DisplayOff { .. } => {
+                let idle_secs = self.current_idle_secs(clock, probe);
+                let action = self.afk.on_display_off(
+                    now_unix,
+                    idle_secs,
+                    self.active.as_ref().map(|a| a.start_unix),
+                );
+                self.apply_afk_action(action, now_unix, now_mono, inspector, sink);
+            }
+            CollectorEvent::DisplayOn { .. } => {
+                let action = self.afk.on_display_on(now_unix);
+                self.apply_afk_action(action, now_unix, now_mono, inspector, sink);
+            }
+            CollectorEvent::SystemSuspend { .. } => {
+                let idle_secs = self.current_idle_secs(clock, probe);
+                let action = self.afk.on_system_suspend(
+                    now_unix,
+                    idle_secs,
+                    self.active.as_ref().map(|a| a.start_unix),
+                );
+                self.apply_afk_action(action, now_unix, now_mono, inspector, sink);
+            }
+            CollectorEvent::SystemResume { .. } => {
+                let action = self.afk.on_system_resume(now_unix);
+                self.apply_afk_action(action, now_unix, now_mono, inspector, sink);
+            }
+            CollectorEvent::DomainEnriched {
+                hwnd,
+                title_hash,
+                domain,
+            } => {
+                self.apply_domain_enrichment(hwnd, title_hash, domain, now_unix, now_mono, sink);
+            }
+            CollectorEvent::SetPaused(p) => {
+                if p {
+                    if !self.paused {
+                        self.pause_for(None, now_mono, now_unix, sink);
+                    }
+                } else if self.paused {
+                    self.resume_tracking(now_mono, now_unix, inspector, sink);
+                }
+            }
+            CollectorEvent::FlushNow => {
+                self.flush_due_pending(now_mono, inspector, sink);
+                self.checkpoint_active(now_unix, now_mono, sink);
+                sink.on_flush();
+            }
+            CollectorEvent::ReloadConfig | CollectorEvent::ReloadRules => {
+                self.push_live(now_unix, now_mono, sink);
+            }
+            CollectorEvent::Shutdown => {
+                self.pending = None;
+                self.close_active_at(now_unix, sink);
+                self.emit_pending_away_until(now_unix, sink);
+                sink.on_flush();
+                self.push_live(now_unix, now_mono, sink);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Runs periodic timers: debounce expiry, 3-signal AFK evaluation, UIA dwell trigger,
+    /// and checkpoint refresh.
+    pub fn tick<C, W, I, S>(
+        &mut self,
+        clock: &C,
+        inspector: &mut W,
+        probe: &mut I,
+        sink: &mut S,
+    ) where
+        C: Clock,
+        W: WindowInspector,
+        I: IdleProbe,
+        S: SegmentSink,
+    {
+        let now_wall = clock.now_wall();
+        let now_unix = now_wall.timestamp();
+        let now_mono = clock.now_mono();
+        self.roll_day_if_needed(now_wall.date_naive());
+
+        if self.paused {
+            if let Some(until) = self.paused_until_mono {
+                if now_mono >= until {
+                    self.resume_tracking(now_mono, now_unix, inspector, sink);
+                } else {
+                    let cp = Duration::from_secs(30);
+                    if self
+                        .last_live_push_mono
+                        .is_none_or(|prev| now_mono.saturating_sub(prev) >= cp)
+                    {
+                        self.push_live(now_unix, now_mono, sink);
+                    }
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
+        // 1. Run one-shot follow-up re-inspections (`+300ms`, `+1200ms`) for UWP CoreWindow
+        //    attachment and Start Menu / shell handoff recovery, plus zero-cost foreground drift check.
+        self.process_due_followups(now_mono, now_unix, inspector, sink);
+        self.check_foreground_drift(now_mono, now_unix, inspector, sink);
+
+        // 2. Flush any pending 1.5s debounce candidate whose deadline has expired
+        self.flush_due_pending(now_mono, inspector, sink);
+
+        // 3. Evaluate 3-signal AFK state machine (0 Signal C calls while idle < soft or Locked!)
+        let action = self.afk.evaluate(
+            clock,
+            probe,
+            self.current_is_media_or_meeting(),
+            self.active.as_ref().map(|a| a.start_unix),
+        );
+        self.apply_afk_action(action, now_unix, now_mono, inspector, sink);
+
+        // 4. Opt-in UIA browser dwell gate (`>= 2.0s` stable same HWND + title_hash)
+        self.maybe_trigger_uia(now_mono);
+
+        // 5. Periodic live checkpoint (keeps capsule & `live_state.json` fresh during long sprints)
+        let cp = Duration::from_secs(self.config.collector.checkpoint_secs.max(5) as u64);
+        if let Some(act) = &self.active {
+            if now_mono.saturating_sub(act.last_checkpoint_mono) >= cp {
+                self.checkpoint_active(now_unix, now_mono, sink);
+            }
+        } else if self
+            .last_live_push_mono
+            .is_none_or(|prev| now_mono.saturating_sub(prev) >= cp)
+        {
+            self.push_live(now_unix, now_mono, sink);
+        }
+    }
+
+    /// Drives the engine over an abstract `SessionEventSource` until `Shutdown` or EOF.
+    pub fn run_loop<C, W, I, E, S>(
+        &mut self,
+        clock: &C,
+        inspector: &mut W,
+        probe: &mut I,
+        source: &mut E,
+        sink: &mut S,
+        overflow: Option<&OverflowTracker>,
+    ) where
+        C: Clock,
+        W: WindowInspector,
+        I: IdleProbe,
+        E: SessionEventSource,
+        S: SegmentSink,
+    {
+        loop {
+            let timeout = self.next_wait_timeout(clock.now_mono());
+            match source.recv_timeout(timeout) {
+                Some(ev) => {
+                    if self.handle_event(ev, clock, inspector, probe, sink) {
+                        break;
+                    }
+                    // Recover from channel burst overflow if hook callback dropped events
+                    if let Some(ov) = overflow {
+                        if ov.take_overflow().is_some() {
+                            if let Some(fg) = inspector.foreground_hwnd() {
+                                let now_mono = clock.now_mono();
+                                let now_unix = clock.now_wall().timestamp();
+                                self.observe_hwnd(fg, now_mono, now_unix, inspector, sink);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    self.tick(clock, inspector, probe, sink);
+                }
+            }
+        }
+    }
+
+    fn current_idle_secs<C: Clock, I: IdleProbe>(&self, clock: &C, probe: &I) -> u32 {
+        match probe.last_input_tick_u32() {
+            Some(last) => crate::afk::compute_idle_ms(clock.tick_count_u32(), last) / 1000,
+            None => 0,
+        }
+    }
+
+    fn current_is_media_or_meeting(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.is_media_or_meeting)
+    }
+
+    fn roll_day_if_needed(&mut self, date: NaiveDate) {
+        if date != self.today_date {
+            self.today_date = date;
+            self.today_committed.clear();
+        }
+    }
+
+    fn schedule_uwp_followups(&mut self, now_mono: Duration) {
+        let t1 = now_mono + Duration::from_millis(UWP_FOLLOWUP_FIRST_MS);
+        let t2 = now_mono + Duration::from_millis(UWP_FOLLOWUP_SECOND_MS);
+        self.followup_checks.retain(|&t| t > now_mono);
+        if self.followup_checks.len() < 2 {
+            self.followup_checks.push(t1);
+            self.followup_checks.push(t2);
+        }
+    }
+
+    fn process_due_followups<W: WindowInspector, S: SegmentSink>(
+        &mut self,
+        now_mono: Duration,
+        now_unix: i64,
+        inspector: &mut W,
+        sink: &mut S,
+    ) {
+        if self.followup_checks.is_empty() {
+            return;
+        }
+        let mut fired = false;
+        self.followup_checks.retain(|&due| {
+            if now_mono >= due {
+                fired = true;
+                false
+            } else {
+                true
+            }
+        });
+        if !fired || self.afk.is_hard_stopped() || self.afk.state() == AfkState::Idle {
+            return;
+        }
+
+        // 1. Upgrade pending unresolved UWP candidate once `CoreWindow` attaches
+        if let Some(pend) = &mut self.pending {
+            if pend.info.uwp_unresolved || pend.info.class_name == "ApplicationFrameWindow" {
+                if let Some(fresh) = inspector.inspect(pend.hwnd) {
+                    if !fresh.is_shell_chrome && !fresh.exe_basename.is_empty() {
+                        let cleaned = clean_title(&fresh.title);
+                        let ctx = parse_window_context(
+                            &fresh.exe_basename,
+                            &fresh.app_display_name,
+                            &cleaned,
+                        );
+                        pend.key = build_activity_key(&fresh.exe_basename, &ctx);
+                        pend.title_hash = fnv1a_64(&cleaned);
+                        pend.cleaned_title = cleaned;
+                        pend.ctx = ctx;
+                        pend.info = fresh;
+                    }
+                }
+            }
+        }
+
+        // 2. Upgrade active unresolved UWP track in-place and immediately refresh Focus Capsule
+        let mut active_upgraded = false;
+        if let Some(act) = &mut self.active {
+            if act.uwp_unresolved {
+                if let Some(fresh) = inspector.inspect(act.hwnd) {
+                    if !fresh.uwp_unresolved && !fresh.exe_basename.is_empty() {
+                        let cleaned = clean_title(&fresh.title);
+                        let ctx = parse_window_context(
+                            &fresh.exe_basename,
+                            &fresh.app_display_name,
+                            &cleaned,
+                        );
+                        act.key = build_activity_key(&fresh.exe_basename, &ctx);
+                        act.title_hash = fnv1a_64(&cleaned);
+                        act.segment.app = fresh.exe_basename;
+                        act.segment.name = ctx.app_name;
+                        act.segment.title = cleaned;
+                        act.segment.proj = ctx.project;
+                        act.segment.cat = ctx.category_hint;
+                        act.uwp_unresolved = false;
+                        active_upgraded = true;
+                    }
+                }
+            }
+        }
+        if active_upgraded {
+            self.push_live(now_unix, now_mono, sink);
+        }
+
+        // 3. Re-check foreground HWND (catches Start Menu / Search -> UWP Settings/Calculator handoff)
+        if let Some(fg) = inspector.foreground_hwnd() {
+            self.last_polled_fg_hwnd = Some(fg);
+            let active_same = self.active.as_ref().is_some_and(|a| a.hwnd == fg);
+            let pending_same = self.pending.as_ref().is_some_and(|p| p.hwnd == fg);
+            if !active_same && !pending_same {
+                self.observe_hwnd(fg, now_mono, now_unix, inspector, sink);
+            }
+        }
+    }
+
+    fn check_foreground_drift<W: WindowInspector, S: SegmentSink>(
+        &mut self,
+        now_mono: Duration,
+        now_unix: i64,
+        inspector: &mut W,
+        sink: &mut S,
+    ) {
+        if self.afk.is_hard_stopped()
+            || self.afk.state() == AfkState::Idle
+            || self.pending.is_some()
+        {
+            return;
+        }
+        let Some(fg) = inspector.foreground_hwnd() else {
+            return;
+        };
+        let prev_polled = self.last_polled_fg_hwnd;
+        self.last_polled_fg_hwnd = Some(fg);
+        // Only trigger when the OS foreground HWND actually moved away from the last polled value
+        // AND differs from our active track (handles missed Win11 UWP foreground hooks without
+        // disturbing mock tests that pin a static foreground provider).
+        if prev_polled.is_some()
+            && prev_polled != Some(fg)
+            && self.active.as_ref().is_none_or(|a| a.hwnd != fg)
+        {
+            self.observe_hwnd(fg, now_mono, now_unix, inspector, sink);
+        }
+    }
+
+    fn observe_hwnd<W: WindowInspector, S: SegmentSink>(
+        &mut self,
+        hwnd: RawHwnd,
+        at_mono: Duration,
+        now_unix: i64,
+        inspector: &mut W,
+        sink: &mut S,
+    ) {
+        let Some(mut info) = inspector.inspect(hwnd) else {
+            return;
+        };
+        let is_uwp_frame = info.class_name == "ApplicationFrameWindow";
+
+        if info.is_shell_chrome {
+            // Start Menu / Search / Taskbar / Alt+Tab frequently hand focus to UWP apps
+            // (Settings / Calculator) 50–300ms later; schedule one-shot follow-up re-checks.
+            self.schedule_uwp_followups(at_mono);
+            return;
+        }
+
+        // Win11 UWP `ApplicationFrameWindow` can be transiently `DWMWA_CLOAKED` during its
+        // reveal animation right when `EVENT_SYSTEM_FOREGROUND` fires! Never drop it silently.
+        if info.is_cloaked {
+            let is_live_fg = inspector.foreground_hwnd() == Some(info.hwnd);
+            if is_uwp_frame || is_live_fg {
+                info.uwp_unresolved = true;
+                self.schedule_uwp_followups(at_mono);
+            } else {
+                return;
+            }
+        }
+
+        if info.uwp_unresolved || is_uwp_frame {
+            self.schedule_uwp_followups(at_mono);
+        }
+
+        if !info.exe_basename.is_empty() && self.rules.is_ignored_app(&info.exe_basename) {
+            return;
+        }
+
+        // Lazy app exe path recording (at most once per unique exe -> 0 steady-state I/O)
+        if !info.exe_basename.is_empty() {
+            if let ProcessResolution::FullPath(ref full_path) = info.resolution {
+                if !self.recorded_app_paths.contains(&info.exe_basename) {
+                    if self.recorded_app_paths.len() < RECORDED_APP_PATHS_CAP {
+                        self.recorded_app_paths.insert(info.exe_basename.clone());
+                    }
+                    if let Some(recorder) = self.app_path_recorder.as_mut() {
+                        let path_str = full_path.to_string_lossy();
+                        recorder(&info.exe_basename, &path_str);
+                    }
+                }
+            }
+        }
+
+        let cleaned_title = clean_title(&info.title);
+        let ctx = parse_window_context(&info.exe_basename, &info.app_display_name, &cleaned_title);
+        let key = build_activity_key(&info.exe_basename, &ctx);
+        let title_hash = fnv1a_64(&cleaned_title);
+
+        // If no active segment exists yet:
+        // - Normal window -> open immediately so second 0 is captured.
+        // - Unresolved UWP splash screen -> hold in pending debounce so we re-inspect after 1.5s!
+        if self.active.is_none() {
+            if info.uwp_unresolved {
+                self.stage_pending(
+                    key,
+                    info,
+                    ctx,
+                    cleaned_title,
+                    title_hash,
+                    at_mono,
+                    now_unix,
+                );
+            } else {
+                self.open_active(
+                    key,
+                    info,
+                    ctx,
+                    cleaned_title,
+                    title_hash,
+                    at_mono,
+                    now_unix,
+                    sink,
+                );
+            }
+            return;
+        }
+
+        // Compare against current active segment's semantic ActivityKey
+        let same_as_active = self.active.as_ref().is_some_and(|a| a.key == key);
+        if same_as_active {
+            // Focus returned to A (or noisy title tick on A): cancel any transient pending B!
+            self.pending = None;
+            if let Some(act) = &mut self.active {
+                act.last_seen_mono = at_mono;
+                act.is_media_or_meeting = ctx.is_media_or_meeting;
+                if act.title_hash != title_hash {
+                    act.title_hash = title_hash;
+                    act.segment.title = cleaned_title;
+                    act.uia_stable_since_mono = at_mono;
+                    act.uia_probed = false;
+                }
+            }
+            return;
+        }
+
+        // Different semantic activity: stage in 1.5s debounce with 5s anti-starvation cap
+        self.stage_pending(
+            key,
+            info,
+            ctx,
+            cleaned_title,
+            title_hash,
+            at_mono,
+            now_unix,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_pending(
+        &mut self,
+        key: ActivityKey,
+        info: WindowInfo,
+        ctx: ParsedContext,
+        cleaned_title: String,
+        title_hash: u64,
+        at_mono: Duration,
+        now_unix: i64,
+    ) {
+        let debounce = Duration::from_millis(self.config.collector.debounce_ms as u64);
+        let max_hold = Duration::from_millis(self.config.collector.max_debounce_hold_ms as u64);
+
+        let first_seen_mono = self
+            .pending
+            .as_ref()
+            .map_or(at_mono, |prev| prev.first_seen_mono);
+        let hard_cap = first_seen_mono + max_hold;
+        let deadline_mono = (at_mono + debounce).min(hard_cap);
+
+        self.pending = Some(PendingCandidate {
+            key,
+            hwnd: info.hwnd,
+            title_hash,
+            info,
+            ctx,
+            cleaned_title,
+            first_seen_mono,
+            candidate_start_unix: now_unix,
+            deadline_mono,
+        });
+    }
+
+    fn flush_due_pending<W: WindowInspector, S: SegmentSink>(
+        &mut self,
+        now_mono: Duration,
+        inspector: &mut W,
+        sink: &mut S,
+    ) {
+        let due = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| now_mono >= p.deadline_mono);
+        if !due {
+            return;
+        }
+        let Some(mut cand) = self.pending.take() else {
+            return;
+        };
+
+        // Pitfall 2 splash-screen UWP recovery: re-inspect once after 1.5s debounce!
+        if cand.info.uwp_unresolved || cand.info.class_name == "ApplicationFrameWindow" {
+            if let Some(fresh) = inspector.inspect(cand.hwnd) {
+                if !fresh.is_shell_chrome && !fresh.exe_basename.is_empty() {
+                    let cleaned = clean_title(&fresh.title);
+                    let ctx = parse_window_context(
+                        &fresh.exe_basename,
+                        &fresh.app_display_name,
+                        &cleaned,
+                    );
+                    cand.key = build_activity_key(&fresh.exe_basename, &ctx);
+                    cand.title_hash = fnv1a_64(&cleaned);
+                    cand.cleaned_title = cleaned;
+                    cand.ctx = ctx;
+                    cand.info = fresh;
+                }
+            }
+        }
+
+        // If re-inspection matched current active key, keep active unbroken
+        if self.active.as_ref().is_some_and(|a| a.key == cand.key) {
+            return;
+        }
+
+        // Exact boundary timestamping: close A at `t_switch` (NOT `t_switch + 1.5s`!)
+        let switch_ts = cand.candidate_start_unix;
+        self.close_active_at(switch_ts, sink);
+        self.open_active(
+            cand.key,
+            cand.info,
+            cand.ctx,
+            cand.cleaned_title,
+            cand.title_hash,
+            now_mono,
+            switch_ts,
+            sink,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_active<S: SegmentSink>(
+        &mut self,
+        key: ActivityKey,
+        info: WindowInfo,
+        ctx: ParsedContext,
+        cleaned_title: String,
+        title_hash: u64,
+        now_mono: Duration,
+        start_unix: i64,
+        sink: &mut S,
+    ) {
+        let dom_src = ctx.site.as_ref().map(|_| DomainSource::Title);
+        let seg_state = match self.afk.state() {
+            AfkState::PassiveMedia => {
+                if ctx.category_hint == Some(Category::MediaMeeting) && ctx.is_media_or_meeting {
+                    SegmentState::PassiveMedia
+                } else {
+                    SegmentState::Active
+                }
+            }
+            _ => SegmentState::Active,
+        };
+        let app_exe = if info.exe_basename.is_empty() {
+            "unknown.exe".to_string()
+        } else {
+            info.exe_basename
+        };
+
+        let segment = ActivitySegment {
+            v: ActivitySegment::SCHEMA_VERSION,
+            s: start_unix,
+            e: start_unix,
+            app: app_exe,
+            name: ctx.app_name.clone(),
+            title: cleaned_title,
+            proj: ctx.project.clone(),
+            dom: ctx.site.clone(),
+            src: dom_src,
+            cat: ctx.category_hint,
+            state: seg_state,
+        };
+
+        // Update focus streak tracking
+        let classified = self.rules.classify(&segment);
+        if classified.category.is_focus() {
+            if self.focus_streak_start_unix.is_none() {
+                self.focus_streak_start_unix = Some(start_unix);
+            }
+        } else if classified.is_distraction {
+            self.focus_streak_start_unix = None;
+        }
+
+        self.active = Some(ActiveTrack {
+            key,
+            hwnd: info.hwnd,
+            title_hash,
+            start_unix,
+            last_seen_mono: now_mono,
+            segment,
+            is_browser: ctx.is_browser,
+            is_media_or_meeting: ctx.is_media_or_meeting,
+            uwp_unresolved: info.uwp_unresolved,
+            uia_probed: false,
+            uia_stable_since_mono: now_mono,
+            last_checkpoint_mono: now_mono,
+        });
+        self.push_live(start_unix, now_mono, sink);
+    }
+
+    fn close_active_at<S: SegmentSink>(&mut self, end_unix: i64, sink: &mut S) {
+        let Some(mut act) = self.active.take() else {
+            return;
+        };
+        let clamped_end = end_unix.max(act.start_unix);
+        act.segment.e = clamped_end;
+
+        let dur = act.segment.duration_secs();
+        if dur < self.config.collector.min_segment_secs {
+            return;
+        }
+
+        // Respect privacy setting `record_window_titles == false`: keep full in-memory parsing
+        // & rule classification (including title-matching rules), then scrub raw `title` before
+        // persisting to JSONL.
+        if !self.config.collector.record_window_titles {
+            let classified = self.rules.classify(&act.segment);
+            act.segment.cat = Some(classified.category);
+            if classified.project.is_some() {
+                act.segment.proj = classified.project;
+            }
+            act.segment.title.clear();
+        }
+
+        // Split cleanly across local midnight (`23:59:59 -> 00:00:00`)
+        let pieces = split_segment_at_local_midnight(act.segment);
+        for piece in pieces {
+            if piece.duration_secs() < self.config.collector.min_segment_secs {
+                continue;
+            }
+            if let Some(dt) = Local.timestamp_opt(piece.s, 0).earliest() {
+                if dt.date_naive() == self.today_date {
+                    self.today_committed.push(piece.clone());
+                }
+            }
+            self.recent_commit = Some(RecentCommit {
+                hwnd: act.hwnd,
+                title_hash: act.title_hash,
+                committed_at_unix: clamped_end,
+                segment: piece.clone(),
+            });
+            sink.on_segment_commit(piece);
+        }
+    }
+
+    fn emit_away_segment<S: SegmentSink>(
+        &mut self,
+        start_unix: i64,
+        end_unix: i64,
+        away_state: SegmentState,
+        sink: &mut S,
+    ) {
+        if end_unix <= start_unix {
+            return;
+        }
+        let name = match away_state {
+            SegmentState::Locked => "锁屏",
+            SegmentState::Sleep => "休眠",
+            _ => "离开",
+        };
+        let seg = ActivitySegment {
+            v: ActivitySegment::SCHEMA_VERSION,
+            s: start_unix,
+            e: end_unix,
+            app: "__system__".to_string(),
+            name: name.to_string(),
+            title: String::new(),
+            proj: None,
+            dom: None,
+            src: None,
+            cat: Some(Category::IdleAfk),
+            state: away_state,
+        };
+        let pieces = split_segment_at_local_midnight(seg);
+        for piece in pieces {
+            if piece.duration_secs() < self.config.collector.min_segment_secs {
+                continue;
+            }
+            if let Some(dt) = Local.timestamp_opt(piece.s, 0).earliest() {
+                if dt.date_naive() == self.today_date {
+                    self.today_committed.push(piece.clone());
+                }
+            }
+            sink.on_segment_commit(piece);
+        }
+    }
+
+    fn emit_pending_away_until<S: SegmentSink>(&mut self, end_unix: i64, sink: &mut S) {
+        if let Some((start_unix, away_state)) = self.away_span.take() {
+            self.emit_away_segment(start_unix, end_unix, away_state, sink);
+        }
+    }
+
+    fn apply_afk_action<W: WindowInspector, S: SegmentSink>(
+        &mut self,
+        action: AfkAction,
+        now_unix: i64,
+        now_mono: Duration,
+        inspector: &mut W,
+        sink: &mut S,
+    ) {
+        match action {
+            AfkAction::None => {}
+            AfkAction::HardStop {
+                cutoff_unix_secs,
+                away_state,
+            } => {
+                self.pending = None;
+                self.focus_streak_start_unix = None;
+                self.close_active_at(cutoff_unix_secs, sink);
+                if self.away_span.is_none() {
+                    self.away_span = Some((cutoff_unix_secs, away_state));
+                }
+                sink.on_flush();
+                self.push_live(now_unix, now_mono, sink);
+            }
+            AfkAction::EnterIdle { cutoff_unix_secs } => {
+                self.pending = None;
+                self.focus_streak_start_unix = None;
+                self.close_active_at(cutoff_unix_secs, sink);
+                if self.away_span.is_none() {
+                    self.away_span = Some((cutoff_unix_secs, SegmentState::Idle));
+                }
+                sink.on_flush();
+                self.push_live(now_unix, now_mono, sink);
+            }
+            AfkAction::ClockJumpGap { cutoff_unix_secs } => {
+                self.pending = None;
+                self.focus_streak_start_unix = None;
+                self.close_active_at(cutoff_unix_secs, sink);
+                let away_start = self
+                    .away_span
+                    .take()
+                    .map_or(cutoff_unix_secs, |(prev_s, _)| prev_s.min(cutoff_unix_secs));
+                self.emit_away_segment(away_start, now_unix, SegmentState::Sleep, sink);
+                sink.on_flush();
+                if let Some(fg) = inspector.foreground_hwnd() {
+                    self.observe_hwnd(fg, now_mono, now_unix, inspector, sink);
+                } else {
+                    self.push_live(now_unix, now_mono, sink);
+                }
+            }
+            AfkAction::EnterPassiveMedia => {
+                if let Some(act) = &mut self.active {
+                    act.segment.state = SegmentState::PassiveMedia;
+                }
+                self.push_live(now_unix, now_mono, sink);
+            }
+            AfkAction::ResumeActive {
+                resume_unix_secs,
+                from_locked,
+            } => {
+                self.emit_pending_away_until(resume_unix_secs, sink);
+                if from_locked || self.active.is_none() {
+                    if let Some(fg) = inspector.foreground_hwnd() {
+                        self.observe_hwnd(fg, now_mono, resume_unix_secs, inspector, sink);
+                    } else {
+                        self.push_live(now_unix, now_mono, sink);
+                    }
+                } else {
+                    if let Some(act) = &mut self.active {
+                        act.segment.state = SegmentState::Active;
+                    }
+                    self.push_live(now_unix, now_mono, sink);
+                }
+            }
+        }
+    }
+
+    fn maybe_trigger_uia(&mut self, now_mono: Duration) {
+        if !self.config.collector.enable_browser_uia {
+            return;
+        }
+        let Some(trigger) = self.uia_trigger.as_mut() else {
+            return;
+        };
+        let dwell = Duration::from_millis(self.config.collector.uia_dwell_ms as u64);
+        if let Some(act) = &mut self.active {
+            if act.is_browser
+                && !act.uia_probed
+                && now_mono.saturating_sub(act.uia_stable_since_mono) >= dwell
+            {
+                act.uia_probed = true;
+                trigger(act.hwnd, act.title_hash, act.segment.app.clone());
+            }
+        }
+    }
+
+    fn apply_domain_enrichment<S: SegmentSink>(
+        &mut self,
+        hwnd: RawHwnd,
+        title_hash: u64,
+        domain: String,
+        now_unix: i64,
+        now_mono: Duration,
+        sink: &mut S,
+    ) {
+        // Strictly require BOTH `hwnd` AND `title_hash` to match so a delayed UIA reply from
+        // Tab A can NEVER stamp the wrong domain onto newly-focused Tab B!
+        if let Some(act) = &mut self.active {
+            if act.hwnd == hwnd && act.title_hash == title_hash {
+                act.segment.dom = Some(domain.clone());
+                act.segment.src = Some(DomainSource::Uia);
+                act.key.site = Some(domain);
+                self.push_live(now_unix, now_mono, sink);
+                return;
+            }
+        }
+        if let Some(recent) = &mut self.recent_commit {
+            if recent.hwnd == hwnd
+                && recent.title_hash == title_hash
+                && now_unix.saturating_sub(recent.committed_at_unix) <= RETROACTIVE_UIA_WINDOW_SECS
+            {
+                recent.segment.dom = Some(domain.clone());
+                recent.segment.src = Some(DomainSource::Uia);
+                if let Some(last) = self.today_committed.last_mut() {
+                    if last.s == recent.segment.s && last.app == recent.segment.app {
+                        last.dom = Some(domain);
+                        last.src = Some(DomainSource::Uia);
+                    }
+                }
+            }
+        }
+    }
+
+    fn checkpoint_active<S: SegmentSink>(
+        &mut self,
+        now_unix: i64,
+        now_mono: Duration,
+        sink: &mut S,
+    ) {
+        if let Some(act) = &mut self.active {
+            act.last_checkpoint_mono = now_mono;
+            act.segment.e = now_unix.max(act.start_unix);
+        }
+        self.push_live(now_unix, now_mono, sink);
+    }
+
+    fn push_live<S: SegmentSink>(&mut self, now_unix: i64, now_mono: Duration, sink: &mut S) {
+        self.last_live_push_mono = Some(now_mono);
+
+        let current_seg = self.active.as_ref().map(|a| {
+            let mut seg = a.segment.clone();
+            seg.e = now_unix.max(a.start_unix);
+            seg
+        });
+
+        let mut all_today = self.today_committed.clone();
+        if let Some(cur) = &current_seg {
+            if cur.duration_secs() > 0 {
+                all_today.push(cur.clone());
+            }
+        }
+
+        let summary = analyze_day(
+            self.today_date,
+            &all_today,
+            &self.rules,
+            &self.config.collector,
+        );
+
+        // Fallback active total when `analyze_day` has not yet been populated by a stub
+        let fallback_active: u32 = all_today
+            .iter()
+            .filter(|s| s.state.is_counted_active())
+            .map(ActivitySegment::duration_secs)
+            .sum();
+        let today_active_secs = summary.active_secs.max(fallback_active);
+        let streak_secs = self
+            .focus_streak_start_unix
+            .map(|s| now_unix.saturating_sub(s).clamp(0, u32::MAX as i64) as u32)
+            .unwrap_or_else(|| current_seg.as_ref().map_or(0, ActivitySegment::duration_secs));
+
+        let streak_start_hhmm = self
+            .focus_streak_start_unix
+            .or_else(|| current_seg.as_ref().map(|s| s.s))
+            .and_then(|ts| Local.timestamp_opt(ts, 0).earliest())
+            .map(|dt| format!("{:02}:{:02}", dt.hour(), dt.minute()))
+            .unwrap_or_default();
+
+        let (mut label, app_name, category) = match &current_seg {
+            Some(seg) => {
+                let classified = self.rules.classify(seg);
+                let lbl = classified
+                    .project
+                    .clone()
+                    .or_else(|| seg.dom.clone())
+                    .unwrap_or_else(|| seg.name.clone());
+                (lbl, seg.name.clone(), classified.category)
+            }
+            None => (String::new(), String::new(), Category::IdleAfk),
+        };
+
+        let mut capsule_streak_secs = streak_secs;
+        if self.paused {
+            if let Some(rem) = self.pause_remaining_secs(now_mono) {
+                capsule_streak_secs = rem;
+                label = format!("剩余 {}m", rem.div_ceil(60));
+            } else {
+                capsule_streak_secs = 0;
+                label.clear();
+            }
+        }
+
+        let status = if self.paused {
+            CapsuleStatus::Paused
+        } else if self.config.privacy_mode {
+            CapsuleStatus::PrivacyLocked
+        } else {
+            match self.afk.state() {
+                AfkState::Idle | AfkState::Locked => CapsuleStatus::Idle,
+                AfkState::PassiveMedia => CapsuleStatus::MeetingMedia,
+                AfkState::Active => {
+                    if category == Category::MediaMeeting {
+                        CapsuleStatus::MeetingMedia
+                    } else if category.is_focus()
+                        && streak_secs >= self.config.collector.deep_focus_min_secs
+                    {
+                        CapsuleStatus::DeepFocus
+                    } else {
+                        CapsuleStatus::Shallow
+                    }
+                }
+            }
+        };
+
+        let persisted_current_seg = current_seg.map(|mut seg| {
+            if !self.config.collector.record_window_titles {
+                let classified = self.rules.classify(&seg);
+                seg.cat = Some(classified.category);
+                if classified.project.is_some() {
+                    seg.proj = classified.project;
+                }
+                seg.title.clear();
+            }
+            seg
+        });
+
+        let live = LiveState {
+            v: 1,
+            pid: std::process::id(),
+            updated_at: now_unix,
+            date: self.today_date.format("%Y-%m-%d").to_string(),
+            afk_state: self.afk.state(),
+            tracking_paused: self.paused,
+            current_segment: persisted_current_seg,
+            current_focus_streak_secs: streak_secs,
+            today_active_secs,
+            today_deep_secs: summary.deep_focus_secs,
+            today_longest_deep_secs: summary
+                .longest_deep
+                .as_ref()
+                .map_or(0, |b| b.focus_secs),
+            today_switches: summary.context_switches,
+            today_focus_score: summary.focus_score,
+        };
+
+        let capsule = LiveCapsuleState {
+            status,
+            label,
+            app_name,
+            category,
+            streak_secs: capsule_streak_secs,
+            streak_start_hhmm,
+            today_active_secs,
+            today_deep_secs: summary.deep_focus_secs,
+            today_longest_deep_secs: live.today_longest_deep_secs,
+            today_switches: summary.context_switches,
+            today_focus_score: summary.focus_score,
+            privacy_mode: self.config.privacy_mode,
+            tracking_paused: self.paused,
+            panel_open: false,
+        };
+
+        sink.on_live_update(&live, &capsule);
+    }
+}
+
+/// Splits an `ActivitySegment` cleanly along local midnight (`00:00:00`) boundaries
+/// so daily JSONL logs never bleed across calendar days.
+pub fn split_segment_at_local_midnight(seg: ActivitySegment) -> Vec<ActivitySegment> {
+    if seg.e <= seg.s {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur_s = seg.s;
+    // Cap iterations to prevent pathological loop on extreme bogus timestamps
+    for _ in 0..32 {
+        if cur_s >= seg.e {
+            break;
+        }
+        let Some(start_dt) = Local.timestamp_opt(cur_s, 0).earliest() else {
+            let mut piece = seg.clone();
+            piece.s = cur_s;
+            out.push(piece);
+            break;
+        };
+        let cur_date = start_dt.date_naive();
+        let next_midnight_ts = cur_date
+            .succ_opt()
+            .and_then(|next_day| {
+                Local
+                    .with_ymd_and_hms(next_day.year(), next_day.month(), next_day.day(), 0, 0, 0)
+                    .earliest()
+            })
+            .map(|dt| dt.timestamp());
+
+        match next_midnight_ts {
+            Some(mid) if mid > cur_s && mid < seg.e => {
+                let mut piece = seg.clone();
+                piece.s = cur_s;
+                piece.e = mid;
+                out.push(piece);
+                cur_s = mid;
+            }
+            _ => {
+                let mut piece = seg.clone();
+                piece.s = cur_s;
+                piece.e = seg.e;
+                out.push(piece);
+                break;
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Production Channel Source, Persistent Sink & `CollectorHandle`
+// ============================================================================
+
+struct ChannelEventSource {
+    rx: Receiver<CollectorEvent>,
+}
+
+impl SessionEventSource for ChannelEventSource {
+    fn recv_timeout(&mut self, timeout: Option<Duration>) -> Option<CollectorEvent> {
+        match timeout {
+            None => self.rx.recv().ok().or(Some(CollectorEvent::Shutdown)),
+            Some(dur) => match self.rx.recv_timeout(dur) {
+                Ok(ev) => Some(ev),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(CollectorEvent::Shutdown),
+            },
+        }
+    }
+}
+
+struct PersistentSink {
+    store: DataStore,
+    latest_capsule: Arc<Mutex<LiveCapsuleState>>,
+    notify_hwnd: Option<RawHwnd>,
+    notify_msg: u32,
+    panel_data_msg: u32,
+    pending_writes: Vec<ActivitySegment>,
+}
+
+impl PersistentSink {
+    fn notify_ui(&self) {
+        if let Some(hwnd_raw) = self.notify_hwnd {
+            if hwnd_raw != 0 && self.notify_msg != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut c_void),
+                        self.notify_msg,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+
+    fn notify_panel(&self) {
+        if self.panel_data_msg == 0 {
+            return;
+        }
+        unsafe {
+            if let Ok(panel) = FindWindowW(w!("DayDialPanelClass"), None) {
+                if !panel.0.is_null() {
+                    let _ = PostMessageW(panel, self.panel_data_msg, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+impl SegmentSink for PersistentSink {
+    fn on_live_update(&mut self, live: &LiveState, capsule: &LiveCapsuleState) {
+        if let Ok(mut guard) = self.latest_capsule.lock() {
+            *guard = capsule.clone();
+        }
+        let _ = self.store.save_live_state(live);
+        self.notify_ui();
+    }
+
+    fn on_segment_commit(&mut self, seg: ActivitySegment) {
+        self.pending_writes.push(seg);
+        if !self.pending_writes.is_empty() {
+            let batch = std::mem::take(&mut self.pending_writes);
+            if self.store.append_segments(&batch).is_ok() {
+                self.notify_panel();
+            }
+        }
+    }
+
+    fn on_flush(&mut self) {
+        if !self.pending_writes.is_empty() {
+            let batch = std::mem::take(&mut self.pending_writes);
+            if self.store.append_segments(&batch).is_ok() {
+                self.notify_panel();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PauseCommand {
+    Pause(Option<Duration>),
+    Resume,
+}
+
+/// Live handle owned by `daydial-app::daemon_host` to control the running collector cleanly.
+pub struct CollectorHandle {
+    tx: SyncSender<CollectorEvent>,
+    latest_capsule: Arc<Mutex<LiveCapsuleState>>,
+    pending_config: Arc<Mutex<Option<AppConfig>>>,
+    pending_rules: Arc<Mutex<Option<RulesConfig>>>,
+    pending_uia_toggle: Arc<Mutex<Option<bool>>>,
+    pending_pause_cmd: Arc<Mutex<Option<PauseCommand>>>,
+    paused_until: Arc<Mutex<Option<Instant>>>,
+    hook_pump: Option<HookPumpHandle>,
+    worker_join: Option<JoinHandle<()>>,
+}
+
+impl CollectorHandle {
+    pub fn start(opts: CollectorOptions) -> Result<Self, String> {
+        let store = DataStore::new(opts.data_dir.clone());
+        let _ = store.ensure_dirs();
+
+        let (tx, rx) = mpsc::sync_channel::<CollectorEvent>(CHANNEL_CAPACITY);
+        let epoch = Instant::now();
+        let overflow = Arc::new(OverflowTracker::new());
+
+        let hook_pump = HookPumpHandle::start_with_epoch(tx.clone(), epoch, Arc::clone(&overflow))?;
+
+        let latest_capsule = Arc::new(Mutex::new(LiveCapsuleState::default()));
+        let pending_config = Arc::new(Mutex::new(None::<AppConfig>));
+        let pending_rules = Arc::new(Mutex::new(None::<RulesConfig>));
+        let pending_uia_toggle = Arc::new(Mutex::new(None::<bool>));
+        let pending_pause_cmd = Arc::new(Mutex::new(None::<PauseCommand>));
+        let paused_until = Arc::new(Mutex::new(None::<Instant>));
+
+        let latest_bg = Arc::clone(&latest_capsule);
+        let cfg_bg = Arc::clone(&pending_config);
+        let rules_bg = Arc::clone(&pending_rules);
+        let uia_bg = Arc::clone(&pending_uia_toggle);
+        let pause_cmd_bg = Arc::clone(&pending_pause_cmd);
+        let paused_until_bg = Arc::clone(&paused_until);
+        let tx_bg = tx.clone();
+
+        let worker_join = thread::Builder::new()
+            .name("daydial-collector".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                run_collector_worker(
+                    opts,
+                    store,
+                    epoch,
+                    rx,
+                    tx_bg,
+                    overflow,
+                    latest_bg,
+                    cfg_bg,
+                    rules_bg,
+                    uia_bg,
+                    pause_cmd_bg,
+                    paused_until_bg,
+                );
+            })
+            .map_err(|e| format!("failed to spawn daydial-collector: {e}"))?;
+
+        Ok(Self {
+            tx,
+            latest_capsule,
+            pending_config,
+            pending_rules,
+            pending_uia_toggle,
+            pending_pause_cmd,
+            paused_until,
+            hook_pump: Some(hook_pump),
+            worker_join: Some(worker_join),
+        })
+    }
+
+    pub fn latest_capsule(&self) -> LiveCapsuleState {
+        self.latest_capsule
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn reload_config(&self, cfg: AppConfig) {
+        if let Ok(mut slot) = self.pending_config.lock() {
+            *slot = Some(cfg);
+        }
+        let _ = self.tx.try_send(CollectorEvent::ReloadConfig);
+    }
+
+    /// Live-toggles the opt-in Browser UIA domain reader thread (`daydial-uia`) on the running
+    /// daemon without restarting: spawns `daydial-uia` when `true` and stops/joins it when `false`.
+    pub fn set_browser_uia_enabled(&self, enabled: bool) {
+        if let Ok(mut slot) = self.pending_uia_toggle.lock() {
+            *slot = Some(enabled);
+        }
+        let _ = self.tx.try_send(CollectorEvent::ReloadConfig);
+    }
+
+    pub fn reload_rules(&self, rules: RulesConfig) {
+        if let Ok(mut slot) = self.pending_rules.lock() {
+            *slot = Some(rules);
+        }
+        let _ = self.tx.try_send(CollectorEvent::ReloadRules);
+    }
+
+    /// Pauses collection indefinitely (`None`) or for a fixed duration (`Some(dur)`),
+    /// auto-resuming automatically when the timer elapses.
+    pub fn pause_for(&self, duration: Option<Duration>) {
+        let valid_dur = duration.filter(|d| !d.is_zero());
+        if let Ok(mut until) = self.paused_until.lock() {
+            *until = valid_dur.map(|d| Instant::now() + d);
+        }
+        if let Ok(mut slot) = self.pending_pause_cmd.lock() {
+            *slot = Some(PauseCommand::Pause(valid_dur));
+        }
+        let _ = self.tx.try_send(CollectorEvent::SetPaused(true));
+    }
+
+    /// Resumes collection immediately (cancelling any active timed pause).
+    pub fn resume(&self) {
+        if let Ok(mut until) = self.paused_until.lock() {
+            *until = None;
+        }
+        if let Ok(mut slot) = self.pending_pause_cmd.lock() {
+            *slot = Some(PauseCommand::Resume);
+        }
+        let _ = self.tx.try_send(CollectorEvent::SetPaused(false));
+    }
+
+    /// Returns remaining seconds of an active timed pause, or `None` if not paused / indefinite.
+    pub fn pause_remaining_secs(&self) -> Option<u32> {
+        let until = (*self.paused_until.lock().ok()?)?;
+        let now = Instant::now();
+        if until > now {
+            let secs = until.duration_since(now).as_secs();
+            if secs == 0 {
+                None
+            } else {
+                Some(secs.min(u32::MAX as u64) as u32)
+            }
+        } else {
+            None
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        if paused {
+            self.pause_for(None);
+        } else {
+            self.resume();
+        }
+    }
+
+    pub fn flush_now(&self) {
+        let _ = self.tx.try_send(CollectorEvent::FlushNow);
+    }
+
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        let _ = self.tx.send(CollectorEvent::Shutdown);
+        if let Some(pump) = self.hook_pump.take() {
+            pump.stop();
+        }
+        if let Some(join) = self.worker_join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for CollectorHandle {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_collector_worker(
+    opts: CollectorOptions,
+    store: DataStore,
+    epoch: Instant,
+    rx: Receiver<CollectorEvent>,
+    tx_self: SyncSender<CollectorEvent>,
+    overflow: Arc<OverflowTracker>,
+    latest_capsule: Arc<Mutex<LiveCapsuleState>>,
+    pending_config: Arc<Mutex<Option<AppConfig>>>,
+    pending_rules: Arc<Mutex<Option<RulesConfig>>>,
+    pending_uia_toggle: Arc<Mutex<Option<bool>>>,
+    pending_pause_cmd: Arc<Mutex<Option<PauseCommand>>>,
+    paused_until: Arc<Mutex<Option<Instant>>>,
+) {
+    let clock = OsClock::new(epoch);
+    let mut inspector = Win32WindowInspector::os_default();
+    let mut probe = OsIdleProbe::new();
+    let today = clock.now_wall().date_naive();
+
+    let mut engine = CollectorEngine::new(opts.config.clone(), opts.rules.clone(), today);
+    if let Ok(existing) = store.read_day_segments(today) {
+        engine.seed_today_segments(existing);
+    }
+
+    // Lazy executable path cache (`cache/app_paths.json`) for crisp real Win32 app icons:
+    // pre-seed valid existing entries so steady-state tracking performs zero disk I/O.
+    let path_store = store.clone();
+    engine.seed_recorded_app_paths(
+        path_store
+            .load_app_paths()
+            .into_iter()
+            .filter(|(_, full_path)| std::path::Path::new(full_path).exists())
+            .map(|(exe, _)| exe),
+    );
+    engine.set_app_path_recorder(Some(move |exe: &str, full_path: &str| {
+        if std::path::Path::new(full_path).exists() {
+            let _ = path_store.record_app_path(exe, full_path);
+        }
+    }));
+
+    // Opt-in UIA reader: strictly NOT spawned when `enable_browser_uia == false` (default)!
+    let uia_handle: Arc<Mutex<Option<UiaReaderHandle>>> = Arc::new(Mutex::new(None));
+    sync_uia_thread(
+        opts.config.collector.enable_browser_uia,
+        &uia_handle,
+        &tx_self,
+        &mut engine,
+    );
+
+    let mut sink = PersistentSink {
+        store,
+        latest_capsule,
+        notify_hwnd: opts.notify_hwnd,
+        notify_msg: opts.notify_msg,
+        panel_data_msg: opts.panel_data_msg,
+        pending_writes: Vec::new(),
+    };
+    let mut source = ChannelEventSource { rx };
+
+    loop {
+        let timeout = engine.next_wait_timeout(clock.now_mono());
+        match source.recv_timeout(timeout) {
+            Some(ev) => {
+                let is_reload_cfg = matches!(ev, CollectorEvent::ReloadConfig);
+                let is_reload_rules = matches!(ev, CollectorEvent::ReloadRules);
+                let is_set_paused = matches!(ev, CollectorEvent::SetPaused(_));
+                if is_set_paused {
+                    if let Ok(mut slot) = pending_pause_cmd.lock() {
+                        if let Some(cmd) = slot.take() {
+                            let now_mono = clock.now_mono();
+                            let now_unix = clock.now_wall().timestamp();
+                            match cmd {
+                                PauseCommand::Pause(dur) => {
+                                    engine.pause_for(dur, now_mono, now_unix, &mut sink);
+                                }
+                                PauseCommand::Resume => {
+                                    engine.resume_tracking(
+                                        now_mono,
+                                        now_unix,
+                                        &mut inspector,
+                                        &mut sink,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if is_reload_cfg {
+                    let mut uia_changed: Option<bool> = None;
+                    if let Ok(mut slot) = pending_config.lock() {
+                        if let Some(new_cfg) = slot.take() {
+                            uia_changed = Some(new_cfg.collector.enable_browser_uia);
+                            engine.update_config(new_cfg);
+                        }
+                    }
+                    if let Ok(mut slot) = pending_uia_toggle.lock() {
+                        if let Some(enabled) = slot.take() {
+                            engine.set_browser_uia_enabled(enabled);
+                            uia_changed = Some(enabled);
+                        }
+                    }
+                    if let Some(want_uia) = uia_changed {
+                        sync_uia_thread(want_uia, &uia_handle, &tx_self, &mut engine);
+                        if want_uia {
+                            engine.maybe_trigger_uia(clock.now_mono());
+                        }
+                    }
+                }
+                if is_reload_rules {
+                    if let Ok(mut slot) = pending_rules.lock() {
+                        if let Some(new_rules) = slot.take() {
+                            engine.update_rules(new_rules);
+                        }
+                    }
+                }
+                if engine.handle_event(ev, &clock, &mut inspector, &mut probe, &mut sink) {
+                    break;
+                }
+                if overflow.take_overflow().is_some() {
+                    if let Some(fg) = inspector.foreground_hwnd() {
+                        let _ = engine.handle_event(
+                            CollectorEvent::ForegroundChanged {
+                                hwnd: fg,
+                                at_mono: clock.now_mono(),
+                            },
+                            &clock,
+                            &mut inspector,
+                            &mut probe,
+                            &mut sink,
+                        );
+                    }
+                }
+            }
+            None => {
+                let was_paused = engine.is_paused();
+                engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+                if was_paused && !engine.is_paused() {
+                    if let Ok(mut until) = paused_until.lock() {
+                        *until = None;
+                    }
+                }
+            }
+        }
+    }
+
+    // Stop optional UIA thread cleanly before exiting worker
+    engine.set_uia_trigger::<fn(RawHwnd, u64, String)>(None);
+    if let Ok(mut slot) = uia_handle.lock() {
+        if let Some(handle) = slot.take() {
+            handle.stop();
+        }
+    };
+}
+
+fn sync_uia_thread(
+    enable: bool,
+    uia_slot: &Arc<Mutex<Option<UiaReaderHandle>>>,
+    tx_self: &SyncSender<CollectorEvent>,
+    engine: &mut CollectorEngine,
+) {
+    if enable {
+        let mut needs_spawn = false;
+        if let Ok(slot) = uia_slot.lock() {
+            needs_spawn = slot.is_none();
+        }
+        if needs_spawn {
+            if let Ok(handle) = UiaReaderHandle::start(tx_self.clone()) {
+                if let Ok(mut slot) = uia_slot.lock() {
+                    *slot = Some(handle);
+                }
+            }
+        }
+        let slot_cb = Arc::clone(uia_slot);
+        engine.set_uia_trigger(Some(move |hwnd: RawHwnd, hash: u64, exe: String| {
+            if let Ok(slot) = slot_cb.lock() {
+                if let Some(h) = slot.as_ref() {
+                    h.request_probe(hwnd, hash, exe);
+                }
+            }
+        }));
+    } else {
+        engine.set_uia_trigger::<fn(RawHwnd, u64, String)>(None);
+        if let Ok(mut slot) = uia_slot.lock() {
+            if let Some(handle) = slot.take() {
+                handle.stop();
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Full 5-Suite Headless Integration & Unit Test Matrix (Zero Live Desktop!)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    use chrono::{DateTime, Local, TimeZone};
+    use daydial_core::model::CollectorConfig;
+
+    use super::*;
+    use crate::traits::NotificationState;
+    use crate::uwp::Win32WindowInspector;
+    use crate::ProcessInspector;
+
+    struct TestClock {
+        mono_ms: u64,
+        wall_unix: i64,
+        tick_u32: u32,
+    }
+
+    impl TestClock {
+        fn at_local(y: i32, m: u32, d: u32, h: u32, min: u32, sec: u32) -> Self {
+            let dt = Local.with_ymd_and_hms(y, m, d, h, min, sec).earliest().unwrap();
+            Self {
+                mono_ms: 0,
+                wall_unix: dt.timestamp(),
+                tick_u32: 100_000,
+            }
+        }
+
+        fn advance_ms(&mut self, ms: u64) {
+            self.mono_ms += ms;
+            self.wall_unix += (ms / 1000) as i64;
+            self.tick_u32 = self.tick_u32.wrapping_add(ms as u32);
+        }
+
+        fn advance_secs(&mut self, secs: u64) {
+            self.advance_ms(secs * 1000);
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now_mono(&self) -> Duration {
+            Duration::from_millis(self.mono_ms)
+        }
+        fn now_wall(&self) -> DateTime<Local> {
+            Local.timestamp_opt(self.wall_unix, 0).earliest().unwrap()
+        }
+        fn tick_count_u32(&self) -> u32 {
+            self.tick_u32
+        }
+    }
+
+    #[derive(Default)]
+    struct TestProcessInspector {
+        pids: HashMap<RawHwnd, u32>,
+        titles: HashMap<RawHwnd, String>,
+        classes: HashMap<RawHwnd, String>,
+        cloaked: HashMap<RawHwnd, bool>,
+        children: HashMap<RawHwnd, Vec<(RawHwnd, u32, String, bool)>>,
+        images: HashMap<u32, Result<PathBuf, u32>>,
+        snapshots: HashMap<u32, String>,
+    }
+
+    impl TestProcessInspector {
+        fn add_win(&mut self, hwnd: RawHwnd, pid: u32, exe_path: &str, title: &str, class: &str) {
+            self.pids.insert(hwnd, pid);
+            self.titles.insert(hwnd, title.into());
+            self.classes.insert(hwnd, class.into());
+            self.images.insert(pid, Ok(PathBuf::from(exe_path)));
+        }
+    }
+
+    impl ProcessInspector for TestProcessInspector {
+        fn root_window(&self, hwnd: RawHwnd) -> RawHwnd {
+            hwnd
+        }
+        fn window_pid(&self, hwnd: RawHwnd) -> Option<u32> {
+            self.pids.get(&hwnd).copied()
+        }
+        fn window_title(&self, hwnd: RawHwnd) -> String {
+            self.titles.get(&hwnd).cloned().unwrap_or_default()
+        }
+        fn window_class(&self, hwnd: RawHwnd) -> String {
+            self.classes.get(&hwnd).cloned().unwrap_or_default()
+        }
+        fn is_cloaked(&self, hwnd: RawHwnd) -> bool {
+            self.cloaked.get(&hwnd).copied().unwrap_or(false)
+        }
+        fn child_windows(&self, hwnd: RawHwnd) -> Vec<(RawHwnd, u32, String, bool)> {
+            self.children.get(&hwnd).cloned().unwrap_or_default()
+        }
+        fn query_process_image(&self, pid: u32) -> Result<PathBuf, u32> {
+            self.images.get(&pid).cloned().unwrap_or(Err(5))
+        }
+        fn snapshot_pid_basename(&mut self, pid: u32) -> Option<String> {
+            self.snapshots.get(&pid).cloned()
+        }
+        fn file_description(&mut self, _path: &Path) -> Option<String> {
+            None
+        }
+    }
+
+    struct TestIdleProbe {
+        last_input_tick: u32,
+        audio_peak: f32,
+        notif: NotificationState,
+        audio_calls: usize,
+    }
+
+    impl TestIdleProbe {
+        fn active_at(tick: u32) -> Self {
+            Self {
+                last_input_tick: tick,
+                audio_peak: 0.0,
+                notif: NotificationState::Normal,
+                audio_calls: 0,
+            }
+        }
+    }
+
+    impl IdleProbe for TestIdleProbe {
+        fn last_input_tick_u32(&self) -> Option<u32> {
+            Some(self.last_input_tick)
+        }
+        fn audio_peak(&mut self) -> Option<f32> {
+            self.audio_calls += 1;
+            Some(self.audio_peak)
+        }
+        fn notification_state(&mut self) -> NotificationState {
+            self.notif
+        }
+    }
+
+    #[derive(Default)]
+    struct MemorySink {
+        committed: Vec<ActivitySegment>,
+        last_live: Option<LiveState>,
+        last_capsule: Option<LiveCapsuleState>,
+        flushes: usize,
+    }
+
+    impl SegmentSink for MemorySink {
+        fn on_live_update(&mut self, live: &LiveState, capsule: &LiveCapsuleState) {
+            self.last_live = Some(live.clone());
+            self.last_capsule = Some(capsule.clone());
+        }
+        fn on_segment_commit(&mut self, seg: ActivitySegment) {
+            self.committed.push(seg);
+        }
+        fn on_flush(&mut self) {
+            self.flushes += 1;
+        }
+    }
+
+    #[test]
+    fn suite1_debounce_absorbs_transient_and_preserves_exact_switch_boundary() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 10, 0, 0);
+        let t0 = clock.wall_unix;
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Code.exe", "engine.rs - time-trace - Visual Studio Code", "Chrome_WidgetWin_1");
+        raw.add_win(2, 20, "C:\\Apps\\WeChat.exe", "微信", "WeChatMainWndForPC");
+        raw.add_win(3, 30, "C:\\Windows\\explorer.exe", "Taskbar", "Shell_TrayWnd");
+
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        // Start in VS Code at t0
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(10);
+        probe.last_input_tick = clock.tick_u32;
+
+        // Transient switch to WeChat for 400ms then back to VS Code -> MUST NOT split VS Code!
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 2, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_ms(400);
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(5);
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert!(sink.committed.is_empty(), "transient <1.5s switch must not split active segment");
+
+        // Shell_TrayWnd (Alt+Tab / taskbar glance) -> MUST NOT split!
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 3, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(5);
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert!(sink.committed.is_empty());
+
+        // Real switch to WeChat lasting >= 1.5s: boundary MUST be exact t_switch (NOT t_switch + 1.5s)
+        let t_switch = clock.wall_unix;
+        probe.last_input_tick = clock.tick_u32;
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 2, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_ms(1600);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+
+        assert_eq!(sink.committed.len(), 1);
+        assert_eq!(sink.committed[0].app, "code.exe");
+        assert_eq!(sink.committed[0].s, t0);
+        assert_eq!(sink.committed[0].e, t_switch);
+        assert_eq!(engine.active_segment().unwrap().app, "wechat.exe");
+        assert_eq!(engine.active_segment().unwrap().s, t_switch);
+    }
+
+    #[test]
+    fn suite1_anti_starvation_cap_and_midnight_split() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 23, 59, 30);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Code.exe", "a.rs - projA - Visual Studio Code", "Chrome_WidgetWin_1");
+        raw.add_win(2, 20, "C:\\Apps\\chrome.exe", "Page 1 - Google Chrome", "Chrome_WidgetWin_1");
+        raw.add_win(3, 30, "C:\\Apps\\chrome.exe", "Page 2 - Google Chrome", "Chrome_WidgetWin_1");
+
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        // Open VS Code at 23:59:30, close at 00:01:10 -> splits cleanly at 00:00:00!
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(100); // 00:01:10 next day
+        probe.last_input_tick = clock.tick_u32;
+        engine.handle_event(CollectorEvent::Shutdown, &clock, &mut inspector, &mut probe, &mut sink);
+
+        assert_eq!(sink.committed.len(), 2);
+        assert_eq!(sink.committed[0].duration_secs(), 30);
+        assert_eq!(sink.committed[1].duration_secs(), 70);
+        assert_eq!(sink.committed[0].e, sink.committed[1].s);
+
+        // Anti-starvation cap: flip distinct targets every 600ms -> MUST commit by 5000ms
+        let mut clock2 = TestClock::at_local(2026, 12, 2, 9, 0, 0);
+        let mut sink2 = MemorySink::default();
+        let mut probe2 = TestIdleProbe::active_at(clock2.tick_u32);
+        let mut engine2 = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock2.now_wall().date_naive(),
+        );
+        engine2.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock2.now_mono() },
+            &clock2, &mut inspector, &mut probe2, &mut sink2,
+        );
+        clock2.advance_secs(10);
+        for i in 0..10 {
+            let h = if i % 2 == 0 { 2 } else { 3 };
+            probe2.last_input_tick = clock2.tick_u32;
+            engine2.handle_event(
+                CollectorEvent::ForegroundChanged { hwnd: h, at_mono: clock2.now_mono() },
+                &clock2, &mut inspector, &mut probe2, &mut sink2,
+            );
+            clock2.advance_ms(600);
+            engine2.tick(&clock2, &mut inspector, &mut probe2, &mut sink2);
+        }
+        assert!(
+            !sink2.committed.is_empty(),
+            "5s max_debounce_hold_ms must force commit during continuous flipping"
+        );
+    }
+
+    #[test]
+    fn suite2_uwp_splash_re_inspects_after_debounce_expiry() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 11, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(10, 100, "C:\\Windows\\System32\\ApplicationFrameHost.exe", "Settings", "ApplicationFrameWindow");
+        // Initially 0 children (splash screen!)
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(10));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 10, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        // Held in pending because UWP splash is unresolved
+        assert!(engine.active_segment().is_none());
+
+        // Real UWP CoreWindow attaches before 1.5s!
+        inspector.inner_mut().children.insert(
+            10,
+            vec![(11, 200, "Windows.UI.Core.CoreWindow".into(), true)],
+        );
+        inspector.inner_mut().images.insert(
+            200,
+            Ok(PathBuf::from("C:\\Windows\\ImmersiveControlPanel\\SystemSettings.exe")),
+        );
+
+        clock.advance_ms(1600);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+
+        let active = engine.active_segment().unwrap();
+        assert_eq!(active.app, "systemsettings.exe");
+        assert_eq!(active.name, "Windows Settings");
+    }
+
+    #[test]
+    fn suite3_afk_locked_infinite_wait_and_backfill_cutoff() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 14, 0, 0);
+        let t0 = clock.wall_unix;
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Code.exe", "lib.rs - trace - Visual Studio Code", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(120); // Active for 2m
+        probe.last_input_tick = clock.tick_u32;
+        let last_active_ts = clock.wall_unix;
+
+        // Walk away for 5 minutes (no mouse/keyboard)
+        clock.advance_secs(300);
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+
+        assert_eq!(engine.afk_state(), AfkState::Idle);
+        assert_eq!(sink.committed.len(), 1);
+        assert_eq!(sink.committed[0].s, t0);
+        // Backfilled cutoff excludes the 5-minute AFK tail!
+        assert_eq!(sink.committed[0].e, last_active_ts);
+
+        // Lock screen -> next_wait_timeout() MUST be None (INFINITE wait = 0.0% CPU overnight!)
+        engine.handle_event(
+            CollectorEvent::SessionLocked { at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        assert_eq!(engine.next_wait_timeout(clock.now_mono()), None);
+    }
+
+    #[test]
+    fn suite5_opt_in_uia_dwell_and_retroactive_domain_enrichment() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 15, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(50, 500, "C:\\Apps\\chrome.exe", "Internal Wiki - Google Chrome", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(50));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        // Default config has enable_browser_uia == false -> trigger MUST NEVER fire!
+        let triggered = Arc::new(Mutex::new(Vec::<(RawHwnd, u64, String)>::new()));
+        let t_clone = Arc::clone(&triggered);
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.collector.enable_browser_uia);
+
+        let mut engine_off = CollectorEngine::new(
+            cfg.clone(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+        engine_off.set_uia_trigger(Some(move |h, hash, exe| {
+            t_clone.lock().unwrap().push((h, hash, exe));
+        }));
+        engine_off.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 50, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(5);
+        probe.last_input_tick = clock.tick_u32;
+        engine_off.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert!(triggered.lock().unwrap().is_empty(), "UIA must not trigger when disabled");
+
+        // Now opt-in (`enable_browser_uia = true`) with 2000ms dwell
+        cfg.collector = CollectorConfig {
+            enable_browser_uia: true,
+            uia_dwell_ms: 2000,
+            ..CollectorConfig::default()
+        };
+        let t_clone2 = Arc::clone(&triggered);
+        let mut engine_on = CollectorEngine::new(
+            cfg,
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+        engine_on.set_uia_trigger(Some(move |h, hash, exe| {
+            t_clone2.lock().unwrap().push((h, hash, exe));
+        }));
+        engine_on.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 50, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        // At 1s (< 2s dwell): not yet triggered
+        clock.advance_ms(1000);
+        probe.last_input_tick = clock.tick_u32;
+        engine_on.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert!(triggered.lock().unwrap().is_empty());
+
+        // At 2.1s (>= 2s dwell): triggered once!
+        clock.advance_ms(1100);
+        probe.last_input_tick = clock.tick_u32;
+        engine_on.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(triggered.lock().unwrap().len(), 1);
+        let (h, hash, _) = triggered.lock().unwrap()[0].clone();
+
+        // Enrich domain retroactively
+        engine_on.handle_event(
+            CollectorEvent::DomainEnriched {
+                hwnd: h,
+                title_hash: hash,
+                domain: "wiki.internal.dev".into(),
+            },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        let act = engine_on.active_segment().unwrap();
+        assert_eq!(act.dom.as_deref(), Some("wiki.internal.dev"));
+        assert_eq!(act.src, Some(DomainSource::Uia));
+    }
+
+    #[test]
+    fn suite1_rapid_terminal_title_spam_and_min_segment_filter() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 16, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(
+            1,
+            10,
+            "C:\\Apps\\WindowsTerminal.exe",
+            "cargo build [1/50] 2%",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+        );
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+
+        // 50 rapid title updates over 1 second -> MUST produce 0 splits!
+        for i in 2..=51 {
+            clock.advance_ms(20);
+            inspector
+                .inner_mut()
+                .titles
+                .insert(1, format!("cargo build [{i}/50] {}%", i * 2));
+            engine.handle_event(
+                CollectorEvent::TitleChanged { hwnd: 1, at_mono: clock.now_mono() },
+                &clock, &mut inspector, &mut probe, &mut sink,
+            );
+        }
+        assert!(sink.committed.is_empty(), "50 rapid terminal ticks must not split segment");
+
+        // Closing after only 1s (< min_segment_secs = 2) filters micro-noise cleanly!
+        engine.handle_event(CollectorEvent::Shutdown, &clock, &mut inspector, &mut probe, &mut sink);
+        assert!(sink.committed.is_empty(), "segment < min_segment_secs must be filtered");
+    }
+
+    #[test]
+    fn suite3_display_off_cuts_immediately_without_lock_and_resumes_on_display_on() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 17, 0, 0);
+        let t0 = clock.wall_unix;
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Code.exe", "afk.rs - trace - Visual Studio Code", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(45);
+        probe.last_input_tick = clock.tick_u32;
+        let t_off = clock.wall_unix;
+
+        // Monitor turns off without screen lock -> immediately cuts & stops polling!
+        engine.handle_event(
+            CollectorEvent::DisplayOff { at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        assert_eq!(engine.afk_state(), AfkState::Locked);
+        assert_eq!(engine.next_wait_timeout(clock.now_mono()), None);
+        assert_eq!(sink.committed.len(), 1);
+        assert_eq!(sink.committed[0].s, t0);
+        assert_eq!(sink.committed[0].e, t_off);
+
+        // Display turns back on -> resumes Active and re-probes foreground window!
+        clock.advance_secs(600);
+        probe.last_input_tick = clock.tick_u32;
+        engine.handle_event(
+            CollectorEvent::DisplayOn { at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        assert_eq!(engine.afk_state(), AfkState::Active);
+        assert_eq!(engine.active_segment().unwrap().app, "code.exe");
+    }
+
+    #[test]
+    fn suite2_win11_cloaked_uwp_settings_and_start_menu_handoff_update_capsule() {
+        use std::sync::atomic::{AtomicIsize, Ordering};
+
+        let mut clock = TestClock::at_local(2026, 12, 1, 18, 0, 0);
+        let fg_cell = Arc::new(AtomicIsize::new(1));
+        let fg_read = Arc::clone(&fg_cell);
+
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Code.exe", "engine.rs - time-trace - Visual Studio Code", "Chrome_WidgetWin_1");
+        raw.add_win(2, 20, "C:\\Windows\\System32\\ApplicationFrameHost.exe", "设置", "ApplicationFrameWindow");
+        // Initially transiently DWMWA_CLOAKED during Win11 reveal animation + 0 child windows!
+        raw.cloaked.insert(2, true);
+        raw.add_win(3, 30, "C:\\Windows\\SystemApps\\StartMenuExperienceHost.exe", "开始", "Windows.UI.Core.CoreWindow");
+        raw.add_win(4, 20, "C:\\Windows\\System32\\ApplicationFrameHost.exe", "计算器", "ApplicationFrameWindow");
+
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, move || {
+            Some(fg_read.load(Ordering::Relaxed))
+        });
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        // 1. Start in VS Code
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        assert_eq!(sink.last_capsule.as_ref().unwrap().app_name, "VS Code");
+        clock.advance_secs(10);
+        probe.last_input_tick = clock.tick_u32;
+
+        // 2. Switch to Win11 Settings (`设置`) while DWMWA_CLOAKED is transiently true!
+        fg_cell.store(2, Ordering::Relaxed);
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 2, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        // At 300ms follow-up: uncloaked + CoreWindow attached (ACCESS_DENIED -> Toolhelp32)!
+        clock.advance_ms(350);
+        probe.last_input_tick = clock.tick_u32;
+        inspector.inner_mut().cloaked.insert(2, false);
+        inspector.inner_mut().children.insert(2, vec![(21, 200, "Windows.UI.Core.CoreWindow".into(), true)]);
+        inspector.inner_mut().images.insert(200, Err(5)); // ERROR_ACCESS_DENIED
+        inspector.inner_mut().snapshots.insert(200, "SystemSettings.exe".into());
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+
+        // After 1.5s debounce: Focus Capsule MUST update to "Windows Settings" (NOT stuck on VS Code!)
+        clock.advance_ms(1250);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(engine.active_segment().unwrap().app, "systemsettings.exe");
+        assert_eq!(sink.last_capsule.as_ref().unwrap().app_name, "Windows Settings");
+        assert_eq!(sink.last_capsule.as_ref().unwrap().label, "Windows Settings");
+
+        // 3. Open Start Menu (`is_shell_chrome`) which hands focus to Calculator (`计算器`) WITHOUT
+        //    firing a second EVENT_SYSTEM_FOREGROUND -> 300ms follow-up recovers it automatically!
+        clock.advance_secs(5);
+        probe.last_input_tick = clock.tick_u32;
+        fg_cell.store(3, Ordering::Relaxed);
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 3, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        // Start Menu closes onto Calculator (even with 0 children -> title fallback!)
+        fg_cell.store(4, Ordering::Relaxed);
+        clock.advance_ms(350);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        // After 1.5s debounce, Capsule updates cleanly to Calculator!
+        clock.advance_ms(1600);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(engine.active_segment().unwrap().app, "calculatorapp.exe");
+        assert_eq!(sink.last_capsule.as_ref().unwrap().app_name, "Calculator");
+    }
+
+    #[test]
+    fn suite5_live_browser_uia_toggle_rearms_active_browser_and_updates_live_state() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 19, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(60, 600, "C:\\Apps\\msedge.exe", "Rust Programming Language - Personal - Microsoft\u{200B} Edge", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(60));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        // Start with UIA OFF (default)
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+        let probes = Arc::new(Mutex::new(Vec::<(RawHwnd, u64, String)>::new()));
+        let probes_bg = Arc::clone(&probes);
+        engine.set_uia_trigger(Some(move |h, hash, exe| {
+            probes_bg.lock().unwrap().push((h, hash, exe));
+        }));
+
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 60, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(3);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert!(probes.lock().unwrap().is_empty(), "UIA OFF must never probe");
+
+        // User toggles UIA ON live without restart!
+        engine.set_browser_uia_enabled(true);
+        assert!(engine.is_browser_uia_enabled());
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(probes.lock().unwrap().len(), 1, "Live UIA toggle ON must arm active browser probe");
+
+        // UIA delivers hostname -> LiveState.current_segment immediately reflects DomainSource::Uia
+        let (h, hash, _) = probes.lock().unwrap()[0].clone();
+        engine.handle_event(
+            CollectorEvent::DomainEnriched {
+                hwnd: h,
+                title_hash: hash,
+                domain: "rust-lang.org".into(),
+            },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        let live_seg = sink.last_live.as_ref().unwrap().current_segment.as_ref().unwrap();
+        assert_eq!(live_seg.dom.as_deref(), Some("rust-lang.org"));
+        assert_eq!(live_seg.src, Some(DomainSource::Uia));
+        assert_eq!(sink.last_capsule.as_ref().unwrap().label, "rust-lang.org");
+
+        // User toggles UIA OFF live
+        engine.set_browser_uia_enabled(false);
+        assert!(!engine.is_browser_uia_enabled());
+    }
+
+    #[test]
+    fn suite3_emits_idle_and_locked_away_segments_with_midnight_split() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 23, 50, 0);
+        let t0 = clock.wall_unix;
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Code.exe", "lib.rs - trace - Visual Studio Code", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        // 1. Active 2m (23:50:00 -> 23:52:00), then Idle for 5m (backfilled to 23:52:00 -> 23:57:00),
+        //    then user moves mouse at 23:58:00 -> MUST emit Idle `__system__` segment [23:52:00..23:58:00]!
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(120); // 23:52:00
+        probe.last_input_tick = clock.tick_u32;
+        let idle_start = clock.wall_unix;
+
+        clock.advance_secs(300); // 23:57:00 -> enters Idle
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(engine.afk_state(), AfkState::Idle);
+        assert_eq!(sink.committed.len(), 1);
+        assert_eq!(sink.committed[0].s, t0);
+        assert_eq!(sink.committed[0].e, idle_start);
+
+        // Resume at 23:58:00 -> emits 6-min Idle away segment!
+        clock.advance_secs(60); // 23:58:00
+        probe.last_input_tick = clock.tick_u32;
+        let resume1 = clock.wall_unix;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(engine.afk_state(), AfkState::Active);
+        assert_eq!(sink.committed.len(), 2);
+        assert_eq!(sink.committed[1].app, "__system__");
+        assert_eq!(sink.committed[1].state, SegmentState::Idle);
+        assert_eq!(sink.committed[1].cat, Some(Category::IdleAfk));
+        assert_eq!(sink.committed[1].s, idle_start);
+        assert_eq!(sink.committed[1].e, resume1);
+
+        // 2. Lock screen at 23:59:00 and unlock at 00:02:00 -> MUST emit midnight-split Locked segments!
+        clock.advance_secs(60); // 23:59:00
+        probe.last_input_tick = clock.tick_u32;
+        let lock_ts = clock.wall_unix;
+        engine.handle_event(
+            CollectorEvent::SessionLocked { at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(180); // 00:02:00 next day
+        probe.last_input_tick = clock.tick_u32;
+        engine.handle_event(
+            CollectorEvent::SessionUnlocked { at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+
+        let locked_segs: Vec<&ActivitySegment> = sink
+            .committed
+            .iter()
+            .filter(|s| s.state == SegmentState::Locked)
+            .collect();
+        assert_eq!(locked_segs.len(), 2, "cross-midnight lock must split into 2 Locked segments");
+        assert_eq!(locked_segs[0].app, "__system__");
+        assert_eq!(locked_segs[0].s, lock_ts);
+        assert_eq!(locked_segs[0].duration_secs(), 60);
+        assert_eq!(locked_segs[1].duration_secs(), 120);
+        assert_eq!(locked_segs[0].e, locked_segs[1].s);
+    }
+
+    #[test]
+    fn suite5_uia_rejects_stale_cross_tab_title_hash_mismatch() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 18, 8, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(70, 700, "C:\\Apps\\brave.exe", "起始页 - Brave", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(70));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let mut cfg = AppConfig::default();
+        cfg.collector.enable_browser_uia = true;
+        let mut engine = CollectorEngine::new(
+            cfg,
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 70, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        let tab_a_hash = fnv1a_64("起始页 - Brave");
+
+        // User switches to Tab B (different title, dom = None) on the SAME browser HWND
+        clock.advance_ms(500);
+        inspector
+            .inner_mut()
+            .titles
+            .insert(70, "Another Unclassified Page - Brave".into());
+        engine.handle_event(
+            CollectorEvent::TitleChanged { hwnd: 70, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+
+        // Delayed UIA reply from Tab A arrives -> MUST BE REJECTED because title_hash != Tab B!
+        engine.handle_event(
+            CollectorEvent::DomainEnriched {
+                hwnd: 70,
+                title_hash: tab_a_hash,
+                domain: "startpage.0061026.xyz".into(),
+            },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        assert_eq!(
+            engine.active_segment().unwrap().dom,
+            None,
+            "stale UIA reply from Tab A must NEVER stamp Tab B"
+        );
+    }
+
+    #[test]
+    fn suite1_filters_trace_panel_powertoys_and_prevents_terminal_micro_splits() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 17, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\WindowsTerminal.exe", "PowerShell", "CASCADIA_HOSTING_WINDOW_CLASS");
+        raw.add_win(2, 20, "C:\\Apps\\trace.exe", "Trace", "TracePanelClass");
+        raw.add_win(3, 30, "C:\\Apps\\PowerToys.PowerLauncher.exe", "PowerToys.Run", "HwndWrapper");
+        raw.add_win(4, 40, "C:\\Windows\\explorer.exe", "", "CabinetWClass");
+
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+
+        // Oscillate Windows Terminal titles + open Trace Panel + PowerToys Run + click Desktop
+        for title in ["agy · 15:47", "PowerShell", "Trace Project Analysis", "agy · 15:48"] {
+            clock.advance_secs(3);
+            probe.last_input_tick = clock.tick_u32;
+            inspector.inner_mut().titles.insert(1, title.into());
+            engine.handle_event(
+                CollectorEvent::TitleChanged { hwnd: 1, at_mono: clock.now_mono() },
+                &clock, &mut inspector, &mut probe, &mut sink,
+            );
+            engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        }
+
+        for noise_hwnd in [2, 3, 4] {
+            clock.advance_secs(4);
+            probe.last_input_tick = clock.tick_u32;
+            engine.handle_event(
+                CollectorEvent::ForegroundChanged { hwnd: noise_hwnd, at_mono: clock.now_mono() },
+                &clock, &mut inspector, &mut probe, &mut sink,
+            );
+            clock.advance_secs(3);
+            probe.last_input_tick = clock.tick_u32;
+            engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        }
+
+        assert!(
+            sink.committed.is_empty(),
+            "terminal prompt flicker, trace.exe panel, PowerToys Run, and empty explorer must produce 0 splits"
+        );
+        assert_eq!(engine.active_segment().unwrap().app, "windowsterminal.exe");
+    }
+
+    #[test]
+    fn gap5_timed_pause_auto_resumes_and_updates_countdown() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 10, 0, 0);
+        let t0 = clock.wall_unix;
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Code.exe", "main.rs - trace - Visual Studio Code", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(60);
+        probe.last_input_tick = clock.tick_u32;
+
+        // Pause for 30 minutes (1800s) -> closes active segment, exposes remaining countdown, finite wait timeout
+        engine.pause_for(
+            Some(Duration::from_secs(1800)),
+            clock.now_mono(),
+            clock.wall_unix,
+            &mut sink,
+        );
+        assert!(engine.is_paused());
+        assert_eq!(engine.pause_remaining_secs(clock.now_mono()), Some(1800));
+        assert!(engine.next_wait_timeout(clock.now_mono()).is_some());
+        assert_eq!(sink.committed.len(), 1);
+        assert_eq!(sink.committed[0].s, t0);
+        assert_eq!(sink.last_capsule.as_ref().unwrap().status, CapsuleStatus::Paused);
+        assert_eq!(sink.last_capsule.as_ref().unwrap().streak_secs, 1800);
+
+        // Advance 10 minutes: still paused with 1200s remaining (20m)
+        clock.advance_secs(600);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert!(engine.is_paused());
+        assert_eq!(engine.pause_remaining_secs(clock.now_mono()), Some(1200));
+        assert_eq!(sink.last_capsule.as_ref().unwrap().streak_secs, 1200);
+
+        // Advance remaining 20 minutes -> auto-resumes and re-opens active foreground window!
+        clock.advance_secs(1200);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert!(!engine.is_paused());
+        assert_eq!(engine.pause_remaining_secs(clock.now_mono()), None);
+        assert_eq!(engine.active_segment().unwrap().app, "code.exe");
+
+        // Indefinite pause (`None`) -> next_wait_timeout MUST be None (INFINITE, 0% CPU)
+        engine.pause_for(None, clock.now_mono(), clock.wall_unix, &mut sink);
+        assert!(engine.is_paused());
+        assert_eq!(engine.pause_remaining_secs(clock.now_mono()), None);
+        assert_eq!(engine.next_wait_timeout(clock.now_mono()), None);
+    }
+
+    #[test]
+    fn gap4_lazy_app_path_recorder_fires_once_per_unique_exe() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 10, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Code.exe", "a.rs - trace - Visual Studio Code", "Chrome_WidgetWin_1");
+        raw.add_win(2, 20, "C:\\Apps\\brave.exe", "GitHub - Brave", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let rec_bg = Arc::clone(&recorded);
+        let mut engine = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+        engine.set_app_path_recorder(Some(move |exe: &str, path: &str| {
+            rec_bg.lock().unwrap().push((exe.to_string(), path.to_string()));
+        }));
+
+        // Observe Code.exe twice and brave.exe once -> records exactly 2 unique entries!
+        for h in [1, 1, 2, 1] {
+            clock.advance_secs(2);
+            probe.last_input_tick = clock.tick_u32;
+            engine.handle_event(
+                CollectorEvent::ForegroundChanged { hwnd: h, at_mono: clock.now_mono() },
+                &clock, &mut inspector, &mut probe, &mut sink,
+            );
+        }
+        let entries = recorded.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], ("code.exe".into(), "C:\\Apps\\Code.exe".into()));
+        assert_eq!(entries[1], ("brave.exe".into(), "C:\\Apps\\brave.exe".into()));
+        drop(entries);
+
+        // Pre-seeded exe must NEVER trigger recorder callback again (0 steady-state I/O)
+        let mut engine2 = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+        engine2.seed_recorded_app_paths(vec!["CODE.EXE".to_string()]);
+        let rec2 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec2_bg = Arc::clone(&rec2);
+        engine2.set_app_path_recorder(Some(move |exe: &str, _path: &str| {
+            rec2_bg.lock().unwrap().push(exe.to_string());
+        }));
+        engine2.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        assert!(rec2.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gap2_record_window_titles_false_keeps_parsing_but_clears_persisted_title() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 14, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(
+            1,
+            10,
+            "C:\\Apps\\Code.exe",
+            "secret_salary_calc.rs - time-trace - Visual Studio Code",
+            "Chrome_WidgetWin_1",
+        );
+        raw.add_win(
+            2,
+            20,
+            "C:\\Apps\\brave.exe",
+            "Pull requests · qingz/time-trace - Brave",
+            "Chrome_WidgetWin_1",
+        );
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let mut cfg = AppConfig::default();
+        cfg.collector.record_window_titles = false;
+
+        let mut engine = CollectorEngine::new(
+            cfg,
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+
+        // 1) Focus VS Code -> in-memory parsing extracts `time-trace` project & Engineering,
+        //    while `LiveState.current_segment.title` is strictly empty!
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        let live_seg = sink
+            .last_live
+            .as_ref()
+            .and_then(|l| l.current_segment.as_ref())
+            .expect("live segment present");
+        assert_eq!(live_seg.title, "", "live_state.json must not persist raw window title");
+        assert_eq!(live_seg.proj.as_deref(), Some("time-trace"));
+        assert_eq!(live_seg.cat, Some(Category::Engineering));
+        assert_eq!(sink.last_capsule.as_ref().unwrap().label, "time-trace");
+
+        // 2) Switch to Brave GitHub PR tab -> commits VS Code with empty title + intact project,
+        //    and live Brave segment keeps clean repo `time-trace` & `github.com` domain with empty title!
+        clock.advance_secs(45);
+        probe.last_input_tick = clock.tick_u32;
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 2, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_ms(2000);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+
+        assert_eq!(sink.committed.len(), 1);
+        assert_eq!(sink.committed[0].app, "code.exe");
+        assert_eq!(sink.committed[0].title, "", "JSONL segment must not persist raw window title");
+        assert_eq!(sink.committed[0].proj.as_deref(), Some("time-trace"));
+        assert_eq!(sink.committed[0].cat, Some(Category::Engineering));
+
+        // 3) Flush via Shutdown -> commits Brave segment with `proj = Some("time-trace")`,
+        //    `dom = Some("github.com")`, and `title == ""`!
+        clock.advance_secs(30);
+        probe.last_input_tick = clock.tick_u32;
+        engine.handle_event(
+            CollectorEvent::Shutdown,
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+
+        assert_eq!(sink.committed.len(), 2);
+        assert_eq!(sink.committed[1].app, "brave.exe");
+        assert_eq!(sink.committed[1].title, "");
+        assert_eq!(sink.committed[1].proj.as_deref(), Some("time-trace"));
+        assert_eq!(sink.committed[1].dom.as_deref(), Some("github.com"));
+        assert_eq!(sink.committed[1].cat, Some(Category::Engineering));
+    }
+}

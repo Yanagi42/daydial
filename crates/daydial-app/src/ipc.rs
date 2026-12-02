@@ -1,0 +1,257 @@
+//! Single-instance named mutexes, Win32 `WM_APP_*` peer signaling, icon resource loading,
+//! and daemon -> `--panel` subprocess spawning (zero sockets, zero named pipes).
+
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+
+use chrono::NaiveDate;
+use daydial_core::model::{DashboardTab, ThemeMode};
+use daydial_ui::platform::{to_wide_null, SingleInstanceGuard};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, IsIconic, IsWindowVisible, LoadImageW, PostMessageW, SetForegroundWindow,
+    ShowWindow, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, SW_RESTORE, WM_APP, WM_CLOSE,
+};
+
+pub const CLASS_CAPSULE: PCWSTR = w!("DayDialCapsuleClass");
+pub const CLASS_PANEL: PCWSTR = w!("DayDialPanelClass");
+
+pub const MUTEX_DAEMON: PCWSTR = w!("Local\\DayDialDaemonV1");
+pub const MUTEX_PANEL: PCWSTR = w!("Local\\DayDialPanelV1");
+
+pub const RES_ICON_ACTIVE: u16 = 1;
+pub const RES_ICON_PRIVACY: u16 = 2;
+pub const RES_ICON_IDLE: u16 = 3;
+
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const WM_APP_TRAY: u32 = WM_APP + 1;
+pub const WM_APP_SYNC_CONFIG: u32 = WM_APP + 2;
+pub const WM_APP_SYNC_RULES: u32 = WM_APP + 3;
+pub const WM_APP_PANEL_STATE: u32 = WM_APP + 4;
+pub const WM_APP_FLUSH_LIVE: u32 = WM_APP + 5;
+pub const WM_APP_DATA_UPDATED: u32 = WM_APP + 6;
+pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP + 7;
+pub const WM_APP_TOGGLE_PAUSE: u32 = WM_APP + 8;
+pub const WM_APP_COLLECTOR_EVENT: u32 = WM_APP + 9;
+pub const WM_APP_SHUTDOWN: u32 = WM_APP + 10;
+
+/// Arguments forwarded from daemon when spawning the on-demand `--panel` subprocess.
+#[derive(Debug, Clone, Default)]
+pub struct PanelSpawnArgs {
+    pub tab: DashboardTab,
+    pub date: Option<NaiveDate>,
+    pub demo: bool,
+    pub theme: Option<ThemeMode>,
+    pub privacy: Option<bool>,
+    pub portable: bool,
+    pub data_dir: Option<PathBuf>,
+    pub allow_multiple: bool,
+}
+
+/// Acquires the daemon single-instance mutex.
+/// Returns `Ok(Some(guard))` on normal acquire, `Ok(None)` when `allow_multiple` is set,
+/// and `Err(())` if another daemon instance is already running.
+pub fn acquire_daemon_guard(allow_multiple: bool) -> Result<Option<SingleInstanceGuard>, ()> {
+    if allow_multiple {
+        return Ok(None);
+    }
+    SingleInstanceGuard::acquire_daemon().map(Some).ok_or(())
+}
+
+/// Acquires the panel single-instance mutex.
+pub fn acquire_panel_guard(allow_multiple: bool) -> Result<Option<SingleInstanceGuard>, ()> {
+    if allow_multiple {
+        return Ok(None);
+    }
+    SingleInstanceGuard::acquire_panel().map(Some).ok_or(())
+}
+
+/// Non-blocking check whether a resident DayDial daemon holds `Local\DayDialDaemonV1`.
+pub fn is_daemon_running() -> bool {
+    is_mutex_held(MUTEX_DAEMON)
+}
+
+/// Non-blocking check whether a `--panel` instance holds `Local\DayDialPanelV1`.
+pub fn is_panel_running() -> bool {
+    is_mutex_held(MUTEX_PANEL)
+}
+
+fn is_mutex_held(name: PCWSTR) -> bool {
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) {
+            Ok(h) if !h.is_invalid() => {
+                let _ = CloseHandle(h);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Acquires an isolated named mutex (used in `--self-test` verification).
+pub fn acquire_isolated_guard(suffix: &str) -> Option<SingleInstanceGuard> {
+    let wide = to_wide_null(&format!("Local\\DayDialIsolated_{suffix}"));
+    SingleInstanceGuard::acquire_named(PCWSTR(wide.as_ptr()))
+}
+
+pub fn post_to_class(class_name: PCWSTR, msg: u32, wparam: usize, lparam: isize) -> bool {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(class_name, None) {
+            if !hwnd.0.is_null() {
+                return PostMessageW(hwnd, msg, WPARAM(wparam), LPARAM(lparam)).is_ok();
+            }
+        }
+    }
+    false
+}
+
+pub fn broadcast_config_sync(exclude: HWND) {
+    unsafe {
+        for cls in [CLASS_CAPSULE, CLASS_PANEL] {
+            if let Ok(target) = FindWindowW(cls, None) {
+                if !target.0.is_null() && target != exclude {
+                    let _ = PostMessageW(target, WM_APP_SYNC_CONFIG, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+pub fn notify_daemon_rules_changed() -> bool {
+    post_to_class(CLASS_CAPSULE, WM_APP_SYNC_RULES, 0, 0)
+}
+
+pub fn notify_daemon_panel_state(open: bool) -> bool {
+    post_to_class(CLASS_CAPSULE, WM_APP_PANEL_STATE, usize::from(open), 0)
+}
+
+pub fn request_daemon_flush_live() -> bool {
+    post_to_class(CLASS_CAPSULE, WM_APP_FLUSH_LIVE, 0, 0)
+}
+
+pub fn notify_panel_data_updated() -> bool {
+    post_to_class(CLASS_PANEL, WM_APP_DATA_UPDATED, 0, 0)
+}
+
+pub fn activate_existing_daemon(tab: DashboardTab) -> bool {
+    post_to_class(CLASS_CAPSULE, WM_APP_ACTIVATE_INSTANCE, tab as usize, 0)
+}
+
+pub fn activate_existing_panel(tab: DashboardTab) -> bool {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(CLASS_PANEL, None) {
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = PostMessageW(hwnd, WM_APP_ACTIVATE_INSTANCE, WPARAM(tab as usize), LPARAM(0));
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Spawns `daydial.exe --panel` as a detached GUI child process so closing it frees 100% RAM.
+pub fn spawn_panel_process(args: &PanelSpawnArgs) -> std::io::Result<Child> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--panel").creation_flags(CREATE_NO_WINDOW);
+    let tab_str = match args.tab {
+        DashboardTab::Today => "today",
+        DashboardTab::Rhythm => "rhythm",
+        DashboardTab::Projects => "projects",
+        DashboardTab::Share => "share",
+    };
+    cmd.arg("--tab").arg(tab_str);
+    if let Some(d) = args.date {
+        cmd.arg("--date").arg(d.format("%Y-%m-%d").to_string());
+    }
+    if args.demo {
+        cmd.arg("--demo");
+    }
+    if let Some(t) = args.theme {
+        cmd.arg(if t.is_light() { "--light" } else { "--dark" });
+    }
+    if let Some(p) = args.privacy {
+        cmd.arg(if p { "--privacy" } else { "--no-privacy" });
+    }
+    if args.portable {
+        cmd.arg("--portable");
+    }
+    if let Some(dir) = &args.data_dir {
+        cmd.arg("--data-dir").arg(dir);
+    }
+    if args.allow_multiple {
+        cmd.arg("--allow-multiple");
+    }
+    cmd.spawn()
+}
+
+/// Opens `--panel` or focuses it if already open.
+pub fn open_or_focus_panel(args: &PanelSpawnArgs) -> bool {
+    if !args.allow_multiple && activate_existing_panel(args.tab) {
+        return true;
+    }
+    spawn_panel_process(args).is_ok()
+}
+
+/// Toggles `--panel`: closes it if visible & not minimized (freeing 100% RAM), otherwise opens/restores.
+pub fn toggle_panel(args: &PanelSpawnArgs) -> bool {
+    unsafe {
+        if let Ok(existing) = FindWindowW(CLASS_PANEL, None) {
+            if !existing.0.is_null() {
+                if IsWindowVisible(existing).as_bool() && !IsIconic(existing).as_bool() {
+                    let _ = PostMessageW(existing, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    return false;
+                }
+                let _ = ShowWindow(existing, SW_RESTORE);
+                let _ = SetForegroundWindow(existing);
+                let _ = PostMessageW(
+                    existing,
+                    WM_APP_ACTIVATE_INSTANCE,
+                    WPARAM(args.tab as usize),
+                    LPARAM(0),
+                );
+                return true;
+            }
+        }
+    }
+    spawn_panel_process(args).is_ok()
+}
+
+/// Loads an embedded multi-resolution `.ico` resource from `daydial.exe` at exact pixel size.
+pub fn load_res_icon(id: u16, cx: i32, cy: i32) -> HICON {
+    unsafe {
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return HICON::default();
+        };
+        let res = PCWSTR(id as usize as *const u16);
+        LoadImageW(hinst, res, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_single_instance_mutex_exclusivity() {
+        let suffix = format!("ipc_unit_{}", std::process::id());
+        let g1 = acquire_isolated_guard(&suffix).expect("first acquire succeeds");
+        assert!(
+            acquire_isolated_guard(&suffix).is_none(),
+            "second acquire must fail while held"
+        );
+        drop(g1);
+        let g2 = acquire_isolated_guard(&suffix).expect("re-acquire succeeds after drop");
+        drop(g2);
+        let _ = is_panel_running();
+    }
+}

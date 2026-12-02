@@ -1,0 +1,1508 @@
+//! Data directory resolution, shared append-only JSONL event log,
+//! atomic JSON persistence (`config.json`, `rules.json`, `live_state.json`),
+//! crash-salvage recovery, and `(file_len, mtime_secs, rules_hash)` daily summary cache.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration as StdDuration, UNIX_EPOCH};
+
+use chrono::{Duration, Local, NaiveDate};
+use memchr::memchr_iter;
+
+use crate::analytics::{
+    analyze_day, compute_period_summary, compute_rhythm_summary, effective_browser_domain,
+    friendly_app_with_site, period_date_range, summarize_for_cache,
+};
+use crate::merger::{local_date_of_unix, split_at_local_midnight};
+use crate::model::{
+    ActivitySegment, AppConfig, CollectorConfig, DailyCache, DashboardSnapshot, LanguageMode,
+    LiveState, PeriodScope, PeriodSummary, RulesConfig, SearchHit,
+};
+use crate::privacy::Redactor;
+use crate::rules::{default_rules_config, ensure_builtin_categories, RuleEngine};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Resolved local storage root (`--data-dir` > portable > `%LOCALAPPDATA%\DayDial`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataDir {
+    pub root: PathBuf,
+    pub is_portable: bool,
+}
+
+impl DataDir {
+    pub fn resolve(override_dir: Option<PathBuf>, force_portable: bool) -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        Self::resolve_with_env(override_dir, force_portable, exe_dir, local_appdata)
+    }
+
+    /// Deterministic environment-injected resolver for tests and tooling.
+    pub fn resolve_with_env(
+        override_dir: Option<PathBuf>,
+        force_portable: bool,
+        exe_dir: Option<PathBuf>,
+        local_appdata: Option<PathBuf>,
+    ) -> Self {
+        if let Some(dir) = override_dir {
+            return Self {
+                root: dir,
+                is_portable: force_portable,
+            };
+        }
+        if let Some(dir) = exe_dir {
+            let marker = dir.join("daydial.portable");
+            let legacy_marker = dir.join("trace.portable");
+            let portable_data = dir.join("data");
+            if force_portable || marker.exists() || legacy_marker.exists() || portable_data.is_dir()
+            {
+                return Self {
+                    root: portable_data,
+                    is_portable: true,
+                };
+            }
+        }
+        let base = local_appdata.unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            root: base.join("DayDial"),
+            is_portable: false,
+        }
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.root.join("config.json")
+    }
+
+    pub fn rules_path(&self) -> PathBuf {
+        self.root.join("rules.json")
+    }
+
+    pub fn live_state_path(&self) -> PathBuf {
+        self.root.join("live_state.json")
+    }
+
+    pub fn cache_path(&self) -> PathBuf {
+        self.root.join("cache").join("daily_summaries.json")
+    }
+
+    pub fn app_paths_cache_path(&self) -> PathBuf {
+        self.root.join("cache").join("app_paths.json")
+    }
+
+    pub fn events_dir(&self) -> PathBuf {
+        self.root.join("events")
+    }
+
+    pub fn event_file_for(&self, date: NaiveDate) -> PathBuf {
+        self.events_dir()
+            .join(format!("{}.jsonl", date.format("%Y-%m-%d")))
+    }
+}
+
+/// High-level local storage facade over `<data_dir>`.
+#[derive(Debug, Clone)]
+pub struct DataStore {
+    dir: DataDir,
+}
+
+impl DataStore {
+    pub fn new(dir: DataDir) -> Self {
+        Self { dir }
+    }
+
+    pub fn open(dir: DataDir) -> Self {
+        Self::new(dir)
+    }
+
+    pub fn dir(&self) -> &DataDir {
+        &self.dir
+    }
+
+    pub fn ensure_dirs(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.dir.root)?;
+        fs::create_dir_all(self.dir.events_dir())?;
+        if let Some(parent) = self.dir.cache_path().parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(())
+    }
+
+    /// Load `config.json`, falling back to `AppConfig::default()` on missing or corrupt JSON
+    /// (backing up any corrupt file to `config.json.corrupt.bak`).
+    pub fn load_config(&self) -> AppConfig {
+        load_json_with_backup(&self.dir.config_path(), AppConfig::default)
+    }
+
+    pub fn save_config(&self, cfg: &AppConfig) -> io::Result<()> {
+        self.ensure_dirs()?;
+        let bytes = serde_json::to_vec_pretty(cfg)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.dir.config_path(), &bytes)
+    }
+
+    /// Load `rules.json`, falling back to curated `default_rules_config()` when missing or corrupt,
+    /// and auto-upgrading legacy files missing the `categories` field via `ensure_builtin_categories`.
+    pub fn load_rules(&self) -> RulesConfig {
+        let mut cfg = load_json_with_backup(&self.dir.rules_path(), default_rules_config);
+        ensure_builtin_categories(&mut cfg);
+        cfg
+    }
+
+    pub fn save_rules(&self, rules: &RulesConfig) -> io::Result<()> {
+        self.ensure_dirs()?;
+        let bytes = serde_json::to_vec_pretty(rules)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.dir.rules_path(), &bytes)
+    }
+
+    /// Atomically read `live_state.json`, returning `None` if absent or malformed.
+    pub fn load_live_state(&self) -> Option<LiveState> {
+        let bytes = fs::read(self.dir.live_state_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Atomically write `live_state.json` via sibling temp file + rename.
+    pub fn save_live_state(&self, live: &LiveState) -> io::Result<()> {
+        self.ensure_dirs()?;
+        let bytes = serde_json::to_vec(live)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.dir.live_state_path(), &bytes)
+    }
+
+    /// Crash-salvage guarantee (`docs/ARCHITECTURE.md` Section 5.4):
+    /// On daemon startup, if `live_state.json` holds an unflushed `current_segment`
+    /// with `e > s` newer than the last segment persisted in `events/<date>.jsonl`,
+    /// append it safely and clear `current_segment` so it is never duplicated.
+    pub fn salvage_live_state(&self) -> io::Result<Option<ActivitySegment>> {
+        let Some(mut live) = self.load_live_state() else {
+            return Ok(None);
+        };
+        let Some(seg) = live.current_segment.clone() else {
+            return Ok(None);
+        };
+        if seg.e <= seg.s {
+            return Ok(None);
+        }
+
+        let seg_date = NaiveDate::parse_from_str(&live.date, "%Y-%m-%d")
+            .unwrap_or_else(|_| local_date_of_unix(seg.s));
+        let existing = self.read_day_segments(seg_date)?;
+        let last_persisted_s = existing.iter().map(|s| s.s).max();
+        let already_persisted = last_persisted_s.is_some_and(|last_s| seg.s <= last_s);
+
+        if already_persisted {
+            return Ok(None);
+        }
+
+        self.append_segments(std::slice::from_ref(&seg))?;
+        live.current_segment = None;
+        let _ = self.save_live_state(&live);
+        Ok(Some(seg))
+    }
+
+    /// Append finalized segments into their respective local `events/YYYY-MM-DD.jsonl` files.
+    /// Automatically enforces local midnight splitting and ignores invalid `e <= s` records.
+    pub fn append_segments(&self, segments: &[ActivitySegment]) -> io::Result<()> {
+        if segments.is_empty() {
+            return Ok(());
+        }
+        self.ensure_dirs()?;
+
+        let mut by_day: BTreeMap<NaiveDate, Vec<u8>> = BTreeMap::new();
+        for seg in segments {
+            if seg.e <= seg.s {
+                continue;
+            }
+            for part in split_at_local_midnight(seg.clone()) {
+                if part.e <= part.s {
+                    continue;
+                }
+                let date = local_date_of_unix(part.s);
+                let buf = by_day.entry(date).or_default();
+                serde_json::to_writer(&mut *buf, &part)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                buf.push(b'\n');
+            }
+        }
+
+        for (date, bytes) in by_day {
+            if bytes.is_empty() {
+                continue;
+            }
+            let path = self.dir.event_file_for(date);
+            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+            file.write_all(&bytes)?;
+            file.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Read all valid `\n`-terminated `ActivitySegment` lines from `events/YYYY-MM-DD.jsonl`.
+    /// Silently skips corrupt JSON lines and any partial trailing line lacking `\n`.
+    pub fn read_day_segments(&self, date: NaiveDate) -> io::Result<Vec<ActivitySegment>> {
+        let path = self.dir.event_file_for(date);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(parse_jsonl_complete_lines(&bytes).0)
+    }
+
+    /// Incrementally read newly appended `\n`-terminated segments starting from `byte_offset`.
+    /// Returns `(new_segments, next_byte_offset)` stopping at the final `\n` so partial writes
+    /// in flight are safely deferred until completed.
+    pub fn read_day_segments_from_offset(
+        &self,
+        date: NaiveDate,
+        byte_offset: u64,
+    ) -> io::Result<(Vec<ActivitySegment>, u64)> {
+        let path = self.dir.event_file_for(date);
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(e) => return Err(e),
+        };
+        let len = file.metadata()?.len();
+        let start = if byte_offset > len { 0 } else { byte_offset };
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = Vec::with_capacity((len - start) as usize);
+        file.read_to_end(&mut buf)?;
+        let (segs, consumed) = parse_jsonl_complete_lines(&buf);
+        Ok((segs, start + consumed as u64))
+    }
+
+    /// Load `cache/daily_summaries.json` (returns empty cache if missing or corrupt).
+    pub fn load_daily_cache(&self) -> DailyCache {
+        let Ok(bytes) = fs::read(self.dir.cache_path()) else {
+            return DailyCache {
+                v: 1,
+                ..DailyCache::default()
+            };
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| DailyCache {
+            v: 1,
+            ..DailyCache::default()
+        })
+    }
+
+    /// Atomically persist `cache/daily_summaries.json`.
+    pub fn save_daily_cache(&self, cache: &DailyCache) -> io::Result<()> {
+        self.ensure_dirs()?;
+        let bytes = serde_json::to_vec(cache)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.dir.cache_path(), &bytes)
+    }
+
+    /// Incrementally refresh the 20-week (or `window_days`) `DailyCache` keyed by
+    /// `(file_len, mtime_secs, rules_hash)`. Warm loads perform zero JSONL parses (`< 8 ms`).
+    pub fn refresh_daily_cache(
+        &self,
+        anchor: NaiveDate,
+        window_days: u32,
+        rules: &RuleEngine,
+        cfg: &CollectorConfig,
+    ) -> DailyCache {
+        let mut cache = self.load_daily_cache();
+        let mut dirty = false;
+
+        if cache.v != 1 || cache.rules_hash != rules.rules_hash() {
+            cache = DailyCache {
+                v: 1,
+                rules_hash: rules.rules_hash().to_string(),
+                days: BTreeMap::new(),
+            };
+            dirty = true;
+        }
+
+        let span = window_days.max(1) as i64;
+        let start_date = anchor - Duration::days(span - 1);
+
+        for offset in 0..span {
+            let d = start_date + Duration::days(offset);
+            if d == anchor {
+                // Anchor day is always computed live (merged with live_state.json)
+                continue;
+            }
+            let ds = d.format("%Y-%m-%d").to_string();
+            let path = self.dir.event_file_for(d);
+            match fs::metadata(&path) {
+                Ok(meta) => {
+                    let file_len = meta.len();
+                    let mtime_secs = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs() as i64);
+
+                    let cache_hit = cache
+                        .days
+                        .get(&ds)
+                        .is_some_and(|e| e.file_len == file_len && e.mtime_secs == mtime_secs);
+
+                    if !cache_hit {
+                        let segs = self.read_day_segments(d).unwrap_or_default();
+                        let summary = analyze_day(d, &segs, rules, cfg);
+                        let entry = summarize_for_cache(&summary, file_len, mtime_secs);
+                        cache.days.insert(ds, entry);
+                        dirty = true;
+                    }
+                }
+                Err(_) => {
+                    if cache.days.remove(&ds).is_some() {
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        // Keep cache compact (retain up to 365 days before anchor)
+        let cutoff = (anchor - Duration::days(365)).format("%Y-%m-%d").to_string();
+        let before = cache.days.len();
+        cache.days.retain(|k, _| k.as_str() >= cutoff.as_str());
+        if cache.days.len() != before {
+            dirty = true;
+        }
+
+        if dirty {
+            let _ = self.save_daily_cache(&cache);
+        }
+        cache
+    }
+
+    /// List all calendar dates that currently have an `events/YYYY-MM-DD.jsonl` file, sorted ascending.
+    pub fn list_event_dates(&self) -> Vec<NaiveDate> {
+        let Ok(rd) = fs::read_dir(self.dir.events_dir()) else {
+            return Vec::new();
+        };
+        let mut dates = Vec::new();
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            if let Some(stem) = s.strip_suffix(".jsonl") {
+                if let Ok(d) = NaiveDate::parse_from_str(stem, "%Y-%m-%d") {
+                    dates.push(d);
+                }
+            }
+        }
+        dates.sort();
+        dates
+    }
+
+    /// Load lazy executable path cache (`cache/app_paths.json`, mapping lowercase exe basename -> full path).
+    /// Returns an empty map if absent or malformed.
+    pub fn load_app_paths(&self) -> BTreeMap<String, String> {
+        let Ok(bytes) = fs::read(self.dir.app_paths_cache_path()) else {
+            return BTreeMap::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    /// Lazily record an observed executable full path in `cache/app_paths.json`
+    /// (`exe_basename` normalized to ASCII lowercase). Performs an atomic write ONLY
+    /// when the entry is new or changed (`Ok(true)`), and zero disk I/O when unchanged (`Ok(false)`).
+    pub fn record_app_path(&self, exe_basename: &str, full_path: &str) -> io::Result<bool> {
+        let key = exe_basename.trim().to_ascii_lowercase();
+        let val = full_path.trim();
+        if key.is_empty() || val.is_empty() {
+            return Ok(false);
+        }
+        let mut map = self.load_app_paths();
+        if map.get(&key).map(String::as_str) == Some(val) {
+            return Ok(false);
+        }
+        map.insert(key, val.to_string());
+        self.ensure_dirs()?;
+        let bytes = serde_json::to_vec_pretty(&map)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.dir.app_paths_cache_path(), &bytes)?;
+        Ok(true)
+    }
+
+    /// Aggregate a calendar `Week` (Mon–Sun) or `Month` summary capped at `cap_today`
+    /// directly from daily JSONL files (reusing `anchor_day_override` for `anchor` when supplied).
+    pub fn load_period_summary(
+        &self,
+        scope: PeriodScope,
+        anchor: NaiveDate,
+        cap_today: NaiveDate,
+        rules: &RuleEngine,
+        cfg: &CollectorConfig,
+        anchor_day_override: Option<&crate::model::DaySummary>,
+    ) -> PeriodSummary {
+        let (start_date, end_date) = period_date_range(scope, anchor, cap_today);
+        let mut day_summaries = BTreeMap::new();
+        let mut cur = start_date;
+        while cur <= end_date {
+            if cur == anchor {
+                if let Some(day) = anchor_day_override {
+                    day_summaries.insert(cur, day.clone());
+                    cur += Duration::days(1);
+                    continue;
+                }
+            }
+            if let Ok(segs) = self.read_day_segments(cur) {
+                if !segs.is_empty() {
+                    day_summaries.insert(cur, analyze_day(cur, &segs, rules, cfg));
+                }
+            }
+            cur += Duration::days(1);
+        }
+        compute_period_summary(scope, anchor, cap_today, &day_summaries, rules)
+    }
+
+    /// Convenience wrapper around `storage::purge_date`.
+    pub fn purge_date(&self, date: NaiveDate) -> io::Result<usize> {
+        purge_date(self, date)
+    }
+
+    /// Convenience wrapper around `storage::purge_app`.
+    pub fn purge_app(&self, app_exe: &str) -> io::Result<(usize, usize)> {
+        purge_app(self, app_exe)
+    }
+
+    /// Convenience wrapper around `storage::purge_before_days`.
+    pub fn purge_before_days(&self, keep_days: u32) -> io::Result<usize> {
+        purge_before_days(self, keep_days)
+    }
+
+    /// Convenience wrapper around `storage::search_history`.
+    pub fn search_history(
+        &self,
+        query: &str,
+        days: u32,
+        rules: &RulesConfig,
+        privacy: bool,
+    ) -> Vec<SearchHit> {
+        search_history(self, query, days, rules, privacy)
+    }
+
+    /// Load a complete `DashboardSnapshot` for `date` (merging active `live_state.json`
+    /// when viewing the live day and incrementally updating the 140-day cache when requested).
+    pub fn load_dashboard_snapshot(
+        &self,
+        date: NaiveDate,
+        include_rhythm: bool,
+    ) -> DashboardSnapshot {
+        let config = self.load_config();
+        let rules_cfg = self.load_rules();
+        let engine = RuleEngine::from_config(rules_cfg.clone());
+        let live = self.load_live_state();
+
+        let date_str = date.format("%Y-%m-%d").to_string();
+        let mut segments = self.read_day_segments(date).unwrap_or_default();
+
+        // Merge in-flight live segment if it belongs to `date` and isn't already persisted
+        if let Some(ref lv) = live {
+            if lv.date == date_str {
+                if let Some(ref cur) = lv.current_segment {
+                    if cur.e > cur.s {
+                        let already = segments.iter().any(|s| s.s >= cur.s);
+                        if !already {
+                            segments.push(cur.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut day = analyze_day(date, &segments, &engine, &config.collector);
+
+        let cache = if include_rhythm {
+            self.refresh_daily_cache(date, 140, &engine, &config.collector)
+        } else {
+            self.load_daily_cache()
+        };
+
+        // Populate prev_day_delta_secs vs yesterday
+        let prev_date = date - Duration::days(1);
+        let prev_key = prev_date.format("%Y-%m-%d").to_string();
+        let prev_active = if cache.rules_hash == engine.rules_hash() {
+            cache.days.get(&prev_key).map(|e| e.active_secs)
+        } else {
+            None
+        }
+        .or_else(|| {
+            let prev_segs = self.read_day_segments(prev_date).ok()?;
+            if prev_segs.is_empty() {
+                None
+            } else {
+                Some(analyze_day(prev_date, &prev_segs, &engine, &config.collector).active_secs)
+            }
+        });
+        if let Some(pa) = prev_active {
+            if pa > 0 {
+                day.prev_day_delta_secs = Some(day.active_secs as i32 - pa as i32);
+            }
+        }
+
+        let rhythm = if include_rhythm {
+            compute_rhythm_summary(date, &cache, &day, &config.collector)
+        } else {
+            crate::model::RhythmSummary {
+                anchor_date: date_str.clone(),
+                ..Default::default()
+            }
+        };
+
+        let cap_today = Local::now().date_naive();
+        let (period_week, period_month) = if include_rhythm {
+            (
+                Some(self.load_period_summary(
+                    PeriodScope::Week,
+                    date,
+                    cap_today,
+                    &engine,
+                    &config.collector,
+                    Some(&day),
+                )),
+                Some(self.load_period_summary(
+                    PeriodScope::Month,
+                    date,
+                    cap_today,
+                    &engine,
+                    &config.collector,
+                    Some(&day),
+                )),
+            )
+        } else {
+            (None, None)
+        };
+
+        let app_paths = self.load_app_paths();
+
+        DashboardSnapshot {
+            date: date_str,
+            day,
+            rhythm,
+            rules: rules_cfg,
+            config,
+            live,
+            is_demo: false,
+            data_dir_display: self.dir.root.display().to_string(),
+            period_week,
+            period_month,
+            app_paths,
+        }
+    }
+}
+
+/// Permanently delete all recorded event segments for `date` (`events/YYYY-MM-DD.jsonl`)
+/// and invalidate its entry in `cache/daily_summaries.json` (plus any matching live segment).
+/// Returns the number of valid segments removed.
+pub fn purge_date(store: &DataStore, date: NaiveDate) -> io::Result<usize> {
+    let path = store.dir().event_file_for(date);
+    let date_str = date.format("%Y-%m-%d").to_string();
+
+    let mut removed = match store.read_day_segments(date) {
+        Ok(segs) => segs.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    // Clear matching in-flight live segment so it doesn't resurrect the purged day
+    if let Some(mut live) = store.load_live_state() {
+        if live.date == date_str {
+            if live.current_segment.take().is_some() {
+                removed += 1;
+            }
+            live.today_active_secs = 0;
+            live.today_deep_secs = 0;
+            live.today_longest_deep_secs = 0;
+            live.today_switches = 0;
+            live.today_focus_score = 0;
+            let _ = store.save_live_state(&live);
+        }
+    }
+
+    let mut cache = store.load_daily_cache();
+    if cache.days.remove(&date_str).is_some() {
+        let _ = store.save_daily_cache(&cache);
+    }
+
+    Ok(removed)
+}
+
+/// Permanently remove all recorded segments belonging to `app_exe` (case-insensitive) across all
+/// daily JSONL files, rewriting modified files atomically and invalidating affected cache entries.
+/// Returns `(files_modified, segments_removed)`.
+pub fn purge_app(store: &DataStore, app_exe: &str) -> io::Result<(usize, usize)> {
+    let needle = app_exe.trim();
+    if needle.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let dates = store.list_event_dates();
+    let mut files_modified = 0usize;
+    let mut segments_removed = 0usize;
+    let mut cache = store.load_daily_cache();
+    let mut cache_dirty = false;
+
+    for d in dates {
+        let segs = store.read_day_segments(d)?;
+        let before = segs.len();
+        let kept: Vec<ActivitySegment> = segs
+            .into_iter()
+            .filter(|s| !s.app.trim().eq_ignore_ascii_case(needle))
+            .collect();
+        let removed_here = before.saturating_sub(kept.len());
+        if removed_here == 0 {
+            continue;
+        }
+
+        files_modified += 1;
+        segments_removed += removed_here;
+
+        let path = store.dir().event_file_for(d);
+        if kept.is_empty() {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        } else {
+            let mut buf = Vec::with_capacity(kept.len() * 128);
+            for seg in &kept {
+                serde_json::to_writer(&mut buf, seg)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                buf.push(b'\n');
+            }
+            write_atomic(&path, &buf)?;
+        }
+
+        let ds = d.format("%Y-%m-%d").to_string();
+        if cache.days.remove(&ds).is_some() {
+            cache_dirty = true;
+        }
+    }
+
+    // Clear matching in-flight live segment if present
+    if let Some(mut live) = store.load_live_state() {
+        let matches_live = live
+            .current_segment
+            .as_ref()
+            .is_some_and(|s| s.app.trim().eq_ignore_ascii_case(needle));
+        if matches_live {
+            live.current_segment = None;
+            segments_removed += 1;
+            let _ = store.save_live_state(&live);
+        }
+    }
+
+    if cache_dirty {
+        let _ = store.save_daily_cache(&cache);
+    }
+
+    Ok((files_modified, segments_removed))
+}
+
+/// Permanently delete daily JSONL logs strictly older than `keep_days` calendar days
+/// relative to today (`Local::now().date_naive()`), and prune stale cache entries.
+/// Returns the number of daily files removed.
+pub fn purge_before_days(store: &DataStore, keep_days: u32) -> io::Result<usize> {
+    let cutoff = Local::now().date_naive() - Duration::days(keep_days as i64);
+    purge_before_date(store, cutoff)
+}
+
+/// Permanently delete daily JSONL logs strictly before `cutoff_exclusive` (`date < cutoff_exclusive`)
+/// and prune corresponding `cache/daily_summaries.json` entries. Returns the number of daily files removed.
+pub fn purge_before_date(store: &DataStore, cutoff_exclusive: NaiveDate) -> io::Result<usize> {
+    let mut removed_files = 0usize;
+    let mut cache = store.load_daily_cache();
+    let mut cache_dirty = false;
+
+    for d in store.list_event_dates() {
+        if d >= cutoff_exclusive {
+            continue;
+        }
+        let path = store.dir().event_file_for(d);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                removed_files += 1;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let ds = d.format("%Y-%m-%d").to_string();
+        if cache.days.remove(&ds).is_some() {
+            cache_dirty = true;
+        }
+    }
+
+    let cutoff_str = cutoff_exclusive.format("%Y-%m-%d").to_string();
+    let cache_before = cache.days.len();
+    cache.days.retain(|k, _| k.as_str() >= cutoff_str.as_str());
+    if cache.days.len() != cache_before {
+        cache_dirty = true;
+    }
+
+    if cache_dirty {
+        let _ = store.save_daily_cache(&cache);
+    }
+
+    Ok(removed_files)
+}
+
+/// Fast case-insensitive history search across local daily JSONL logs within the past `days` days
+/// (pass `days == 0` to search all stored history). Strictly redacts projects, domains, and window
+/// titles when `privacy == true`. Results are sorted newest-first (`end_unix` descending).
+pub fn search_history(
+    store: &DataStore,
+    query: &str,
+    days: u32,
+    rules: &RulesConfig,
+    privacy: bool,
+) -> Vec<SearchHit> {
+    search_history_anchored(store, query, Local::now().date_naive(), days, rules, privacy)
+}
+
+/// Deterministic anchor-injected history search helper (ideal for CLI & unit testing).
+pub fn search_history_anchored(
+    store: &DataStore,
+    query: &str,
+    anchor: NaiveDate,
+    days: u32,
+    rules: &RulesConfig,
+    privacy: bool,
+) -> Vec<SearchHit> {
+    let q_trim = query.trim();
+    if q_trim.is_empty() {
+        return Vec::new();
+    }
+    let q_lower = q_trim.to_lowercase();
+
+    let engine = RuleEngine::from_config(rules.clone());
+    let mut redactor = Redactor::new(privacy, LanguageMode::Auto);
+    if privacy {
+        let cfg_projects: Vec<&str> = rules.projects.iter().map(|p| p.name.as_str()).collect();
+        redactor.seed_projects(cfg_projects);
+    }
+
+    let cutoff = if days == 0 {
+        None
+    } else {
+        Some(anchor - Duration::days((days as i64).saturating_sub(1)))
+    };
+
+    let mut dates: Vec<NaiveDate> = store
+        .list_event_dates()
+        .into_iter()
+        .filter(|d| cutoff.is_none_or(|c| *d >= c) && *d <= anchor)
+        .collect();
+    dates.reverse(); // newest first
+
+    let mut hits = Vec::new();
+    for d in dates {
+        let Ok(segs) = store.read_day_segments(d) else {
+            continue;
+        };
+        let ds = d.format("%Y-%m-%d").to_string();
+        for seg in segs {
+            if seg.e <= seg.s || seg.state.is_away() || engine.is_ignored_app(&seg.app) {
+                continue;
+            }
+            let cls = engine.classify(&seg);
+            if cls.category.is_idle() {
+                continue;
+            }
+            let eff_domain = effective_browser_domain(&seg).map(str::to_string);
+            let display_name = friendly_app_with_site(&seg);
+
+            let matched = seg.app.to_lowercase().contains(&q_lower)
+                || seg.name.to_lowercase().contains(&q_lower)
+                || display_name.to_lowercase().contains(&q_lower)
+                || seg.title.to_lowercase().contains(&q_lower)
+                || eff_domain
+                    .as_deref()
+                    .is_some_and(|dom| dom.to_lowercase().contains(&q_lower))
+                || cls
+                    .project
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&q_lower))
+                || cls.category.label_zh().to_lowercase().contains(&q_lower)
+                || cls.category.label_en().to_lowercase().contains(&q_lower);
+
+            if !matched {
+                continue;
+            }
+
+            let duration_secs = seg.duration_secs();
+            let (out_display, out_domain, out_project, out_title) = if privacy {
+                let d_name = redactor.app_display_name(&display_name, eff_domain.as_deref());
+                let dom = eff_domain.as_deref().map(|dom| redactor.domain(dom));
+                let proj = cls.project.as_deref().map(|p| redactor.project(p));
+                let title = redactor.title(&seg.title, cls.category);
+                (d_name, dom, proj, title)
+            } else {
+                (display_name, eff_domain, cls.project, seg.title)
+            };
+
+            hits.push(SearchHit {
+                date: ds.clone(),
+                start_unix: seg.s,
+                end_unix: seg.e,
+                duration_secs,
+                app: seg.app,
+                display_name: out_display,
+                domain: out_domain,
+                project: out_project,
+                title: out_title,
+            });
+        }
+    }
+
+    hits.sort_by(|a, b| b.end_unix.cmp(&a.end_unix).then_with(|| b.start_unix.cmp(&a.start_unix)));
+    hits
+}
+
+/// Parse all complete `\n`-terminated JSONL lines using `memchr`.
+/// Returns `(parsed_segments, bytes_consumed_up_to_last_newline)`.
+fn parse_jsonl_complete_lines(bytes: &[u8]) -> (Vec<ActivitySegment>, usize) {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut consumed = 0usize;
+
+    for nl in memchr_iter(b'\n', bytes) {
+        let mut line = &bytes[start..nl];
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        if !line.is_empty() {
+            if let Ok(seg) = serde_json::from_slice::<ActivitySegment>(line) {
+                if seg.e > seg.s {
+                    out.push(seg);
+                }
+            }
+        }
+        start = nl + 1;
+        consumed = start;
+    }
+
+    (out, consumed)
+}
+
+fn load_json_with_backup<T, F>(path: &Path, default_fn: F) -> T
+where
+    T: serde::de::DeserializeOwned,
+    F: FnOnce() -> T,
+{
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return default_fn(),
+    };
+    match serde_json::from_slice::<T>(&bytes) {
+        Ok(val) => val,
+        Err(_) => {
+            // Back up broken user JSON so we never silently destroy it
+            let mut backup = path.as_os_str().to_os_string();
+            backup.push(".corrupt.bak");
+            let _ = fs::copy(path, PathBuf::from(backup));
+            default_fn()
+        }
+    }
+}
+
+/// Atomic sibling-temp-file + rename write (with transient Windows sharing-violation retry).
+pub fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("daydial");
+    let tmp_path = dest.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
+
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+    }
+
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        match fs::rename(&tmp_path, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(StdDuration::from_millis(3 * (attempt as u64 + 1)));
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| io::Error::other("atomic rename failed")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merger::local_day_start_unix;
+    use crate::model::{AfkState, Category, SegmentState, ThemeMode};
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "daydial-core-test-{}-{}-{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_seg(s: i64, e: i64, app: &str, proj: Option<&str>) -> ActivitySegment {
+        ActivitySegment {
+            v: 1,
+            s,
+            e,
+            app: app.into(),
+            name: app.into(),
+            title: "work.rs".into(),
+            proj: proj.map(Into::into),
+            dom: None,
+            src: None,
+            cat: Some(Category::Engineering),
+            state: SegmentState::Active,
+        }
+    }
+
+    #[test]
+    fn data_dir_resolution_priority_override_portable_localappdata() {
+        let tmp = TempDirGuard::new("resolve");
+        let exe_dir = tmp.path().join("bin");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let local_app = tmp.path().join("localappdata");
+
+        // 1. Default -> %LOCALAPPDATA%\DayDial
+        let d_default = DataDir::resolve_with_env(None, false, Some(exe_dir.clone()), Some(local_app.clone()));
+        assert_eq!(d_default.root, local_app.join("DayDial"));
+        assert!(!d_default.is_portable);
+
+        // 2. Portable marker file (`daydial.portable`, plus legacy `trace.portable`) -> <exe_dir>\data
+        fs::write(exe_dir.join("daydial.portable"), b"").unwrap();
+        let d_port = DataDir::resolve_with_env(None, false, Some(exe_dir.clone()), Some(local_app.clone()));
+        assert_eq!(d_port.root, exe_dir.join("data"));
+        assert!(d_port.is_portable);
+        let _ = fs::remove_file(exe_dir.join("daydial.portable"));
+        fs::write(exe_dir.join("trace.portable"), b"").unwrap();
+        let d_legacy = DataDir::resolve_with_env(None, false, Some(exe_dir.clone()), Some(local_app.clone()));
+        assert_eq!(d_legacy.root, exe_dir.join("data"));
+        assert!(d_legacy.is_portable);
+
+        // 3. CLI override wins over everything
+        let custom = tmp.path().join("custom-data");
+        let d_ovr = DataDir::resolve_with_env(Some(custom.clone()), false, Some(exe_dir), Some(local_app));
+        assert_eq!(d_ovr.root, custom);
+    }
+
+    #[test]
+    fn config_rules_roundtrip_and_corrupt_backup_recovery() {
+        let tmp = TempDirGuard::new("cfg");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+
+        let mut cfg = AppConfig::default();
+        cfg.theme = ThemeMode::Obsidian;
+        cfg.privacy_mode = true;
+        store.save_config(&cfg).unwrap();
+        assert_eq!(store.load_config(), cfg);
+
+        // Corrupt config.json -> recovers default & writes .corrupt.bak
+        fs::write(store.dir().config_path(), b"{ not valid json !!!").unwrap();
+        let recovered = store.load_config();
+        assert_eq!(recovered, AppConfig::default());
+        assert!(store.dir().root.join("config.json.corrupt.bak").exists());
+
+        // Missing rules.json -> curated builtins
+        let rules = store.load_rules();
+        assert!(rules.rules.len() >= 20);
+        store.save_rules(&rules).unwrap();
+        assert_eq!(store.load_rules().rules.len(), rules.rules.len());
+    }
+
+    #[test]
+    fn jsonl_skips_corrupt_and_partial_lines_and_supports_incremental_tail() {
+        let tmp = TempDirGuard::new("jsonl");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let d0 = local_day_start_unix(date);
+
+        let s1 = make_seg(d0 + 3600, d0 + 5400, "Code.exe", Some("trace"));
+        let s2 = make_seg(d0 + 5400, d0 + 7200, "WindowsTerminal.exe", Some("trace"));
+        store.append_segments(&[s1.clone()]).unwrap();
+
+        // Inject a corrupt line + valid line + partial torn line lacking '\n'
+        let path = store.dir().event_file_for(date);
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{{corrupt_line_missing_fields").unwrap();
+        writeln!(f, "{}", serde_json::to_string(&s2).unwrap()).unwrap();
+        write!(f, "{{\"v\":1,\"s\":123,\"e\":456,\"app\":\"torn").unwrap();
+        f.flush().unwrap();
+
+        let segs = store.read_day_segments(date).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0], s1);
+        assert_eq!(segs[1], s2);
+
+        // Incremental offset read stops before torn line!
+        let (batch1, off1) = store.read_day_segments_from_offset(date, 0).unwrap();
+        assert_eq!(batch1.len(), 2);
+        let (batch2, off2) = store.read_day_segments_from_offset(date, off1).unwrap();
+        assert!(batch2.is_empty());
+        assert_eq!(off1, off2);
+    }
+
+    #[test]
+    fn live_state_crash_salvage_appends_once_and_never_duplicates() {
+        let tmp = TempDirGuard::new("salvage");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let d0 = local_day_start_unix(date);
+
+        let s1 = make_seg(d0 + 3600, d0 + 4800, "Code.exe", Some("trace"));
+        store.append_segments(&[s1.clone()]).unwrap();
+
+        // Unsaved live segment after crash
+        let unsaved = make_seg(d0 + 4800, d0 + 6600, "Code.exe", Some("trace"));
+        let live = LiveState {
+            v: 1,
+            pid: 9999,
+            updated_at: d0 + 6600,
+            date: "2026-12-01".into(),
+            afk_state: AfkState::Active,
+            tracking_paused: false,
+            current_segment: Some(unsaved.clone()),
+            ..LiveState::default()
+        };
+        store.save_live_state(&live).unwrap();
+
+        // First salvage recovers it!
+        let salvaged = store.salvage_live_state().unwrap();
+        assert_eq!(salvaged, Some(unsaved.clone()));
+        assert_eq!(store.read_day_segments(date).unwrap().len(), 2);
+
+        // Second salvage is a clean no-op!
+        assert_eq!(store.salvage_live_state().unwrap(), None);
+        assert_eq!(store.read_day_segments(date).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn incremental_daily_cache_hits_on_unchanged_and_invalidates_on_rules_or_file_change() {
+        let tmp = TempDirGuard::new("cache");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let yest = anchor - Duration::days(1);
+        let y0 = local_day_start_unix(yest);
+
+        store
+            .append_segments(&[make_seg(y0 + 36000, y0 + 39600, "Code.exe", Some("trace"))])
+            .unwrap();
+
+        let mut engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+
+        // Cold build populates cache
+        let c1 = store.refresh_daily_cache(anchor, 140, &engine, &cfg);
+        assert_eq!(c1.rules_hash, engine.rules_hash());
+        assert_eq!(c1.days["2026-11-30"].active_secs, 3600);
+
+        // Append more activity to yesterday -> file_len changes -> auto-recomputed!
+        store
+            .append_segments(&[make_seg(y0 + 39600, y0 + 41400, "Code.exe", Some("trace"))])
+            .unwrap();
+        let c2 = store.refresh_daily_cache(anchor, 140, &engine, &cfg);
+        assert_eq!(c2.days["2026-11-30"].active_secs, 5400);
+
+        // Mutate rules -> rules_hash changes -> cache invalidated & recomputed!
+        engine.toggle_rule_distraction("builtin-wechat");
+        let c3 = store.refresh_daily_cache(anchor, 140, &engine, &cfg);
+        assert_eq!(c3.rules_hash, engine.rules_hash());
+        assert_eq!(c3.days["2026-11-30"].active_secs, 5400);
+    }
+
+    #[test]
+    fn load_dashboard_snapshot_merges_live_state_and_computes_prev_day_delta() {
+        let tmp = TempDirGuard::new("snapshot");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let yest = today - Duration::days(1);
+        let t0 = local_day_start_unix(today);
+        let y0 = local_day_start_unix(yest);
+
+        // Yesterday: 1h active
+        store
+            .append_segments(&[make_seg(y0 + 36000, y0 + 39600, "Code.exe", Some("trace"))])
+            .unwrap();
+        // Today persisted: 1h active + live in-flight: 30m active => 1.5h (+30m vs yesterday)
+        store
+            .append_segments(&[make_seg(t0 + 36000, t0 + 39600, "Code.exe", Some("trace"))])
+            .unwrap();
+        let live = LiveState {
+            v: 1,
+            pid: 1234,
+            updated_at: t0 + 41400,
+            date: "2026-12-01".into(),
+            afk_state: AfkState::Active,
+            tracking_paused: false,
+            current_segment: Some(make_seg(t0 + 39600, t0 + 41400, "Code.exe", Some("trace"))),
+            ..LiveState::default()
+        };
+        store.save_live_state(&live).unwrap();
+
+        let snap = store.load_dashboard_snapshot(today, true);
+        assert_eq!(snap.date, "2026-12-01");
+        assert_eq!(snap.day.active_secs, 5400);
+        assert_eq!(snap.day.prev_day_delta_secs, Some(1800));
+        assert_eq!(snap.rhythm.heatmap.len(), 140);
+        assert_eq!(store.list_event_dates(), vec![yest, today]);
+    }
+
+    #[test]
+    fn saving_updated_project_or_github_rule_invalidates_cache_and_reclassifies_snapshot() {
+        let tmp = TempDirGuard::new("reclassify");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let yest = today - Duration::days(1);
+        let t0 = local_day_start_unix(today);
+        let y0 = local_day_start_unix(yest);
+
+        let gh_today = ActivitySegment {
+            v: 1,
+            s: t0 + 36_000,
+            e: t0 + 39_600,
+            app: "msedge.exe".into(),
+            name: "Edge".into(),
+            title: "time-trace · GitHub".into(),
+            proj: Some("time-trace".into()),
+            dom: Some("github.com".into()),
+            src: None,
+            cat: Some(Category::Engineering),
+            state: SegmentState::Active,
+        };
+        let gh_yest = ActivitySegment {
+            s: y0 + 36_000,
+            e: y0 + 39_600,
+            ..gh_today.clone()
+        };
+        store.append_segments(&[gh_yest, gh_today]).unwrap();
+
+        let snap1 = store.load_dashboard_snapshot(today, true);
+        assert_eq!(snap1.day.apps[0].category, Category::Engineering);
+        assert_eq!(
+            store.load_daily_cache().days["2026-11-30"]
+                .category_secs
+                .get(&Category::Engineering),
+            Some(&3600)
+        );
+
+        // Save updated rules.json changing ProjectMeta("time-trace") -> DesignWriting
+        let mut rules = store.load_rules();
+        rules.projects.push(crate::model::ProjectMeta {
+            name: "time-trace".into(),
+            category: Category::DesignWriting,
+            category_id: Some("design_writing".into()),
+            sensitive: false,
+            aliases: vec![],
+        });
+        store.save_rules(&rules).unwrap();
+
+        let snap2 = store.load_dashboard_snapshot(today, true);
+        assert_eq!(snap2.day.apps[0].category, Category::DesignWriting);
+        assert_eq!(snap2.day.projects[0].category, Category::DesignWriting);
+        assert_eq!(snap2.day.timeline[0].category, Category::DesignWriting);
+        assert_eq!(
+            store.load_daily_cache().days["2026-11-30"]
+                .category_secs
+                .get(&Category::DesignWriting),
+            Some(&3600)
+        );
+    }
+
+    #[test]
+    fn legacy_rules_json_without_categories_auto_upgrades_cleanly() {
+        let tmp = TempDirGuard::new("legacy-rules");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        store.ensure_dirs().unwrap();
+
+        let legacy_json = r#"{
+          "v": 1,
+          "rules": [
+            {
+              "id": "user-legacy-1",
+              "priority": 1000,
+              "enabled": true,
+              "builtin": false,
+              "match_app": ["LegacyApp.exe"],
+              "match_domain": [],
+              "match_title_contains": [],
+              "assign_category": "engineering"
+            }
+          ],
+          "projects": [
+            {
+              "name": "legacy-proj",
+              "category": "design_writing",
+              "sensitive": false,
+              "aliases": []
+            }
+          ],
+          "project_aliases": {},
+          "ignore_apps": ["LockApp.exe"]
+        }"#;
+        fs::write(store.dir().rules_path(), legacy_json).unwrap();
+
+        let loaded = store.load_rules();
+        assert_eq!(loaded.categories.len(), 6);
+        assert!(loaded.categories.iter().any(|c| c.id == "engineering"));
+        assert!(loaded.categories.iter().any(|c| c.id == "uncategorized"));
+        assert_eq!(loaded.rules.len(), 1);
+        assert_eq!(loaded.rules[0].id, "user-legacy-1");
+        assert_eq!(loaded.rules[0].category_id, None);
+        assert_eq!(loaded.projects.len(), 1);
+        assert_eq!(loaded.projects[0].name, "legacy-proj");
+    }
+
+    #[test]
+    fn legacy_config_json_deserializes_with_default_title_recording_and_2h_goal() {
+        let tmp = TempDirGuard::new("legacy-cfg");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        store.ensure_dirs().unwrap();
+
+        let legacy_cfg = r#"{
+          "v": 1,
+          "theme": "obsidian",
+          "privacy_mode": false,
+          "collector": {
+            "debounce_ms": 1500,
+            "idle_timeout_secs": 300
+          }
+        }"#;
+        fs::write(store.dir().config_path(), legacy_cfg).unwrap();
+
+        let loaded = store.load_config();
+        assert_eq!(loaded.theme, ThemeMode::Obsidian);
+        assert!(loaded.collector.record_window_titles);
+        assert_eq!(loaded.collector.daily_deep_goal_secs, 7_200);
+    }
+
+    #[test]
+    fn purge_date_app_and_before_days_rewrite_atomically_and_invalidate_cache() {
+        let tmp = TempDirGuard::new("purge");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+
+        let d_old = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        let d_mid = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let d_cur = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+        let o0 = local_day_start_unix(d_old);
+        let m0 = local_day_start_unix(d_mid);
+        let c0 = local_day_start_unix(d_cur);
+
+        // d_old: Code only; d_mid: WeChat only; d_cur: Code + WeChat + live WeChat
+        store
+            .append_segments(&[
+                make_seg(o0 + 36_000, o0 + 39_600, "Code.exe", Some("trace")),
+                make_seg(m0 + 36_000, m0 + 37_200, "WeChat.exe", None),
+                make_seg(c0 + 36_000, c0 + 39_600, "Code.exe", Some("trace")),
+                make_seg(c0 + 39_600, c0 + 40_200, "WeChat.exe", None),
+            ])
+            .unwrap();
+
+        let live = LiveState {
+            v: 1,
+            pid: 42,
+            updated_at: c0 + 40_800,
+            date: "2026-12-01".into(),
+            afk_state: AfkState::Active,
+            tracking_paused: false,
+            current_segment: Some(make_seg(c0 + 40_200, c0 + 40_800, "WeChat.exe", None)),
+            ..LiveState::default()
+        };
+        store.save_live_state(&live).unwrap();
+
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+        let _ = store.refresh_daily_cache(d_cur, 140, &engine, &cfg);
+        assert!(store.load_daily_cache().days.contains_key("2026-11-29"));
+        assert!(store.load_daily_cache().days.contains_key("2026-09-01"));
+
+        // 1. purge_app("wechat.exe") removes WeChat across all days + live_state + invalidates cache
+        let (files_mod, segs_rem) = purge_app(&store, "wechat.exe").unwrap();
+        assert_eq!(files_mod, 2); // d_mid removed completely, d_cur rewritten atomically
+        assert_eq!(segs_rem, 3); // 1 in d_mid + 1 in d_cur + 1 in live_state
+        assert!(!store.dir().event_file_for(d_mid).exists());
+        let cur_remaining = store.read_day_segments(d_cur).unwrap();
+        assert_eq!(cur_remaining.len(), 1);
+        assert_eq!(cur_remaining[0].app, "Code.exe");
+        assert!(store.load_live_state().unwrap().current_segment.is_none());
+        assert!(!store.load_daily_cache().days.contains_key("2026-11-29"));
+
+        // 2. purge_before_date removes d_old (< 2026-11-01) but keeps d_cur
+        let files_removed =
+            purge_before_date(&store, NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()).unwrap();
+        assert_eq!(files_removed, 1);
+        assert!(!store.dir().event_file_for(d_old).exists());
+        assert!(!store.load_daily_cache().days.contains_key("2026-09-01"));
+        assert!(store.dir().event_file_for(d_cur).exists());
+
+        // 3. purge_date removes d_cur cleanly
+        let rem_cur = purge_date(&store, d_cur).unwrap();
+        assert_eq!(rem_cur, 1);
+        assert!(!store.dir().event_file_for(d_cur).exists());
+        assert_eq!(purge_date(&store, d_cur).unwrap(), 0);
+    }
+
+    #[test]
+    fn search_history_matches_across_days_and_strictly_redacts_in_privacy_mode() {
+        let tmp = TempDirGuard::new("search");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let d_old = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+        let seg_old = ActivitySegment {
+            v: 1,
+            s: local_day_start_unix(d_old) + 36_000,
+            e: local_day_start_unix(d_old) + 39_600,
+            app: "Code.exe".into(),
+            name: "VS Code".into(),
+            title: "secret-payroll.rs - acme-secret".into(),
+            proj: Some("acme-secret".into()),
+            dom: None,
+            src: None,
+            cat: None,
+            state: SegmentState::Active,
+        };
+        let seg_d1 = ActivitySegment {
+            v: 1,
+            s: local_day_start_unix(d1) + 36_000,
+            e: local_day_start_unix(d1) + 38_400,
+            app: "msedge.exe".into(),
+            name: "Edge".into(),
+            title: "Q4 Confidential Spec - internal.acme.dev".into(),
+            proj: Some("acme-secret".into()),
+            dom: Some("internal.acme.dev".into()),
+            src: None,
+            cat: None,
+            state: SegmentState::Active,
+        };
+        let seg_d2 = ActivitySegment {
+            v: 1,
+            s: local_day_start_unix(d2) + 40_000,
+            e: local_day_start_unix(d2) + 43_600,
+            app: "Code.exe".into(),
+            name: "VS Code".into(),
+            title: "payroll_calc.rs - acme-secret".into(),
+            proj: Some("acme-secret".into()),
+            dom: None,
+            src: None,
+            cat: None,
+            state: SegmentState::Active,
+        };
+        let seg_ignored = ActivitySegment {
+            v: 1,
+            s: local_day_start_unix(d2) + 44_000,
+            e: local_day_start_unix(d2) + 44_600,
+            app: "trace.exe".into(),
+            name: "Trace".into(),
+            title: "acme-secret self view".into(),
+            proj: Some("acme-secret".into()),
+            dom: None,
+            src: None,
+            cat: None,
+            state: SegmentState::Active,
+        };
+        store
+            .append_segments(&[seg_old, seg_d1, seg_d2, seg_ignored])
+            .unwrap();
+
+        let rules = default_rules_config();
+
+        // Last 7 days from 2026-12-01 finds d2 & d1 (newest first), skips d_old & ignored trace.exe!
+        let hits = search_history_anchored(&store, "ACME-SECRET", d2, 7, &rules, false);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].date, "2026-12-01");
+        assert_eq!(hits[0].project.as_deref(), Some("acme-secret"));
+        assert_eq!(hits[1].date, "2026-11-30");
+        assert_eq!(hits[1].domain.as_deref(), Some("internal.acme.dev"));
+
+        // days == 0 searches all stored history -> includes d_old
+        let all_hits = search_history_anchored(&store, "acme-secret", d2, 0, &rules, false);
+        assert_eq!(all_hits.len(), 3);
+
+        // Privacy mode leaks ZERO original project name, domain, or window title!
+        let priv_hits = search_history_anchored(&store, "acme-secret", d2, 7, &rules, true);
+        assert_eq!(priv_hits.len(), 2);
+        let serialized = serde_json::to_string(&priv_hits).unwrap().to_lowercase();
+        for secret in ["acme-secret", "internal.acme.dev", "payroll_calc", "confidential spec"] {
+            assert!(!serialized.contains(secret), "SearchHit leaked `{secret}` in privacy mode!");
+        }
+        assert_eq!(priv_hits[0].project.as_deref(), Some("项目 A"));
+        assert_eq!(priv_hits[1].domain.as_deref(), Some("site-01"));
+    }
+
+    #[test]
+    fn app_paths_cache_records_lazily_and_populates_snapshot() {
+        let tmp = TempDirGuard::new("app-paths");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let t0 = local_day_start_unix(today);
+
+        assert!(store.load_app_paths().is_empty());
+
+        let vs_path = r"C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe";
+        assert!(store.record_app_path("Code.exe", vs_path).unwrap());
+        // Repeat with different casing is a no-op (zero rewrite)
+        assert!(!store.record_app_path("CODE.EXE", vs_path).unwrap());
+        // Updated path writes and returns true
+        let vs_path2 = r"D:\Tools\VSCode\Code.exe";
+        assert!(store.record_app_path("Code.exe", vs_path2).unwrap());
+
+        let loaded = store.load_app_paths();
+        assert_eq!(loaded.get("code.exe").map(String::as_str), Some(vs_path2));
+
+        // Verify load_dashboard_snapshot populates app_paths + period_week + period_month
+        store
+            .append_segments(&[make_seg(t0 + 36_000, t0 + 39_600, "Code.exe", Some("trace"))])
+            .unwrap();
+        let snap = store.load_dashboard_snapshot(today, true);
+        assert_eq!(
+            snap.app_paths.get("code.exe").map(String::as_str),
+            Some(vs_path2)
+        );
+        let week = snap.period_week.as_ref().expect("snapshot period_week");
+        assert_eq!(week.scope, PeriodScope::Week);
+        assert_eq!(week.active_secs, 3600);
+        let month = snap.period_month.as_ref().expect("snapshot period_month");
+        assert_eq!(month.scope, PeriodScope::Month);
+        assert_eq!(month.active_secs, 3600);
+    }
+}

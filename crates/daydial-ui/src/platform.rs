@@ -1,0 +1,1059 @@
+//! Zero-D2D Win32 platform utilities: PerMonitorV2 DPI, multi-monitor work-area geometry,
+//! dock snapping, `SingleInstanceGuard`, `TrayIcon`, Win11 DWM frame, clipboard, RAM metrics & trim,
+//! save file dialog, Explorer folder open, fullscreen detection, and opt-in HKCU Run autostart.
+//!
+//! Strictly ZERO Direct2D / DirectWrite / WIC / WARP imports so the 4–5 MB resident daemon stays lean.
+
+use std::mem::{size_of, zeroed};
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use daydial_core::model::DockAnchor;
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT,
+    RECT,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::ProcessStatus::{
+    K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+};
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    NOTIFYICONIDENTIFIER, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, RegisterWindowMessageW, HICON, SW_SHOWNORMAL,
+};
+
+const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const AUTOSTART_NAME: PCWSTR = w!("DayDial");
+
+pub fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn wide_pcwstr(buf: &[u16]) -> PCWSTR {
+    PCWSTR(buf.as_ptr())
+}
+
+pub fn enable_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub fn register_taskbar_created_msg() -> u32 {
+    unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
+}
+
+// ============================================================================
+// Single Instance Guard & Process Memory Helpers
+// ============================================================================
+
+pub struct SingleInstanceGuard {
+    handle: Option<HANDLE>,
+}
+
+impl SingleInstanceGuard {
+    pub fn acquire_named(name: PCWSTR) -> Option<Self> {
+        unsafe {
+            let handle = CreateMutexW(None, false, name).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self {
+                handle: Some(handle),
+            })
+        }
+    }
+
+    pub fn acquire_daemon() -> Option<Self> {
+        Self::acquire_named(w!("Local\\DayDialDaemonV1"))
+    }
+
+    pub fn acquire_panel() -> Option<Self> {
+        Self::acquire_named(w!("Local\\DayDialPanelV1"))
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+pub fn read_self_private_mb() -> f32 {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            pmc.cb,
+        )
+        .as_bool()
+        {
+            pmc.PrivateUsage as f32 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+pub fn read_self_working_set_mb() -> f32 {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            pmc.cb,
+        )
+        .as_bool()
+        {
+            pmc.WorkingSetSize as f32 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+pub fn compact_heap_and_trim_working_set() {
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+// ============================================================================
+// Win11 DWM Frame & DPI Helpers
+// ============================================================================
+
+pub fn apply_win11_frame(hwnd: HWND, dark: bool, caption_colorref: u32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let dark_val: i32 = if dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_val as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let round: i32 = DWMWCP_ROUND.0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&round as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_colorref as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+        let no_anim: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&no_anim as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+pub fn window_dpi(hwnd: HWND) -> f32 {
+    unsafe {
+        let d = if !hwnd.0.is_null() {
+            GetDpiForWindow(hwnd)
+        } else {
+            GetDpiForSystem()
+        };
+        if d == 0 {
+            96.0
+        } else {
+            d as f32
+        }
+    }
+}
+
+pub fn window_dpi_scale(hwnd: HWND) -> f32 {
+    (window_dpi(hwnd) / 96.0).max(0.75)
+}
+
+pub fn dpi_for_point(x: i32, y: i32) -> f32 {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut dx = 96u32;
+        let mut dy = 96u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            return dx as f32;
+        }
+        let sys = GetDpiForSystem();
+        if sys > 0 { sys as f32 } else { 96.0 }
+    }
+}
+
+pub fn get_cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+// ============================================================================
+// Multi-Monitor Work-Area & Magnetic Edge Snapping
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorDesc {
+    pub monitor: RECT,
+    pub work: RECT,
+}
+
+unsafe extern "system" fn enum_monitor_cb(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let out = &mut *(lparam.0 as *mut Vec<MonitorDesc>);
+    let mut info: MONITORINFO = zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hmon, &mut info).as_bool() {
+        out.push(MonitorDesc {
+            monitor: info.rcMonitor,
+            work: info.rcWork,
+        });
+    }
+    BOOL(1)
+}
+
+pub fn get_monitors() -> Vec<MonitorDesc> {
+    let mut list = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_monitor_cb),
+            LPARAM((&mut list as *mut Vec<MonitorDesc>) as isize),
+        );
+    }
+    if list.is_empty() {
+        list.push(MonitorDesc {
+            monitor: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            work: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+        });
+    }
+    list
+}
+
+pub fn get_work_area(monitor_index: usize) -> RECT {
+    let mons = get_monitors();
+    mons.get(monitor_index)
+        .or_else(|| mons.first())
+        .map(|m| m.work)
+        .unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        })
+}
+
+pub fn monitor_work_center(work: RECT) -> (i32, i32) {
+    ((work.left + work.right) / 2, (work.top + work.bottom) / 2)
+}
+
+fn default_monitor_desc() -> MonitorDesc {
+    MonitorDesc {
+        monitor: RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        },
+        work: RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        },
+    }
+}
+
+pub fn monitor_index_for_point(x: i32, y: i32) -> Option<usize> {
+    let mons = get_monitors();
+    mons.iter().position(|m| {
+        x >= m.monitor.left && x < m.monitor.right && y >= m.monitor.top && y < m.monitor.bottom
+    })
+}
+
+/// Pure multi-monitor resolver supporting negative and vertically staggered screen coordinates.
+/// Matches an exact monitor containing `(x, y)` first, then falls back to the nearest monitor
+/// (by Euclidean distance to `m.monitor`), never blindly snapping staggered dead zones to Monitor 0.
+pub fn monitor_index_and_desc_for_point_in_list(
+    monitors: &[MonitorDesc],
+    x: i32,
+    y: i32,
+) -> (usize, MonitorDesc) {
+    if let Some((idx, m)) = monitors.iter().enumerate().find(|(_, m)| {
+        x >= m.monitor.left && x < m.monitor.right && y >= m.monitor.top && y < m.monitor.bottom
+    }) {
+        return (idx, *m);
+    }
+    if let Some((idx, m)) = monitors
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| dist_sq_to_rect(x, y, m.monitor))
+    {
+        return (idx, *m);
+    }
+    (0, default_monitor_desc())
+}
+
+pub fn monitor_index_and_desc_for_point(x: i32, y: i32) -> (usize, MonitorDesc) {
+    let mons = get_monitors();
+    monitor_index_and_desc_for_point_in_list(&mons, x, y)
+}
+
+pub fn monitor_index_for_hwnd(hwnd: HWND) -> usize {
+    let mons = get_monitors();
+    if hwnd.0.is_null() {
+        return 0;
+    }
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let rc = info.rcMonitor;
+            if let Some(idx) = mons.iter().position(|m| {
+                m.monitor.left == rc.left
+                    && m.monitor.top == rc.top
+                    && m.monitor.right == rc.right
+                    && m.monitor.bottom == rc.bottom
+            }) {
+                return idx;
+            }
+            let (cx, cy) = monitor_work_center(info.rcWork);
+            return monitor_index_and_desc_for_point_in_list(&mons, cx, cy).0;
+        }
+    }
+    0
+}
+
+pub fn clamp_pos_to_monitor_work(
+    work: RECT,
+    x: i32,
+    y: i32,
+    px_w: i32,
+    px_h: i32,
+    shadow_px: i32,
+) -> (i32, i32) {
+    let vis_w = (px_w - shadow_px * 2).max(1);
+    let vis_h = (px_h - shadow_px * 2).max(1);
+    let min_vx = work.left + 2;
+    let max_vx = (work.right - 2 - vis_w).max(min_vx);
+    let min_vy = work.top + 2;
+    let max_vy = (work.bottom - 2 - vis_h).max(min_vy);
+    let vx = (x + shadow_px).clamp(min_vx, max_vx);
+    let vy = (y + shadow_px).clamp(min_vy, max_vy);
+    (vx - shadow_px, vy - shadow_px)
+}
+
+pub fn clamp_pos_to_work_area(
+    x: i32,
+    y: i32,
+    px_w: i32,
+    px_h: i32,
+    shadow_px: i32,
+) -> (i32, i32) {
+    let cx = x + px_w / 2;
+    let cy = y + px_h / 2;
+    let (_, desc) = monitor_index_and_desc_for_point(cx, cy);
+    clamp_pos_to_monitor_work(desc.work, x, y, px_w, px_h, shadow_px)
+}
+
+/// Computes layered window `(win_x, win_y)` for a named `DockAnchor` on a given monitor work area.
+/// `TopRight` reserves 152 DIP clearance so it never covers standard Windows titlebar buttons (`— □ ×`).
+pub fn compute_dock_pos(
+    work: RECT,
+    anchor: DockAnchor,
+    px_w: i32,
+    px_h: i32,
+    shadow_px: i32,
+    scale: f32,
+) -> (i32, i32) {
+    let vis_w = (px_w - shadow_px * 2).max(1);
+    let vis_h = (px_h - shadow_px * 2).max(1);
+    let edge_margin = (12.0 * scale).round() as i32;
+    let top_margin = (4.0 * scale).round() as i32;
+    let titlebar_right_clearance = (152.0 * scale).round() as i32;
+    let work_w = (work.right - work.left).max(1);
+
+    let (raw_vx, raw_vy) = match anchor {
+        DockAnchor::TopCenter => (work.left + (work_w - vis_w) / 2, work.top + top_margin),
+        DockAnchor::TopRight => (work.right - titlebar_right_clearance - vis_w, work.top + top_margin),
+        DockAnchor::TopLeft => (work.left + edge_margin, work.top + top_margin),
+        DockAnchor::BottomRight => (work.right - edge_margin - vis_w, work.bottom - edge_margin - vis_h),
+        DockAnchor::BottomLeft => (work.left + edge_margin, work.bottom - edge_margin - vis_h),
+    };
+
+    let min_x = work.left + 2;
+    let max_x = (work.right - 2 - vis_w).max(min_x);
+    let min_y = work.top + 2;
+    let max_y = (work.bottom - 2 - vis_h).max(min_y);
+    (raw_vx.clamp(min_x, max_x) - shadow_px, raw_vy.clamp(min_y, max_y) - shadow_px)
+}
+
+fn dist_sq_to_rect(px: i32, py: i32, r: RECT) -> i64 {
+    let dx: i64 = if px < r.left {
+        (r.left - px) as i64
+    } else if px > r.right {
+        (px - r.right) as i64
+    } else {
+        0
+    };
+    let dy: i64 = if py < r.top {
+        (r.top - py) as i64
+    } else if py > r.bottom {
+        (py - r.bottom) as i64
+    } else {
+        0
+    };
+    dx * dx + dy * dy
+}
+
+/// Pure multi-monitor re-clamp helper returning BOTH the rescued `(x, y)` AND target monitor index.
+/// - When `dock` is `Some(anchor)`, re-docks cleanly inside that monitor's work area.
+/// - When `dock` is `None` (custom position), clamps `(x, y)` strictly inside that work area.
+pub fn reclamp_capsule_in_monitors_with_index(
+    monitors: &[MonitorDesc],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dock: Option<DockAnchor>,
+    scale: f32,
+) -> ((i32, i32), usize) {
+    let w = w.max(1);
+    let h = h.max(1);
+    let cx = x.saturating_add(w / 2);
+    let cy = y.saturating_add(h / 2);
+    let (idx, desc) = monitors
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| dist_sq_to_rect(cx, cy, m.work))
+        .map(|(i, m)| (i, *m))
+        .unwrap_or_else(|| (0, default_monitor_desc()));
+    let work = desc.work;
+
+    let pos = if let Some(anchor) = dock {
+        compute_dock_pos(work, anchor, w, h, 0, scale.max(0.75))
+    } else {
+        let min_x = work.left;
+        let max_x = (work.right - w).max(min_x);
+        let min_y = work.top;
+        let max_y = (work.bottom - h).max(min_y);
+        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    };
+    (pos, idx)
+}
+
+/// Pure multi-monitor re-clamp helper (testable without changing live OS displays).
+pub fn reclamp_capsule_in_monitors(
+    monitors: &[MonitorDesc],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dock: Option<DockAnchor>,
+    scale: f32,
+) -> (i32, i32) {
+    reclamp_capsule_in_monitors_with_index(monitors, x, y, w, h, dock, scale).0
+}
+
+/// Re-clamps or re-docks the floating Focus Capsule safely inside the nearest active monitor's
+/// work area after `WM_DISPLAYCHANGE`, returning `(rescued_pos, monitor_index, monitor_dpi)`.
+pub fn reclamp_capsule_to_monitor_with_index(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dock: Option<DockAnchor>,
+) -> ((i32, i32), usize, f32) {
+    let mons = get_monitors();
+    let cx = x.saturating_add(w.max(1) / 2);
+    let cy = y.saturating_add(h.max(1) / 2);
+    let target_work = mons
+        .iter()
+        .min_by_key(|m| dist_sq_to_rect(cx, cy, m.work))
+        .map(|m| m.work)
+        .unwrap_or_else(|| default_monitor_desc().work);
+    let (wcx, wcy) = monitor_work_center(target_work);
+    let dpi = dpi_for_point(wcx, wcy).max(96.0);
+    let scale = (dpi / 96.0).max(1.0);
+    let (pos, idx) = reclamp_capsule_in_monitors_with_index(&mons, x, y, w, h, dock, scale);
+    (pos, idx, dpi)
+}
+
+/// Re-clamps or re-docks the floating Focus Capsule safely inside the nearest active monitor's
+/// work area after `WM_DISPLAYCHANGE` (external monitor dock/undock or resolution scaling).
+pub fn reclamp_capsule_to_monitor(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dock: Option<DockAnchor>,
+) -> (i32, i32) {
+    reclamp_capsule_to_monitor_with_index(x, y, w, h, dock).0
+}
+
+pub fn is_pill_top_docked(
+    work: RECT,
+    anchor: DockAnchor,
+    custom_pos: Option<(i32, i32)>,
+    shadow_px: i32,
+    scale: f32,
+) -> bool {
+    match custom_pos {
+        None => anchor.is_top(),
+        Some((_, cy)) => cy + shadow_px <= work.top + (16.0 * scale).round() as i32,
+    }
+}
+
+pub fn compute_top_peek_pos(
+    work: RECT,
+    expanded_pos: (i32, i32),
+    expanded_px_w: i32,
+    peek_px_w: i32,
+    shadow_px: i32,
+) -> (i32, i32) {
+    let exp_vis_w = (expanded_px_w - shadow_px * 2).max(1);
+    let exp_vis_cx = expanded_pos.0 + shadow_px + exp_vis_w / 2;
+    let min_x = work.left + 2;
+    let max_x = (work.right - 2 - peek_px_w).max(min_x);
+    ((exp_vis_cx - peek_px_w / 2).clamp(min_x, max_x), work.top)
+}
+
+/// Magnetic edge snapping (`18–24 DIP` snap band) for dragged Focus Capsule positions.
+pub fn snap_dragged_pill_pos(
+    work: RECT,
+    settled_pos: (i32, i32),
+    px_w: i32,
+    px_h: i32,
+    shadow_px: i32,
+    scale: f32,
+) -> (Option<DockAnchor>, Option<(i32, i32)>) {
+    let vis_w = (px_w - shadow_px * 2).max(1);
+    let vis_h = (px_h - shadow_px * 2).max(1);
+    let vis_l = settled_pos.0 + shadow_px;
+    let vis_t = settled_pos.1 + shadow_px;
+    let vis_r = vis_l + vis_w;
+    let vis_b = vis_t + vis_h;
+    let vis_cx = (vis_l + vis_r) / 2;
+    let work_cx = (work.left + work.right) / 2;
+
+    let snap_edge = (22.0 * scale).round() as i32;
+    let snap_corner_x = (48.0 * scale).round() as i32;
+    let snap_center = (60.0 * scale).round() as i32;
+    let top_margin = (4.0 * scale).round() as i32;
+    let titlebar_right_clearance = (152.0 * scale).round() as i32;
+
+    if vis_t <= work.top + snap_edge {
+        if (vis_cx - work_cx).abs() <= snap_center {
+            return (Some(DockAnchor::TopCenter), None);
+        }
+        if vis_l <= work.left + snap_corner_x {
+            return (Some(DockAnchor::TopLeft), None);
+        }
+        if vis_r >= work.right - titlebar_right_clearance - snap_corner_x {
+            return (Some(DockAnchor::TopRight), None);
+        }
+        let aligned_y = work.top + top_margin - shadow_px;
+        return (None, Some((settled_pos.0, aligned_y)));
+    }
+
+    if vis_b >= work.bottom - snap_edge {
+        if vis_r >= work.right - snap_corner_x {
+            return (Some(DockAnchor::BottomRight), None);
+        }
+        if vis_l <= work.left + snap_corner_x {
+            return (Some(DockAnchor::BottomLeft), None);
+        }
+    }
+
+    (None, Some(settled_pos))
+}
+
+pub fn is_cursor_in_top_auto_hide_zone(
+    cursor: (i32, i32),
+    work_top: i32,
+    pill_pos: (i32, i32),
+    px_w: i32,
+    px_h: i32,
+    shadow_px: i32,
+    scale: f32,
+) -> bool {
+    let (cx, cy) = cursor;
+    let pad = (8.0 * scale).round() as i32;
+    let vl = pill_pos.0 + shadow_px;
+    let vr = pill_pos.0 + px_w - shadow_px;
+    let vb = pill_pos.1 + px_h - shadow_px;
+    cx >= vl - pad && cx <= vr + pad && cy >= work_top - 2 && cy <= vb + pad
+}
+
+// ============================================================================
+// Clipboard, File Dialog, Explorer, Fullscreen & Autostart
+// ============================================================================
+
+pub fn copy_text_to_clipboard_hwnd(hwnd: HWND, text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide = to_wide_null(text);
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    copy_text_to_clipboard_hwnd(HWND::default(), text)
+}
+
+pub fn prompt_save_file(
+    owner: HWND,
+    default_name: &str,
+    filter_label: &str,
+    ext: &str,
+) -> Option<PathBuf> {
+    let clean_ext = ext.trim_start_matches('.');
+    let pattern = format!("*.{clean_ext}");
+
+    let mut file_buf = vec![0u16; 1024];
+    for (i, u) in default_name
+        .encode_utf16()
+        .take(file_buf.len() - 1)
+        .enumerate()
+    {
+        file_buf[i] = u;
+    }
+    let mut filter_wide: Vec<u16> = Vec::new();
+    filter_wide.extend(filter_label.encode_utf16());
+    filter_wide.push(0);
+    filter_wide.extend(pattern.encode_utf16());
+    filter_wide.push(0);
+    filter_wide.extend("All Files (*.*)".encode_utf16());
+    filter_wide.push(0);
+    filter_wide.extend("*.*".encode_utf16());
+    filter_wide.push(0);
+    filter_wide.push(0);
+
+    let ext_wide = to_wide_null(clean_ext);
+    unsafe {
+        let mut ofn: OPENFILENAMEW = zeroed();
+        ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = PCWSTR(filter_wide.as_ptr());
+        ofn.lpstrFile = PWSTR(file_buf.as_mut_ptr());
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrDefExt = PCWSTR(ext_wide.as_ptr());
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if GetSaveFileNameW(&mut ofn).as_bool() {
+            let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            if len > 0 {
+                return Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..len])));
+            }
+        }
+    }
+    None
+}
+
+pub fn open_folder_in_explorer(path: &Path) {
+    let target = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+pub fn is_other_app_fullscreen() -> bool {
+    unsafe {
+        match SHQueryUserNotificationState() {
+            Ok(state) => matches!(
+                state,
+                QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+            ),
+            Err(_) => false,
+        }
+    }
+}
+
+pub fn is_autostart_enabled() -> bool {
+    unsafe {
+        let mut sz: u32 = 0;
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            AUTOSTART_NAME,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut sz),
+        )
+        .is_ok()
+            && sz > 2
+    }
+}
+
+pub fn set_autostart_enabled(enabled: bool) -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            0,
+            KEY_READ | KEY_WRITE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let ok = if enabled {
+            if let Ok(exe) = std::env::current_exe() {
+                let cmd = format!("\"{}\"", exe.display());
+                let wide = to_wide_null(&cmd);
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                RegSetValueExW(hkey, AUTOSTART_NAME, 0, REG_SZ, Some(bytes)).is_ok()
+            } else {
+                false
+            }
+        } else {
+            RegDeleteValueW(hkey, AUTOSTART_NAME).is_ok()
+        };
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+// ============================================================================
+// System Tray Icon (`Shell_NotifyIconW`)
+// ============================================================================
+
+fn copy_utf16_fixed(dst: &mut [u16], src: &str) {
+    dst.fill(0);
+    if dst.is_empty() {
+        return;
+    }
+    let max_units = dst.len() - 1;
+    for (i, u) in src.encode_utf16().take(max_units).enumerate() {
+        dst[i] = u;
+    }
+}
+
+pub struct TrayIcon {
+    hwnd: HWND,
+    icon: HICON,
+    callback_msg: u32,
+    active: bool,
+}
+
+impl TrayIcon {
+    pub fn new(hwnd: HWND, icon: HICON, tip: &str, callback_msg: u32) -> Self {
+        let mut t = Self {
+            hwnd,
+            icon,
+            callback_msg,
+            active: false,
+        };
+        t.add(tip);
+        t
+    }
+
+    pub fn add(&mut self, tip: &str) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = self.callback_msg;
+            nid.hIcon = self.icon;
+            copy_utf16_fixed(&mut nid.szTip, tip);
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                self.active = true;
+            }
+        }
+    }
+
+    pub fn update_tooltip(&self, tip: &str) {
+        if !self.active || self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_TIP;
+            copy_utf16_fixed(&mut nid.szTip, tip);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    pub fn update_icon(&mut self, icon: HICON) {
+        if icon.0.is_null() || self.icon == icon {
+            return;
+        }
+        self.icon = icon;
+        if !self.active || self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_ICON;
+            nid.hIcon = self.icon;
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    pub fn get_rect(&self) -> Option<RECT> {
+        if !self.active || self.hwnd.0.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut id: NOTIFYICONIDENTIFIER = zeroed();
+            id.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
+            id.hWnd = self.hwnd;
+            id.uID = 1;
+            Shell_NotifyIconGetRect(&id)
+                .ok()
+                .filter(|r| r.right > r.left && r.bottom > r.top)
+        }
+    }
+
+    pub fn remove(&mut self) {
+        if !self.active || self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = 1;
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        self.active = false;
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_mon(left: i32, top: i32, right: i32, bottom: i32) -> MonitorDesc {
+        MonitorDesc {
+            monitor: RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            work: RECT {
+                left,
+                top,
+                right,
+                bottom: bottom - 40,
+            },
+        }
+    }
+
+    #[test]
+    fn reclamp_capsule_recovers_after_external_monitor_undock_and_rescaling() {
+        let primary = mk_mon(0, 0, 1920, 1080);
+        let right = mk_mon(1920, 0, 3840, 1080);
+
+        // 1. Both monitors attached -> custom capsule on right monitor stays put
+        let kept = reclamp_capsule_in_monitors(&[primary, right], 2500, 300, 200, 52, None, 1.0);
+        assert_eq!(kept, (2500, 300));
+
+        // 2. Right monitor undocked -> custom capsule clamps safely inside primary work area
+        let clamped_custom = reclamp_capsule_in_monitors(&[primary], 2500, 300, 200, 52, None, 1.0);
+        assert_eq!(clamped_custom, (1720, 300));
+
+        // 3. Right monitor undocked with TopCenter dock -> cleanly re-centers on primary
+        let redocked = reclamp_capsule_in_monitors(
+            &[primary],
+            2760,
+            4,
+            200,
+            52,
+            Some(DockAnchor::TopCenter),
+            1.0,
+        );
+        assert_eq!(redocked, ((1920 - 200) / 2, 4));
+
+        // 4. Negative-coordinate left monitor undocked -> jumps cleanly into primary
+        let from_left = reclamp_capsule_in_monitors(&[primary], -900, 180, 200, 52, None, 1.0);
+        assert_eq!(from_left, (0, 180));
+
+        // 5. 4K -> 1080p downscale -> bottom-right capsule stays inside new work area
+        let downscaled = reclamp_capsule_in_monitors(&[primary], 3600, 2000, 200, 52, None, 1.0);
+        assert_eq!(downscaled, (1720, 1040 - 52));
+
+        // 6. Live OS wrapper returns a sane coordinate within some active work area
+        let (rx, ry) = reclamp_capsule_to_monitor(99_999, 99_999, 200, 52, None);
+        assert!(rx < 99_999 && ry < 99_999);
+    }
+
+    #[test]
+    fn negative_x_and_staggered_multi_monitor_snap_peek_and_undock_index() {
+        let primary = mk_mon(0, 0, 1920, 1080);
+        let left_neg = mk_mon(-1920, 0, 0, 1080);
+        let right_staggered = mk_mon(1920, -300, 3840, 780);
+        let mons = [primary, left_neg, right_staggered];
+
+        // 1. Negative-X left monitor resolution & magnetic snap on all key anchors
+        let (idx_left, desc_left) = monitor_index_and_desc_for_point_in_list(&mons, -960, 10);
+        assert_eq!(idx_left, 1);
+        assert_eq!(desc_left.work.left, -1920);
+        assert_eq!(desc_left.work.right, 0);
+
+        let (snap_tc, custom_tc) =
+            snap_dragged_pill_pos(desc_left.work, (-1070, -4), 220, 52, 10, 1.0);
+        assert_eq!(snap_tc, Some(DockAnchor::TopCenter));
+        assert_eq!(custom_tc, None);
+
+        let (snap_tl, _) = snap_dragged_pill_pos(desc_left.work, (-1915, 0), 220, 52, 10, 1.0);
+        assert_eq!(snap_tl, Some(DockAnchor::TopLeft));
+
+        let (snap_tr, _) = snap_dragged_pill_pos(desc_left.work, (-390, 0), 220, 52, 10, 1.0);
+        assert_eq!(snap_tr, Some(DockAnchor::TopRight));
+
+        let (snap_br, _) =
+            snap_dragged_pill_pos(desc_left.work, (-240, 1040 - 46), 220, 52, 10, 1.0);
+        assert_eq!(snap_br, Some(DockAnchor::BottomRight));
+
+        // 2. Vertically staggered Monitor 2 (y = -300..780): top-edge free align, top-dock check,
+        //    peek bar coordinates, and dead-zone fallback (y = 900 under Monitor 2 picks nearest!)
+        let (idx_r, desc_r) = monitor_index_and_desc_for_point_in_list(&mons, 2600, -290);
+        assert_eq!(idx_r, 2);
+        let (snap_free_top, custom_free_top) =
+            snap_dragged_pill_pos(desc_r.work, (2400, -295), 220, 52, 10, 1.0);
+        assert_eq!(snap_free_top, None);
+        assert_eq!(custom_free_top, Some((2400, -300 + 4 - 10)));
+        assert!(is_pill_top_docked(
+            desc_r.work,
+            DockAnchor::BottomRight,
+            custom_free_top,
+            10,
+            1.0
+        ));
+        let (peek_x, peek_y) = compute_top_peek_pos(desc_r.work, (2400, -306), 220, 96, 10);
+        assert!(peek_x >= 1922 && peek_x + 96 <= 3838);
+        assert_eq!(peek_y, -300);
+
+        // Staggered dead-zone right beneath Monitor 2 (x=2500, y=820): nearest is Monitor 2 (dy=40),
+        // NOT Monitor 0 (dx=580)!
+        let (idx_dead, _) = monitor_index_and_desc_for_point_in_list(&mons, 2500, 820);
+        assert_eq!(idx_dead, 2);
+
+        // 3. Undocking secondary monitor updates rescued monitor_index back to 0 cleanly
+        let ((rx, ry), rescued_idx) = reclamp_capsule_in_monitors_with_index(
+            &[primary],
+            -960,
+            4,
+            220,
+            52,
+            Some(DockAnchor::TopCenter),
+            1.0,
+        );
+        assert_eq!(rescued_idx, 0);
+        assert_eq!((rx, ry), ((1920 - 220) / 2, 4));
+    }
+}

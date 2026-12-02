@@ -1,0 +1,1473 @@
+//! Four-view Direct2D Dashboard Panel controller (`今日`, `节律`, `项目与规则`, `报告与分享`).
+//!
+//! Owns the Top Chrome bar (DayDial chronometer emblem, 4 segmented tabs, date navigator,
+//! amber `[P]` Privacy pill + `2 DIP` privacy top hairline, Theme `D` toggle, Export menu),
+//! top-layer Floating Category Picker Popover routing, keyboard shortcuts, hover/click routing,
+//! toast overlay, and 3× PNG Share Card export.
+
+pub mod projects;
+pub mod rhythm;
+pub mod share;
+pub mod today;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrono::{Datelike, Days, Local, NaiveDate};
+use daydial_core::analytics::period_calendar_frame;
+use daydial_core::model::{
+    AppConfig, Category, DashboardSnapshot, DashboardTab, PeriodScope, ProjectMeta, ReportScope,
+    RulesConfig, ThemeMode,
+};
+use daydial_core::privacy::Redactor;
+use daydial_core::report::generate_markdown_report;
+use daydial_core::rules::{
+    add_ignored_app, ensure_builtin_categories, quick_assign_app_category, resolve_category,
+};
+use windows::core::Result;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+use crate::d2d::{
+    clear, draw_text, fill_rect, fill_round_rect, hit_rect, is_recreate_target_err, rect_f,
+    render_offscreen_png, stroke_round_rect, AppIconCache, D2DFactories, DashFonts, Fonts,
+    WindowSurface,
+};
+use crate::theme::{theme_for, ColorF, Theme};
+use crate::widgets::{
+    build_focus_card_data, draw_category_picker_popover, draw_chevron, draw_export_icon,
+    draw_h_divider, draw_lock_icon, draw_segmented_control, draw_share_focus_card, draw_theme_icon,
+    draw_toast_banner, draw_daydial_brand_mark, draw_v_divider, fmt_period_nav_zh,
+    CategoryPickerTarget, HitId, HitRegistry, PanelUiState, ProjectsRightMode,
+};
+
+// ============================================================================
+// Exact Layout Constants (`docs/DESIGN.md` Section 4.1 & 4.2)
+// ============================================================================
+
+pub const DEFAULT_W_DIP: f32 = 1040.0;
+pub const DEFAULT_H_DIP: f32 = 680.0;
+pub const MIN_W_DIP: f32 = 880.0;
+pub const MIN_H_DIP: f32 = 580.0;
+pub const HEADER_H_DIP: f32 = 48.0;
+pub const PAD_X_DIP: f32 = 20.0;
+pub const BODY_Y_DIP: f32 = 62.0;
+pub const BODY_PAD_BOTTOM_DIP: f32 = 16.0;
+pub const GUTTER_DIP: f32 = 12.0;
+
+// Win32 Virtual-Key Codes
+const VK_ESCAPE: u16 = 0x1B;
+const VK_LEFT: u16 = 0x25;
+const VK_RIGHT: u16 = 0x27;
+const VK_1: u16 = b'1' as u16;
+const VK_2: u16 = b'2' as u16;
+const VK_3: u16 = b'3' as u16;
+const VK_4: u16 = b'4' as u16;
+const VK_D: u16 = b'D' as u16;
+const VK_P: u16 = b'P' as u16;
+const VK_R: u16 = b'R' as u16;
+const VK_T: u16 = b'T' as u16;
+
+/// High-level actions emitted by `PanelView` on click/hotkey for `panel_host` to execute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PanelAction {
+    None,
+    Redraw,
+    NavigatePrevDay,
+    NavigateNextDay,
+    JumpToday,
+    JumpToDate(String),
+    ToggleTheme,
+    TogglePrivacy,
+    RefreshData,
+    CopyMarkdown(String),
+    SaveMarkdown(String),
+    ExportCardPng { scope: ReportScope, theme: ThemeMode },
+    ExportCardSvg { scope: ReportScope, theme: ThemeMode },
+    ExportDayJson,
+    SaveConfig(AppConfig),
+    SaveRules(RulesConfig),
+    OpenDataDir,
+    SwitchToDemo,
+    ToggleAutostart,
+    OpenDemo,
+    ClosePanel,
+}
+
+#[derive(Debug, Default)]
+pub struct PanelView {
+    pub active_tab: DashboardTab,
+    pub privacy_mode: bool,
+    pub theme_mode: ThemeMode,
+    pub toast_text: Option<String>,
+    pub hovered_timeline_idx: Option<usize>,
+    pub hovered_heatmap_date: Option<String>,
+    pub ui: PanelUiState,
+    pub hits: HitRegistry,
+    pub icon_cache: AppIconCache,
+    last_export_btn_rect: Option<D2D_RECT_F>,
+    last_size_dip: (f32, f32),
+}
+
+impl PanelView {
+    pub fn new(initial_tab: DashboardTab, theme_mode: ThemeMode, privacy_mode: bool) -> Self {
+        Self {
+            active_tab: initial_tab,
+            privacy_mode,
+            theme_mode,
+            toast_text: None,
+            hovered_timeline_idx: None,
+            hovered_heatmap_date: None,
+            ui: PanelUiState::default(),
+            hits: HitRegistry::default(),
+            icon_cache: AppIconCache::new(),
+            last_export_btn_rect: None,
+            last_size_dip: (DEFAULT_W_DIP, DEFAULT_H_DIP),
+        }
+    }
+
+    pub fn set_tab(&mut self, tab: DashboardTab) {
+        if self.active_tab != tab {
+            self.ui.close_inline_editors();
+            self.ui.clear_timeline_drag();
+        }
+        self.active_tab = tab;
+        self.ui.export_menu_open = false;
+        self.ui.close_cat_picker();
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.set_toast_styled(msg, false);
+    }
+
+    pub fn set_toast_styled(&mut self, msg: impl Into<String>, is_privacy: bool) {
+        self.toast_text = Some(msg.into());
+        self.ui.toast_is_privacy = is_privacy;
+        self.ui.toast_until = Some(Instant::now() + Duration::from_millis(2200));
+    }
+
+    /// Forces a persistent toast (no auto-expire timer) for deterministic `--capture` shots.
+    pub fn set_capture_toast(&mut self, msg: impl Into<String>, is_privacy: bool) {
+        self.toast_text = Some(msg.into());
+        self.ui.toast_is_privacy = is_privacy;
+        self.ui.toast_until = None;
+    }
+
+    /// True if the current cursor position hovers an interactive control (`IDC_HAND`).
+    pub fn cursor_is_hand(&self) -> bool {
+        self.ui.hover_hit.is_some()
+    }
+
+    fn sync_hover_in(&mut self) {
+        if self.hovered_timeline_idx.is_some() && self.ui.hovered_timeline_idx.is_none() {
+            self.ui.hovered_timeline_idx = self.hovered_timeline_idx;
+        }
+        if self.hovered_heatmap_date.is_some() && self.ui.hovered_heatmap_date.is_none() {
+            self.ui.hovered_heatmap_date = self.hovered_heatmap_date.clone();
+        }
+    }
+
+    fn sync_hover_out(&mut self) {
+        self.hovered_timeline_idx = self.ui.hovered_timeline_idx;
+        self.hovered_heatmap_date = self.ui.hovered_heatmap_date.clone();
+    }
+
+    fn active_toast(&mut self) -> Option<(&str, bool)> {
+        if let Some(until) = self.ui.toast_until {
+            if Instant::now() >= until {
+                self.toast_text = None;
+                self.ui.toast_until = None;
+                return None;
+            }
+        }
+        self.toast_text
+            .as_deref()
+            .map(|t| (t, self.ui.toast_is_privacy))
+    }
+
+    /// Core Direct2D render method shared by live `WindowSurface` AND headless WIC `--capture`.
+    pub fn render_to_target(
+        &mut self,
+        factories: &D2DFactories,
+        rt: &ID2D1RenderTarget,
+        fonts: &Fonts,
+        width_dip: f32,
+        height_dip: f32,
+        snapshot: &DashboardSnapshot,
+    ) {
+        self.last_size_dip = (width_dip, height_dip);
+        self.sync_hover_in();
+        self.hits.clear();
+
+        let theme = theme_for(self.theme_mode);
+        let privacy_mode = self.privacy_mode;
+        let active_tab = self.active_tab;
+
+        let _ = fonts.with_dash(factories, |df| {
+            clear(rt, theme.bg);
+
+            // 1. Top Chrome Bar (`y = 0..48`)
+            self.draw_header(factories, rt, df, theme, width_dip, snapshot);
+
+            // 2. Active View Body (`x = 20..w-20`, `y = 62..h-16`)
+            let body = rect_f(
+                PAD_X_DIP,
+                BODY_Y_DIP,
+                (width_dip - PAD_X_DIP * 2.0).max(320.0),
+                (height_dip - BODY_Y_DIP - BODY_PAD_BOTTOM_DIP).max(200.0),
+            );
+
+            match active_tab {
+                DashboardTab::Today => today::render(
+                    factories,
+                    rt,
+                    df,
+                    theme,
+                    body,
+                    snapshot,
+                    privacy_mode,
+                    &mut self.icon_cache,
+                    &mut self.ui,
+                    &mut self.hits,
+                ),
+                DashboardTab::Rhythm => rhythm::render(
+                    factories,
+                    rt,
+                    df,
+                    theme,
+                    body,
+                    snapshot,
+                    privacy_mode,
+                    &mut self.ui,
+                    &mut self.hits,
+                ),
+                DashboardTab::Projects => projects::render(
+                    factories,
+                    rt,
+                    df,
+                    theme,
+                    body,
+                    snapshot,
+                    privacy_mode,
+                    &mut self.ui,
+                    &mut self.hits,
+                ),
+                DashboardTab::Share => share::render(
+                    factories,
+                    rt,
+                    df,
+                    theme,
+                    body,
+                    snapshot,
+                    privacy_mode,
+                    self.theme_mode,
+                    &mut self.ui,
+                    &mut self.hits,
+                ),
+            }
+
+            // 3. Export dropdown overlay (if open)
+            if self.ui.export_menu_open {
+                self.draw_export_menu(rt, df, theme, width_dip);
+            }
+
+            // 4. Unified Floating Category Picker Popover (top Z-layer above all views & clips)
+            if self.ui.cat_picker.is_some() {
+                draw_category_picker_popover(
+                    factories,
+                    rt,
+                    df,
+                    theme,
+                    width_dip,
+                    height_dip,
+                    snapshot,
+                    &mut self.ui,
+                    &mut self.hits,
+                );
+            } else {
+                self.ui.cat_picker_bounds = None;
+            }
+
+            // 5. Floating bottom toast banner (always topmost)
+            let toast = self
+                .active_toast()
+                .map(|(txt, is_priv)| (txt.to_string(), is_priv));
+            if let Some((txt, is_priv)) = toast {
+                draw_toast_banner(factories, rt, df, theme, width_dip, height_dip, &txt, is_priv);
+            }
+        });
+
+        self.sync_hover_out();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_header(
+        &mut self,
+        factories: &D2DFactories,
+        rt: &ID2D1RenderTarget,
+        fonts: &DashFonts,
+        theme: &Theme,
+        w: f32,
+        snapshot: &DashboardSnapshot,
+    ) {
+        let h = HEADER_H_DIP;
+
+        // Unmistakable 2.0 DIP Chronograph Amber hairline across window top when Privacy (P) ON
+        if self.privacy_mode {
+            fill_rect(rt, rect_f(0.0, 0.0, w, 2.0), theme.amber);
+        }
+
+        draw_h_divider(rt, 0.0, w, h - 1.0, theme.border);
+
+        // --- Brand Zone (`x = 20..120`) ---
+        let is_idle = snapshot
+            .live
+            .as_ref()
+            .map(|l| {
+                matches!(
+                    l.afk_state,
+                    daydial_core::model::AfkState::Idle | daydial_core::model::AfkState::Locked
+                )
+            })
+            .unwrap_or(false);
+        draw_daydial_brand_mark(
+            factories,
+            rt,
+            27.0,
+            h * 0.5,
+            theme.is_dark,
+            self.privacy_mode,
+            is_idle,
+        );
+        draw_text(
+            rt,
+            "DAYDIAL",
+            &fonts.ui_brand,
+            rect_f(40.0, 0.0, 74.0, h),
+            theme.text,
+        );
+        draw_v_divider(rt, 120.0, 15.0, 33.0, theme.border);
+
+        // --- 4 Clean Segmented View Tabs (`x = 130..414`, `y = 9..39`) ---
+        let rail = rect_f(130.0, 9.0, 284.0, 30.0);
+        fill_round_rect(rt, rail, 7.0, theme.surface_subtle);
+        stroke_round_rect(rt, rail, 7.0, theme.border, 1.0);
+
+        let tabs = [
+            (DashboardTab::Today, "今日", 54.0_f32),
+            (DashboardTab::Rhythm, "节律", 54.0),
+            (DashboardTab::Projects, "项目与规则", 82.0),
+            (DashboardTab::Share, "报告与分享", 82.0),
+        ];
+        let mut tx = 133.0;
+        for (tab, lbl, tw) in tabs {
+            let tr = rect_f(tx, 12.0, tw, 24.0);
+            let act = self.active_tab == tab;
+            let hov = self.ui.is_hovered(&tr);
+            if act {
+                fill_round_rect(rt, tr, 5.0, theme.surface);
+                stroke_round_rect(rt, tr, 5.0, theme.border, 0.9);
+                let ul_w = (tw - 22.0).max(16.0);
+                fill_round_rect(
+                    rt,
+                    rect_f(tx + (tw - ul_w) * 0.5, tr.bottom - 2.0, ul_w, 2.0),
+                    1.0,
+                    theme.accent,
+                );
+            } else if hov {
+                fill_round_rect(rt, tr, 5.0, theme.text.with_alpha(0.04));
+            }
+            draw_text(
+                rt,
+                lbl,
+                if act { &fonts.ui_tab_active } else { &fonts.ui_tab },
+                tr,
+                if act {
+                    theme.text
+                } else if hov {
+                    theme.sub
+                } else {
+                    theme.muted
+                },
+            );
+            self.hits.push(tr, HitId::Tab(tab));
+            tx += tw + 2.0;
+        }
+
+        // --- Right Utility Controls (anchored from `w - 20.0`, `y = 10..38`, `h = 28`) ---
+        let btn_y = 10.0;
+        let btn_h = 28.0;
+        let mut rx = w - PAD_X_DIP;
+
+        // 1. Export button (`w = 56`)
+        let exp_r = rect_f(rx - 56.0, btn_y, 56.0, btn_h);
+        let exp_hov = self.ui.is_hovered(&exp_r) || self.ui.export_menu_open;
+        if self.ui.export_menu_open {
+            fill_round_rect(rt, exp_r, 6.0, theme.accent_soft);
+            stroke_round_rect(rt, exp_r, 6.0, theme.accent.with_alpha(0.55), 0.9);
+        } else if exp_hov {
+            fill_round_rect(rt, exp_r, 6.0, theme.hover);
+        }
+        let exp_fg = if self.ui.export_menu_open {
+            theme.accent
+        } else if exp_hov {
+            theme.text
+        } else {
+            theme.sub
+        };
+        draw_export_icon(factories, rt, exp_r.left + 12.0, btn_y + btn_h * 0.5, exp_fg);
+        draw_text(
+            rt,
+            "导出",
+            &fonts.ui_small_center,
+            rect_f(exp_r.left + 20.0, btn_y, 32.0, btn_h),
+            exp_fg,
+        );
+        self.last_export_btn_rect = Some(exp_r);
+        self.hits.push(exp_r, HitId::ExportQuick);
+        rx -= 62.0;
+
+        // 2. Theme Toggle (`w = 54`, hotkey D)
+        let th_r = rect_f(rx - 54.0, btn_y, 54.0, btn_h);
+        let th_hov = self.ui.is_hovered(&th_r);
+        if th_hov {
+            fill_round_rect(rt, th_r, 6.0, theme.hover);
+        }
+        let th_fg = if th_hov { theme.text } else { theme.sub };
+        let cutout = if th_hov { theme.hover } else { theme.bg };
+        draw_theme_icon(
+            rt,
+            th_r.left + 12.0,
+            btn_y + btn_h * 0.5,
+            theme.is_dark,
+            th_fg,
+            cutout,
+        );
+        draw_text(
+            rt,
+            if theme.is_dark { "浅色" } else { "深色" },
+            &fonts.ui_small_center,
+            rect_f(th_r.left + 20.0, btn_y, 30.0, btn_h),
+            th_fg,
+        );
+        self.hits.push(th_r, HitId::ToggleTheme);
+        rx -= 60.0;
+
+        // 3. Privacy Toggle Pill (`P` badge with unmistakable Chronograph Amber active state)
+        let priv_w = if self.privacy_mode { 102.0 } else { 82.0 };
+        let priv_r = rect_f(rx - priv_w, btn_y, priv_w, btn_h);
+        let priv_hov = self.ui.is_hovered(&priv_r);
+        if self.privacy_mode {
+            fill_round_rect(rt, priv_r, 6.0, theme.amber_soft);
+            stroke_round_rect(rt, priv_r, 6.0, theme.amber, 1.2);
+            let cap = rect_f(priv_r.left + 7.0, btn_y + 6.0, 16.0, 16.0);
+            fill_round_rect(rt, cap, 3.5, theme.amber);
+            let cap_fg = if theme.is_dark {
+                ColorF::rgb(16, 17, 19)
+            } else {
+                ColorF::rgb(255, 255, 255)
+            };
+            draw_text(rt, "P", &fonts.mono_small_center, cap, cap_fg);
+            draw_lock_icon(
+                factories,
+                rt,
+                priv_r.left + 32.0,
+                btn_y + btn_h * 0.5 + 0.5,
+                0.88,
+                theme.amber_text,
+            );
+            draw_text(
+                rt,
+                "已脱敏",
+                &fonts.ui_small_center,
+                rect_f(priv_r.left + 40.0, btn_y, 56.0, btn_h),
+                theme.amber_text,
+            );
+        } else {
+            if priv_hov {
+                fill_round_rect(rt, priv_r, 6.0, theme.hover);
+                stroke_round_rect(rt, priv_r, 6.0, theme.border, 0.9);
+            }
+            let cap = rect_f(priv_r.left + 8.0, btn_y + 6.0, 16.0, 16.0);
+            fill_round_rect(rt, cap, 3.5, theme.surface_subtle);
+            stroke_round_rect(rt, cap, 3.5, theme.border, 0.8);
+            draw_text(
+                rt,
+                "P",
+                &fonts.mono_small_center,
+                cap,
+                if priv_hov { theme.text } else { theme.sub },
+            );
+            draw_text(
+                rt,
+                "脱敏",
+                &fonts.ui_small_center,
+                rect_f(priv_r.left + 28.0, btn_y, 46.0, btn_h),
+                if priv_hov { theme.text } else { theme.sub },
+            );
+        }
+        self.hits.push(priv_r, HitId::TogglePrivacy);
+        let right_zone_left = priv_r.left;
+
+        // --- Period Scope (`日 | 周 | 月`, Today tab only) + Date Navigator ---
+        let mut nav_x = 424.0_f32;
+        if self.active_tab == DashboardTab::Today {
+            let scope_w = if w < 940.0 { 72.0 } else { 78.0 };
+            let scope_r = rect_f(nav_x, btn_y, scope_w, btn_h);
+            let active_idx = match self.ui.period_scope {
+                PeriodScope::Day => 0,
+                PeriodScope::Week => 1,
+                PeriodScope::Month => 2,
+            };
+            let segs = draw_segmented_control(
+                rt,
+                fonts,
+                theme,
+                scope_r,
+                &["日", "周", "月"],
+                active_idx,
+                self.ui.mouse_dip,
+            );
+            if segs.len() == 3 {
+                self.hits.push(segs[0], HitId::PeriodScope(PeriodScope::Day));
+                self.hits.push(segs[1], HitId::PeriodScope(PeriodScope::Week));
+                self.hits.push(segs[2], HitId::PeriodScope(PeriodScope::Month));
+            }
+            nav_x = scope_r.right + if w < 940.0 { 6.0 } else { 8.0 };
+        }
+
+        let max_nav_w = (right_zone_left - nav_x - 10.0).max(112.0);
+        if self.active_tab == DashboardTab::Rhythm {
+            let nav_w = 164.0_f32.min(max_nav_w);
+            let nav_r = rect_f(nav_x, btn_y, nav_w, btn_h);
+            fill_round_rect(rt, nav_r, 6.0, theme.surface_subtle);
+            stroke_round_rect(rt, nav_r, 6.0, theme.border, 0.9);
+            let anchor = if snapshot.rhythm.anchor_date.is_empty() {
+                snapshot.date.as_str()
+            } else {
+                snapshot.rhythm.anchor_date.as_str()
+            };
+            let lbl = if let Ok(d) = NaiveDate::parse_from_str(anchor, "%Y-%m-%d") {
+                format!("近 20 周 · 截至 {}月{}日", d.month(), d.day())
+            } else {
+                "近 20 周节律".to_string()
+            };
+            draw_text(rt, &lbl, &fonts.ui_small_center, nav_r, theme.sub);
+        } else {
+            let nav_w = 176.0_f32.min(max_nav_w);
+            let nav_r = rect_f(nav_x, btn_y, nav_w, btn_h);
+            fill_round_rect(rt, nav_r, 6.0, theme.surface_subtle);
+            stroke_round_rect(rt, nav_r, 6.0, theme.border, 0.9);
+
+            let eff_scope = if self.active_tab == DashboardTab::Today {
+                self.ui.period_scope
+            } else {
+                PeriodScope::Day
+            };
+            let today_str = Self::reference_today_str(snapshot);
+            let is_latest = Self::is_at_latest_period(eff_scope, &snapshot.date, &today_str);
+
+            let prev_r = rect_f(nav_r.left, btn_y, 24.0, btn_h);
+            let next_r = rect_f(nav_r.right - 24.0, btn_y, 24.0, btn_h);
+            let mid_r = rect_f(
+                prev_r.right,
+                btn_y,
+                (next_r.left - prev_r.right).max(40.0),
+                btn_h,
+            );
+
+            let prev_hov = self.ui.is_hovered(&prev_r);
+            if prev_hov {
+                fill_round_rect(rt, prev_r, 5.0, theme.hover);
+            }
+            draw_chevron(
+                factories,
+                rt,
+                prev_r.left + 12.0,
+                btn_y + btn_h * 0.5,
+                true,
+                if prev_hov { theme.text } else { theme.sub },
+            );
+            self.hits.push(prev_r, HitId::DatePrev);
+
+            let mid_hov = self.ui.is_hovered(&mid_r);
+            if !is_latest && mid_hov {
+                fill_round_rect(rt, mid_r, 4.0, theme.hover);
+            }
+            let date_lbl =
+                fmt_period_nav_zh(eff_scope, &snapshot.date, &today_str, nav_w < 156.0);
+            draw_text(
+                rt,
+                &date_lbl,
+                &fonts.ui_small_center,
+                mid_r,
+                if is_latest { theme.text } else { theme.accent },
+            );
+            if !is_latest {
+                self.hits.push(mid_r, HitId::DateJumpToday);
+            }
+
+            let next_hov = !is_latest && self.ui.is_hovered(&next_r);
+            if next_hov {
+                fill_round_rect(rt, next_r, 5.0, theme.hover);
+            }
+            draw_chevron(
+                factories,
+                rt,
+                next_r.left + 12.0,
+                btn_y + btn_h * 0.5,
+                false,
+                if is_latest {
+                    theme.muted.with_alpha(0.35)
+                } else if next_hov {
+                    theme.text
+                } else {
+                    theme.sub
+                },
+            );
+            if !is_latest {
+                self.hits.push(next_r, HitId::DateNext);
+            }
+        }
+    }
+
+    fn draw_export_menu(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        fonts: &DashFonts,
+        theme: &Theme,
+        w: f32,
+    ) {
+        let menu_w = 172.0;
+        let row_h = 28.0;
+        let items = [
+            ("复制今日 Markdown 日报", HitId::ExportMenuMarkdown),
+            ("保存分享卡 PNG (3×)", HitId::ExportMenuPng),
+            ("保存分享卡 SVG", HitId::ExportMenuSvg),
+            ("导出当日 JSON 数据", HitId::ExportMenuJson),
+        ];
+        let menu_h = items.len() as f32 * row_h + 10.0;
+        let mx = self
+            .last_export_btn_rect
+            .map(|r| (r.right - menu_w).max(16.0))
+            .unwrap_or((w - PAD_X_DIP - menu_w).max(16.0));
+        let my = HEADER_H_DIP + 4.0;
+        let mr = rect_f(mx, my, menu_w, menu_h);
+
+        fill_round_rect(
+            rt,
+            rect_f(mx + 2.0, my + 4.0, menu_w, menu_h),
+            8.0,
+            ColorF::rgba(0, 0, 0, 0.28 * theme.shadow_alpha),
+        );
+        // Opaque surface undercoat prevents underlying content from bleeding through `tooltip_bg`
+        fill_round_rect(rt, mr, 8.0, theme.surface);
+        fill_round_rect(rt, mr, 8.0, theme.tooltip_bg);
+        stroke_round_rect(rt, mr, 8.0, theme.border, 1.0);
+
+        for (i, (label, id)) in items.into_iter().enumerate() {
+            let rr = rect_f(mx + 5.0, my + 5.0 + i as f32 * row_h, menu_w - 10.0, row_h);
+            let hov = self.ui.is_hovered(&rr);
+            if hov {
+                fill_round_rect(rt, rr, 5.0, theme.hover);
+            }
+            draw_text(
+                rt,
+                label,
+                &fonts.ui_small,
+                rect_f(rr.left + 8.0, rr.top, rr.right - rr.left - 12.0, row_h),
+                if hov { theme.text } else { theme.sub },
+            );
+            self.hits.push(rr, id);
+        }
+    }
+
+    pub fn render_to_hwnd(
+        &mut self,
+        factories: &D2DFactories,
+        fonts: &Fonts,
+        surface: &mut WindowSurface,
+        hwnd: HWND,
+        dpi: f32,
+        snapshot: &DashboardSnapshot,
+    ) -> Result<()> {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let px_w = (rc.right - rc.left).max(1);
+        let px_h = (rc.bottom - rc.top).max(1);
+        if !surface.matches(px_w, px_h, dpi) {
+            if let Err(e) = surface.resize(px_w, px_h, dpi) {
+                if is_recreate_target_err(&e) {
+                    self.icon_cache.clear_bitmaps();
+                    *surface = WindowSurface::new(factories, hwnd, px_w, px_h, dpi)?;
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+        let (w_dip, h_dip) = surface.size_dip();
+        let res = surface.render(|rt| {
+            self.render_to_target(factories, rt, fonts, w_dip, h_dip, snapshot);
+        });
+        if let Err(e) = res {
+            if is_recreate_target_err(&e) {
+                self.icon_cache.clear_bitmaps();
+                *surface = WindowSurface::new(factories, hwnd, px_w, px_h, dpi)?;
+                let (w2, h2) = surface.size_dip();
+                surface.render(|rt| {
+                    self.render_to_target(factories, rt, fonts, w2, h2, snapshot);
+                })?;
+            } else {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts optional drag-to-measure tracking when pressing inside View 1's Timeline Ribbon.
+    /// Returns `true` if captured for ribbon drag tracking (caller should invoke `on_mouse_up` on release).
+    pub fn on_mouse_down(&mut self, x_dip: f32, y_dip: f32) -> bool {
+        if self.active_tab == DashboardTab::Today
+            && self.ui.period_scope == PeriodScope::Day
+            && self.ui.cat_picker.is_none()
+            && !self.ui.export_menu_open
+        {
+            if let Some(rib) = self.ui.timeline_ribbon_rect {
+                if hit_rect(&rib, x_dip, y_dip) {
+                    let clamped_x = x_dip.clamp(rib.left, rib.right);
+                    self.ui.timeline_drag_anchor_x = Some(clamped_x);
+                    self.ui.timeline_drag_cur_x = Some(clamped_x);
+                    self.ui.timeline_dragging = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Finishes ribbon drag-to-measure (latching selection when `>= 6 DIP`) or delegates short
+    /// clicks (`< 6 DIP`) to normal `on_click`.
+    pub fn on_mouse_up(
+        &mut self,
+        x_dip: f32,
+        y_dip: f32,
+        snapshot: &DashboardSnapshot,
+    ) -> PanelAction {
+        if self.ui.timeline_dragging {
+            if let Some(rib) = self.ui.timeline_ribbon_rect {
+                self.ui.timeline_drag_cur_x = Some(x_dip.clamp(rib.left, rib.right));
+            }
+            self.ui.timeline_dragging = false;
+            if self.ui.timeline_drag_span_x().is_some() {
+                self.ui.pinned_timeline_idx = None;
+                return PanelAction::Redraw;
+            }
+            self.ui.clear_timeline_drag();
+        }
+        self.on_click(x_dip, y_dip, snapshot)
+    }
+
+    pub fn on_mouse_move(&mut self, x_dip: f32, y_dip: f32, _snapshot: &DashboardSnapshot) -> bool {
+        self.ui.mouse_dip = Some((x_dip, y_dip));
+
+        // Live ribbon drag-to-measure update
+        if self.ui.timeline_dragging {
+            if let Some(rib) = self.ui.timeline_ribbon_rect {
+                let next_x = x_dip.clamp(rib.left, rib.right);
+                let changed = self.ui.timeline_drag_cur_x != Some(next_x);
+                self.ui.timeline_drag_cur_x = Some(next_x);
+                if self.ui.timeline_drag_span_x().is_some() {
+                    self.ui.pinned_timeline_idx = None;
+                }
+                return changed;
+            }
+        }
+
+        let next_hit = self.hits.hit_test(x_dip, y_dip).cloned();
+        let hit_changed = next_hit != self.ui.hover_hit;
+
+        // While the modal category picker is open, suppress underlying chart/timeline hover jitter
+        if self.ui.cat_picker.is_some() {
+            let picker_hit = match &next_hit {
+                Some(HitId::CatPickerSelect(_))
+                | Some(HitId::CatPickerManage)
+                | Some(HitId::CatPickerIgnoreApp) => next_hit,
+                _ => None,
+            };
+            let changed = picker_hit != self.ui.hover_hit;
+            self.ui.hover_hit = picker_hit;
+            return changed;
+        }
+
+        let prev_tl = self.ui.hovered_timeline_idx;
+        let prev_hm = self.ui.hovered_heatmap_date.clone();
+        let prev_score = self.ui.hovered_kpi_score;
+        let prev_chrono = self.ui.hovered_chrono_hour;
+        let prev_wk = self.ui.hovered_week_idx;
+
+        self.ui.hovered_timeline_idx = match &next_hit {
+            Some(HitId::TimelineBlock(idx)) => Some(*idx),
+            _ => None,
+        };
+        if let Some(HitId::HeatmapDay(date)) = &next_hit {
+            self.ui.hovered_heatmap_date = Some(date.clone());
+        } else if self.active_tab == DashboardTab::Rhythm {
+            self.ui.hovered_heatmap_date = None;
+        }
+        self.ui.hovered_kpi_score = matches!(next_hit, Some(HitId::KpiScoreCard));
+        self.ui.hovered_chrono_hour = match &next_hit {
+            Some(HitId::ChronoHour(h)) => Some(*h),
+            _ => None,
+        };
+        self.ui.hovered_week_idx = match &next_hit {
+            Some(HitId::WeeklyBar(i)) => Some(*i),
+            _ => None,
+        };
+
+        self.ui.hover_hit = next_hit;
+        self.sync_hover_out();
+
+        hit_changed
+            || prev_tl != self.ui.hovered_timeline_idx
+            || prev_hm != self.ui.hovered_heatmap_date
+            || prev_score != self.ui.hovered_kpi_score
+            || prev_chrono != self.ui.hovered_chrono_hour
+            || prev_wk != self.ui.hovered_week_idx
+    }
+
+    pub fn on_mouse_leave(&mut self) -> bool {
+        let had = self.ui.mouse_dip.is_some() || self.ui.hover_hit.is_some();
+        self.ui.mouse_dip = None;
+        self.ui.hover_hit = None;
+        self.ui.hovered_timeline_idx = None;
+        self.ui.hovered_kpi_score = false;
+        self.ui.hovered_chrono_hour = None;
+        self.ui.hovered_week_idx = None;
+        self.sync_hover_out();
+        had
+    }
+
+    /// Applies a selected `category_id` from the Floating Category Picker Popover to its target.
+    fn apply_cat_picker_selection(
+        &mut self,
+        target: CategoryPickerTarget,
+        cat_id: &str,
+        snapshot: &DashboardSnapshot,
+    ) -> PanelAction {
+        let mut rules = snapshot.rules.clone();
+        ensure_builtin_categories(&mut rules);
+        let fallback_cat = Category::from_builtin_id(cat_id).unwrap_or(Category::Uncategorized);
+        let resolved = resolve_category(&rules, fallback_cat, Some(cat_id));
+        let assign_cat = Category::from_builtin_id(&resolved.id).unwrap_or(Category::Uncategorized);
+
+        match target {
+            CategoryPickerTarget::TodayApp {
+                app_exe,
+                domain,
+                display_name,
+            } => {
+                quick_assign_app_category(
+                    &mut rules,
+                    &app_exe,
+                    domain.as_deref(),
+                    assign_cat,
+                    Some(&resolved.id),
+                );
+                let msg = if self.privacy_mode {
+                    format!("已更新该项分类为「{}」", resolved.name)
+                } else {
+                    format!("已将「{}」归类为「{}」", display_name, resolved.name)
+                };
+                self.set_toast(msg);
+            }
+            CategoryPickerTarget::Project(proj_name) => {
+                if let Some(meta) = rules
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.name.eq_ignore_ascii_case(&proj_name))
+                {
+                    meta.category = assign_cat;
+                    meta.category_id = Some(resolved.id.clone());
+                } else {
+                    rules.projects.push(ProjectMeta {
+                        name: proj_name.clone(),
+                        category: assign_cat,
+                        category_id: Some(resolved.id.clone()),
+                        sensitive: false,
+                        aliases: Vec::new(),
+                    });
+                }
+                let msg = if self.privacy_mode {
+                    format!("已更新项目分类为「{}」", resolved.name)
+                } else {
+                    format!("已将项目「{}」归类为「{}」", proj_name, resolved.name)
+                };
+                self.set_toast(msg);
+            }
+            CategoryPickerTarget::Rule(rule_id) => {
+                if let Some(r) = rules.rules.iter_mut().find(|r| r.id == rule_id) {
+                    r.assign_category = assign_cat;
+                    r.category_id = Some(resolved.id.clone());
+                    r.enabled = true;
+                }
+                self.set_toast(format!("已将规则分类更新为「{}」", resolved.name));
+            }
+        }
+
+        self.ui.close_cat_picker();
+        PanelAction::SaveRules(rules)
+    }
+
+    pub fn on_click(&mut self, x_dip: f32, y_dip: f32, snapshot: &DashboardSnapshot) -> PanelAction {
+        let hit_opt = self.hits.hit_test(x_dip, y_dip).cloned();
+
+        // Modal intercept when the Floating Category Picker Popover is open:
+        // clicks either apply a selection, jump to category manager, ignore the app, or dismiss cleanly
+        // without accidentally triggering underlying view buttons/rows.
+        if let Some(picker) = self.ui.cat_picker.clone() {
+            match hit_opt {
+                Some(HitId::CatPickerSelect(cat_id)) => {
+                    return self.apply_cat_picker_selection(picker.target, &cat_id, snapshot);
+                }
+                Some(HitId::CatPickerManage) => {
+                    self.ui.close_cat_picker();
+                    self.ui.export_menu_open = false;
+                    self.ui.rule_editor_open = false;
+                    self.ui.rule_editor_edit_rect = None;
+                    self.active_tab = DashboardTab::Projects;
+                    self.ui.projects_right_mode = ProjectsRightMode::Categories;
+                    return PanelAction::Redraw;
+                }
+                Some(HitId::CatPickerIgnoreApp) => {
+                    self.ui.close_cat_picker();
+                    if let CategoryPickerTarget::TodayApp {
+                        app_exe,
+                        display_name,
+                        ..
+                    } = picker.target
+                    {
+                        let mut rules = snapshot.rules.clone();
+                        add_ignored_app(&mut rules, &app_exe);
+                        let msg = if self.privacy_mode {
+                            "已忽略该应用，不再计入统计".to_string()
+                        } else {
+                            format!("已忽略「{}」，不再计入统计", display_name)
+                        };
+                        self.set_toast(msg);
+                        return PanelAction::SaveRules(rules);
+                    }
+                    return PanelAction::Redraw;
+                }
+                _ => {
+                    self.ui.close_cat_picker();
+                    return PanelAction::Redraw;
+                }
+            }
+        }
+
+        // Clicking anywhere while a ribbon drag selection is latched dismisses the selection cleanly
+        let had_drag_span = self.ui.timeline_drag_span_x().is_some();
+        if had_drag_span {
+            self.ui.clear_timeline_drag();
+        }
+
+        let Some(hit) = hit_opt else {
+            if self.ui.export_menu_open {
+                self.ui.export_menu_open = false;
+                return PanelAction::Redraw;
+            }
+            return if had_drag_span {
+                PanelAction::Redraw
+            } else {
+                PanelAction::None
+            };
+        };
+
+        // Top Chrome & Export menu actions
+        match &hit {
+            HitId::Tab(tab) => {
+                self.set_tab(*tab);
+                return PanelAction::Redraw;
+            }
+            HitId::PeriodScope(scope) => {
+                self.ui.export_menu_open = false;
+                self.ui.close_cat_picker();
+                self.ui.clear_timeline_drag();
+                if self.ui.period_scope != *scope {
+                    self.ui.period_scope = *scope;
+                    self.ui.selected_project = None;
+                    self.ui.pinned_timeline_idx = None;
+                    self.ui.project_scroll = 0.0;
+                    self.ui.app_scroll = 0.0;
+                }
+                return PanelAction::Redraw;
+            }
+            HitId::DatePrev => {
+                self.ui.export_menu_open = false;
+                self.ui.close_cat_picker();
+                self.ui.clear_timeline_drag();
+                return self.step_period_action(snapshot, false);
+            }
+            HitId::DateNext => {
+                self.ui.export_menu_open = false;
+                self.ui.close_cat_picker();
+                self.ui.clear_timeline_drag();
+                return self.step_period_action(snapshot, true);
+            }
+            HitId::DateJumpToday => {
+                self.ui.export_menu_open = false;
+                self.ui.close_cat_picker();
+                self.ui.clear_timeline_drag();
+                return PanelAction::JumpToday;
+            }
+            HitId::EmptyToggleAutostart => {
+                return PanelAction::ToggleAutostart;
+            }
+            HitId::EmptyOpenDemo => {
+                return PanelAction::OpenDemo;
+            }
+            HitId::TogglePrivacy => {
+                self.ui.export_menu_open = false;
+                self.ui.close_cat_picker();
+                return self.toggle_privacy_action();
+            }
+            HitId::ToggleTheme => {
+                self.ui.export_menu_open = false;
+                self.theme_mode = self.theme_mode.toggle();
+                return PanelAction::ToggleTheme;
+            }
+            HitId::ExportQuick => {
+                self.ui.export_menu_open = !self.ui.export_menu_open;
+                return PanelAction::Redraw;
+            }
+            HitId::ExportMenuMarkdown => {
+                self.ui.export_menu_open = false;
+                return self.copy_markdown_action(snapshot);
+            }
+            HitId::ExportMenuPng => {
+                self.ui.export_menu_open = false;
+                let theme = self.ui.card_theme_override.unwrap_or(self.theme_mode);
+                return PanelAction::ExportCardPng {
+                    scope: self.ui.card_scope,
+                    theme,
+                };
+            }
+            HitId::ExportMenuSvg => {
+                self.ui.export_menu_open = false;
+                let theme = self.ui.card_theme_override.unwrap_or(self.theme_mode);
+                return PanelAction::ExportCardSvg {
+                    scope: self.ui.card_scope,
+                    theme,
+                };
+            }
+            HitId::ExportMenuJson => {
+                self.ui.export_menu_open = false;
+                return PanelAction::ExportDayJson;
+            }
+            _ => {
+                self.ui.export_menu_open = false;
+            }
+        }
+
+        // Route to active view handler
+        let action = match self.active_tab {
+            DashboardTab::Today => today::handle_click(&hit, snapshot, &mut self.ui),
+            DashboardTab::Rhythm => rhythm::handle_click(&hit, snapshot, &mut self.ui),
+            DashboardTab::Projects => projects::handle_click(&hit, snapshot, &mut self.ui),
+            DashboardTab::Share => share::handle_click(
+                &hit,
+                snapshot,
+                self.privacy_mode,
+                self.theme_mode,
+                &mut self.ui,
+            ),
+        };
+
+        match action {
+            PanelAction::TogglePrivacy => self.toggle_privacy_action(),
+            PanelAction::CopyMarkdown(md) => {
+                self.ui.copied_flash_until = Some(Instant::now() + Duration::from_millis(2200));
+                let msg = if self.privacy_mode {
+                    "已复制 Markdown 报告（已脱敏）"
+                } else {
+                    "已复制 Markdown 报告"
+                };
+                self.set_toast_styled(msg, self.privacy_mode);
+                PanelAction::CopyMarkdown(md)
+            }
+            PanelAction::JumpToDate(date) => {
+                self.set_tab(DashboardTab::Today);
+                PanelAction::JumpToDate(date)
+            }
+            other => other,
+        }
+    }
+
+    pub fn on_wheel(&mut self, delta: i16) -> bool {
+        if self.ui.cat_picker.is_some() {
+            return false;
+        }
+        let step = -(delta as f32 / 120.0) * 38.0;
+        let mx = self.ui.mouse_dip.map(|(x, _)| x).unwrap_or(0.0);
+        let mid_x = self.last_size_dip.0 * 0.5;
+        match self.active_tab {
+            DashboardTab::Today => {
+                if mx < mid_x {
+                    self.ui.project_scroll = (self.ui.project_scroll + step).max(0.0);
+                } else {
+                    self.ui.app_scroll = (self.ui.app_scroll + step).max(0.0);
+                }
+                true
+            }
+            DashboardTab::Projects => {
+                if mx < 445.0 {
+                    self.ui.project_list_scroll = (self.ui.project_list_scroll + step).max(0.0);
+                } else if self.ui.projects_right_mode == ProjectsRightMode::Categories {
+                    self.ui.categories_scroll = (self.ui.categories_scroll + step).max(0.0);
+                } else {
+                    self.ui.rules_scroll = (self.ui.rules_scroll + step).max(0.0);
+                }
+                true
+            }
+            DashboardTab::Share => {
+                self.ui.report_scroll = (self.ui.report_scroll + step).max(0.0);
+                true
+            }
+            DashboardTab::Rhythm => false,
+        }
+    }
+
+    pub fn on_key_down(&mut self, vk: u16, ctrl: bool, snapshot: &DashboardSnapshot) -> PanelAction {
+        if ctrl && vk == b'C' as u16 {
+            return self.copy_markdown_action(snapshot);
+        }
+        if ctrl {
+            return PanelAction::None;
+        }
+
+        match vk {
+            VK_1 => {
+                self.set_tab(DashboardTab::Today);
+                PanelAction::Redraw
+            }
+            VK_2 => {
+                self.set_tab(DashboardTab::Rhythm);
+                PanelAction::Redraw
+            }
+            VK_3 => {
+                self.set_tab(DashboardTab::Projects);
+                PanelAction::Redraw
+            }
+            VK_4 => {
+                self.set_tab(DashboardTab::Share);
+                PanelAction::Redraw
+            }
+            VK_P => self.toggle_privacy_action(),
+            VK_D => {
+                self.theme_mode = self.theme_mode.toggle();
+                PanelAction::ToggleTheme
+            }
+            VK_T => {
+                self.ui.export_menu_open = false;
+                self.ui.close_cat_picker();
+                PanelAction::JumpToday
+            }
+            VK_R | 0x74 => PanelAction::RefreshData,
+            VK_LEFT if matches!(self.active_tab, DashboardTab::Today | DashboardTab::Share) => {
+                self.ui.close_cat_picker();
+                self.ui.clear_timeline_drag();
+                self.step_period_action(snapshot, false)
+            }
+            VK_RIGHT if matches!(self.active_tab, DashboardTab::Today | DashboardTab::Share) => {
+                self.ui.close_cat_picker();
+                self.ui.clear_timeline_drag();
+                self.step_period_action(snapshot, true)
+            }
+            VK_ESCAPE => {
+                if self.ui.cat_picker.is_some() {
+                    self.ui.close_cat_picker();
+                    return PanelAction::Redraw;
+                }
+                if self.ui.export_menu_open {
+                    self.ui.export_menu_open = false;
+                    return PanelAction::Redraw;
+                }
+                if self.ui.active_text_editor_open() {
+                    self.ui.close_inline_editors();
+                    return PanelAction::Redraw;
+                }
+                if self.ui.timeline_dragging || self.ui.timeline_drag_span_x().is_some() {
+                    self.ui.clear_timeline_drag();
+                    return PanelAction::Redraw;
+                }
+                if self.ui.timeline_cat_filter.is_some()
+                    || self.ui.selected_project.is_some()
+                    || self.ui.pinned_timeline_idx.is_some()
+                {
+                    self.ui.timeline_cat_filter = None;
+                    self.ui.selected_project = None;
+                    self.ui.pinned_timeline_idx = None;
+                    return PanelAction::Redraw;
+                }
+                PanelAction::ClosePanel
+            }
+            _ => PanelAction::None,
+        }
+    }
+
+    fn reference_today_str(snapshot: &DashboardSnapshot) -> String {
+        if snapshot.is_demo && !snapshot.rhythm.anchor_date.is_empty() {
+            snapshot.rhythm.anchor_date.clone()
+        } else {
+            Local::now().format("%Y-%m-%d").to_string()
+        }
+    }
+
+    fn is_at_latest_period(scope: PeriodScope, date_str: &str, today_str: &str) -> bool {
+        let (Ok(cur), Ok(today)) = (
+            NaiveDate::parse_from_str(date_str, "%Y-%m-%d"),
+            NaiveDate::parse_from_str(today_str, "%Y-%m-%d"),
+        ) else {
+            return date_str == today_str;
+        };
+        match scope {
+            PeriodScope::Day => cur >= today,
+            PeriodScope::Week => period_calendar_frame(PeriodScope::Week, cur).1 >= today,
+            PeriodScope::Month => (cur.year(), cur.month()) >= (today.year(), today.month()),
+        }
+    }
+
+    fn shift_month_clamped(d: NaiveDate, delta_months: i32) -> NaiveDate {
+        let total = d.year() * 12 + (d.month() as i32 - 1) + delta_months;
+        let y = total.div_euclid(12);
+        let m = (total.rem_euclid(12) + 1) as u32;
+        let max_day = match m {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 28,
+        };
+        NaiveDate::from_ymd_opt(y, m, d.day().min(max_day)).unwrap_or(d)
+    }
+
+    fn step_period_action(&self, snapshot: &DashboardSnapshot, forward: bool) -> PanelAction {
+        let eff_scope = if self.active_tab == DashboardTab::Today {
+            self.ui.period_scope
+        } else {
+            PeriodScope::Day
+        };
+        if eff_scope == PeriodScope::Day {
+            return if forward {
+                PanelAction::NavigateNextDay
+            } else {
+                PanelAction::NavigatePrevDay
+            };
+        }
+        let Ok(cur) = NaiveDate::parse_from_str(&snapshot.date, "%Y-%m-%d") else {
+            return if forward {
+                PanelAction::NavigateNextDay
+            } else {
+                PanelAction::NavigatePrevDay
+            };
+        };
+        let today_str = Self::reference_today_str(snapshot);
+        let today = NaiveDate::parse_from_str(&today_str, "%Y-%m-%d").unwrap_or(cur);
+        let target = match eff_scope {
+            PeriodScope::Day => cur,
+            PeriodScope::Week => {
+                if forward {
+                    cur.checked_add_days(Days::new(7)).unwrap_or(today).min(today)
+                } else {
+                    cur.checked_sub_days(Days::new(7)).unwrap_or(cur)
+                }
+            }
+            PeriodScope::Month => {
+                let shifted = Self::shift_month_clamped(cur, if forward { 1 } else { -1 });
+                if forward {
+                    shifted.min(today)
+                } else {
+                    shifted
+                }
+            }
+        };
+        PanelAction::JumpToDate(target.format("%Y-%m-%d").to_string())
+    }
+
+    fn toggle_privacy_action(&mut self) -> PanelAction {
+        self.privacy_mode = !self.privacy_mode;
+        self.ui.close_cat_picker();
+        if self.privacy_mode {
+            self.set_toast_styled("已开启脱敏 · 面板与导出已匿名", true);
+        } else {
+            self.set_toast_styled("已关闭脱敏", false);
+        }
+        PanelAction::TogglePrivacy
+    }
+
+    fn copy_markdown_action(&mut self, snapshot: &DashboardSnapshot) -> PanelAction {
+        let mut redactor = Redactor::new(self.privacy_mode, snapshot.config.language);
+        let md = generate_markdown_report(
+            &snapshot.day,
+            &snapshot.rhythm,
+            self.ui.report_scope,
+            self.ui.report_verbosity,
+            &mut redactor,
+            snapshot.config.language,
+        );
+        self.ui.copied_flash_until = Some(Instant::now() + Duration::from_millis(2200));
+        let msg = if self.privacy_mode {
+            "已复制 Markdown 日报（已脱敏）"
+        } else {
+            "已复制 Markdown 日报"
+        };
+        self.set_toast_styled(msg, self.privacy_mode);
+        PanelAction::CopyMarkdown(md)
+    }
+
+    /// Exports the standalone 3× (`1440×960 px` @ `288 DPI`) PNG Shareable Focus Card via
+    /// offscreen WIC + Direct2D using the exact same `draw_share_focus_card` codepath as View 4.
+    pub fn export_focus_card_png(
+        factories: &D2DFactories,
+        fonts: &Fonts,
+        snapshot: &DashboardSnapshot,
+        scope: ReportScope,
+        theme_mode: ThemeMode,
+        privacy_mode: bool,
+        out_path: PathBuf,
+    ) -> Result<()> {
+        let card = build_focus_card_data(snapshot, scope, privacy_mode);
+        let theme = theme_for(theme_mode);
+        render_offscreen_png(factories, 1440, 960, 288.0, &out_path, |rt| {
+            clear(rt, theme.bg);
+            draw_share_focus_card(
+                factories,
+                rt,
+                fonts,
+                theme,
+                rect_f(0.0, 0.0, 480.0, 320.0),
+                &card,
+            );
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::{CategoryPickerState, CategoryPickerTarget};
+    use daydial_core::demo::build_demo_snapshot;
+
+    #[test]
+    fn period_scope_navigation_and_date_labels_work_cleanly() {
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+
+        assert_eq!(
+            fmt_period_nav_zh(PeriodScope::Day, "2026-12-01", "2026-12-01", false),
+            "今日 · 12月1日"
+        );
+        assert_eq!(
+            fmt_period_nav_zh(PeriodScope::Week, "2026-12-01", "2026-12-01", false),
+            "11月30日–12月1日"
+        );
+        assert_eq!(
+            fmt_period_nav_zh(PeriodScope::Week, "2026-12-01", "2026-12-01", true),
+            "11/30–12/01"
+        );
+        assert_eq!(
+            fmt_period_nav_zh(PeriodScope::Month, "2026-12-01", "2026-12-01", false),
+            "2026年12月"
+        );
+
+        let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+        assert_eq!(view.step_period_action(&snap, false), PanelAction::NavigatePrevDay);
+
+        view.ui.period_scope = PeriodScope::Week;
+        assert_eq!(
+            view.step_period_action(&snap, false),
+            PanelAction::JumpToDate("2026-11-24".to_string())
+        );
+
+        view.ui.period_scope = PeriodScope::Month;
+        assert_eq!(
+            view.step_period_action(&snap, false),
+            PanelAction::JumpToDate("2026-11-01".to_string())
+        );
+    }
+
+    #[test]
+    fn ribbon_drag_to_measure_latches_and_short_click_falls_through() {
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+        view.ui.timeline_ribbon_rect = Some(rect_f(40.0, 200.0, 900.0, 44.0));
+
+        // 1. Long drag (>= 6 DIP) latches span and clears on Esc
+        assert!(view.on_mouse_down(120.0, 220.0));
+        assert!(view.ui.timeline_dragging);
+        assert!(view.on_mouse_move(280.0, 222.0, &snap));
+        assert_eq!(view.ui.timeline_drag_span_x(), Some((120.0, 280.0)));
+        assert_eq!(view.on_mouse_up(280.0, 222.0, &snap), PanelAction::Redraw);
+        assert!(!view.ui.timeline_dragging);
+        assert_eq!(view.ui.timeline_drag_span_x(), Some((120.0, 280.0)));
+        assert_eq!(view.on_key_down(VK_ESCAPE, false, &snap), PanelAction::Redraw);
+        assert_eq!(view.ui.timeline_drag_span_x(), None);
+
+        // 2. Short click (< 6 DIP) clears drag and delegates to on_click
+        view.hits.push(rect_f(110.0, 200.0, 40.0, 44.0), HitId::TimelineBlock(0));
+        assert!(view.on_mouse_down(125.0, 220.0));
+        let _ = view.on_mouse_move(127.0, 220.0, &snap);
+        assert_eq!(view.on_mouse_up(127.0, 220.0, &snap), PanelAction::Redraw);
+        assert_eq!(view.ui.timeline_drag_span_x(), None);
+        assert_eq!(view.ui.pinned_timeline_idx, Some(0));
+    }
+
+    #[test]
+    fn cat_picker_ignore_app_saves_rules_and_respects_privacy_toast() {
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, true);
+        view.ui.cat_picker = Some(CategoryPickerState {
+            target: CategoryPickerTarget::TodayApp {
+                app_exe: "SecretApp.exe".into(),
+                domain: None,
+                display_name: "SecretApp".into(),
+            },
+            anchor: rect_f(700.0, 400.0, 64.0, 20.0),
+            current_cat_id: "engineering".into(),
+        });
+        view.hits.push(rect_f(700.0, 500.0, 200.0, 26.0), HitId::CatPickerIgnoreApp);
+
+        let act = view.on_click(750.0, 512.0, &snap);
+        match act {
+            PanelAction::SaveRules(rules) => {
+                assert!(rules
+                    .ignore_apps
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("secretapp.exe")));
+            }
+            other => panic!("expected SaveRules, got {other:?}"),
+        }
+        assert!(view.ui.cat_picker.is_none());
+        let toast = view.toast_text.as_deref().unwrap_or("");
+        assert!(!toast.contains("SecretApp"), "privacy toast leaked app name: {toast}");
+        assert!(toast.contains("已忽略"));
+
+        // Also confirm empty-state actions route cleanly
+        view.hits.clear();
+        view.hits.push(rect_f(10.0, 10.0, 80.0, 24.0), HitId::EmptyToggleAutostart);
+        view.hits.push(rect_f(100.0, 10.0, 80.0, 24.0), HitId::EmptyOpenDemo);
+        assert_eq!(view.on_click(20.0, 20.0, &snap), PanelAction::ToggleAutostart);
+        assert_eq!(view.on_click(120.0, 20.0, &snap), PanelAction::OpenDemo);
+    }
+}

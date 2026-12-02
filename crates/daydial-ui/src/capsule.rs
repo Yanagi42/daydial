@@ -1,0 +1,2160 @@
+//! Pure CPU-SDF + 2×-supersampled GDI Focus Capsule renderer (`UpdateLayeredWindow`).
+//!
+//! Strictly ZERO Direct2D / DirectWrite / WIC / WARP imports so the resident daemon
+//! stays at ~4–5 MB working set with zero GPU/WARP threadpools.
+
+use std::f32::consts::PI;
+use std::mem::{size_of, zeroed};
+use std::ptr;
+
+use daydial_core::model::{CapsuleConfig, CapsuleStatus, Category, DockAnchor, LiveCapsuleState, ThemeMode};
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, ExtTextOutW,
+    GdiFlush, GetTextExtentPoint32W, GetTextFaceW, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    ETO_CLIPPED, ETO_OPAQUE, FF_DONTCARE, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenu,
+    UpdateLayeredWindow, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
+};
+
+use crate::platform::{snap_dragged_pill_pos, to_wide_null};
+use crate::theme::{theme_for, ColorF, Theme};
+
+pub const SHADOW_PAD_DIP: f32 = 10.0;
+pub const PILL_H_STD_DIP: f32 = 32.0;
+pub const PILL_H_MINI_DIP: f32 = 30.0;
+pub const PILL_W_MIN_DIP: f32 = 168.0;
+pub const PILL_W_MAX_DIP: f32 = 218.0;
+pub const PEEK_W_DIP: f32 = 96.0;
+pub const PEEK_H_DIP: f32 = 9.0;
+pub const TOOLTIP_W_DIP: f32 = 246.0;
+pub const TOOLTIP_H_DIP: f32 = 76.0;
+
+// Menu command IDs
+const CMD_OPEN_DASHBOARD: u32 = 2001;
+const CMD_COPY_DAILY_MD: u32 = 2002;
+const CMD_TOGGLE_PRIVACY: u32 = 2003;
+const CMD_DOCK_BASE: u32 = 2010; // 2010..2014
+const CMD_TOGGLE_TOP_AUTO_HIDE: u32 = 2020;
+const CMD_TOGGLE_COMPACT: u32 = 2021;
+const CMD_TOGGLE_HIDE_FULLSCREEN: u32 = 2022;
+const CMD_TOGGLE_THEME: u32 = 2023;
+const CMD_TOGGLE_VISIBLE: u32 = 2024;
+const CMD_TOGGLE_AUTOSTART: u32 = 2025;
+const CMD_TOGGLE_PAUSE: u32 = 2026;
+const CMD_OPEN_DATA_DIR: u32 = 2027;
+const CMD_PAUSE_30M: u32 = 2028;
+const CMD_PAUSE_60M: u32 = 2029;
+const CMD_PAUSE_INDEFINITE: u32 = 2030;
+const CMD_RESUME_TRACKING: u32 = 2031;
+const CMD_QUIT: u32 = 2099;
+
+/// Actions returned from the capsule right-click context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapsuleAction {
+    OpenDashboard,
+    CopyDailyMarkdown,
+    TogglePrivacy,
+    SetDock(DockAnchor),
+    ToggleTopAutoHide,
+    ToggleCompact,
+    ToggleHideFullscreen,
+    ToggleTheme,
+    ToggleCapsuleVisible,
+    ToggleAutostart,
+    TogglePause,
+    PauseForMinutes(u32),
+    PauseIndefinite,
+    ResumeTracking,
+    OpenDataDir,
+    Quit,
+}
+
+/// Lightweight drag-vs-click state machine for the floating Focus Capsule window.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CapsuleDragTracker {
+    pub active: bool,
+    pub dragging: bool,
+    start_cursor: (i32, i32),
+    start_win_pos: (i32, i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragReleaseOutcome {
+    Clicked,
+    Moved {
+        snapped_anchor: Option<DockAnchor>,
+        custom_pos: Option<(i32, i32)>,
+    },
+    None,
+}
+
+impl CapsuleDragTracker {
+    pub fn begin(&mut self, cursor: (i32, i32), win_pos: (i32, i32)) {
+        self.active = true;
+        self.dragging = false;
+        self.start_cursor = cursor;
+        self.start_win_pos = win_pos;
+    }
+
+    /// Returns updated `(win_x, win_y)` once cursor moves past the 4px drag threshold.
+    pub fn update(&mut self, cursor: (i32, i32)) -> Option<(i32, i32)> {
+        if !self.active {
+            return None;
+        }
+        let dx = cursor.0 - self.start_cursor.0;
+        let dy = cursor.1 - self.start_cursor.1;
+        if !self.dragging && (dx.abs() >= 4 || dy.abs() >= 4) {
+            self.dragging = true;
+        }
+        if self.dragging {
+            Some((self.start_win_pos.0 + dx, self.start_win_pos.1 + dy))
+        } else {
+            None
+        }
+    }
+
+    pub fn finish(
+        &mut self,
+        work: RECT,
+        current_pos: (i32, i32),
+        px_w: i32,
+        px_h: i32,
+        shadow_px: i32,
+        scale: f32,
+    ) -> DragReleaseOutcome {
+        if !self.active {
+            return DragReleaseOutcome::None;
+        }
+        let was_dragging = self.dragging;
+        self.active = false;
+        self.dragging = false;
+        if !was_dragging {
+            DragReleaseOutcome::Clicked
+        } else {
+            let (snapped_anchor, custom_pos) =
+                snap_dragged_pill_pos(work, current_pos, px_w, px_h, shadow_px, scale);
+            DragReleaseOutcome::Moved {
+                snapped_anchor,
+                custom_pos,
+            }
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.dragging = false;
+    }
+}
+
+// ============================================================================
+// Pure-CPU Premultiplied BGRA SDF Surface + 2× Supersampled GDI Text
+// ============================================================================
+
+const UTF16_STACK: usize = 64;
+
+#[inline]
+fn with_utf16<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut stack = [0u16; UTF16_STACK];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for u in text.encode_utf16() {
+        if len < UTF16_STACK {
+            stack[len] = u;
+            len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        f(&stack[..len])
+    } else {
+        let heap: Vec<u16> = text.encode_utf16().collect();
+        f(&heap)
+    }
+}
+
+unsafe fn create_bgra_dib_with_bits(
+    dc: HDC,
+    width_px: i32,
+    height_px: i32,
+) -> Result<(HBITMAP, *mut u32)> {
+    let mut bi: BITMAPINFO = zeroed();
+    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = width_px;
+    bi.bmiHeader.biHeight = -height_px;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB.0;
+    let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+    if bits.is_null() {
+        let _ = DeleteObject(bmp);
+        return Err(windows::core::Error::from_win32());
+    }
+    Ok((bmp, bits as *mut u32))
+}
+
+unsafe fn pick_gdi_family(dc: HDC, candidates: &[(&str, PCWSTR)], fallback: PCWSTR) -> PCWSTR {
+    let mut face_buf = [0u16; 64];
+    for &(expected, wide) in candidates {
+        let hf = CreateFontW(
+            -16,
+            0,
+            0,
+            0,
+            FW_MEDIUM.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            ANTIALIASED_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            wide,
+        );
+        if !hf.0.is_null() {
+            let prev = SelectObject(dc, hf);
+            let n = GetTextFaceW(dc, Some(&mut face_buf));
+            let _ = SelectObject(dc, prev);
+            let _ = DeleteObject(hf);
+            if n > 0 {
+                let actual = String::from_utf16_lossy(&face_buf[..(n as usize).saturating_sub(1)]);
+                if actual.eq_ignore_ascii_case(expected) {
+                    return wide;
+                }
+            }
+        }
+    }
+    fallback
+}
+
+#[derive(Clone, Copy)]
+enum CapsuleFontKind {
+    UiLabel,
+    UiSmall,
+    MonoTimer,
+}
+
+struct CpuCapsuleSurface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u32,
+    width_px: i32,
+    height_px: i32,
+    dpi: f32,
+
+    text_dc: HDC,
+    text_bmp: HBITMAP,
+    text_old: HGDIOBJ,
+    text_bits: *mut u32,
+    text_w: i32,
+    text_h: i32,
+
+    ui_family: PCWSTR,
+    mono_family: PCWSTR,
+    font_ui_label_2x: HFONT,
+    font_ui_small_2x: HFONT,
+    font_mono_timer_2x: HFONT,
+    font_dpi_i: i32,
+}
+
+impl CpuCapsuleSurface {
+    fn new(width_px: i32, height_px: i32, dpi: f32) -> Result<Self> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        let tw = (w * 2).max(2);
+        let th = (h * 2).max(2);
+        unsafe {
+            let dc = CreateCompatibleDC(HDC::default());
+            if dc.is_invalid() {
+                return Err(windows::core::Error::from_win32());
+            }
+            let (bmp, bits) = match create_bgra_dib_with_bits(dc, w, h) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = DeleteDC(dc);
+                    return Err(e);
+                }
+            };
+            let old_obj = SelectObject(dc, bmp);
+
+            let text_dc = CreateCompatibleDC(HDC::default());
+            if text_dc.is_invalid() {
+                let _ = SelectObject(dc, old_obj);
+                let _ = DeleteObject(bmp);
+                let _ = DeleteDC(dc);
+                return Err(windows::core::Error::from_win32());
+            }
+            let (text_bmp, text_bits) = match create_bgra_dib_with_bits(text_dc, tw, th) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = DeleteDC(text_dc);
+                    let _ = SelectObject(dc, old_obj);
+                    let _ = DeleteObject(bmp);
+                    let _ = DeleteDC(dc);
+                    return Err(e);
+                }
+            };
+            let text_old = SelectObject(text_dc, text_bmp);
+            SetBkMode(text_dc, TRANSPARENT);
+            SetBkColor(text_dc, COLORREF(0x0000_0000));
+            SetTextColor(text_dc, COLORREF(0x00FF_FFFF));
+
+            let ui_family = pick_gdi_family(
+                text_dc,
+                &[
+                    ("Segoe UI Variable Text", w!("Segoe UI Variable Text")),
+                    ("Segoe UI", w!("Segoe UI")),
+                    ("Microsoft YaHei UI", w!("Microsoft YaHei UI")),
+                ],
+                w!("Microsoft YaHei UI"),
+            );
+            let mono_family = pick_gdi_family(
+                text_dc,
+                &[
+                    ("Cascadia Mono", w!("Cascadia Mono")),
+                    ("Cascadia Code", w!("Cascadia Code")),
+                    ("Consolas", w!("Consolas")),
+                ],
+                w!("Consolas"),
+            );
+
+            let mut surf = Self {
+                dc,
+                bmp,
+                old_obj,
+                bits,
+                width_px: w,
+                height_px: h,
+                dpi,
+                text_dc,
+                text_bmp,
+                text_old,
+                text_bits,
+                text_w: tw,
+                text_h: th,
+                ui_family,
+                mono_family,
+                font_ui_label_2x: HFONT::default(),
+                font_ui_small_2x: HFONT::default(),
+                font_mono_timer_2x: HFONT::default(),
+                font_dpi_i: 0,
+            };
+            surf.ensure_fonts(dpi);
+            Ok(surf)
+        }
+    }
+
+    fn ensure_fonts(&mut self, dpi: f32) {
+        let dpi_i = dpi.round().max(96.0) as i32;
+        if self.font_dpi_i == dpi_i && !self.font_mono_timer_2x.0.is_null() {
+            return;
+        }
+        let scale = dpi / 96.0;
+        let make_font = |dip_h: f32, weight: i32, fam: PCWSTR| unsafe {
+            let h2 = -((dip_h * scale * 2.0).round() as i32).max(14);
+            CreateFontW(
+                h2,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                ANTIALIASED_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                fam,
+            )
+        };
+        unsafe {
+            for hf in [
+                self.font_ui_label_2x,
+                self.font_ui_small_2x,
+                self.font_mono_timer_2x,
+            ] {
+                if !hf.0.is_null() {
+                    let _ = DeleteObject(hf);
+                }
+            }
+            self.font_ui_label_2x = make_font(12.0, FW_MEDIUM.0 as i32, self.ui_family);
+            self.font_ui_small_2x = make_font(10.5, FW_NORMAL.0 as i32, self.ui_family);
+            self.font_mono_timer_2x = make_font(12.0, FW_SEMIBOLD.0 as i32, self.mono_family);
+        }
+        self.font_dpi_i = dpi_i;
+    }
+
+    fn resize(&mut self, width_px: i32, height_px: i32, dpi: f32) -> Result<()> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        self.dpi = dpi;
+        self.ensure_fonts(dpi);
+        if self.width_px != w || self.height_px != h {
+            unsafe {
+                let (new_bmp, new_bits) = create_bgra_dib_with_bits(self.dc, w, h)?;
+                let prev = SelectObject(self.dc, new_bmp);
+                let _ = DeleteObject(prev);
+                self.bmp = new_bmp;
+                self.bits = new_bits;
+                self.width_px = w;
+                self.height_px = h;
+
+                let tw = (w * 2).max(2);
+                let th = (h * 2).max(2);
+                if self.text_w < tw || self.text_h < th || self.text_w > tw + 256 {
+                    let (nb, nbits) = create_bgra_dib_with_bits(self.text_dc, tw, th)?;
+                    let prev_t = SelectObject(self.text_dc, nb);
+                    let _ = DeleteObject(prev_t);
+                    self.text_bmp = nb;
+                    self.text_bits = nbits;
+                    self.text_w = tw;
+                    self.text_h = th;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn font_handle(&self, kind: CapsuleFontKind) -> HFONT {
+        match kind {
+            CapsuleFontKind::UiLabel => self.font_ui_label_2x,
+            CapsuleFontKind::UiSmall => self.font_ui_small_2x,
+            CapsuleFontKind::MonoTimer => self.font_mono_timer_2x,
+        }
+    }
+
+    fn measure_text_dip(&self, text: &str, kind: CapsuleFontKind) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let scale = (self.dpi / 96.0).max(0.5);
+        let hf = self.font_handle(kind);
+        with_utf16(text, |wide| unsafe {
+            let prev = SelectObject(self.text_dc, hf);
+            let mut sz = SIZE::default();
+            let ok = GetTextExtentPoint32W(self.text_dc, wide, &mut sz).as_bool();
+            let _ = SelectObject(self.text_dc, prev);
+            if ok && sz.cx > 0 {
+                (sz.cx as f32 / (2.0 * scale)).ceil()
+            } else {
+                (text.chars().count() as f32 * 7.4).ceil()
+            }
+        })
+    }
+
+    fn truncate_to_width_dip(&self, text: &str, kind: CapsuleFontKind, max_w: f32) -> String {
+        if self.measure_text_dip(text, kind) <= max_w {
+            return text.to_string();
+        }
+        let ellipsis = "…";
+        let ell_w = self.measure_text_dip(ellipsis, kind);
+        let target = (max_w - ell_w).max(8.0);
+        let mut out = String::new();
+        for ch in text.chars() {
+            out.push(ch);
+            if self.measure_text_dip(&out, kind) > target {
+                out.pop();
+                break;
+            }
+        }
+        out.push('…');
+        out
+    }
+
+    fn clear_transparent(&mut self) {
+        unsafe {
+            std::slice::from_raw_parts_mut(self.bits, (self.width_px * self.height_px) as usize)
+                .fill(0);
+        }
+    }
+
+    fn fill_solid_bg(&mut self, col: ColorF) {
+        let a = (col.a.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let r = ((col.r * col.a).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let g = ((col.g * col.a).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let b = ((col.b * col.a).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let px = (a << 24) | (r.min(a) << 16) | (g.min(a) << 8) | b.min(a);
+        unsafe {
+            std::slice::from_raw_parts_mut(self.bits, (self.width_px * self.height_px) as usize)
+                .fill(px);
+        }
+    }
+
+    fn fill_rect_dip(&mut self, x0: f32, y0: f32, w: f32, h: f32, col: ColorF) {
+        let s = self.dpi / 96.0;
+        let ix0 = (x0 * s).floor().max(0.0) as i32;
+        let iy0 = (y0 * s).floor().max(0.0) as i32;
+        let ix1 = ((x0 + w) * s).ceil().min(self.width_px as f32) as i32;
+        let iy1 = ((y0 + h) * s).ceil().min(self.height_px as f32) as i32;
+        for py in iy0..iy1 {
+            for px in ix0..ix1 {
+                self.blend_px(px, py, col, 1.0);
+            }
+        }
+    }
+
+    /// Nearly-invisible (`alpha = 1/255`) hit-test band for top-edge auto-hide expansion.
+    fn fill_hit_band(&mut self, x0: f32, y0: f32, w: f32, h: f32) {
+        let s = self.dpi / 96.0;
+        let ix0 = (x0 * s).floor().max(0.0) as i32;
+        let iy0 = (y0 * s).floor().max(0.0) as i32;
+        let ix1 = ((x0 + w) * s).ceil().min(self.width_px as f32) as i32;
+        let iy1 = ((y0 + h) * s).ceil().min(self.height_px as f32) as i32;
+        unsafe {
+            for py in iy0..iy1 {
+                let row = self.bits.add((py * self.width_px) as usize);
+                for px in ix0..ix1 {
+                    let dst = row.add(px as usize);
+                    if (*dst >> 24) == 0 {
+                        *dst = 0x0100_0000;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn blend_px(&mut self, x: i32, y: i32, col: ColorF, cov: f32) {
+        if x < 0 || y < 0 || x >= self.width_px || y >= self.height_px {
+            return;
+        }
+        let sa = (col.a * cov).clamp(0.0, 1.0);
+        if sa <= 1.0 / 512.0 {
+            return;
+        }
+        let idx = (y * self.width_px + x) as usize;
+        let dst = unsafe { *self.bits.add(idx) };
+        let da = ((dst >> 24) & 0xFF) as f32 * (1.0 / 255.0);
+        let dr = ((dst >> 16) & 0xFF) as f32 * (1.0 / 255.0);
+        let dg = ((dst >> 8) & 0xFF) as f32 * (1.0 / 255.0);
+        let db = (dst & 0xFF) as f32 * (1.0 / 255.0);
+        let inv = 1.0 - sa;
+        let oa = (sa + da * inv).clamp(0.0, 1.0);
+        let or = (col.r * sa + dr * inv).clamp(0.0, oa);
+        let og = (col.g * sa + dg * inv).clamp(0.0, oa);
+        let ob = (col.b * sa + db * inv).clamp(0.0, oa);
+        let pa = (oa * 255.0 + 0.5) as u32;
+        let pr = ((or * 255.0 + 0.5) as u32).min(pa);
+        let pg = ((og * 255.0 + 0.5) as u32).min(pa);
+        let pb = ((ob * 255.0 + 0.5) as u32).min(pa);
+        unsafe {
+            *self.bits.add(idx) = (pa << 24) | (pr << 16) | (pg << 8) | pb;
+        }
+    }
+
+    #[inline]
+    fn sdf_round_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, rad: f32) -> f32 {
+        let r = rad.min(hx).min(hy).max(0.0);
+        let qx = (px - cx).abs() - (hx - r);
+        let qy = (py - cy).abs() - (hy - r);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_soft_shadow_round_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        blur_dip: f32,
+        col: ColorF,
+    ) {
+        let s = self.dpi / 96.0;
+        let cx = (x + w * 0.5) * s;
+        let cy = (y + h * 0.5) * s;
+        let hx = (w * 0.5) * s;
+        let hy = (h * 0.5) * s;
+        let r = rad * s;
+        let blur = (blur_dip * s).max(1.0);
+        let x0 = ((x - blur_dip) * s).floor().max(0.0) as i32;
+        let y0 = ((y - blur_dip) * s).floor().max(0.0) as i32;
+        let x1 = ((x + w + blur_dip) * s).ceil().min(self.width_px as f32) as i32;
+        let y1 = ((y + h + blur_dip) * s).ceil().min(self.height_px as f32) as i32;
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let d = Self::sdf_round_box(fx, fy, cx, cy, hx, hy, r);
+                if d < blur {
+                    let t = ((blur - d) / (blur + 1.0)).clamp(0.0, 1.0);
+                    let smooth = t * t * (3.0 - 2.0 * t);
+                    self.blend_px(px, py, col, smooth);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_round_rect_vgrad(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        top: ColorF,
+        bot: ColorF,
+    ) {
+        let s = self.dpi / 96.0;
+        let cx = (x + w * 0.5) * s;
+        let cy = (y + h * 0.5) * s;
+        let hx = (w * 0.5) * s;
+        let hy = (h * 0.5) * s;
+        let r = rad * s;
+        let y_top_px = y * s;
+        let inv_h_px = 1.0 / (h * s).max(1.0);
+        let x0 = (x * s - 1.5).floor().max(0.0) as i32;
+        let y0 = (y * s - 1.5).floor().max(0.0) as i32;
+        let x1 = ((x + w) * s + 1.5).ceil().min(self.width_px as f32) as i32;
+        let y1 = ((y + h) * s + 1.5).ceil().min(self.height_px as f32) as i32;
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            let t = ((fy - y_top_px) * inv_h_px).clamp(0.0, 1.0);
+            let col = ColorF {
+                r: top.r + (bot.r - top.r) * t,
+                g: top.g + (bot.g - top.g) * t,
+                b: top.b + (bot.b - top.b) * t,
+                a: top.a + (bot.a - top.a) * t,
+            };
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let d = Self::sdf_round_box(fx, fy, cx, cy, hx, hy, r);
+                if d < 0.75 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_round_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        col: ColorF,
+        stroke_dip: f32,
+    ) {
+        let s = self.dpi / 96.0;
+        let cx = (x + w * 0.5) * s;
+        let cy = (y + h * 0.5) * s;
+        let hx = (w * 0.5) * s;
+        let hy = (h * 0.5) * s;
+        let r = rad * s;
+        let half_sw = (stroke_dip * s * 0.5).max(0.35);
+        let pad = half_sw + 1.5;
+        let x0 = (x * s - pad).floor().max(0.0) as i32;
+        let y0 = (y * s - pad).floor().max(0.0) as i32;
+        let x1 = ((x + w) * s + pad).ceil().min(self.width_px as f32) as i32;
+        let y1 = ((y + h) * s + pad).ceil().min(self.height_px as f32) as i32;
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let d = Self::sdf_round_box(fx, fy, cx, cy, hx, hy, r).abs();
+                if d < half_sw + 0.75 {
+                    let cov = (half_sw + 0.5 - d).clamp(0.0, 1.0);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, cx_dip: f32, cy_dip: f32, r_dip: f32, col: ColorF) {
+        let s = self.dpi / 96.0;
+        let cx = cx_dip * s;
+        let cy = cy_dip * s;
+        let r = r_dip * s;
+        let x0 = (cx - r - 1.5).floor().max(0.0) as i32;
+        let y0 = (cy - r - 1.5).floor().max(0.0) as i32;
+        let x1 = (cx + r + 1.5).ceil().min(self.width_px as f32) as i32;
+        let y1 = (cy + r + 1.5).ceil().min(self.height_px as f32) as i32;
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let d = dx.hypot(dy) - r;
+                if d < 0.75 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    fn stroke_circle(&mut self, cx_dip: f32, cy_dip: f32, r_dip: f32, stroke_dip: f32, col: ColorF) {
+        let s = self.dpi / 96.0;
+        let cx = cx_dip * s;
+        let cy = cy_dip * s;
+        let r = r_dip * s;
+        let half_sw = (stroke_dip * s * 0.5).max(0.4);
+        let pad = r + half_sw + 1.5;
+        let x0 = (cx - pad).floor().max(0.0) as i32;
+        let y0 = (cy - pad).floor().max(0.0) as i32;
+        let x1 = (cx + pad).ceil().min(self.width_px as f32) as i32;
+        let y1 = (cy + pad).ceil().min(self.height_px as f32) as i32;
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let d = (dx.hypot(dy) - r).abs() - half_sw;
+                if d < 0.75 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    fn draw_line_aa(
+        &mut self,
+        x0_dip: f32,
+        y0_dip: f32,
+        x1_dip: f32,
+        y1_dip: f32,
+        col: ColorF,
+        width_dip: f32,
+    ) {
+        let s = self.dpi / 96.0;
+        let ax = x0_dip * s;
+        let ay = y0_dip * s;
+        let bx = x1_dip * s;
+        let by = y1_dip * s;
+        let half_w = (width_dip * s * 0.5).max(0.4);
+        let pad = half_w + 1.5;
+        let min_x = (ax.min(bx) - pad).floor().max(0.0) as i32;
+        let max_x = (ax.max(bx) + pad).ceil().min(self.width_px as f32) as i32;
+        let min_y = (ay.min(by) - pad).floor().max(0.0) as i32;
+        let max_y = (ay.max(by) + pad).ceil().min(self.height_px as f32) as i32;
+        let abx = bx - ax;
+        let aby = by - ay;
+        let len2 = abx * abx + aby * aby;
+        for py in min_y..max_y {
+            let fy = py as f32 + 0.5;
+            for px in min_x..max_x {
+                let fx = px as f32 + 0.5;
+                let t = if len2 > 1e-6 {
+                    (((fx - ax) * abx + (fy - ay) * aby) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = fx - (ax + abx * t);
+                let dy = fy - (ay + aby * t);
+                let d = dx.hypot(dy) - half_w;
+                if d < 0.75 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    /// Crisp analytical SDF padlock icon (`7 × 8 DIP`) for Privacy Mode `P`.
+    fn draw_lock_sdf(&mut self, cx: f32, cy: f32, col: ColorF) {
+        // Upper shackle half-ring
+        let s = self.dpi / 96.0;
+        let scx = cx * s;
+        let scy = (cy - 1.3) * s;
+        let r = 2.0 * s;
+        let half_sw = (1.15 * s * 0.5).max(0.45);
+        let pad = r + half_sw + 1.5;
+        let x0 = (scx - pad).floor().max(0.0) as i32;
+        let y0 = (scy - pad).floor().max(0.0) as i32;
+        let x1 = (scx + pad).ceil().min(self.width_px as f32) as i32;
+        let y1 = (scy + 0.5).ceil().min(self.height_px as f32) as i32;
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - scy;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - scx;
+                let d = (dx.hypot(dy) - r).abs() - half_sw;
+                if d < 0.75 {
+                    self.blend_px(px, py, col, (0.5 - d).clamp(0.0, 1.0));
+                }
+            }
+        }
+        // Solid lock body
+        self.fill_round_rect_vgrad(cx - 3.3, cy - 1.0, 6.6, 5.0, 1.2, col, col);
+    }
+
+    /// Crisp analytical SDF 2-bar pause glyph (`⏸`, `6.2 × 7.4 DIP`) for `CapsuleStatus::Paused`.
+    /// Unmistakably distinct from `Idle`'s hollow circle (`○`) at a glance.
+    fn draw_pause_sdf(&mut self, cx: f32, cy: f32, col: ColorF) {
+        let bar_w = 2.1_f32;
+        let bar_h = 7.4_f32;
+        let gap = 2.0_f32;
+        let y0 = cy - bar_h * 0.5;
+        let x_left = cx - gap * 0.5 - bar_w;
+        let x_right = cx + gap * 0.5;
+        self.fill_round_rect_vgrad(x_left, y0, bar_w, bar_h, 0.75, col, col);
+        self.fill_round_rect_vgrad(x_right, y0, bar_w, bar_h, 0.75, col, col);
+    }
+
+    /// Renders grayscale-AA text via 2× supersampled GDI `ExtTextOutW` + 2×2 box downsample.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_2x(
+        &mut self,
+        text: &str,
+        kind: CapsuleFontKind,
+        x_dip: f32,
+        y_dip: f32,
+        w_dip: f32,
+        h_dip: f32,
+        col: ColorF,
+        is_dark_bg: bool,
+    ) {
+        if text.is_empty() || w_dip <= 0.0 || h_dip <= 0.0 {
+            return;
+        }
+        let s2 = (self.dpi / 96.0) * 2.0;
+        let bx0 = ((x_dip * s2).floor() as i32).clamp(0, self.text_w);
+        let by0 = ((y_dip * s2).floor() as i32).clamp(0, self.text_h);
+        let bx1 = (((x_dip + w_dip) * s2).ceil() as i32).clamp(bx0, self.text_w);
+        let by1 = (((y_dip + h_dip) * s2).ceil() as i32).clamp(by0, self.text_h);
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        let hf = self.font_handle(kind);
+        let clip_rc = RECT {
+            left: bx0,
+            top: by0,
+            right: bx1,
+            bottom: by1,
+        };
+        with_utf16(text, |wide| unsafe {
+            let prev = SelectObject(self.text_dc, hf);
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(self.text_dc, wide, &mut sz);
+            let ty2 = (y_dip * s2 + ((h_dip * s2) - sz.cy as f32) * 0.5).round() as i32;
+            let tx2 = (x_dip * s2).round() as i32;
+            let _ = ExtTextOutW(
+                self.text_dc,
+                tx2,
+                ty2,
+                ETO_OPAQUE | ETO_CLIPPED,
+                Some(&clip_rc),
+                PCWSTR(wide.as_ptr()),
+                wide.len() as u32,
+                None,
+            );
+            let _ = SelectObject(self.text_dc, prev);
+            let _ = GdiFlush();
+        });
+
+        let dx0 = (bx0 / 2).clamp(0, self.width_px);
+        let dy0 = (by0 / 2).clamp(0, self.height_px);
+        let dx1 = ((bx1 + 1) / 2).clamp(dx0, self.width_px);
+        let dy1 = ((by1 + 1) / 2).clamp(dy0, self.height_px);
+        let gamma = if is_dark_bg { 0.86_f32 } else { 0.92_f32 };
+        let tw = self.text_w as usize;
+        for py in dy0..dy1 {
+            let sy0 = (py * 2).min(self.text_h - 1) as usize;
+            let sy1 = (py * 2 + 1).min(self.text_h - 1) as usize;
+            for px in dx0..dx1 {
+                let sx0 = (px * 2).min(self.text_w - 1) as usize;
+                let sx1 = (px * 2 + 1).min(self.text_w - 1) as usize;
+                let sum = unsafe {
+                    ((*self.text_bits.add(sy0 * tw + sx0)) & 0xFF)
+                        + ((*self.text_bits.add(sy0 * tw + sx1)) & 0xFF)
+                        + ((*self.text_bits.add(sy1 * tw + sx0)) & 0xFF)
+                        + ((*self.text_bits.add(sy1 * tw + sx1)) & 0xFF)
+                };
+                if sum > 0 {
+                    let cov = (sum as f32 * (1.0 / 1020.0)).powf(gamma);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    fn as_bgra_vec(&self) -> Vec<u8> {
+        let bytes = (self.width_px * self.height_px * 4) as usize;
+        unsafe { std::slice::from_raw_parts(self.bits as *const u8, bytes).to_vec() }
+    }
+
+    fn present_to_layered(&self, hwnd: HWND, x: i32, y: i32) {
+        let dst_pt = POINT { x, y };
+        let sz = SIZE {
+            cx: self.width_px,
+            cy: self.height_px,
+        };
+        let src_pt = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                HDC::default(),
+                Some(&dst_pt),
+                Some(&sz),
+                self.dc,
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+}
+
+impl Drop for CpuCapsuleSurface {
+    fn drop(&mut self) {
+        unsafe {
+            for hf in [
+                self.font_ui_label_2x,
+                self.font_ui_small_2x,
+                self.font_mono_timer_2x,
+            ] {
+                if !hf.0.is_null() {
+                    let _ = DeleteObject(hf);
+                }
+            }
+            let _ = SelectObject(self.text_dc, self.text_old);
+            let _ = DeleteObject(self.text_bmp);
+            let _ = DeleteDC(self.text_dc);
+            let _ = SelectObject(self.dc, self.old_obj);
+            let _ = DeleteObject(self.bmp);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+// ============================================================================
+// Capsule Geometry & State Painting Helpers
+// ============================================================================
+
+fn fmt_capsule_dur(secs: u32) -> String {
+    if secs == 0 {
+        "0m".to_string()
+    } else if secs < 60 {
+        "<1m".to_string()
+    } else {
+        let mins = (secs + 30) / 60;
+        if mins < 60 {
+            format!("{mins}m")
+        } else {
+            format!("{}h {:02}m", mins / 60, mins % 60)
+        }
+    }
+}
+
+fn effective_status(state: &LiveCapsuleState) -> CapsuleStatus {
+    if state.privacy_mode {
+        CapsuleStatus::PrivacyLocked
+    } else if state.tracking_paused {
+        CapsuleStatus::Paused
+    } else {
+        state.status
+    }
+}
+
+fn capsule_display_label(state: &LiveCapsuleState) -> String {
+    match effective_status(state) {
+        CapsuleStatus::Idle => "待机".to_string(),
+        CapsuleStatus::Paused => {
+            if state.label.starts_with("已暂停") {
+                state.label.clone()
+            } else {
+                "已暂停".to_string()
+            }
+        }
+        CapsuleStatus::PrivacyLocked => {
+            if state.label.is_empty() || state.label.starts_with("项目 ") {
+                if state.label.is_empty() {
+                    "项目 A".to_string()
+                } else {
+                    state.label.clone()
+                }
+            } else {
+                "项目 A".to_string()
+            }
+        }
+        _ => {
+            if !state.label.is_empty() {
+                state.label.clone()
+            } else if !state.app_name.is_empty() {
+                state.app_name.clone()
+            } else {
+                "DayDial".to_string()
+            }
+        }
+    }
+}
+
+/// Right-hand tabular timer shown on the capsule pill.
+/// For timed pause (`Paused` with `streak_secs > 0`), displays remaining countdown (`28m`);
+/// for indefinite pause or `Idle`, displays today's active total (`5h 12m`).
+fn capsule_timer_str(state: &LiveCapsuleState) -> String {
+    match effective_status(state) {
+        CapsuleStatus::Idle => fmt_capsule_dur(state.today_active_secs),
+        CapsuleStatus::Paused => {
+            if state.streak_secs > 0 {
+                fmt_capsule_dur(state.streak_secs)
+            } else {
+                fmt_capsule_dur(state.today_active_secs)
+            }
+        }
+        _ => fmt_capsule_dur(state.streak_secs),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_capsule_at(
+    surf: &mut CpuCapsuleSurface,
+    ox: f32,
+    oy: f32,
+    pw: f32,
+    ph: f32,
+    state: &LiveCapsuleState,
+    compact: bool,
+    theme: &Theme,
+    hovered: bool,
+    pulse_phase: f32,
+) {
+    let radius = ph * 0.5;
+    let status = effective_status(state);
+
+    // 1. Two-layer smoothstep ambient SDF shadow
+    surf.fill_soft_shadow_round_rect(
+        ox,
+        oy + 2.2,
+        pw,
+        ph,
+        radius,
+        6.0,
+        ColorF::rgba(0, 0, 0, 0.24 * theme.shadow_alpha),
+    );
+    surf.fill_soft_shadow_round_rect(
+        ox,
+        oy + 1.0,
+        pw,
+        ph,
+        radius,
+        2.6,
+        ColorF::rgba(0, 0, 0, 0.16 * theme.shadow_alpha),
+    );
+
+    // 2. Capsule surface gradient fill
+    let (bg_t, bg_b) = if hovered {
+        (theme.pill_bg_hover_top, theme.pill_bg_hover_bot)
+    } else {
+        (theme.pill_bg_top, theme.pill_bg_bot)
+    };
+    surf.fill_round_rect_vgrad(ox, oy, pw, ph, radius, bg_t, bg_b);
+
+    // 3. Hairline outer rim
+    let rim = if state.privacy_mode || status == CapsuleStatus::PrivacyLocked {
+        theme.pill_rim_privacy
+    } else if hovered || state.panel_open {
+        theme.pill_rim_hover
+    } else if status == CapsuleStatus::Paused {
+        theme.amber.with_alpha(0.36)
+    } else {
+        theme.pill_rim
+    };
+    surf.stroke_round_rect(ox + 0.5, oy + 0.5, pw - 1.0, ph - 1.0, radius - 0.5, rim, 0.9);
+
+    let cy = oy + ph * 0.5 - 0.8;
+    let dot_x = ox + 14.0;
+
+    // 4. Live status indicator (6 unmistakable states)
+    let pulse_a = 0.20 + 0.08 * (pulse_phase * 2.0 * PI).sin().abs();
+    match status {
+        CapsuleStatus::DeepFocus => {
+            surf.fill_circle(dot_x, cy, 5.4, theme.accent.with_alpha(pulse_a));
+            surf.fill_circle(dot_x, cy, 2.8, theme.accent);
+        }
+        CapsuleStatus::Shallow => {
+            surf.fill_circle(dot_x, cy, 4.8, theme.amber.with_alpha(0.18));
+            surf.fill_circle(dot_x, cy, 2.7, theme.amber);
+        }
+        CapsuleStatus::MeetingMedia => {
+            surf.stroke_circle(dot_x, cy, 3.2, 1.35, theme.cat_engineering);
+        }
+        CapsuleStatus::Idle => {
+            surf.stroke_circle(dot_x, cy, 2.7, 1.2, theme.muted);
+        }
+        CapsuleStatus::Paused => {
+            surf.draw_pause_sdf(dot_x, cy, theme.amber.with_alpha(0.90));
+        }
+        CapsuleStatus::PrivacyLocked => {
+            surf.draw_lock_sdf(dot_x, cy, theme.amber);
+        }
+    }
+
+    // 5. Text segments
+    let is_idle = matches!(status, CapsuleStatus::Idle | CapsuleStatus::Paused);
+    let is_timed_pause = status == CapsuleStatus::Paused && state.streak_secs > 0;
+    let timer_str = capsule_timer_str(state);
+    let timer_col = if is_timed_pause {
+        theme.amber_text
+    } else if is_idle {
+        theme.muted
+    } else if status == CapsuleStatus::MeetingMedia {
+        theme.sub
+    } else if state.streak_secs >= 1500 || status == CapsuleStatus::DeepFocus {
+        theme.accent
+    } else {
+        theme.text
+    };
+
+    if compact {
+        let tw = surf.measure_text_dip(&timer_str, CapsuleFontKind::MonoTimer);
+        surf.draw_text_2x(
+            &timer_str,
+            CapsuleFontKind::MonoTimer,
+            ox + 26.0,
+            oy - 1.0,
+            tw + 4.0,
+            ph,
+            timer_col,
+            theme.is_dark,
+        );
+    } else {
+        // Calm single-metric pill: `● daydial │ 47m` (Idle: `○ 待机 │ 5h 12m`)
+        let timer_w = surf.measure_text_dip(&timer_str, CapsuleFontKind::MonoTimer);
+        let right_pad = 14.0;
+        let div_gap = 9.0;
+        let div_x = ox + pw - right_pad - timer_w - div_gap;
+        let max_label_w = (div_x - (ox + 26.0) - div_gap).clamp(40.0, 128.0);
+        let raw_label = capsule_display_label(state);
+        let label = surf.truncate_to_width_dip(&raw_label, CapsuleFontKind::UiLabel, max_label_w);
+        let label_col = if is_idle { theme.muted } else { theme.text };
+
+        surf.draw_text_2x(
+            &label,
+            CapsuleFontKind::UiLabel,
+            ox + 26.0,
+            oy - 1.0,
+            max_label_w,
+            ph,
+            label_col,
+            theme.is_dark,
+        );
+
+        // Vertical hairline divider
+        surf.draw_line_aa(div_x, oy + 8.5, div_x, oy + ph - 9.5, theme.border, 1.0);
+
+        // Single tabular timer (streak when active, today's total when idle/paused)
+        let tx = div_x + div_gap;
+        surf.draw_text_2x(
+            &timer_str,
+            CapsuleFontKind::MonoTimer,
+            tx,
+            oy - 1.0,
+            timer_w + 2.0,
+            ph,
+            timer_col,
+            theme.is_dark,
+        );
+    }
+
+    // 6. Bottom-inset 2.0 DIP rhythm / focus progress bar (0..90m cycle, 25m milestone tick)
+    let bar_x = ox + 16.0;
+    let bar_w = (pw - 32.0).max(24.0);
+    let bar_y = oy + ph - 3.6;
+    let bar_h = 2.0;
+    surf.fill_round_rect_vgrad(bar_x, bar_y, bar_w, bar_h, 1.0, theme.grid, theme.grid);
+
+    if !is_idle && state.streak_secs > 0 {
+        let frac = (state.streak_secs as f32 / 5400.0).clamp(0.04, 1.0);
+        let fill_col = if status == CapsuleStatus::MeetingMedia {
+            theme.cat_engineering
+        } else if state.streak_secs >= 1500 || status == CapsuleStatus::DeepFocus {
+            theme.accent
+        } else {
+            theme.amber
+        };
+        let fw = (bar_w * frac).max(3.0);
+        surf.fill_round_rect_vgrad(bar_x, bar_y, fw, bar_h, 1.0, fill_col, fill_col);
+    }
+
+    // Subtle 25-minute deep-focus milestone tick along the track (25/90 = 0.278)
+    let mark_x = bar_x + bar_w * (1500.0 / 5400.0);
+    surf.draw_line_aa(
+        mark_x,
+        bar_y - 0.5,
+        mark_x,
+        bar_y + bar_h + 0.5,
+        theme.muted.with_alpha(0.5),
+        0.9,
+    );
+}
+
+fn draw_top_peek_at(
+    surf: &mut CpuCapsuleSurface,
+    ox: f32,
+    oy: f32,
+    w: f32,
+    state: &LiveCapsuleState,
+    theme: &Theme,
+) {
+    let bar_x = ox + 4.0;
+    let bar_w = (w - 8.0).max(24.0);
+    let bar_h = 4.4_f32;
+    let radius = bar_h * 0.5;
+    surf.fill_round_rect_vgrad(bar_x, oy, bar_w, bar_h, radius, theme.pill_bg_top, theme.pill_bg_bot);
+    let rim = if state.privacy_mode {
+        theme.pill_rim_privacy
+    } else {
+        theme.pill_rim_hover
+    };
+    surf.stroke_round_rect(
+        bar_x + 0.4,
+        oy + 0.2,
+        bar_w - 0.8,
+        bar_h - 0.5,
+        (radius - 0.3).max(0.5),
+        rim,
+        0.75,
+    );
+    let ind_col = match effective_status(state) {
+        CapsuleStatus::DeepFocus => theme.accent,
+        CapsuleStatus::PrivacyLocked => theme.amber,
+        CapsuleStatus::MeetingMedia => theme.cat_engineering,
+        CapsuleStatus::Shallow => theme.amber,
+        CapsuleStatus::Paused => theme.amber.with_alpha(0.75),
+        CapsuleStatus::Idle => theme.muted,
+    };
+    let ind_w = (bar_w * 0.36).clamp(18.0, 36.0);
+    let ind_x = bar_x + (bar_w - ind_w) * 0.5;
+    surf.fill_round_rect_vgrad(ind_x, oy + 1.2, ind_w, 2.0, 1.0, ind_col, ind_col);
+}
+
+/// Builds the 3 pure-data lines for the delayed hover tooltip card (zero tutorial copy).
+fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
+    let line1 = if state.privacy_mode {
+        capsule_display_label(state)
+    } else if !state.app_name.is_empty() && state.app_name != state.label {
+        format!("{} · {}", capsule_display_label(state), state.app_name)
+    } else {
+        capsule_display_label(state)
+    };
+    let since = if state.streak_start_hhmm.is_empty() {
+        "刚刚"
+    } else {
+        &state.streak_start_hhmm
+    };
+    let line2 = match effective_status(state) {
+        CapsuleStatus::Idle => "当前状态: 离开 / 待机".to_string(),
+        CapsuleStatus::Paused => {
+            if state.streak_secs > 0 {
+                format!("当前状态: 已暂停（剩余 {} 自动恢复）", fmt_capsule_dur(state.streak_secs))
+            } else {
+                "当前状态: 已手动暂停记录".to_string()
+            }
+        }
+        CapsuleStatus::MeetingMedia => format!(
+            "影音/会议保护: {} ({} 起)",
+            fmt_capsule_dur(state.streak_secs),
+            since
+        ),
+        _ => format!(
+            "当前连续专注: {} ({} 起)",
+            fmt_capsule_dur(state.streak_secs),
+            since
+        ),
+    };
+    let longest = if state.today_longest_deep_secs > 0 {
+        fmt_capsule_dur(state.today_longest_deep_secs)
+    } else {
+        "—".to_string()
+    };
+    let line3 = format!(
+        "今日活跃 {} · 深度 {} · 最长 {}",
+        fmt_capsule_dur(state.today_active_secs),
+        fmt_capsule_dur(state.today_deep_secs),
+        longest
+    );
+    [line1, line2, line3]
+}
+
+/// Draws the delayed 3-line pure-data hover summary tooltip card (`268 × 76 DIP` body).
+fn draw_hover_tooltip_at(
+    surf: &mut CpuCapsuleSurface,
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    state: &LiveCapsuleState,
+    theme: &Theme,
+) {
+    surf.fill_soft_shadow_round_rect(
+        ox,
+        oy + 2.5,
+        w,
+        h,
+        8.0,
+        6.0,
+        ColorF::rgba(0, 0, 0, 0.26 * theme.shadow_alpha),
+    );
+    surf.fill_round_rect_vgrad(ox, oy, w, h, 8.0, theme.tooltip_bg, theme.tooltip_bg);
+    let rim = if state.privacy_mode {
+        theme.pill_rim_privacy
+    } else {
+        theme.border
+    };
+    surf.stroke_round_rect(ox + 0.5, oy + 0.5, w - 1.0, h - 1.0, 7.5, rim, 1.0);
+
+    let [raw1, raw2, raw3] = hover_tooltip_lines(state);
+    let inner_w = (w - 24.0).max(40.0);
+    let l1 = surf.truncate_to_width_dip(&raw1, CapsuleFontKind::UiLabel, inner_w);
+    let l2 = surf.truncate_to_width_dip(&raw2, CapsuleFontKind::UiSmall, inner_w);
+    let l3 = surf.truncate_to_width_dip(&raw3, CapsuleFontKind::UiSmall, inner_w);
+
+    let l2_col = match effective_status(state) {
+        CapsuleStatus::Idle | CapsuleStatus::Paused => theme.muted,
+        CapsuleStatus::MeetingMedia => theme.sub,
+        _ => theme.accent,
+    };
+
+    surf.draw_text_2x(&l1, CapsuleFontKind::UiLabel, ox + 12.0, oy + 10.0, inner_w, 18.0, theme.text, theme.is_dark);
+    surf.draw_text_2x(&l2, CapsuleFontKind::UiSmall, ox + 12.0, oy + 31.0, inner_w, 16.0, l2_col, theme.is_dark);
+    surf.draw_text_2x(&l3, CapsuleFontKind::UiSmall, ox + 12.0, oy + 50.0, inner_w, 16.0, theme.sub, theme.is_dark);
+}
+
+// ============================================================================
+// Public `CapsuleRenderer`
+// ============================================================================
+
+pub struct CapsuleRenderer {
+    surface: Option<CpuCapsuleSurface>,
+    tooltip_surface: Option<CpuCapsuleSurface>,
+    last_px_size: (i32, i32),
+    pulse_tick: u32,
+}
+
+impl Default for CapsuleRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for CapsuleRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapsuleRenderer")
+            .field("last_px_size", &self.last_px_size)
+            .field("has_surface", &self.surface.is_some())
+            .finish()
+    }
+}
+
+impl CapsuleRenderer {
+    pub fn new() -> Self {
+        Self {
+            surface: None,
+            tooltip_surface: None,
+            last_px_size: (0, 0),
+            pulse_tick: 0,
+        }
+    }
+
+    pub fn last_px_size(&self) -> (i32, i32) {
+        self.last_px_size
+    }
+
+    pub fn release_surfaces(&mut self) {
+        self.surface = None;
+        self.tooltip_surface = None;
+    }
+
+    fn compute_body_dip(
+        surf: &CpuCapsuleSurface,
+        state: &LiveCapsuleState,
+        compact: bool,
+    ) -> (f32, f32) {
+        let timer_str = capsule_timer_str(state);
+        let timer_w = surf.measure_text_dip(&timer_str, CapsuleFontKind::MonoTimer);
+        if compact {
+            let pw = (26.0 + timer_w + 16.0).clamp(78.0, 108.0);
+            return (pw, PILL_H_MINI_DIP);
+        }
+        let label = capsule_display_label(state);
+        let label_w = surf
+            .measure_text_dip(&label, CapsuleFontKind::UiLabel)
+            .clamp(44.0, 114.0);
+        // 26 (left+dot) + label_w + 18 (divider margins) + timer_w + 14 (right pad)
+        let pw = (26.0 + label_w + 18.0 + timer_w + 14.0).clamp(PILL_W_MIN_DIP, PILL_W_MAX_DIP);
+        (pw, PILL_H_STD_DIP)
+    }
+
+    /// Renders capsule directly into a premultiplied BGRA pixel buffer `(width_px, height_px, bgra)`.
+    /// Used by both `UpdateLayeredWindow` and headless `--capture` Shot 09 contact sheet.
+    pub fn render_to_bgra(
+        &mut self,
+        state: &LiveCapsuleState,
+        cfg: &CapsuleConfig,
+        theme_mode: ThemeMode,
+        dpi: f32,
+        hovered: bool,
+        top_peek_collapsed: bool,
+    ) -> (i32, i32, Vec<u8>) {
+        let dpi = dpi.max(96.0);
+        let scale = dpi / 96.0;
+        let theme = theme_for(theme_mode);
+        self.pulse_tick = self.pulse_tick.wrapping_add(1);
+        let pulse_phase = (self.pulse_tick % 8) as f32 / 8.0;
+
+        if self.surface.is_none() {
+            if let Ok(s) = CpuCapsuleSurface::new(32, 32, dpi) {
+                self.surface = Some(s);
+            }
+        }
+        let Some(surf) = self.surface.as_mut() else {
+            let w = (240.0 * scale).round() as i32;
+            let h = (52.0 * scale).round() as i32;
+            self.last_px_size = (w, h);
+            return (w, h, vec![0u8; (w * h * 4) as usize]);
+        };
+        surf.ensure_fonts(dpi);
+
+        let (dip_w, dip_h, pw, ph) = if top_peek_collapsed {
+            (PEEK_W_DIP, PEEK_H_DIP, PEEK_W_DIP, PEEK_H_DIP)
+        } else {
+            let (pw, ph) = Self::compute_body_dip(surf, state, cfg.compact);
+            (pw + SHADOW_PAD_DIP * 2.0, ph + SHADOW_PAD_DIP * 2.0, pw, ph)
+        };
+        let px_w = (dip_w * scale).round().max(16.0) as i32;
+        let px_h = (dip_h * scale).round().max(8.0) as i32;
+        let _ = surf.resize(px_w, px_h, dpi);
+        surf.clear_transparent();
+
+        if top_peek_collapsed {
+            surf.fill_hit_band(0.0, 0.0, dip_w, (dip_h - 1.0).max(5.0));
+            draw_top_peek_at(surf, 0.0, 0.0, dip_w, state, theme);
+        } else {
+            draw_capsule_at(
+                surf,
+                SHADOW_PAD_DIP,
+                SHADOW_PAD_DIP,
+                pw,
+                ph,
+                state,
+                cfg.compact,
+                theme,
+                hovered,
+                pulse_phase,
+            );
+        }
+
+        self.last_px_size = (px_w, px_h);
+        (px_w, px_h, surf.as_bgra_vec())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_to_hwnd(
+        &mut self,
+        hwnd: HWND,
+        pos: (i32, i32),
+        state: &LiveCapsuleState,
+        cfg: &CapsuleConfig,
+        theme_mode: ThemeMode,
+        dpi: f32,
+        hovered: bool,
+        top_peek_collapsed: bool,
+    ) -> Result<(i32, i32)> {
+        let (px_w, px_h, _) =
+            self.render_to_bgra(state, cfg, theme_mode, dpi, hovered, top_peek_collapsed);
+        if let Some(surf) = &self.surface {
+            if !hwnd.0.is_null() {
+                surf.present_to_layered(hwnd, pos.0, pos.1);
+            }
+        }
+        Ok((px_w, px_h))
+    }
+
+    /// Renders the delayed hover tooltip card into a premultiplied BGRA buffer and presents it.
+    pub fn present_tooltip_to_hwnd(
+        &mut self,
+        hwnd: HWND,
+        pos: (i32, i32),
+        state: &LiveCapsuleState,
+        theme_mode: ThemeMode,
+        dpi: f32,
+    ) -> Result<(i32, i32)> {
+        let dpi = dpi.max(96.0);
+        let scale = dpi / 96.0;
+        let body_w = TOOLTIP_W_DIP;
+        let body_h = TOOLTIP_H_DIP;
+        let px_w = ((body_w + SHADOW_PAD_DIP * 2.0) * scale).round() as i32;
+        let px_h = ((body_h + SHADOW_PAD_DIP * 2.0) * scale).round() as i32;
+        if self.tooltip_surface.is_none() {
+            self.tooltip_surface = Some(CpuCapsuleSurface::new(px_w, px_h, dpi)?);
+        }
+        let surf = self.tooltip_surface.as_mut().unwrap();
+        surf.resize(px_w, px_h, dpi)?;
+        surf.clear_transparent();
+        draw_hover_tooltip_at(
+            surf,
+            SHADOW_PAD_DIP,
+            SHADOW_PAD_DIP,
+            body_w,
+            body_h,
+            state,
+            theme_for(theme_mode),
+        );
+        if !hwnd.0.is_null() {
+            surf.present_to_layered(hwnd, pos.0, pos.1);
+        }
+        Ok((px_w, px_h))
+    }
+
+    /// Pure-CPU exhibition contact sheet (`1200 × 760 px` @ 150% DPI) showing all 6 Focus Capsule
+    /// states + Top-Edge Auto-Hide Peek Strip + Hover Tooltip Card on both Light (`Warm Paper`)
+    /// and Dark (`Obsidian`) desktop swatches (premultiplied BGRA for `encode_bgra_png_wic`).
+    pub fn render_contact_sheet_bgra(dpi: f32) -> (i32, i32, Vec<u8>) {
+        let dpi = dpi.max(96.0);
+        let scale = dpi / 96.0;
+        let sheet_w_dip = 800.0_f32;
+        let sheet_h_dip = 506.0_f32;
+        let px_w = (sheet_w_dip * scale).round() as i32;
+        let px_h = (sheet_h_dip * scale).round() as i32;
+
+        let Ok(mut surf) = CpuCapsuleSurface::new(px_w, px_h, dpi) else {
+            return (px_w, px_h, vec![0u8; (px_w * px_h * 4) as usize]);
+        };
+
+        let paper = theme_for(ThemeMode::Paper);
+        let obsidian = theme_for(ThemeMode::Obsidian);
+
+        // Left half: Warm Paper desktop swatch | Right half: Obsidian Studio swatch
+        surf.fill_solid_bg(paper.bg);
+        surf.fill_rect_dip(sheet_w_dip * 0.5, 0.0, sheet_w_dip * 0.5, sheet_h_dip, obsidian.bg);
+        surf.draw_line_aa(
+            sheet_w_dip * 0.5,
+            0.0,
+            sheet_w_dip * 0.5,
+            sheet_h_dip,
+            ColorF::rgba(128, 128, 134, 0.25),
+            1.0,
+        );
+
+        let demo_states: [(&str, LiveCapsuleState, bool, bool); 6] = [
+            (
+                "1. Deep Focus (≥25m)",
+                LiveCapsuleState {
+                    status: CapsuleStatus::DeepFocus,
+                    label: "daydial-rs".into(),
+                    app_name: "VS Code".into(),
+                    category: Category::Engineering,
+                    streak_secs: 47 * 60,
+                    streak_start_hhmm: "10:15".into(),
+                    today_active_secs: 6 * 3600 + 42 * 60,
+                    today_deep_secs: 4 * 3600 + 42 * 60,
+                    today_longest_deep_secs: 87 * 60,
+                    today_switches: 21,
+                    today_focus_score: 84,
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
+            (
+                "2. Active / Shallow (<25m)",
+                LiveCapsuleState {
+                    status: CapsuleStatus::Shallow,
+                    label: "Q4-架构设计".into(),
+                    app_name: "Figma".into(),
+                    category: Category::DesignWriting,
+                    streak_secs: 12 * 60,
+                    streak_start_hhmm: "14:20".into(),
+                    today_active_secs: 5 * 3600 + 10 * 60,
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
+            (
+                "3. Passive Media / Meeting Guard",
+                LiveCapsuleState {
+                    status: CapsuleStatus::MeetingMedia,
+                    label: "腾讯会议".into(),
+                    app_name: "腾讯会议".into(),
+                    category: Category::MediaMeeting,
+                    streak_secs: 32 * 60,
+                    today_active_secs: 4 * 3600 + 35 * 60,
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
+            (
+                "4. Idle / AFK  ·  Paused (Timed 28m)",
+                LiveCapsuleState {
+                    status: CapsuleStatus::Idle,
+                    label: String::new(),
+                    today_active_secs: 5 * 3600 + 12 * 60,
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
+            (
+                "5. Privacy Mode Locked (P)",
+                LiveCapsuleState {
+                    status: CapsuleStatus::PrivacyLocked,
+                    label: "项目 A".into(),
+                    app_name: "VS Code".into(),
+                    streak_secs: 47 * 60,
+                    today_active_secs: 6 * 3600 + 42 * 60,
+                    privacy_mode: true,
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
+            (
+                "6. Minimal Pill & Top-Edge Peek",
+                LiveCapsuleState {
+                    status: CapsuleStatus::DeepFocus,
+                    label: "daydial-rs".into(),
+                    streak_secs: 47 * 60,
+                    today_active_secs: 6 * 3600 + 42 * 60,
+                    ..Default::default()
+                },
+                true,
+                true,
+            ),
+        ];
+
+        let paused_demo = LiveCapsuleState {
+            status: CapsuleStatus::Paused,
+            tracking_paused: true,
+            streak_secs: 28 * 60,
+            today_active_secs: 5 * 3600 + 12 * 60,
+            ..Default::default()
+        };
+
+        for (col_idx, theme) in [paper, obsidian].iter().enumerate() {
+            let col_x = col_idx as f32 * (sheet_w_dip * 0.5) + 24.0;
+            let header = if theme.is_dark {
+                "DAYDIAL CAPSULE · OBSIDIAN DARK"
+            } else {
+                "DAYDIAL CAPSULE · WARM PAPER LIGHT"
+            };
+            surf.draw_text_2x(
+                header,
+                CapsuleFontKind::MonoTimer,
+                col_x,
+                16.0,
+                340.0,
+                20.0,
+                theme.sub,
+                theme.is_dark,
+            );
+
+            for (row_idx, (caption, state, compact, show_peek)) in demo_states.iter().enumerate() {
+                let ry = 46.0 + row_idx as f32 * 56.0;
+                surf.draw_text_2x(
+                    caption,
+                    CapsuleFontKind::UiSmall,
+                    col_x,
+                    ry,
+                    348.0,
+                    15.0,
+                    theme.muted,
+                    theme.is_dark,
+                );
+                let (pw, ph) = Self::compute_body_dip(&surf, state, *compact);
+                draw_capsule_at(
+                    &mut surf,
+                    col_x,
+                    ry + 17.0,
+                    pw,
+                    ph,
+                    state,
+                    *compact,
+                    theme,
+                    row_idx == 0,
+                    0.25,
+                );
+                if row_idx == 3 {
+                    let (ppw, pph) = Self::compute_body_dip(&surf, &paused_demo, false);
+                    draw_capsule_at(
+                        &mut surf,
+                        col_x + pw + 14.0,
+                        ry + 17.0,
+                        ppw,
+                        pph,
+                        &paused_demo,
+                        false,
+                        theme,
+                        false,
+                        0.25,
+                    );
+                }
+                if *show_peek {
+                    draw_top_peek_at(&mut surf, col_x + pw + 24.0, ry + 30.0, PEEK_W_DIP, state, theme);
+                }
+            }
+
+            // Bottom Hover Tooltip Card showcase (3 pure-data lines, 76 DIP)
+            surf.draw_text_2x(
+                "Hover Tooltip Card (450ms)",
+                CapsuleFontKind::UiSmall,
+                col_x,
+                386.0,
+                300.0,
+                15.0,
+                theme.muted,
+                theme.is_dark,
+            );
+            draw_hover_tooltip_at(
+                &mut surf,
+                col_x,
+                404.0,
+                TOOLTIP_W_DIP,
+                TOOLTIP_H_DIP,
+                &demo_states[0].1,
+                theme,
+            );
+        }
+
+        (px_w, px_h, surf.as_bgra_vec())
+    }
+
+    /// Convenience RGBA8 variant of `render_contact_sheet_bgra` (swizzles B ↔ R).
+    pub fn render_contact_sheet_rgba(dpi: f32) -> (i32, i32, Vec<u8>) {
+        let (w, h, mut buf) = Self::render_contact_sheet_bgra(dpi);
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        (w, h, buf)
+    }
+
+    /// Shows the native Win32 popup context menu for the Focus Capsule (`docs/DESIGN.md` 3.4).
+    /// Delegates to `show_context_menu_with_pause(..., None)` for backward compatibility.
+    pub fn show_context_menu(
+        hwnd: HWND,
+        cfg: &CapsuleConfig,
+        theme_mode: ThemeMode,
+        privacy_mode: bool,
+        autostart: bool,
+        paused: bool,
+    ) -> Option<CapsuleAction> {
+        Self::show_context_menu_with_pause(
+            hwnd,
+            cfg,
+            theme_mode,
+            privacy_mode,
+            autostart,
+            paused,
+            None,
+        )
+    }
+
+    /// Shows the native Win32 popup context menu with timed pause submenu (`30m / 1h / 手动恢复`)
+    /// or top-level resume item with remaining countdown when paused.
+    pub fn show_context_menu_with_pause(
+        hwnd: HWND,
+        cfg: &CapsuleConfig,
+        theme_mode: ThemeMode,
+        privacy_mode: bool,
+        autostart: bool,
+        paused: bool,
+        pause_remaining_secs: Option<u32>,
+    ) -> Option<CapsuleAction> {
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            let dock_sub = CreatePopupMenu().ok()?;
+
+            let append_item = |m, flags, id: usize, text: &str| {
+                let w = to_wide_null(text);
+                let _ = AppendMenuW(m, flags, id, PCWSTR(w.as_ptr()));
+            };
+
+            append_item(menu, MF_STRING, CMD_OPEN_DASHBOARD as usize, "打开 DayDial 仪表盘");
+            append_item(menu, MF_STRING, CMD_COPY_DAILY_MD as usize, "复制今日 Markdown 日报");
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            let priv_flags = MF_STRING | if privacy_mode { MF_CHECKED } else { MF_UNCHECKED };
+            append_item(menu, priv_flags, CMD_TOGGLE_PRIVACY as usize, "一键脱敏模式 (P)");
+
+            // Dock submenu
+            for (idx, anchor) in DockAnchor::ALL.iter().enumerate() {
+                let checked = cfg.custom_pos.is_none() && cfg.dock_anchor == *anchor;
+                let f = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+                append_item(dock_sub, f, (CMD_DOCK_BASE + idx as u32) as usize, anchor.menu_label_zh());
+            }
+            let _ = AppendMenuW(dock_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(
+                dock_sub,
+                MF_STRING | if cfg.top_auto_hide { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_TOGGLE_TOP_AUTO_HIDE as usize,
+                "顶边自动隐藏",
+            );
+            append_item(
+                dock_sub,
+                MF_STRING | if cfg.compact { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_TOGGLE_COMPACT as usize,
+                "极简模式",
+            );
+            append_item(
+                dock_sub,
+                MF_STRING | if cfg.hide_on_fullscreen { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_TOGGLE_HIDE_FULLSCREEN as usize,
+                "全屏时自动隐藏",
+            );
+
+            let dock_lbl = to_wide_null("停靠位置");
+            let _ = AppendMenuW(menu, MF_POPUP, dock_sub.0 as usize, PCWSTR(dock_lbl.as_ptr()));
+
+            let theme_lbl = if theme_mode.is_dark() {
+                "切换到浅色主题 (Warm Paper)"
+            } else {
+                "切换到深色主题 (Obsidian)"
+            };
+            append_item(menu, MF_STRING, CMD_TOGGLE_THEME as usize, theme_lbl);
+
+            // Timed Pause submenu (when tracking) OR top-level Resume item (when paused)
+            if paused {
+                let resume_lbl = match pause_remaining_secs.filter(|&s| s > 0) {
+                    Some(rem) => format!("恢复自动记录 (剩余 {})", fmt_capsule_dur(rem)),
+                    None => "恢复自动记录".to_string(),
+                };
+                append_item(
+                    menu,
+                    MF_STRING | MF_CHECKED,
+                    CMD_RESUME_TRACKING as usize,
+                    &resume_lbl,
+                );
+            } else if let Ok(pause_sub) = CreatePopupMenu() {
+                append_item(pause_sub, MF_STRING, CMD_PAUSE_30M as usize, "暂停 30 分钟");
+                append_item(pause_sub, MF_STRING, CMD_PAUSE_60M as usize, "暂停 1 小时");
+                let _ = AppendMenuW(pause_sub, MF_SEPARATOR, 0, PCWSTR::null());
+                append_item(
+                    pause_sub,
+                    MF_STRING,
+                    CMD_PAUSE_INDEFINITE as usize,
+                    "暂停直到手动恢复",
+                );
+                let pause_lbl = to_wide_null("暂停记录");
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    pause_sub.0 as usize,
+                    PCWSTR(pause_lbl.as_ptr()),
+                );
+            } else {
+                append_item(menu, MF_STRING, CMD_TOGGLE_PAUSE as usize, "暂停自动记录");
+            }
+
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(
+                menu,
+                MF_STRING,
+                CMD_TOGGLE_VISIBLE as usize,
+                if cfg.visible { "隐藏悬浮胶囊（仅托盘）" } else { "显示悬浮胶囊" },
+            );
+            append_item(
+                menu,
+                MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_TOGGLE_AUTOSTART as usize,
+                "开机自启动",
+            );
+            append_item(menu, MF_STRING, CMD_OPEN_DATA_DIR as usize, "打开本地数据目录");
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(menu, MF_STRING, CMD_QUIT as usize, "退出 DayDial");
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            )
+            .0 as u32;
+            let _ = DestroyMenu(menu);
+
+            match cmd {
+                CMD_OPEN_DASHBOARD => Some(CapsuleAction::OpenDashboard),
+                CMD_COPY_DAILY_MD => Some(CapsuleAction::CopyDailyMarkdown),
+                CMD_TOGGLE_PRIVACY => Some(CapsuleAction::TogglePrivacy),
+                CMD_TOGGLE_TOP_AUTO_HIDE => Some(CapsuleAction::ToggleTopAutoHide),
+                CMD_TOGGLE_COMPACT => Some(CapsuleAction::ToggleCompact),
+                CMD_TOGGLE_HIDE_FULLSCREEN => Some(CapsuleAction::ToggleHideFullscreen),
+                CMD_TOGGLE_THEME => Some(CapsuleAction::ToggleTheme),
+                CMD_TOGGLE_VISIBLE => Some(CapsuleAction::ToggleCapsuleVisible),
+                CMD_TOGGLE_AUTOSTART => Some(CapsuleAction::ToggleAutostart),
+                CMD_TOGGLE_PAUSE => Some(CapsuleAction::TogglePause),
+                CMD_PAUSE_30M => Some(CapsuleAction::PauseForMinutes(30)),
+                CMD_PAUSE_60M => Some(CapsuleAction::PauseForMinutes(60)),
+                CMD_PAUSE_INDEFINITE => Some(CapsuleAction::PauseIndefinite),
+                CMD_RESUME_TRACKING => Some(CapsuleAction::ResumeTracking),
+                CMD_OPEN_DATA_DIR => Some(CapsuleAction::OpenDataDir),
+                CMD_QUIT => Some(CapsuleAction::Quit),
+                x if (CMD_DOCK_BASE..CMD_DOCK_BASE + DockAnchor::ALL.len() as u32).contains(&x) => {
+                    Some(CapsuleAction::SetDock(DockAnchor::ALL[(x - CMD_DOCK_BASE) as usize]))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_premultiplied_bgra_valid(w: i32, h: i32, buf: &[u8]) {
+        assert!(w > 0 && h > 0);
+        assert_eq!(buf.len(), (w * h * 4) as usize);
+        let mut opaque_or_visible = 0usize;
+        for px in buf.chunks_exact(4) {
+            let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+            assert!(
+                r <= a && g <= a && b <= a,
+                "premultiplied alpha invariant violated: bgra=({b},{g},{r},{a})"
+            );
+            if a > 128 {
+                opaque_or_visible += 1;
+            }
+        }
+        assert!(opaque_or_visible > 100, "rendered capsule buffer appears empty");
+    }
+
+    #[test]
+    fn capsule_renders_all_6_states_and_peek_strip_cleanly() {
+        let mut renderer = CapsuleRenderer::new();
+        let states = [
+            LiveCapsuleState {
+                status: CapsuleStatus::DeepFocus,
+                label: "daydial-rs".into(),
+                streak_secs: 47 * 60,
+                today_active_secs: 6 * 3600 + 42 * 60,
+                ..Default::default()
+            },
+            LiveCapsuleState {
+                status: CapsuleStatus::Shallow,
+                label: "Figma".into(),
+                streak_secs: 12 * 60,
+                today_active_secs: 3 * 3600,
+                ..Default::default()
+            },
+            LiveCapsuleState {
+                status: CapsuleStatus::MeetingMedia,
+                label: "腾讯会议".into(),
+                streak_secs: 32 * 60,
+                ..Default::default()
+            },
+            LiveCapsuleState {
+                status: CapsuleStatus::Idle,
+                today_active_secs: 5 * 3600 + 12 * 60,
+                ..Default::default()
+            },
+            LiveCapsuleState {
+                status: CapsuleStatus::PrivacyLocked,
+                label: "daydial-rs".into(),
+                streak_secs: 47 * 60,
+                privacy_mode: true,
+                ..Default::default()
+            },
+            LiveCapsuleState {
+                status: CapsuleStatus::Paused,
+                today_active_secs: 2 * 3600,
+                tracking_paused: true,
+                ..Default::default()
+            },
+        ];
+
+        for theme in [ThemeMode::Paper, ThemeMode::Obsidian] {
+            for st in &states {
+                let cfg = CapsuleConfig::default();
+                let (w, h, buf) = renderer.render_to_bgra(st, &cfg, theme, 144.0, false, false);
+                assert_premultiplied_bgra_valid(w, h, &buf);
+
+                let mini = CapsuleConfig {
+                    compact: true,
+                    ..Default::default()
+                };
+                let (mw, mh, mbuf) = renderer.render_to_bgra(st, &mini, theme, 144.0, true, false);
+                assert_premultiplied_bgra_valid(mw, mh, &mbuf);
+                assert!(mw < w, "minimal capsule should be narrower than standard");
+            }
+            // Top-edge auto-hide peek strip
+            let (pw, ph, pbuf) = renderer.render_to_bgra(
+                &states[0],
+                &CapsuleConfig::default(),
+                theme,
+                144.0,
+                false,
+                true,
+            );
+            assert_premultiplied_bgra_valid(pw, ph, &pbuf);
+        }
+    }
+
+    #[test]
+    fn contact_sheet_renders_both_themes_with_non_empty_pixels() {
+        let (w, h, bgra) = CapsuleRenderer::render_contact_sheet_bgra(144.0);
+        assert_eq!(w, 1200);
+        assert_eq!(h, 759);
+        assert_premultiplied_bgra_valid(w, h, &bgra);
+
+        let (rw, rh, rgba) = CapsuleRenderer::render_contact_sheet_rgba(96.0);
+        assert_eq!((rw, rh), (800, 506));
+        assert_eq!(rgba.len(), (rw * rh * 4) as usize);
+    }
+
+    #[test]
+    fn drag_tracker_distinguishes_click_from_drag_and_snaps() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let mut t = CapsuleDragTracker::default();
+        t.begin((500, 500), (400, 400));
+        assert_eq!(t.update((502, 501)), None);
+        assert_eq!(
+            t.finish(work, (400, 400), 260, 52, 10, 1.0),
+            DragReleaseOutcome::Clicked
+        );
+
+        t.begin((500, 500), (400, 400));
+        let moved = t.update((960, 10)).expect("drag beyond threshold");
+        assert_eq!(moved, (860, -90));
+        let out = t.finish(work, (830, -4), 260, 52, 10, 1.0);
+        assert_eq!(
+            out,
+            DragReleaseOutcome::Moved {
+                snapped_anchor: Some(DockAnchor::TopCenter),
+                custom_pos: None,
+            }
+        );
+    }
+
+    #[test]
+    fn privacy_mode_never_shows_raw_project_label_in_capsule() {
+        let st = LiveCapsuleState {
+            status: CapsuleStatus::DeepFocus,
+            label: "secret-company-repo".into(),
+            app_name: "VS Code".into(),
+            privacy_mode: true,
+            ..Default::default()
+        };
+        let shown = capsule_display_label(&st);
+        assert!(!shown.contains("secret"));
+        assert_eq!(shown, "项目 A");
+
+        let lines = hover_tooltip_lines(&st);
+        assert_eq!(lines[0], "项目 A");
+        assert!(!lines.iter().any(|l| l.contains("secret")));
+    }
+
+    #[test]
+    fn lighter_standard_pill_and_three_line_pure_data_tooltip_fit_cleanly() {
+        let surf = CpuCapsuleSurface::new(32, 32, 96.0).expect("cpu surface");
+        let st = LiveCapsuleState {
+            status: CapsuleStatus::DeepFocus,
+            label: "daydial-rs".into(),
+            app_name: "VS Code".into(),
+            streak_secs: 47 * 60,
+            streak_start_hhmm: "10:15".into(),
+            today_active_secs: 6 * 3600 + 42 * 60,
+            today_deep_secs: 4 * 3600 + 42 * 60,
+            today_longest_deep_secs: 87 * 60,
+            today_switches: 21,
+            ..Default::default()
+        };
+        let (pw, ph) = CapsuleRenderer::compute_body_dip(&surf, &st, false);
+        assert!(
+            (PILL_W_MIN_DIP..=PILL_W_MAX_DIP).contains(&pw),
+            "expected slimmer pill in 168..=218 DIP, got {pw}"
+        );
+        assert_eq!(ph, PILL_H_STD_DIP);
+
+        let lines = hover_tooltip_lines(&st);
+        assert_eq!(lines[0], "daydial-rs · VS Code");
+        assert_eq!(lines[1], "当前连续专注: 47m (10:15 起)");
+        assert_eq!(lines[2], "今日活跃 6h 42m · 深度 4h 42m · 最长 1h 27m");
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("左键打开面板") || l.contains("右键菜单")),
+            "tutorial copy must not appear in hover tooltip"
+        );
+        let l3_w = surf.measure_text_dip(&lines[2], CapsuleFontKind::UiSmall);
+        assert!(
+            l3_w <= TOOLTIP_W_DIP - 24.0,
+            "tooltip line 3 ({l3_w} DIP) must fit cleanly inside {} DIP without truncation",
+            TOOLTIP_W_DIP - 24.0
+        );
+    }
+
+    #[test]
+    fn paused_sdf_glyph_and_timed_countdown_render_distinct_from_idle() {
+        let mut renderer = CapsuleRenderer::new();
+        let cfg = CapsuleConfig::default();
+
+        let idle_st = LiveCapsuleState {
+            status: CapsuleStatus::Idle,
+            today_active_secs: 5 * 3600 + 12 * 60,
+            ..Default::default()
+        };
+        let paused_indef = LiveCapsuleState {
+            status: CapsuleStatus::Paused,
+            tracking_paused: true,
+            streak_secs: 0,
+            today_active_secs: 5 * 3600 + 12 * 60,
+            ..Default::default()
+        };
+        let paused_timed = LiveCapsuleState {
+            status: CapsuleStatus::Paused,
+            tracking_paused: true,
+            streak_secs: 28 * 60,
+            today_active_secs: 5 * 3600 + 12 * 60,
+            ..Default::default()
+        };
+
+        assert_eq!(capsule_timer_str(&paused_indef), "5h 12m");
+        assert_eq!(capsule_timer_str(&paused_timed), "28m");
+        assert_eq!(
+            hover_tooltip_lines(&paused_timed)[1],
+            "当前状态: 已暂停（剩余 28m 自动恢复）"
+        );
+        assert_eq!(
+            hover_tooltip_lines(&paused_indef)[1],
+            "当前状态: 已手动暂停记录"
+        );
+
+        for theme in [ThemeMode::Paper, ThemeMode::Obsidian] {
+            let (iw, ih, ibuf) = renderer.render_to_bgra(&idle_st, &cfg, theme, 144.0, false, false);
+            let (pw, ph, pbuf) = renderer.render_to_bgra(&paused_timed, &cfg, theme, 144.0, false, false);
+            let (uw, uh, ubuf) = renderer.render_to_bgra(&paused_indef, &cfg, theme, 144.0, false, false);
+            assert_premultiplied_bgra_valid(iw, ih, &ibuf);
+            assert_premultiplied_bgra_valid(pw, ph, &pbuf);
+            assert_premultiplied_bgra_valid(uw, uh, &ubuf);
+            assert_ne!(ibuf, ubuf, "Paused SDF glyph must render visually distinct from Idle");
+            assert_ne!(pbuf, ubuf, "Timed pause countdown must render distinct from indefinite pause");
+        }
+    }
+}
