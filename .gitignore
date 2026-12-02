@@ -1,4 +1,5 @@
 /target/
+/dist/
 /daydial.exe
 /trace.exe
 **/*.rs.bk
