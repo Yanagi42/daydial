@@ -2,6 +2,32 @@
 
 All notable changes to DayDial are documented in this file.
 
+## [0.2.0] - 2026-12-02
+
+Major UX & visual redesign shifting DayDial to a **tray-popover-first** experience with a calm, borderless visual hierarchy across every view.
+
+### Highlights
+
+- **New Tray-Anchored Compact Popover (`416 × 544`)**
+  - Left-clicking the tray icon (or launching manually) now opens a borderless Win11 rounded popover docked above the taskbar; clicking outside or pressing `Esc` dismisses it immediately and reclaims 100% of graphics memory while the tray daemon stays resident at `2.2 MB`.
+  - Features open-canvas `Active` & `Deep Focus` hero figures, a Trace-style hover-scrubbed mini timeline, 6 spacious rows with proportional category bars and hover-only `[Category ▾]` pills, one-click `25m / 45m` focus sprint controls, and in-place expansion (`⤢`) into the full review window.
+- **Decluttered Full Review Window (`980 × 640`) & Unified Visual Language**
+  - Simplified top chrome to two primary borderless links (`Today` · `Rhythm`), centered borderless date navigation, and quiet top-right icon utilities (`P`, theme, share, settings, collapse-to-popover) with hover tooltips and toggle-back / `Esc` navigation.
+  - Replaced boxed 4-column KPI walls on both **Today** and **Rhythm** with open-canvas editorial typography; removed constant overhead timeline brackets and stacked app-row category dropdown pills (now revealed cleanly on hover/selection).
+  - Rebuilt **Settings** into a centered single-column Preferences sheet, tucking the 29-row Rules & Custom Categories Studio cleanly into an on-demand sub-view (`Manage Categories & Rules ›`).
+- **Interactive App Drilldown & Better Real-World Browser Coverage**
+  - Clicking any app row in either the Popover or Today view now highlights its exact time blocks on the timeline and expands an inline detail drawer showing its time spans today.
+  - Added a contextual, dismissible 1-click prompt to enable hostname-only browser domain tracking when unsplit browser usage is high on real data, plus expanded plugin-free title recognition for 20+ additional Chinese and global daily sites.
+- **Daemon & Launch Reliability**
+  - Fixed `--demo` / `--popover` launch routing so the resident tray daemon always starts cleanly (zero disk writes in `--demo`) and added a `350 ms` startup focus grace window to prevent premature popover dismissal on launch.
+
+### Downloads
+
+- **`DayDial-Setup-0.2.0-x64.exe`** (Recommended): Per-user Windows installer (`%LOCALAPPDATA%\Programs\DayDial`, zero admin required).
+- **PowerShell One-Liner**: `irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex`
+- **`daydial-v0.2.0-windows-x64.zip`**: Portable archive with `daydial.exe` (`1.56 MiB`) and docs.
+- **`SHA256SUMS.txt`**: SHA-256 checksums for all release files.
+
 ## [0.1.0] - 2026-12-02
 
 Initial public release of **DayDial**, a local-first Windows screen-time tracker and focus chronometer written in native Rust and Direct2D.

@@ -6,14 +6,14 @@
 
 <p>
   <strong>Windows 原生屏幕时间与专注复盘工具</strong><br />
-  纯 Rust + Direct2D 单文件（<strong>1.51 MiB</strong>），默认静默驻留托盘（<strong>2.3 MB</strong>），随时点开回看全天时间轴与 20 周专注节律。
+  纯 Rust + Direct2D 单文件（<strong>1.56 MiB</strong>），静默驻留托盘（<strong>2.2 MB</strong>），左键弹出 416px 轻量时间轴浮窗，点开可展开完整复盘面板。
 </p>
 
 <p>
   <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
-  <img src="https://img.shields.io/badge/Single%20Exe-1.51%20MiB-2F343D?style=flat-square" alt="1.51 MiB Single Exe" />
-  <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
+  <img src="https://img.shields.io/badge/Single%20Exe-1.56%20MiB-2F343D?style=flat-square" alt="1.56 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Daemon%20RAM-2.2%20MB-2F343D?style=flat-square" alt="2.2 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
 </p>
@@ -47,11 +47,28 @@
 
 | 单文件体积 | 后台常驻内存 | 面板开启 / 关窗回收 | 静态导入隔离 |
 | :---: | :---: | :---: | :---: |
-| **`1.51 MiB`** | **`2.3 MB`** | **`101 ms` · 100% 归还** | **0 图形 / 0 网络 DLL** |
+| **`1.56 MiB`** | **`2.2 MB`** | **`90 ms` · 100% 归还** | **0 图形 / 0 网络 DLL** |
 
 <br />
 
 ## 核心功能
+
+### 托盘轻浮窗（主入口）与极简复盘面板
+
+日常看一眼时间分布不需要打开全屏大窗口。左键托盘图标直接在任务栏上方弹出 `416×544` 无边框轻浮窗，失焦即关并 100% 归还图形内存：扫一眼「今日活跃 / 深度专注」、彩色时间轴和前 6 项应用进度条，点击任意应用行可就地下钻查看具体时段并高亮时间轴，也可一键启动 `25m / 45m` 专注冲刺或展开完整复盘窗。
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/popover-light.png" alt="416px 托盘轻浮窗（Warm Paper 浅色）" width="76%" />
+      <br /><sub><b>托盘轻浮窗 · 浅色</b> · 失焦即收起，悬停时间轴看明细，点应用行下钻</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/popover-dark.png" alt="416px 托盘轻浮窗（Obsidian 深色）" width="76%" />
+      <br /><sub><b>托盘轻浮窗 · 深色</b> · 同步 Win11 圆角与阴影，底部一键专注冲刺</sub>
+    </td>
+  </tr>
+</table>
 
 ### 时间轴复盘、跨应用项目归并与脱敏模式
 
@@ -167,13 +184,13 @@ flowchart LR
 
 | 指标 | 实测结果 | 说明 |
 | :--- | ---: | :--- |
-| 便携单文件体积（`daydial.exe`） | **`1.51 MiB`** | `1,584,640` 字节，无额外运行时 DLL |
-| 后台常驻私用内存（`daemon_priv_mb`） | **`2.3 MB`** | 纯托盘静默常驻约 `2.02 MiB`；进程内零 D2D / DWrite / WARP / WIC 加载 |
-| 展开面板内存峰值（`panel_priv_mb`） | **`33.8 MB`** | 覆盖全部 4 视图 × 双主题 × 脱敏共 17 次渲染后峰值 |
-| 关闭面板后常驻内存（`after_close_priv_mb`） | **`2.3 MB`** | 子进程退出，系统即时回收全部图形栈内存 |
-| 面板冷启动 / 再次打开（`open1` / `reopen`） | **`115.3 ms` / `101.4 ms`** | 后台线程读盘与前端 Direct2D / 字体预热并行 |
+| 便携单文件体积（`daydial.exe`） | **`1.56 MiB`** | 无额外运行时 DLL |
+| 后台常驻私用内存（`daemon_priv_mb`） | **`2.2 MB`** | 纯托盘静默常驻约 `2.02 MiB`；进程内零 D2D / DWrite / WARP / WIC 加载 |
+| 展开面板内存峰值（`panel_priv_mb`） | **`32.5–33.8 MB`** | 覆盖全部 4 视图 × 双主题 × 脱敏共 17 次渲染后峰值 |
+| 关闭面板后常驻内存（`after_close_priv_mb`） | **`2.2 MB`** | 子进程退出，系统即时回收全部图形栈内存 |
+| 面板冷启动 / 再次打开（`open1` / `reopen`） | **`97.3 ms` / `89.5 ms`** | 后台线程读盘与前端 Direct2D / 字体预热并行 |
 | 静态导入表隔离（`objdump -p`） | **15 个系统 DLL · 0 图形 / 网络 DLL** | 无 `d2d1`、`dwrite`、`d3d10warp`、`windowscodecs`、`UIAutomationCore`、`ws2_32`、`winhttp` |
-| 自动化测试（`cargo test --workspace`） | **`146 / 146` 通过** | `core` 52 · `collector` 46 · `ui` 28 · `app` 20，0 警告 |
+| 自动化测试（`cargo test --workspace`） | **`148 / 148` 通过** | `core` 52 · `collector` 46 · `ui` 30 · `app` 20，0 警告 |
 
 <br />
 
@@ -181,7 +198,7 @@ flowchart LR
 
 ### 1. Windows 安装程序（推荐）
 
-前往 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 `DayDial-Setup-0.1.0-x64.exe`（约 `2.57 MiB`）并运行：
+前往 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 `DayDial-Setup-0.2.0-x64.exe`（约 `2.6 MiB`）并运行：
 
 - **免管理员权限**：默认安装到 `%LOCALAPPDATA%\Programs\DayDial`，与用户数据目录 `%LOCALAPPDATA%\DayDial` 分离。
 - **开箱即用**：自动创建开始菜单快捷方式，安装向导中可勾选「开机静默自启（`--silent`）」与加入用户 `PATH`（随时在终端运行 `daydial` 命令）。
@@ -209,7 +226,7 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 
 ### 3. 绿色便携版（ZIP）
 
-在 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 `daydial-v0.1.0-windows-x64.zip`（约 `800 KB`），解压后直接运行 `daydial.exe`。如果希望配置与历史记录随身存于同目录，在 `daydial.exe` 旁新建空文件 `daydial.portable` 或 `data\` 文件夹（或加 `--portable` 启动）即可；否则默认存于 `%LOCALAPPDATA%\DayDial\`。
+在 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 `daydial-v0.2.0-windows-x64.zip`（约 `820 KB`），解压后直接运行 `daydial.exe`。如果希望配置与历史记录随身存于同目录，在 `daydial.exe` 旁新建空文件 `daydial.portable` 或 `data\` 文件夹（或加 `--portable` 启动）即可；否则默认存于 `%LOCALAPPDATA%\DayDial\`。
 
 ### 4. 首次体验与日常使用
 

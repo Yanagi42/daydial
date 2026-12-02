@@ -6,14 +6,14 @@
 
 <p>
   <strong>Native Windows screen-time tracker and focus chronometer in Rust</strong><br />
-  A single <strong>1.51 MiB</strong> executable that stays quietly in the system tray at <strong>2.3 MB</strong> RAM until you open the Direct2D dashboard.
+  A single <strong>1.56 MiB</strong> executable that stays quietly in the system tray at <strong>2.2 MB</strong> RAM and opens a crisp 416px tray popover on click.
 </p>
 
 <p>
   <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
-  <img src="https://img.shields.io/badge/Single%20Exe-1.51%20MiB-2F343D?style=flat-square" alt="1.51 MiB Single Exe" />
-  <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
+  <img src="https://img.shields.io/badge/Single%20Exe-1.56%20MiB-2F343D?style=flat-square" alt="1.56 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Daemon%20RAM-2.2%20MB-2F343D?style=flat-square" alt="2.2 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
 </p>
@@ -47,11 +47,28 @@
 
 | Single Binary | Resident Daemon RAM | Panel Open / Close Reclaim | Static PE Imports |
 | :---: | :---: | :---: | :---: |
-| **`1.51 MiB`** | **`2.3 MB`** | **`101 ms` · 100% reclaimed** | **0 Graphics / 0 Network DLLs** |
+| **`1.56 MiB`** | **`2.2 MB`** | **`90 ms` · 100% reclaimed** | **0 Graphics / 0 Network DLLs** |
 
 <br />
 
 ## Features
+
+### Tray Popover First & Calm Full Review
+
+Left-click the system tray icon to pop open a borderless `416×544` tray popover right above the taskbar—click outside or press `Esc` to dismiss and reclaim 100% of graphics memory. Inspect your active/deep totals, hover-scrub the timeline, click any app row to drill down into its time spans, start a `25m / 45m` focus sprint, or expand (`⤢`) into the full review window.
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/popover-light.png" alt="416px Tray Popover (Warm Paper Light)" width="76%" />
+      <br /><sub><b>Tray Popover · Light</b> · Click outside to dismiss; click rows to drill down</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/popover-dark.png" alt="416px Tray Popover (Obsidian Dark)" width="76%" />
+      <br /><sub><b>Tray Popover · Dark</b> · Native Win11 rounded corners &amp; shadow with quick sprint</sub>
+    </td>
+  </tr>
+</table>
 
 ### Timeline Diagnostics, Cross-App Projects & One-Key Redaction
 
@@ -161,13 +178,13 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 
 | Metric | Measured |
 | :--- | ---: |
-| Portable binary (`daydial.exe`) | **`1.51 MiB`** (`1,584,640` bytes) |
-| Resident daemon Private Bytes | **`2.3 MB`** (`2.02 MiB` live silent tray, zero WIC) |
-| Panel open peak Private Bytes | **`33.8 MB`** (17 view/theme/privacy renders) |
-| Daemon Private Bytes after panel closes | **`2.3 MB`** (100% panel RAM reclaimed) |
-| Cold / warm panel open | **`115.3 ms` / `101.4 ms`** |
+| Portable binary (`daydial.exe`) | **`1.56 MiB`** |
+| Resident daemon Private Bytes | **`2.2 MB`** (`2.02 MiB` live silent tray, zero WIC) |
+| Panel open peak Private Bytes | **`32.5–33.8 MB`** (17 view/theme/privacy renders) |
+| Daemon Private Bytes after panel closes | **`2.2 MB`** (100% panel RAM reclaimed) |
+| Cold / warm panel open | **`97.3 ms` / `89.5 ms`** |
 | Static PE imports (`objdump -p`) | **15** system DLLs · **0** D2D / DWrite / WARP / WIC / UIA / network DLLs |
-| Workspace test suite | **`146 / 146` passing** (`core` 52 · `collector` 46 · `ui` 28 · `app` 20), 0 warnings |
+| Workspace test suite | **`148 / 148` passing** (`core` 52 · `collector` 46 · `ui` 30 · `app` 20), 0 warnings |
 
 <br />
 
@@ -175,7 +192,7 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 
 ### 1. Windows Installer (Recommended)
 
-Download `DayDial-Setup-0.1.0-x64.exe` (`2.57 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest):
+Download `DayDial-Setup-0.2.0-x64.exe` (`2.6 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest):
 
 - **Zero admin required**: Installs per-user to `%LOCALAPPDATA%\Programs\DayDial`, keeping user history and rules separated in `%LOCALAPPDATA%\DayDial`.
 - **Clean integration**: Creates a Start Menu shortcut, with optional silent login autostart (`--silent`) and User `PATH` registration for the `daydial` CLI.
@@ -203,7 +220,7 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 
 ### 3. Portable ZIP
 
-Download `daydial-v0.1.0-windows-x64.zip` (about `800 KB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. To keep history and config alongside the executable, place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`).
+Download `daydial-v0.2.0-windows-x64.zip` (about `820 KB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. To keep history and config alongside the executable, place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`).
 
 <details>
 <summary><b>Build, verify &amp; package locally from source</b></summary>
