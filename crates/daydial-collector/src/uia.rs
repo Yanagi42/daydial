@@ -6,12 +6,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::core::{BSTR, Interface};
+use windows::core::{BSTR, Interface, VARIANT};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -555,14 +556,44 @@ fn is_address_bar_edit(el: &IUIAutomationElement, chromium: bool, gecko: bool) -
     false
 }
 
+/// Extract a UTF-8 `String` from a COM `VT_BSTR` `VARIANT` directly without invoking
+/// `BSTR::try_from(&VARIANT)` (which pulls `propsys.dll` into the static PE IAT).
+fn variant_bstr_to_string(var: &VARIANT) -> Option<String> {
+    const VT_BSTR: u16 = 8;
+    let raw = var.as_raw();
+    // SAFETY:
+    // - `raw` points to a valid initialized COM `VARIANT` owned by `var`.
+    // - Reading the discriminant `raw.Anonymous.Anonymous.vt` is always valid on an
+    //   initialized `VARIANT` (`VARIANT_0_0` is the standard tag header in `oaidl.h`).
+    // - Only when `vt == VT_BSTR (8)` do we read the `bstrVal` union arm, which by the
+    //   COM `VARIANT` ABI contract is either null or a valid `SysAllocString*`-allocated
+    //   BSTR owned by `var` for the duration of this borrow.
+    // - Wrapping `BSTR::from_raw(ptr)` in `ManuallyDrop` ensures we only borrow the BSTR
+    //   to decode its UTF-16 contents via `oleaut32!SysStringLen` and never call
+    //   `SysFreeString`, leaving ownership exclusively to `VARIANT::drop` (`VariantClear`).
+    unsafe {
+        if raw.Anonymous.Anonymous.vt != VT_BSTR {
+            return None;
+        }
+        let bstr_ptr = raw.Anonymous.Anonymous.Anonymous.bstrVal;
+        if bstr_ptr.is_null() {
+            return None;
+        }
+        let borrowed = ManuallyDrop::new(BSTR::from_raw(bstr_ptr));
+        let s = borrowed.to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
 fn read_element_value(el: &IUIAutomationElement) -> Option<String> {
     unsafe {
         if let Ok(var) = el.GetCachedPropertyValue(UIA_ValueValuePropertyId) {
-            if let Ok(bstr) = BSTR::try_from(&var) {
-                let s = bstr.to_string();
-                if !s.is_empty() {
-                    return Some(s);
-                }
+            if let Some(s) = variant_bstr_to_string(&var) {
+                return Some(s);
             }
         }
         if let Ok(pat) = el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
@@ -639,5 +670,34 @@ mod tests {
         assert_eq!(cache.get(1, 100, t0 + Duration::from_secs(32)), None);
         // Positive TTL expiry
         assert_eq!(cache.get(3, 300, t0 + Duration::from_secs(95)), None);
+    }
+
+    #[test]
+    fn variant_bstr_to_string_handles_bstr_empty_and_non_bstr_safely() {
+        let v_url = VARIANT::from("https://github.com/daydial?token=secret");
+        assert_eq!(
+            variant_bstr_to_string(&v_url).as_deref(),
+            Some("https://github.com/daydial?token=secret")
+        );
+        // Repeated read must remain valid (proves `ManuallyDrop` did NOT free `v_url`'s BSTR!)
+        assert_eq!(
+            variant_bstr_to_string(&v_url).as_deref(),
+            Some("https://github.com/daydial?token=secret")
+        );
+
+        let v_unicode = VARIANT::from("https://linux.do/t/中文标题");
+        assert_eq!(
+            variant_bstr_to_string(&v_unicode).as_deref(),
+            Some("https://linux.do/t/中文标题")
+        );
+
+        let v_empty_str = VARIANT::from("");
+        assert_eq!(variant_bstr_to_string(&v_empty_str), None);
+
+        let v_int = VARIANT::from(42i32);
+        assert_eq!(variant_bstr_to_string(&v_int), None);
+
+        let v_empty = VARIANT::new();
+        assert_eq!(variant_bstr_to_string(&v_empty), None);
     }
 }

@@ -24,17 +24,17 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush, ID2D1PathGeometry,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT,
-    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, DWRITE_FACTORY_TYPE,
@@ -67,7 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL
 use crate::theme::{ColorF, Theme};
 
 const UTF16_STACK_CAP: usize = 128;
-const MEASURE_CACHE_MAX: usize = 512;
+const MEASURE_CACHE_MAX: usize = 256;
 const APP_ICON_CACHE_MAX: usize = 96;
 const ICON_EXTRACT_PX: i32 = 32;
 
@@ -158,14 +158,18 @@ fn with_utf16<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
 
 #[derive(Default)]
 struct MeasureCache {
-    by_fmt: HashMap<usize, HashMap<String, f32>>,
+    by_fmt: Vec<(usize, HashMap<String, f32>)>,
     total: usize,
 }
 
 impl MeasureCache {
     #[inline]
     fn get(&self, fmt_key: usize, text: &str) -> Option<f32> {
-        self.by_fmt.get(&fmt_key).and_then(|m| m.get(text)).copied()
+        self.by_fmt
+            .iter()
+            .find(|(k, _)| *k == fmt_key)
+            .and_then(|(_, m)| m.get(text))
+            .copied()
     }
 
     fn insert(&mut self, fmt_key: usize, text: &str, width: f32) {
@@ -173,10 +177,16 @@ impl MeasureCache {
             self.by_fmt.clear();
             self.total = 0;
         }
-        let inner = self.by_fmt.entry(fmt_key).or_default();
-        if inner.insert(text.to_string(), width).is_none() {
-            self.total += 1;
+        if let Some((_, inner)) = self.by_fmt.iter_mut().find(|(k, _)| *k == fmt_key) {
+            if inner.insert(text.to_string(), width).is_none() {
+                self.total += 1;
+            }
+            return;
         }
+        let mut inner = HashMap::new();
+        inner.insert(text.to_string(), width);
+        self.by_fmt.push((fmt_key, inner));
+        self.total += 1;
     }
 
     fn clear_and_shrink(&mut self) {
@@ -384,12 +394,40 @@ pub struct D2DFactories {
     ring_arc_cache: RefCell<RingArcCache>,
 }
 
-impl D2DFactories {
-    pub fn new() -> Result<Self> {
-        unsafe {
-            let d2d = create_d2d_factory_dynamic()?;
-            let dwrite = create_dwrite_factory_dynamic()?;
+/// Dynamically loads `d2d1.dll` and creates a single-threaded `ID2D1Factory` (zero static IAT).
+pub fn create_d2d_factory() -> Result<ID2D1Factory> {
+    // SAFETY: `create_d2d_factory_dynamic` loads `d2d1.dll` via `LoadLibraryW` + `GetProcAddress`
+    // and validates both the returned `HRESULT` and non-null COM output pointer before `from_raw`.
+    unsafe { create_d2d_factory_dynamic() }
+}
 
+/// Thread-transferable DirectWrite factory + prewarmed typography palette built on a background
+/// worker thread so DirectWrite/font setup overlaps with HWND + `WindowSurface` creation.
+pub struct SendDWriteInit {
+    dwrite: IDWriteFactory,
+    fonts: Fonts,
+}
+
+// SAFETY: `DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)` creates an agile, free-threaded
+// DirectWrite factory (independent of COM STA). All `IDWriteTextFormat` objects inside `Fonts`
+// are completely configured before handoff and immutable thereafter; `mono_family`/`ui_family`
+// point to `'static` UTF-16 literals; and `SendDWriteInit` is uniquely moved once via `JoinHandle`.
+unsafe impl Send for SendDWriteInit {}
+
+/// Initializes DirectWrite (`DWRITE_FACTORY_TYPE_SHARED`) and prewarms `DashFonts` plus
+/// DirectWrite's shared font-face/CJK-fallback shaping tables on a background thread,
+/// hiding font file & fallback resolution behind `WindowSurface` creation on the UI thread.
+pub fn init_dwrite_and_fonts_bg() -> Result<SendDWriteInit> {
+    // SAFETY: `create_dwrite_factory_dynamic` validates HRESULT and pointer before `from_raw`.
+    let dwrite = unsafe { create_dwrite_factory_dynamic()? };
+    let fonts = Fonts::new_from_dwrite(&dwrite, true)?;
+    fonts.prewarm_dwrite_shaping(&dwrite);
+    Ok(SendDWriteInit { dwrite, fonts })
+}
+
+impl D2DFactories {
+    pub fn from_parts(d2d: ID2D1Factory, dwrite: IDWriteFactory) -> Self {
+        unsafe {
             let sp_cap = D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_ROUND,
                 endCap: D2D1_CAP_STYLE_ROUND,
@@ -419,7 +457,7 @@ impl D2DFactories {
             let brand_focus_arc_geo =
                 Self::build_centered_arc_geo(&d2d, 3.65, -0.5 * PI, 235.0_f32.to_radians());
 
-            Ok(Self {
+            Self {
                 d2d,
                 dwrite,
                 stroke_round_cap,
@@ -428,7 +466,20 @@ impl D2DFactories {
                 brand_focus_arc_geo,
                 measure_cache: RefCell::new(MeasureCache::default()),
                 ring_arc_cache: RefCell::new(RingArcCache::default()),
-            })
+            }
+        }
+    }
+
+    pub fn from_d2d_and_dwrite_init(d2d: ID2D1Factory, init: SendDWriteInit) -> (Self, Fonts) {
+        (Self::from_parts(d2d, init.dwrite), init.fonts)
+    }
+
+    pub fn new() -> Result<Self> {
+        // SAFETY: Both dynamic loaders validate `HRESULT` and non-null COM output pointers.
+        unsafe {
+            let d2d = create_d2d_factory_dynamic()?;
+            let dwrite = create_dwrite_factory_dynamic()?;
+            Ok(Self::from_parts(d2d, dwrite))
         }
     }
 
@@ -488,10 +539,10 @@ impl D2DFactories {
         }
     }
 
-    fn get_font_collection(&self) -> Option<IDWriteFontCollection> {
+    fn get_font_collection_from(dwrite: &IDWriteFactory) -> Option<IDWriteFontCollection> {
         unsafe {
             let mut coll: Option<IDWriteFontCollection> = None;
-            if self.dwrite.GetSystemFontCollection(&mut coll, false).is_ok() {
+            if dwrite.GetSystemFontCollection(&mut coll, false).is_ok() {
                 coll
             } else {
                 None
@@ -518,8 +569,10 @@ impl D2DFactories {
         fallback
     }
 
-    pub fn make_format(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn make_format_with_dwrite(
+        dwrite: &IDWriteFactory,
+        coll: Option<&IDWriteFontCollection>,
         family: PCWSTR,
         size: f32,
         weight: DWRITE_FONT_WEIGHT,
@@ -529,9 +582,9 @@ impl D2DFactories {
         wrap: bool,
     ) -> Result<IDWriteTextFormat> {
         unsafe {
-            let fmt = self.dwrite.CreateTextFormat(
+            let fmt = dwrite.CreateTextFormat(
                 family,
-                None,
+                coll,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
@@ -546,7 +599,7 @@ impl D2DFactories {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             })?;
             if ellipsis && !wrap {
-                let sign = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+                let sign = dwrite.CreateEllipsisTrimmingSign(&fmt)?;
                 let trim = DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                     delimiter: 0,
@@ -556,6 +609,30 @@ impl D2DFactories {
             }
             Ok(fmt)
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_format(
+        &self,
+        family: PCWSTR,
+        size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        h_align: DWRITE_TEXT_ALIGNMENT,
+        v_align: DWRITE_PARAGRAPH_ALIGNMENT,
+        ellipsis: bool,
+        wrap: bool,
+    ) -> Result<IDWriteTextFormat> {
+        Self::make_format_with_dwrite(
+            &self.dwrite,
+            None,
+            family,
+            size,
+            weight,
+            h_align,
+            v_align,
+            ellipsis,
+            wrap,
+        )
     }
 
     pub fn measure_text_width_uncached(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
@@ -620,37 +697,45 @@ pub struct DashFonts {
 }
 
 impl DashFonts {
-    fn new(f: &D2DFactories, ui: PCWSTR, mono: PCWSTR) -> Result<Self> {
+    fn new_from_dwrite(
+        dwrite: &IDWriteFactory,
+        coll: Option<&IDWriteFontCollection>,
+        ui: PCWSTR,
+        mono: PCWSTR,
+    ) -> Result<Self> {
         let lead = DWRITE_TEXT_ALIGNMENT_LEADING;
         let center = DWRITE_TEXT_ALIGNMENT_CENTER;
         let trail = DWRITE_TEXT_ALIGNMENT_TRAILING;
         let vc = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
         let vn = DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
+        let mk = |fam, sz, w, ha, va, el, wr| {
+            D2DFactories::make_format_with_dwrite(dwrite, coll, fam, sz, w, ha, va, el, wr)
+        };
 
         Ok(Self {
-            ui_brand: f.make_format(ui, 14.5, DWRITE_FONT_WEIGHT_BOLD, lead, vc, false, false)?,
-            ui_section: f.make_format(ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, true, false)?,
-            ui_tab: f.make_format(ui, 12.0, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
-            ui_tab_active: f.make_format(ui, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, vc, false, false)?,
-            ui_reg: f.make_format(ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
-            ui_reg_semi: f.make_format(ui, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, true, false)?,
-            ui_reg_center: f.make_format(ui, 12.0, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
-            ui_small: f.make_format(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
-            ui_small_wrap: f.make_format(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vn, false, true)?,
-            ui_small_center: f.make_format(ui, 10.5, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, true, false)?,
-            ui_small_right: f.make_format(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
-            ui_micro: f.make_format(ui, 9.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
-            ui_micro_wrap: f.make_format(ui, 9.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vn, false, true)?,
-            ui_micro_center: f.make_format(ui, 9.5, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
-            ui_micro_right: f.make_format(ui, 9.5, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
-            mono_hero: f.make_format(mono, 26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, false, false)?,
-            mono_kpi_lg: f.make_format(mono, 21.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, false, false)?,
-            mono_kpi_center: f.make_format(mono, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, vc, false, false)?,
-            mono_med: f.make_format(mono, 12.0, DWRITE_FONT_WEIGHT_MEDIUM, lead, vc, false, false)?,
-            mono_med_right: f.make_format(mono, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, trail, vc, false, false)?,
-            mono_small: f.make_format(mono, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
-            mono_small_center: f.make_format(mono, 9.5, DWRITE_FONT_WEIGHT_NORMAL, center, vc, false, false)?,
-            mono_small_right: f.make_format(mono, 10.0, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
+            ui_brand: mk(ui, 14.5, DWRITE_FONT_WEIGHT_BOLD, lead, vc, false, false)?,
+            ui_section: mk(ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, true, false)?,
+            ui_tab: mk(ui, 12.0, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
+            ui_tab_active: mk(ui, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, vc, false, false)?,
+            ui_reg: mk(ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
+            ui_reg_semi: mk(ui, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, true, false)?,
+            ui_reg_center: mk(ui, 12.0, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
+            ui_small: mk(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
+            ui_small_wrap: mk(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vn, false, true)?,
+            ui_small_center: mk(ui, 10.5, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, true, false)?,
+            ui_small_right: mk(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
+            ui_micro: mk(ui, 9.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
+            ui_micro_wrap: mk(ui, 9.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vn, false, true)?,
+            ui_micro_center: mk(ui, 9.5, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
+            ui_micro_right: mk(ui, 9.5, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
+            mono_hero: mk(mono, 26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, false, false)?,
+            mono_kpi_lg: mk(mono, 21.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, false, false)?,
+            mono_kpi_center: mk(mono, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, vc, false, false)?,
+            mono_med: mk(mono, 12.0, DWRITE_FONT_WEIGHT_MEDIUM, lead, vc, false, false)?,
+            mono_med_right: mk(mono, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, trail, vc, false, false)?,
+            mono_small: mk(mono, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
+            mono_small_center: mk(mono, 9.5, DWRITE_FONT_WEIGHT_NORMAL, center, vc, false, false)?,
+            mono_small_right: mk(mono, 10.0, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
         })
     }
 }
@@ -662,8 +747,8 @@ pub struct Fonts {
 }
 
 impl Fonts {
-    pub fn new(f: &D2DFactories) -> Result<Self> {
-        let coll = f.get_font_collection();
+    fn new_from_dwrite(dwrite: &IDWriteFactory, prewarm: bool) -> Result<Self> {
+        let coll = D2DFactories::get_font_collection_from(dwrite);
         let mono = D2DFactories::pick_from_collection(
             coll.as_ref(),
             &[w!("Cascadia Mono"), w!("Cascadia Code"), w!("Consolas")],
@@ -679,17 +764,62 @@ impl Fonts {
             ],
             w!("Microsoft YaHei UI"),
         );
+        let dash = if prewarm {
+            Some(DashFonts::new_from_dwrite(dwrite, coll.as_ref(), ui, mono)?)
+        } else {
+            None
+        };
 
         Ok(Self {
             mono_family: mono,
             ui_family: ui,
-            dash: RefCell::new(None),
+            dash: RefCell::new(dash),
         })
+    }
+
+    pub fn new(f: &D2DFactories) -> Result<Self> {
+        Self::new_from_dwrite(&f.dwrite, false)
+    }
+
+    /// Prewarms DirectWrite's shared font-face, metric, and CJK fallback tables across the
+    /// distinct family/weight pairs rendered on Frame 1 so the first `DrawText` avoids cold stalls.
+    fn prewarm_dwrite_shaping(&self, dwrite: &IDWriteFactory) {
+        let borrow = self.dash.borrow();
+        let Some(df) = borrow.as_ref() else {
+            return;
+        };
+        with_utf16("DAYDIAL 今日活跃深度专注 0123456789%hm:–·", |wide| {
+            let fmts = [
+                &df.ui_brand,
+                &df.ui_section,
+                &df.ui_tab,
+                &df.ui_reg,
+                &df.mono_kpi_lg,
+                &df.mono_med,
+                &df.mono_small,
+            ];
+            for fmt in fmts {
+                // SAFETY: `wide` is a valid UTF-16 slice, `fmt` is a valid `IDWriteTextFormat`,
+                // and `DWRITE_TEXT_METRICS` is a POD struct zero-initialized before `GetMetrics`.
+                unsafe {
+                    if let Ok(layout) = dwrite.CreateTextLayout(wide, fmt, 1200.0, 120.0) {
+                        let mut m: DWRITE_TEXT_METRICS = zeroed();
+                        let _ = layout.GetMetrics(&mut m);
+                    }
+                }
+            }
+        });
     }
 
     pub fn prewarm(&self, factories: &D2DFactories) -> Result<()> {
         if self.dash.borrow().is_none() {
-            let built = DashFonts::new(factories, self.ui_family, self.mono_family)?;
+            let coll = D2DFactories::get_font_collection_from(&factories.dwrite);
+            let built = DashFonts::new_from_dwrite(
+                &factories.dwrite,
+                coll.as_ref(),
+                self.ui_family,
+                self.mono_family,
+            )?;
             *self.dash.borrow_mut() = Some(built);
         }
         Ok(())
@@ -731,6 +861,18 @@ impl WindowSurface {
         height_px: i32,
         dpi: f32,
     ) -> Result<Self> {
+        Self::new_from_d2d(&factories.d2d, hwnd, width_px, height_px, dpi)
+    }
+
+    /// Creates a software `ID2D1HwndRenderTarget` directly from an `ID2D1Factory`, enabling
+    /// overlapped initialization while DirectWrite / fonts / snapshot load on a background thread.
+    pub fn new_from_d2d(
+        d2d: &ID2D1Factory,
+        hwnd: HWND,
+        width_px: i32,
+        height_px: i32,
+        dpi: f32,
+    ) -> Result<Self> {
         let w = width_px.max(1);
         let h = height_px.max(1);
         unsafe {
@@ -750,11 +892,20 @@ impl WindowSurface {
                     width: w as u32,
                     height: h as u32,
                 },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                // DWM on Windows 10/11 already composites VSync without tearing; avoid stalling
+                // `EndDraw` on vblank during cold open, hover, and scroll.
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             };
-            let rt = factories.d2d.CreateHwndRenderTarget(&props, &hprops)?;
+            let rt = d2d.CreateHwndRenderTarget(&props, &hprops)?;
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            // Bound Direct2D's internal intermediate texture cache to 8 MiB (instead of the
+            // 128 MiB default) via D2D 1.1 `ID2D1DeviceContext::GetDevice` with zero extra DLLs.
+            if let Ok(dc) = Interface::cast::<ID2D1DeviceContext>(&rt) {
+                if let Ok(dev) = dc.GetDevice() {
+                    dev.SetMaximumTextureMemory(8 * 1024 * 1024);
+                }
+            }
             let solid_brush = rt
                 .CreateSolidColorBrush(&ColorF::rgb(0, 0, 0).to_d2d(), None)
                 .ok();
@@ -1243,8 +1394,9 @@ pub fn draw_text(
 }
 
 pub fn push_clip(rt: &ID2D1RenderTarget, r: D2D_RECT_F) {
+    // Use aliased axis-aligned scissor clip (zero intermediate coverage layer in WARP).
     unsafe {
-        rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
     }
 }
 
@@ -1694,9 +1846,11 @@ impl AppIconCache {
     }
 }
 
-/// Picks a clean 1-character Swiss monogram glyph for web domains, UWP, or `--demo` fallback.
-/// Browser-domain labels like `"Edge · Bilibili"` or `"Brave · GitHub"` use the site initial (`B`/`G`).
-pub fn monogram_glyph_for(display_name: &str, app_exe: &str) -> String {
+fn monogram_glyph_stack<'a>(
+    display_name: &str,
+    app_exe: &str,
+    buf: &'a mut [u8; 16],
+) -> &'a str {
     let preferred = display_name
         .split_once(" · ")
         .map(|(_, right)| right.trim())
@@ -1711,12 +1865,35 @@ pub fn monogram_glyph_for(display_name: &str, app_exe: &str) -> String {
             .or_else(|| app_exe.trim().strip_suffix(".EXE"))
             .unwrap_or_else(|| app_exe.trim())
     };
+    let mut len = 0usize;
     for ch in source.chars() {
         if ch.is_alphanumeric() {
-            return ch.to_uppercase().collect();
+            for up in ch.to_uppercase() {
+                let mut tmp = [0u8; 4];
+                let enc = up.encode_utf8(&mut tmp).as_bytes();
+                if len + enc.len() <= buf.len() {
+                    buf[len..len + enc.len()].copy_from_slice(enc);
+                    len += enc.len();
+                }
+            }
+            if len > 0 {
+                break;
+            }
         }
     }
-    "·".to_string()
+    if len > 0 {
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            return s;
+        }
+    }
+    "·"
+}
+
+/// Picks a clean 1-character Swiss monogram glyph for web domains, UWP, or `--demo` fallback.
+/// Browser-domain labels like `"Edge · Bilibili"` or `"Brave · GitHub"` use the site initial (`B`/`G`).
+pub fn monogram_glyph_for(display_name: &str, app_exe: &str) -> String {
+    let mut buf = [0u8; 16];
+    monogram_glyph_stack(display_name, app_exe, &mut buf).to_string()
 }
 
 /// Renders a crisp native `16×16` Windows app icon from `cache` when `full_path` resolves to an
@@ -1754,8 +1931,9 @@ pub fn draw_app_icon_or_monogram(
     fill_round_rect(rt, r, rad, bg);
     stroke_round_rect(rt, r, rad, rim, 0.75);
 
-    let glyph = monogram_glyph_for(display_name, app_exe);
-    draw_text(rt, &glyph, &fonts.ui_micro_center, r, accent_color);
+    let mut glyph_buf = [0u8; 16];
+    let glyph = monogram_glyph_stack(display_name, app_exe, &mut glyph_buf);
+    draw_text(rt, glyph, &fonts.ui_micro_center, r, accent_color);
     false
 }
 
@@ -1803,6 +1981,22 @@ mod tests {
         let _ = std::fs::remove_file(&out_bgra);
         assert!(bytes2.len() > 1024);
         assert_eq!(&bytes2[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Verify overlapped parallel cold-start factory/DirectWrite handoff across threads
+        let bg = std::thread::spawn(init_dwrite_and_fonts_bg);
+        let d2d_only = create_d2d_factory().expect("dynamic D2D1 factory");
+        let dw_init = bg
+            .join()
+            .expect("bg thread join")
+            .expect("bg DWrite + DashFonts init");
+        let (ov_factories, ov_fonts) =
+            D2DFactories::from_d2d_and_dwrite_init(d2d_only, dw_init);
+        let measured = ov_fonts
+            .with_dash(&ov_factories, |df| {
+                ov_factories.measure_text_width("DAYDIAL 今日 4h 20m", &df.ui_small)
+            })
+            .expect("overlapped DashFonts ready");
+        assert!(measured > 40.0, "unexpected measured width: {measured}");
 
         // Verify recreate-target detection & cached text width
         assert!(is_recreate_target_err(&Error::from_hresult(HRESULT(

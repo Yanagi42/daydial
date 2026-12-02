@@ -2,6 +2,7 @@
 //! fallback, `DWMWA_CLOAKED` filtering, deadlock-safe `GetWindowTextW`, and cached
 //! `FileDescription` / curated app display-name resolution.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -28,6 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::traits::{ProcessInspector, ProcessResolution, RawHwnd, WindowInfo, WindowInspector};
 
 const APP_NAME_CACHE_CAP: usize = 512;
+const PID_IMAGE_CACHE_CAP: usize = 128;
+const PID_IMAGE_CACHE_TTL: Duration = Duration::from_secs(10);
 const SNAPSHOT_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// RAII Win32 `HANDLE` guard guaranteeing zero handle leaks across early returns.
@@ -511,7 +514,11 @@ impl<P: ProcessInspector> WindowInspector for Win32WindowInspector<P> {
         let is_cloaked = self.inner.is_cloaked(root);
         let class_name = self.inner.window_class(root);
         let title = self.inner.window_title(root);
-        let host_pid = self.inner.window_pid(root).or(orig_pid)?;
+        let host_pid = if root == hwnd {
+            orig_pid.or_else(|| self.inner.window_pid(root))?
+        } else {
+            self.inner.window_pid(root).or(orig_pid)?
+        };
         if host_pid == 0 {
             return None;
         }
@@ -612,12 +619,13 @@ fn os_foreground_hwnd() -> Option<RawHwnd> {
     }
 }
 
-/// Real Windows implementation of `ProcessInspector` using zero-alloc stack buffers
-/// and rate-limited Toolhelp32 elevated fallback.
+/// Real Windows implementation of `ProcessInspector` using zero-alloc stack buffers,
+/// short-TTL PID image caching, and rate-limited Toolhelp32 elevated fallback.
 #[derive(Default)]
 pub struct OsProcessInspector {
     snapshot_cache: HashMap<u32, String>,
     last_snapshot_at: Option<Instant>,
+    pid_image_cache: RefCell<HashMap<u32, (PathBuf, Instant)>>,
 }
 
 impl OsProcessInspector {
@@ -764,7 +772,15 @@ impl ProcessInspector for OsProcessInspector {
     }
 
     fn query_process_image(&self, pid: u32) -> Result<PathBuf, u32> {
-        unsafe {
+        let now = Instant::now();
+        if let Ok(cache) = self.pid_image_cache.try_borrow() {
+            if let Some((path, ts)) = cache.get(&pid) {
+                if now.duration_since(*ts) <= PID_IMAGE_CACHE_TTL {
+                    return Ok(path.clone());
+                }
+            }
+        }
+        let resolved = unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
                 .map_err(|_| GetLastError().0)?;
             let _guard = OwnedHandle(handle);
@@ -781,8 +797,18 @@ impl ProcessInspector for OsProcessInspector {
             if n == 0 {
                 return Err(0);
             }
-            Ok(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+            PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+        };
+        if let Ok(mut cache) = self.pid_image_cache.try_borrow_mut() {
+            if cache.len() >= PID_IMAGE_CACHE_CAP {
+                cache.retain(|_, (_, ts)| now.duration_since(*ts) <= PID_IMAGE_CACHE_TTL);
+                if cache.len() >= PID_IMAGE_CACHE_CAP {
+                    cache.clear();
+                }
+            }
+            cache.insert(pid, (resolved.clone(), now));
         }
+        Ok(resolved)
     }
 
     fn snapshot_pid_basename(&mut self, pid: u32) -> Option<String> {

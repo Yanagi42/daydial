@@ -476,18 +476,32 @@ impl SessionMerger {
         if act.segment.e <= act.segment.s {
             return;
         }
+        // Fast path (99.99% of calls): still within the same local calendar day -> zero clones!
+        let next_mid = match self.tz_offset_secs {
+            Some(off) => FixedOffset::east_opt(off)
+                .map(|o| next_fixed_midnight_unix(act.segment.s, o))
+                .unwrap_or(i64::MAX),
+            None => next_local_midnight_unix(act.segment.s),
+        };
+        if act.segment.e <= next_mid {
+            return;
+        }
         let parts = self.split_midnight(act.segment.clone());
         if parts.len() <= 1 {
             return;
         }
-        let last_idx = parts.len() - 1;
-        for part in &parts[..last_idx] {
-            if part.e > part.s {
-                out.push(part.clone());
+        let mut iter = parts.into_iter();
+        let Some(mut prev) = iter.next() else {
+            return;
+        };
+        for next in iter {
+            if prev.e > prev.s {
+                out.push(prev);
             }
+            prev = next;
         }
         if let Some(act_mut) = self.active.as_mut() {
-            act_mut.segment = parts[last_idx].clone();
+            act_mut.segment = prev;
         }
     }
 
@@ -521,14 +535,18 @@ pub fn split_at_local_midnight(seg: ActivitySegment) -> Vec<ActivitySegment> {
     if seg.e <= seg.s {
         return Vec::new();
     }
-    let mut parts = Vec::new();
+    let first_mid = next_local_midnight_unix(seg.s);
+    if seg.e <= first_mid {
+        return vec![seg];
+    }
+    let mut parts = Vec::with_capacity(2);
     let mut cur_s = seg.s;
     let end = seg.e;
+    let mut next_mid = first_mid;
 
     while cur_s < end {
-        let next_mid = next_local_midnight_unix(cur_s);
         if end <= next_mid {
-            let mut piece = seg.clone();
+            let mut piece = seg;
             piece.s = cur_s;
             piece.e = end;
             parts.push(piece);
@@ -539,6 +557,7 @@ pub fn split_at_local_midnight(seg: ActivitySegment) -> Vec<ActivitySegment> {
         piece.e = next_mid;
         parts.push(piece);
         cur_s = next_mid;
+        next_mid = next_local_midnight_unix(cur_s);
     }
     parts
 }
@@ -551,14 +570,18 @@ pub fn split_at_midnight_with_offset(seg: ActivitySegment, tz_offset_secs: i32) 
     let Some(offset) = FixedOffset::east_opt(tz_offset_secs) else {
         return vec![seg];
     };
-    let mut parts = Vec::new();
+    let first_mid = next_fixed_midnight_unix(seg.s, offset);
+    if seg.e <= first_mid {
+        return vec![seg];
+    }
+    let mut parts = Vec::with_capacity(2);
     let mut cur_s = seg.s;
     let end = seg.e;
+    let mut next_mid = first_mid;
 
     while cur_s < end {
-        let next_mid = next_fixed_midnight_unix(cur_s, offset);
         if end <= next_mid {
-            let mut piece = seg.clone();
+            let mut piece = seg;
             piece.s = cur_s;
             piece.e = end;
             parts.push(piece);
@@ -569,6 +592,7 @@ pub fn split_at_midnight_with_offset(seg: ActivitySegment, tz_offset_secs: i32) 
         piece.e = next_mid;
         parts.push(piece);
         cur_s = next_mid;
+        next_mid = next_fixed_midnight_unix(cur_s, offset);
     }
     parts
 }
@@ -599,7 +623,7 @@ pub fn local_day_start_unix(date: NaiveDate) -> i64 {
         .unwrap_or_else(|| naive.and_utc().timestamp())
 }
 
-fn next_local_midnight_unix(ts: i64) -> i64 {
+pub(crate) fn next_local_midnight_unix(ts: i64) -> i64 {
     if let Some(dt) = Local.timestamp_opt(ts, 0).single() {
         if let Some(next_date) = dt.date_naive().succ_opt() {
             let next_mid = local_day_start_unix(next_date);

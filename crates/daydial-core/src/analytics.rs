@@ -2,19 +2,70 @@
 //! diagnostics (with intra-project tool-hop exemption), transparent Focus Quality Index
 //! (0..=100), cross-app Project & App breakdowns, and 20-week Rhythm / Chronotype engine.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, Duration, NaiveDate};
 
 use crate::merger::local_day_start_unix;
 use crate::model::{
-    ActivitySegment, AppBreakdown, Category, ChronotypeHour, ClassifiedSegment, CollectorConfig,
-    DailyCache, DailyCacheEntry, DaySummary, DeepFocusBlock, FocusCardData, FocusRole, HeatmapDay,
-    LanguageMode, PeriodBar, PeriodScope, PeriodSummary, ProjectBreakdown, ReportScope,
-    RhythmSummary, RulesConfig, SegmentState, SwitchTick, TimelineBlock, WeeklyTrendPoint,
+    ActivitySegment, AppBreakdown, Category, ChronotypeHour, CollectorConfig, DailyCache,
+    DailyCacheEntry, DailyPeriodCache, DaySummary, DeepFocusBlock, FocusCardData, FocusRole,
+    HeatmapDay, LanguageMode, PeriodBar, PeriodScope, PeriodSummary, ProjectBreakdown,
+    ReportScope, RhythmSummary, RulesConfig, SegmentState, SwitchTick, TimelineBlock,
+    WeeklyTrendPoint,
 };
 use crate::privacy::Redactor;
-use crate::rules::{default_categories, RuleEngine};
+use crate::rules::{RuleEngine, SegmentClassification};
+
+/// Stack-allocated `YYYY-MM-DD` buffer avoiding `chrono`'s `StrftimeItems` format parser
+/// and enabling zero-allocation `BTreeMap<String, _>` lookups via `as_str()`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct YmdBuf {
+    buf: [u8; 10],
+}
+
+impl YmdBuf {
+    #[inline]
+    pub(crate) fn from_date(d: NaiveDate) -> Option<Self> {
+        let y = d.year();
+        if !(0..=9999).contains(&y) {
+            return None;
+        }
+        let y = y as u32;
+        let m = d.month();
+        let day = d.day();
+        let buf = [
+            b'0' + ((y / 1000) % 10) as u8,
+            b'0' + ((y / 100) % 10) as u8,
+            b'0' + ((y / 10) % 10) as u8,
+            b'0' + (y % 10) as u8,
+            b'-',
+            b'0' + ((m / 10) % 10) as u8,
+            b'0' + (m % 10) as u8,
+            b'-',
+            b'0' + ((day / 10) % 10) as u8,
+            b'0' + (day % 10) as u8,
+        ];
+        Some(Self { buf })
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        // SAFETY: `buf` contains exclusively ASCII digits and `'-'`.
+        unsafe { std::str::from_utf8_unchecked(&self.buf) }
+    }
+}
+
+/// Fast `YYYY-MM-DD` formatter avoiding `chrono`'s `StrftimeItems` parser.
+#[inline]
+pub(crate) fn format_ymd(d: NaiveDate) -> String {
+    if let Some(ymd) = YmdBuf::from_date(d) {
+        ymd.as_str().to_string()
+    } else {
+        d.format("%Y-%m-%d").to_string()
+    }
+}
 
 /// Companion dev & AI assistant tools exempt from context-switch penalties during active
 /// Deep Focus sessions (e.g., VS Code <-> Terminal <-> Docs.rs <-> Gemini/Claude).
@@ -52,9 +103,16 @@ const COMPANION_DOC_DOMAINS: [&str; 17] = [
     "deepseek.com",
 ];
 
-#[derive(Debug, Clone)]
-struct NormalizedSeg {
-    cls: ClassifiedSegment,
+#[derive(Debug, Clone, Copy)]
+struct NormalizedSeg<'a> {
+    seg: &'a ActivitySegment,
+    category: Category,
+    category_id: &'a str,
+    focus_role: FocusRole,
+    project: Option<&'a str>,
+    is_distraction: bool,
+    is_companion: bool,
+    in_deep_block: bool,
     start_ts: i64,
     end_ts: i64,
     start_sod: u32,
@@ -62,49 +120,50 @@ struct NormalizedSeg {
     dur: u32,
 }
 
-impl NormalizedSeg {
+impl<'a> NormalizedSeg<'a> {
     /// True if this segment's resolved `CategoryDef.focus_role` is `FocusRole::Deep`
     /// and it is actively tracked (eligible to anchor and earn Deep Focus blocks).
+    #[inline]
     fn is_active_focus(&self) -> bool {
-        self.cls.segment.state == SegmentState::Active && self.cls.focus_role == FocusRole::Deep
+        self.seg.state == SegmentState::Active && self.focus_role == FocusRole::Deep
     }
 
     /// True if this segment is a non-distraction companion tool or intra-project hop
     /// (e.g. `docs.rs`, Terminal, `gemini.exe`/`claude.ai`) during an active Deep Focus
     /// session (`in_deep_context == true`) that keeps flow alive without shattering deep blocks.
+    #[inline]
     fn is_deep_companion_hop(&self, in_deep_context: bool, anchor_project: Option<&str>) -> bool {
-        if !in_deep_context
-            || self.cls.segment.state != SegmentState::Active
-            || self.cls.is_distraction
-        {
+        if !in_deep_context || self.seg.state != SegmentState::Active || self.is_distraction {
             return false;
         }
-        if self.cls.focus_role == FocusRole::Deep {
+        if self.focus_role == FocusRole::Deep {
             return true;
         }
-        if self.cls.focus_role != FocusRole::Neutral {
+        if self.focus_role != FocusRole::Neutral {
             return false;
         }
-        if let (Some(anchor), Some(proj)) = (anchor_project, self.cls.project.as_deref()) {
+        if let (Some(anchor), Some(proj)) = (anchor_project, self.project) {
             if anchor.eq_ignore_ascii_case(proj) {
                 return true;
             }
             return false; // Distinct conflicting project is not a companion hop
         }
-        let no_conflicting_project = self.cls.project.is_none() || anchor_project.is_none();
-        no_conflicting_project && is_companion_dev_tool(&self.cls.segment)
+        let no_conflicting_project = self.project.is_none() || anchor_project.is_none();
+        no_conflicting_project && self.is_companion
     }
 
-    fn effective_category_id(&self) -> &str {
-        self.cls
-            .category_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| self.cls.category.builtin_id())
+    #[inline]
+    fn effective_category_id(&self) -> &'a str {
+        if self.category_id.trim().is_empty() {
+            self.category.builtin_id()
+        } else {
+            self.category_id
+        }
     }
 
+    #[inline]
     fn is_counted_active(&self) -> bool {
-        self.cls.segment.state.is_counted_active()
+        self.seg.state.is_counted_active()
     }
 }
 
@@ -116,7 +175,7 @@ pub fn analyze_day(
     cfg: &CollectorConfig,
 ) -> DaySummary {
     let mut summary = DaySummary {
-        date: date.format("%Y-%m-%d").to_string(),
+        date: format_ymd(date),
         ..DaySummary::default()
     };
     if segments.is_empty() {
@@ -126,14 +185,25 @@ pub fn analyze_day(
     let day_start_ts = local_day_start_unix(date);
     let day_end_ts = day_start_ts + 86_400;
 
-    // 1. Filter ignored apps, sort chronologically, clamp overlaps, and classify.
-    let mut raw_sorted: Vec<&ActivitySegment> = segments
-        .iter()
-        .filter(|s| s.e > s.s && (s.state.is_away() || !rules.is_ignored_app(&s.app)))
-        .collect();
-    raw_sorted.sort_by_key(|s| (s.s, s.e));
+    // 1. Filter ignored apps, sort chronologically, clamp overlaps, and classify (zero segment clones).
+    let mut raw_sorted: Vec<&ActivitySegment> = Vec::with_capacity(segments.len());
+    let mut is_sorted = true;
+    let mut last_key = (i64::MIN, i64::MIN);
+    for s in segments {
+        if s.e > s.s && (s.state.is_away() || !rules.is_ignored_app(&s.app)) {
+            let k = (s.s, s.e);
+            if k < last_key {
+                is_sorted = false;
+            }
+            last_key = k;
+            raw_sorted.push(s);
+        }
+    }
+    if !is_sorted {
+        raw_sorted.sort_by_key(|s| (s.s, s.e));
+    }
 
-    let mut norm: Vec<NormalizedSeg> = Vec::with_capacity(raw_sorted.len());
+    let mut norm: Vec<NormalizedSeg<'_>> = Vec::with_capacity(raw_sorted.len());
     let mut prev_end_ts = i64::MIN;
 
     for raw in raw_sorted {
@@ -152,12 +222,18 @@ pub fn analyze_day(
         if dur == 0 {
             continue;
         }
-        let mut cls = rules.classify(raw);
-        cls.segment.s = s;
-        cls.segment.e = e;
+        let cls = rules.classify_borrowed(raw);
+        let is_companion = !raw.state.is_away() && is_companion_dev_tool(raw);
 
         norm.push(NormalizedSeg {
-            cls,
+            seg: raw,
+            category: cls.category,
+            category_id: cls.category_id,
+            focus_role: cls.focus_role,
+            project: cls.project,
+            is_distraction: cls.is_distraction,
+            is_companion,
+            in_deep_block: false,
             start_ts: s,
             end_ts: e,
             start_sod,
@@ -171,22 +247,25 @@ pub fn analyze_day(
     }
 
     // 2. Core durations, category distribution, and hourly active buckets.
+    let mut cat_secs_arr = [0u32; 8];
     for item in &norm {
-        if item.cls.segment.state.is_away() {
+        if item.seg.state.is_away() {
             summary.away_secs = summary.away_secs.saturating_add(item.dur);
             continue;
         }
         summary.active_secs = summary.active_secs.saturating_add(item.dur);
-        *summary.category_secs.entry(item.cls.category).or_insert(0) += item.dur;
-        *summary
-            .category_id_secs
-            .entry(item.effective_category_id().to_string())
-            .or_insert(0) += item.dur;
+        cat_secs_arr[item.category.index()] += item.dur;
+        let cid = item.effective_category_id();
+        if let Some(slot) = summary.category_id_secs.get_mut(cid) {
+            *slot += item.dur;
+        } else {
+            summary.category_id_secs.insert(cid.to_string(), item.dur);
+        }
 
         if item.is_active_focus() {
             summary.focus_work_secs = summary.focus_work_secs.saturating_add(item.dur);
         }
-        match item.cls.segment.state {
+        match item.seg.state {
             SegmentState::PassiveMedia => {
                 summary.passive_media_secs = summary.passive_media_secs.saturating_add(item.dur);
             }
@@ -195,20 +274,27 @@ pub fn analyze_day(
             }
             _ => {}
         }
-        if item.cls.is_distraction {
+        if item.is_distraction {
             summary.distraction_secs = summary.distraction_secs.saturating_add(item.dur);
         }
         distribute_hourly(&mut summary.hourly_active_secs, item.start_sod, item.end_sod);
     }
+    for cat in Category::ALL {
+        let secs = cat_secs_arr[cat.index()];
+        if secs > 0 {
+            summary.category_secs.insert(cat, secs);
+        }
+    }
 
     // 3. Context switches, intra-project & AI companion exemption, switch seismograph, & avg focus span
     //    (with 90s non-distraction grace tolerance aligned with Deep Focus block detection).
-    let mut project_switches: HashMap<String, u32> = HashMap::new();
+    let mut project_switches: HashMap<&str, u32> = HashMap::new();
     let mut app_switches: HashMap<String, u32> = HashMap::new();
-    let mut focus_runs: Vec<u32> = Vec::new();
+    let mut focus_runs_sum: u64 = 0;
+    let mut focus_runs_count: u64 = 0;
     let mut current_focus_run_secs: u32 = 0;
     let mut pending_neutral_grace_secs: u32 = 0;
-    let mut prev_active: Option<&NormalizedSeg> = None;
+    let mut prev_active: Option<&NormalizedSeg<'_>> = None;
     let mut in_deep_context = false;
     let mut active_anchor_project: Option<&str> = None;
     let grace_limit = cfg.deep_focus_grace_secs;
@@ -222,7 +308,8 @@ pub fn analyze_day(
                 pending_neutral_grace_secs = pending_neutral_grace_secs.saturating_add(item.dur);
             } else {
                 if current_focus_run_secs > 0 {
-                    focus_runs.push(current_focus_run_secs);
+                    focus_runs_sum += current_focus_run_secs as u64;
+                    focus_runs_count += 1;
                     current_focus_run_secs = 0;
                 }
                 pending_neutral_grace_secs = 0;
@@ -237,14 +324,15 @@ pub fn analyze_day(
             if gap > 120 {
                 // Separate session after away/idle gap
                 if current_focus_run_secs > 0 {
-                    focus_runs.push(current_focus_run_secs);
+                    focus_runs_sum += current_focus_run_secs as u64;
+                    focus_runs_count += 1;
                     current_focus_run_secs = 0;
                 }
                 pending_neutral_grace_secs = 0;
                 if item.is_active_focus() {
                     current_focus_run_secs = item.dur;
                     in_deep_context = true;
-                    active_anchor_project = item.cls.project.as_deref();
+                    active_anchor_project = item.project;
                 } else {
                     in_deep_context = false;
                     active_anchor_project = None;
@@ -274,7 +362,7 @@ pub fn analyze_day(
                         if is_interruption {
                             summary.focus_interruptions += 1;
                         }
-                        let is_distraction_tick = is_interruption || item.cls.is_distraction;
+                        let is_distraction_tick = is_interruption || item.is_distraction;
                         summary.switch_ticks.push(SwitchTick {
                             sod: item.start_sod,
                             is_distraction: is_distraction_tick,
@@ -283,25 +371,27 @@ pub fn analyze_day(
                         summary.hourly_switches[hour_idx] =
                             summary.hourly_switches[hour_idx].saturating_add(1);
 
-                        if let Some(p) = item.cls.project.as_deref() {
-                            *project_switches.entry(p.to_string()).or_insert(0) += 1;
-                        } else if let Some(p) = prev.cls.project.as_deref() {
+                        if let Some(p) = item.project {
+                            *project_switches.entry(p).or_insert(0) += 1;
+                        } else if let Some(p) = prev.project {
                             if is_interruption {
-                                *project_switches.entry(p.to_string()).or_insert(0) += 1;
+                                *project_switches.entry(p).or_insert(0) += 1;
                             }
                         }
-                        let app_key = app_group_key(&item.cls);
-                        *app_switches.entry(app_key).or_insert(0) += 1;
+                        let app_key = app_group_key_cow(item.seg);
+                        if let Some(slot) = app_switches.get_mut(app_key.as_ref()) {
+                            *slot += 1;
+                        } else {
+                            app_switches.insert(app_key.into_owned(), 1);
+                        }
 
                         // Evaluate focus run continuity with 90s non-distraction grace
                         if item.is_active_focus() {
-                            let same_or_unanchored_project = match (
-                                active_anchor_project,
-                                item.cls.project.as_deref(),
-                            ) {
-                                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                                _ => true,
-                            };
+                            let same_or_unanchored_project =
+                                match (active_anchor_project, item.project) {
+                                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                    _ => true,
+                                };
                             if pending_neutral_grace_secs > 0
                                 && current_focus_run_secs > 0
                                 && same_or_unanchored_project
@@ -313,14 +403,15 @@ pub fn analyze_day(
                                 in_deep_context = true;
                             } else {
                                 if current_focus_run_secs > 0 {
-                                    focus_runs.push(current_focus_run_secs);
+                                    focus_runs_sum += current_focus_run_secs as u64;
+                                    focus_runs_count += 1;
                                 }
                                 current_focus_run_secs = item.dur;
                                 pending_neutral_grace_secs = 0;
                                 in_deep_context = true;
-                                active_anchor_project = item.cls.project.as_deref();
+                                active_anchor_project = item.project;
                             }
-                        } else if !item.cls.is_distraction
+                        } else if !item.is_distraction
                             && current_focus_run_secs > 0
                             && pending_neutral_grace_secs.saturating_add(item.dur) <= grace_limit
                         {
@@ -329,7 +420,8 @@ pub fn analyze_day(
                                 pending_neutral_grace_secs.saturating_add(item.dur);
                         } else {
                             if current_focus_run_secs > 0 {
-                                focus_runs.push(current_focus_run_secs);
+                                focus_runs_sum += current_focus_run_secs as u64;
+                                focus_runs_count += 1;
                                 current_focus_run_secs = 0;
                             }
                             pending_neutral_grace_secs = 0;
@@ -343,21 +435,21 @@ pub fn analyze_day(
             current_focus_run_secs = item.dur;
             pending_neutral_grace_secs = 0;
             in_deep_context = true;
-            active_anchor_project = item.cls.project.as_deref();
+            active_anchor_project = item.project;
         }
 
-        if item.cls.project.is_some() && item.is_active_focus() {
-            active_anchor_project = item.cls.project.as_deref();
+        if item.project.is_some() && item.is_active_focus() {
+            active_anchor_project = item.project;
         }
         prev_active = Some(item);
     }
     if current_focus_run_secs > 0 {
-        focus_runs.push(current_focus_run_secs);
+        focus_runs_sum += current_focus_run_secs as u64;
+        focus_runs_count += 1;
     }
 
-    if !focus_runs.is_empty() {
-        let total: u64 = focus_runs.iter().map(|&v| v as u64).sum();
-        summary.avg_focus_span_secs = (total / focus_runs.len() as u64) as u32;
+    if focus_runs_count > 0 {
+        summary.avg_focus_span_secs = (focus_runs_sum / focus_runs_count) as u32;
     }
 
     // 4. Deep Focus Block detection (>= deep_focus_min_secs, <= deep_focus_grace_secs interruption, >= 85% density).
@@ -365,13 +457,22 @@ pub fn analyze_day(
     for block in &deep_blocks {
         summary.deep_focus_secs = summary.deep_focus_secs.saturating_add(block.focus_secs);
     }
-    // Attribute exact hourly deep-focus seconds from active non-distraction segments inside qualified deep blocks.
-    for item in &norm {
-        if item.cls.segment.state == SegmentState::Active
-            && !item.cls.is_distraction
-            && overlaps_any_deep_block(item.start_ts, item.end_ts, &deep_blocks)
-        {
-            distribute_hourly(&mut summary.hourly_deep_secs, item.start_sod, item.end_sod);
+    // Single O(N + B) two-pointer sweep: tag `in_deep_block` and distribute hourly deep-focus seconds.
+    if !deep_blocks.is_empty() {
+        let mut blk_idx = 0usize;
+        for item in &mut norm {
+            while blk_idx < deep_blocks.len() && deep_blocks[blk_idx].end_ts <= item.start_ts {
+                blk_idx += 1;
+            }
+            if blk_idx < deep_blocks.len()
+                && item.seg.state == SegmentState::Active
+                && !item.is_distraction
+                && item.start_ts < deep_blocks[blk_idx].end_ts
+                && item.end_ts > deep_blocks[blk_idx].start_ts
+            {
+                item.in_deep_block = true;
+                distribute_hourly(&mut summary.hourly_deep_secs, item.start_sod, item.end_sod);
+            }
         }
     }
     summary.longest_deep = deep_blocks.iter().max_by_key(|b| b.focus_secs).cloned();
@@ -391,21 +492,11 @@ pub fn analyze_day(
     summary.score_calm_pts = calm_pts;
 
     // 6. Renderable Timeline Ribbon blocks (coalesced across <= merge_gap_secs).
-    summary.timeline = build_timeline_blocks(
-        &norm,
-        &summary.deep_blocks,
-        &summary.switch_ticks,
-        cfg.merge_gap_secs,
-    );
+    summary.timeline = build_timeline_blocks(&norm, &summary.switch_ticks, cfg.merge_gap_secs);
 
     // 7. Cross-app Project Breakdown.
-    summary.projects = build_project_breakdowns(
-        &norm,
-        &summary.deep_blocks,
-        &project_switches,
-        summary.active_secs,
-        rules,
-    );
+    summary.projects =
+        build_project_breakdowns(&norm, &project_switches, summary.active_secs, rules);
 
     // 8. App & Activity Breakdown.
     summary.apps = build_app_breakdowns(&norm, &app_switches);
@@ -420,18 +511,19 @@ enum TransitionKind {
     ContextSwitch { is_interruption: bool },
 }
 
+#[inline]
 fn evaluate_transition(
-    prev: &NormalizedSeg,
-    curr: &NormalizedSeg,
+    prev: &NormalizedSeg<'_>,
+    curr: &NormalizedSeg<'_>,
     in_deep_context: bool,
     anchor_project: Option<&str>,
 ) -> TransitionKind {
     // Exact same app + project + category_id + state -> same continuous context
-    if prev.cls.segment.app.eq_ignore_ascii_case(&curr.cls.segment.app)
-        && prev.cls.project == curr.cls.project
-        && prev.cls.category == curr.cls.category
-        && prev.cls.category_id == curr.cls.category_id
-        && prev.cls.segment.state == curr.cls.segment.state
+    if prev.seg.app.eq_ignore_ascii_case(&curr.seg.app)
+        && prev.project == curr.project
+        && prev.category == curr.category
+        && prev.category_id == curr.category_id
+        && prev.seg.state == curr.seg.state
     {
         return TransitionKind::SameContext;
     }
@@ -443,61 +535,67 @@ fn evaluate_transition(
 
     // Intra-Project & AI Companion Tool-Hop Exemption:
     // Both are deep/companion work with no conflicting project -> tool hop, NOT fragmentation!
-    if prev_focus && curr_focus && !prev.cls.is_distraction && !curr.cls.is_distraction {
-        if let (Some(p1), Some(p2)) = (prev.cls.project.as_deref(), curr.cls.project.as_deref()) {
+    if prev_focus && curr_focus && !prev.is_distraction && !curr.is_distraction {
+        if let (Some(p1), Some(p2)) = (prev.project, curr.project) {
             if p1.eq_ignore_ascii_case(p2) {
                 return TransitionKind::IntraProjectHop;
             }
         }
         // Hopping during active deep context to a companion terminal/docs/AI assistant tool
-        let no_conflict_to_curr = match (anchor_project, curr.cls.project.as_deref()) {
+        let no_conflict_to_curr = match (anchor_project, curr.project) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => true,
         };
-        if in_deep_context && no_conflict_to_curr && is_companion_dev_tool(&curr.cls.segment) {
+        if in_deep_context && no_conflict_to_curr && curr.is_companion {
             return TransitionKind::IntraProjectHop;
         }
         // Returning from a companion dev/AI tool right back into active deep work (same or unanchored project)
-        let no_conflict_return = match (anchor_project, curr.cls.project.as_deref()) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            _ => true,
-        };
-        if in_deep_context
-            && no_conflict_return
-            && is_companion_dev_tool(&prev.cls.segment)
-            && curr.is_active_focus()
-        {
+        if in_deep_context && no_conflict_to_curr && prev.is_companion && curr.is_active_focus() {
             return TransitionKind::IntraProjectHop;
         }
     }
 
-    let is_interruption = prev_focus && curr.cls.is_distraction;
+    let is_interruption = prev_focus && curr.is_distraction;
     TransitionKind::ContextSwitch { is_interruption }
 }
 
-fn is_companion_dev_tool(seg: &ActivitySegment) -> bool {
-    let app_lower = seg.app.to_ascii_lowercase();
-    if COMPANION_TOOL_EXES.iter().any(|&e| e == app_lower) {
+/// Zero-allocation check for whether a segment is a companion dev/docs/AI tool.
+#[inline]
+pub(crate) fn is_companion_dev_tool(seg: &ActivitySegment) -> bool {
+    if COMPANION_TOOL_EXES
+        .iter()
+        .any(|&e| seg.app.eq_ignore_ascii_case(e))
+    {
         return true;
     }
-    let name_lower = seg.name.trim().to_ascii_lowercase();
-    if matches!(name_lower.as_str(), "gemini" | "claude" | "chatgpt") {
+    let name_trim = seg.name.trim();
+    if name_trim.eq_ignore_ascii_case("gemini")
+        || name_trim.eq_ignore_ascii_case("claude")
+        || name_trim.eq_ignore_ascii_case("chatgpt")
+    {
         return true;
     }
     if let Some(dom) = effective_browser_domain(seg) {
-        let dl = dom.trim().to_ascii_lowercase();
-        let dl = dl.strip_prefix("www.").unwrap_or(&dl);
-        if COMPANION_DOC_DOMAINS
-            .iter()
-            .any(|&d| dl == d || dl.ends_with(&format!(".{d}")))
-        {
-            return true;
+        let mut d = dom.trim();
+        if d.len() >= 4 && d.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
+            d = &d[4..];
+        }
+        for &cand in &COMPANION_DOC_DOMAINS {
+            if d.eq_ignore_ascii_case(cand) {
+                return true;
+            }
+            if d.len() > cand.len() + 1 {
+                let split = d.len() - cand.len() - 1;
+                if d.as_bytes()[split] == b'.' && d[split + 1..].eq_ignore_ascii_case(cand) {
+                    return true;
+                }
+            }
         }
     }
     false
 }
 
-fn detect_deep_focus_blocks(norm: &[NormalizedSeg], cfg: &CollectorConfig) -> Vec<DeepFocusBlock> {
+fn detect_deep_focus_blocks(norm: &[NormalizedSeg<'_>], cfg: &CollectorConfig) -> Vec<DeepFocusBlock> {
     let min_secs = cfg.deep_focus_min_secs.max(60);
     let grace_secs = cfg.deep_focus_grace_secs as i64;
     let away_grace_secs: i64 = 60;
@@ -514,7 +612,7 @@ fn detect_deep_focus_blocks(norm: &[NormalizedSeg], cfg: &CollectorConfig) -> Ve
 
         let start_idx = i;
         let mut last_focus_idx = i;
-        let mut anchor_project: Option<&str> = norm[i].cls.project.as_deref();
+        let mut anchor_project: Option<&str> = norm[i].project;
         let mut j = i + 1;
 
         while j < n {
@@ -539,7 +637,7 @@ fn detect_deep_focus_blocks(norm: &[NormalizedSeg], cfg: &CollectorConfig) -> Ve
                     bridged_ok = true;
                     break;
                 }
-                if norm[k].cls.segment.state.is_away() {
+                if norm[k].seg.state.is_away() {
                     away_or_gap_dur += norm[k].dur as i64;
                 } else {
                     non_focus_dur += norm[k].dur as i64;
@@ -549,8 +647,8 @@ fn detect_deep_focus_blocks(norm: &[NormalizedSeg], cfg: &CollectorConfig) -> Ve
 
             if bridged_ok {
                 last_focus_idx = k;
-                if norm[k].is_active_focus() && norm[k].cls.project.is_some() {
-                    anchor_project = norm[k].cls.project.as_deref();
+                if norm[k].is_active_focus() && norm[k].project.is_some() {
+                    anchor_project = norm[k].project;
                 }
                 j = k + 1;
             } else {
@@ -569,19 +667,19 @@ fn detect_deep_focus_blocks(norm: &[NormalizedSeg], cfg: &CollectorConfig) -> Ve
         let mut focus_secs: u32 = 0;
         let mut interruption_count: u16 = 0;
         let mut proj_secs: HashMap<&str, u32> = HashMap::new();
-        let mut cat_secs: HashMap<Category, u32> = HashMap::new();
-        let mut running_anchor: Option<&str> = slice[0].cls.project.as_deref();
+        let mut cat_secs = [0u32; 8];
+        let mut running_anchor: Option<&str> = slice[0].project;
 
         for seg in slice {
             if seg.is_active_focus() || seg.is_deep_companion_hop(true, running_anchor) {
                 focus_secs = focus_secs.saturating_add(seg.dur);
-                if seg.is_active_focus() && seg.cls.project.is_some() {
-                    running_anchor = seg.cls.project.as_deref();
+                if seg.is_active_focus() && seg.project.is_some() {
+                    running_anchor = seg.project;
                 }
-                if let Some(p) = seg.cls.project.as_deref() {
+                if let Some(p) = seg.project {
                     *proj_secs.entry(p).or_insert(0) += seg.dur;
                 }
-                *cat_secs.entry(seg.cls.category).or_insert(0) += seg.dur;
+                cat_secs[seg.category.index()] += seg.dur;
             } else if seg.is_counted_active() {
                 interruption_count = interruption_count.saturating_add(1);
             }
@@ -598,8 +696,12 @@ fn detect_deep_focus_blocks(norm: &[NormalizedSeg], cfg: &CollectorConfig) -> Ve
                 .into_iter()
                 .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
                 .map(|(p, _)| p.to_string());
-            let primary_category = cat_secs
+            let primary_category = Category::ALL
                 .into_iter()
+                .filter_map(|c| {
+                    let s = cat_secs[c.index()];
+                    (s > 0).then_some((c, s))
+                })
                 .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
                 .map(|(c, _)| c)
                 .unwrap_or(Category::Engineering);
@@ -623,10 +725,656 @@ fn detect_deep_focus_blocks(norm: &[NormalizedSeg], cfg: &CollectorConfig) -> Ve
     blocks
 }
 
-fn overlaps_any_deep_block(start_ts: i64, end_ts: i64, blocks: &[DeepFocusBlock]) -> bool {
-    blocks
-        .iter()
-        .any(|b| start_ts < b.end_ts && end_ts > b.start_ts)
+// ============================================================================
+// Lightweight Allocation-Free Live Day KPI Tracker (Daemon Collector Hot Path)
+// ============================================================================
+
+/// The 5 live headline KPIs persisted to `live_state.json` & pushed to Focus Capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LiveDayMetrics {
+    pub active_secs: u32,
+    pub deep_focus_secs: u32,
+    pub longest_deep_secs: u32,
+    pub context_switches: u32,
+    pub focus_score: u8,
+}
+
+#[derive(Debug, Clone)]
+struct LightSeg {
+    start_ts: i64,
+    end_ts: i64,
+    dur: u32,
+    state: SegmentState,
+    category: Category,
+    category_id: String,
+    focus_role: FocusRole,
+    project: Option<String>,
+    app: String,
+    is_distraction: bool,
+    is_companion: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LightSegView<'a> {
+    start_ts: i64,
+    end_ts: i64,
+    dur: u32,
+    state: SegmentState,
+    category: Category,
+    category_id: &'a str,
+    focus_role: FocusRole,
+    project: Option<&'a str>,
+    app: &'a str,
+    is_distraction: bool,
+    is_companion: bool,
+}
+
+impl<'a> LightSegView<'a> {
+    #[inline]
+    fn from_owned(s: &'a LightSeg) -> Self {
+        Self {
+            start_ts: s.start_ts,
+            end_ts: s.end_ts,
+            dur: s.dur,
+            state: s.state,
+            category: s.category,
+            category_id: s.category_id.as_str(),
+            focus_role: s.focus_role,
+            project: s.project.as_deref(),
+            app: s.app.as_str(),
+            is_distraction: s.is_distraction,
+            is_companion: s.is_companion,
+        }
+    }
+
+    #[inline]
+    fn is_active_focus(&self) -> bool {
+        self.state == SegmentState::Active && self.focus_role == FocusRole::Deep
+    }
+
+    #[inline]
+    fn is_counted_active(&self) -> bool {
+        self.state.is_counted_active()
+    }
+
+    #[inline]
+    fn is_deep_companion_hop(&self, in_deep_context: bool, anchor_project: Option<&str>) -> bool {
+        if !in_deep_context || self.state != SegmentState::Active || self.is_distraction {
+            return false;
+        }
+        if self.focus_role == FocusRole::Deep {
+            return true;
+        }
+        if self.focus_role != FocusRole::Neutral {
+            return false;
+        }
+        if let (Some(anchor), Some(proj)) = (anchor_project, self.project) {
+            return anchor.eq_ignore_ascii_case(proj);
+        }
+        (self.project.is_none() || anchor_project.is_none()) && self.is_companion
+    }
+}
+
+#[inline]
+fn evaluate_light_transition(
+    prev: LightSegView<'_>,
+    curr: LightSegView<'_>,
+    in_deep_context: bool,
+    anchor_project: Option<&str>,
+) -> TransitionKind {
+    if prev.app.eq_ignore_ascii_case(curr.app)
+        && prev.project == curr.project
+        && prev.category == curr.category
+        && prev.category_id == curr.category_id
+        && prev.state == curr.state
+    {
+        return TransitionKind::SameContext;
+    }
+
+    let prev_focus =
+        prev.is_active_focus() || prev.is_deep_companion_hop(in_deep_context, anchor_project);
+    let curr_focus =
+        curr.is_active_focus() || curr.is_deep_companion_hop(in_deep_context, anchor_project);
+
+    if prev_focus && curr_focus && !prev.is_distraction && !curr.is_distraction {
+        if let (Some(p1), Some(p2)) = (prev.project, curr.project) {
+            if p1.eq_ignore_ascii_case(p2) {
+                return TransitionKind::IntraProjectHop;
+            }
+        }
+        let no_conflict = match (anchor_project, curr.project) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        };
+        if in_deep_context && no_conflict && curr.is_companion {
+            return TransitionKind::IntraProjectHop;
+        }
+        if in_deep_context && no_conflict && prev.is_companion && curr.is_active_focus() {
+            return TransitionKind::IntraProjectHop;
+        }
+    }
+
+    TransitionKind::ContextSwitch {
+        is_interruption: prev_focus && curr.is_distraction,
+    }
+}
+
+/// Zero-allocation calculation of `LiveDayMetrics` over pre-classified committed segments
+/// plus an optional in-flight `tail` segment.
+fn compute_light_metrics(
+    committed: &[LightSeg],
+    tail: Option<LightSegView<'_>>,
+    cfg: &CollectorConfig,
+) -> LiveDayMetrics {
+    let n = committed.len() + usize::from(tail.is_some());
+    if n == 0 {
+        return LiveDayMetrics::default();
+    }
+
+    let get = |idx: usize| -> LightSegView<'_> {
+        if idx < committed.len() {
+            LightSegView::from_owned(&committed[idx])
+        } else {
+            tail.expect("tail index valid")
+        }
+    };
+
+    let mut active_secs: u32 = 0;
+    let mut context_switches: u32 = 0;
+    let mut focus_interruptions: u32 = 0;
+    let mut focus_runs_sum: u64 = 0;
+    let mut focus_runs_count: u64 = 0;
+    let mut current_focus_run_secs: u32 = 0;
+    let mut pending_neutral_grace_secs: u32 = 0;
+    let mut prev_active: Option<LightSegView<'_>> = None;
+    let mut in_deep_context = false;
+    let mut active_anchor_project: Option<&str> = None;
+    let grace_limit = cfg.deep_focus_grace_secs;
+
+    for idx in 0..n {
+        let item = get(idx);
+        if !item.state.is_away() {
+            active_secs = active_secs.saturating_add(item.dur);
+        }
+
+        if !item.is_counted_active() {
+            if current_focus_run_secs > 0
+                && item.dur <= 60
+                && pending_neutral_grace_secs.saturating_add(item.dur) <= grace_limit
+            {
+                pending_neutral_grace_secs = pending_neutral_grace_secs.saturating_add(item.dur);
+            } else {
+                if current_focus_run_secs > 0 {
+                    focus_runs_sum += current_focus_run_secs as u64;
+                    focus_runs_count += 1;
+                    current_focus_run_secs = 0;
+                }
+                pending_neutral_grace_secs = 0;
+                in_deep_context = false;
+                active_anchor_project = None;
+            }
+            continue;
+        }
+
+        if let Some(prev) = prev_active {
+            let gap = item.start_ts.saturating_sub(prev.end_ts);
+            if gap > 120 {
+                if current_focus_run_secs > 0 {
+                    focus_runs_sum += current_focus_run_secs as u64;
+                    focus_runs_count += 1;
+                    current_focus_run_secs = 0;
+                }
+                pending_neutral_grace_secs = 0;
+                if item.is_active_focus() {
+                    current_focus_run_secs = item.dur;
+                    in_deep_context = true;
+                    active_anchor_project = item.project;
+                } else {
+                    in_deep_context = false;
+                    active_anchor_project = None;
+                }
+            } else {
+                match evaluate_light_transition(prev, item, in_deep_context, active_anchor_project)
+                {
+                    TransitionKind::SameContext => {
+                        if item.is_active_focus()
+                            || (in_deep_context
+                                && current_focus_run_secs > 0
+                                && pending_neutral_grace_secs == 0)
+                        {
+                            current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur);
+                            pending_neutral_grace_secs = 0;
+                        }
+                    }
+                    TransitionKind::IntraProjectHop => {
+                        pending_neutral_grace_secs = 0;
+                        if item.is_active_focus() || current_focus_run_secs > 0 {
+                            current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur);
+                        }
+                    }
+                    TransitionKind::ContextSwitch { is_interruption } => {
+                        context_switches += 1;
+                        if is_interruption {
+                            focus_interruptions += 1;
+                        }
+                        if item.is_active_focus() {
+                            let same_or_unanchored =
+                                match (active_anchor_project, item.project) {
+                                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                    _ => true,
+                                };
+                            if pending_neutral_grace_secs > 0
+                                && current_focus_run_secs > 0
+                                && same_or_unanchored
+                            {
+                                current_focus_run_secs =
+                                    current_focus_run_secs.saturating_add(item.dur);
+                                pending_neutral_grace_secs = 0;
+                                in_deep_context = true;
+                            } else {
+                                if current_focus_run_secs > 0 {
+                                    focus_runs_sum += current_focus_run_secs as u64;
+                                    focus_runs_count += 1;
+                                }
+                                current_focus_run_secs = item.dur;
+                                pending_neutral_grace_secs = 0;
+                                in_deep_context = true;
+                                active_anchor_project = item.project;
+                            }
+                        } else if !item.is_distraction
+                            && current_focus_run_secs > 0
+                            && pending_neutral_grace_secs.saturating_add(item.dur) <= grace_limit
+                        {
+                            pending_neutral_grace_secs =
+                                pending_neutral_grace_secs.saturating_add(item.dur);
+                        } else {
+                            if current_focus_run_secs > 0 {
+                                focus_runs_sum += current_focus_run_secs as u64;
+                                focus_runs_count += 1;
+                                current_focus_run_secs = 0;
+                            }
+                            pending_neutral_grace_secs = 0;
+                            in_deep_context = false;
+                            active_anchor_project = None;
+                        }
+                    }
+                }
+            }
+        } else if item.is_active_focus() {
+            current_focus_run_secs = item.dur;
+            pending_neutral_grace_secs = 0;
+            in_deep_context = true;
+            active_anchor_project = item.project;
+        }
+
+        if item.project.is_some() && item.is_active_focus() {
+            active_anchor_project = item.project;
+        }
+        prev_active = Some(item);
+    }
+    if current_focus_run_secs > 0 {
+        focus_runs_sum += current_focus_run_secs as u64;
+        focus_runs_count += 1;
+    }
+
+    let avg_focus_span_secs = if focus_runs_count > 0 {
+        (focus_runs_sum / focus_runs_count) as u32
+    } else {
+        0
+    };
+
+    // Deep Focus Block scan (stack-only, zero Vec/HashMap allocations)
+    let min_secs = cfg.deep_focus_min_secs.max(60);
+    let grace_secs = cfg.deep_focus_grace_secs as i64;
+    let away_grace_secs: i64 = 60;
+    let mut deep_focus_secs: u32 = 0;
+    let mut longest_deep_secs: u32 = 0;
+    let mut i = 0usize;
+
+    while i < n {
+        let seg_i = get(i);
+        if !seg_i.is_active_focus() {
+            i += 1;
+            continue;
+        }
+
+        let start_idx = i;
+        let mut last_focus_idx = i;
+        let mut anchor_project = seg_i.project;
+        let mut j = i + 1;
+
+        while j < n {
+            let mut k = j;
+            let mut non_focus_dur: i64 = 0;
+            let mut away_or_gap_dur: i64 = 0;
+            let mut bridged_ok = false;
+
+            while k < n {
+                let prev_end = get(k - 1).end_ts;
+                let seg_k = get(k);
+                let gap = seg_k.start_ts.saturating_sub(prev_end);
+                if gap > 0 {
+                    away_or_gap_dur += gap;
+                }
+                if away_or_gap_dur > away_grace_secs || non_focus_dur > grace_secs {
+                    break;
+                }
+                if seg_k.is_active_focus() || seg_k.is_deep_companion_hop(true, anchor_project) {
+                    bridged_ok = true;
+                    break;
+                }
+                if seg_k.state.is_away() {
+                    away_or_gap_dur += seg_k.dur as i64;
+                } else {
+                    non_focus_dur += seg_k.dur as i64;
+                }
+                k += 1;
+            }
+
+            if bridged_ok {
+                last_focus_idx = k;
+                let seg_k = get(k);
+                if seg_k.is_active_focus() && seg_k.project.is_some() {
+                    anchor_project = seg_k.project;
+                }
+                j = k + 1;
+            } else {
+                break;
+            }
+        }
+
+        let start_ts = get(start_idx).start_ts;
+        let end_ts = get(last_focus_idx).end_ts;
+        let total_span_secs = end_ts.saturating_sub(start_ts).clamp(0, 86_400) as u32;
+        let mut focus_secs: u32 = 0;
+        let mut running_anchor = get(start_idx).project;
+
+        for m in start_idx..=last_focus_idx {
+            let seg = get(m);
+            if seg.is_active_focus() || seg.is_deep_companion_hop(true, running_anchor) {
+                focus_secs = focus_secs.saturating_add(seg.dur);
+                if seg.is_active_focus() && seg.project.is_some() {
+                    running_anchor = seg.project;
+                }
+            }
+        }
+
+        let density = if total_span_secs > 0 {
+            focus_secs as f64 / total_span_secs as f64
+        } else {
+            0.0
+        };
+        if focus_secs >= min_secs && density >= 0.85 {
+            deep_focus_secs = deep_focus_secs.saturating_add(focus_secs);
+            longest_deep_secs = longest_deep_secs.max(focus_secs);
+        }
+
+        i = last_focus_idx + 1;
+    }
+
+    let (focus_score, _, _, _) = compute_focus_score_with_interruptions(
+        active_secs,
+        deep_focus_secs,
+        avg_focus_span_secs,
+        context_switches,
+        focus_interruptions,
+    );
+
+    LiveDayMetrics {
+        active_secs,
+        deep_focus_secs,
+        longest_deep_secs,
+        context_switches,
+        focus_score,
+    }
+}
+
+/// Incremental pre-classified live KPI tracker for `daydial-collector`.
+/// Eliminates cloning `today_committed`, re-classifying committed segments, and building
+/// full `TimelineBlock`/`ProjectBreakdown`/`AppBreakdown` structures on every 15s checkpoint.
+#[derive(Debug, Clone, Default)]
+pub struct LiveMetricsTracker {
+    committed: Vec<LightSeg>,
+    last_end_ts: i64,
+    last_raw_key: (i64, i64),
+    cached_committed_only: Option<LiveDayMetrics>,
+}
+
+impl LiveMetricsTracker {
+    pub fn new() -> Self {
+        Self {
+            committed: Vec::new(),
+            last_end_ts: i64::MIN,
+            last_raw_key: (i64::MIN, i64::MIN),
+            cached_committed_only: None,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.committed.clear();
+        self.last_end_ts = i64::MIN;
+        self.last_raw_key = (i64::MIN, i64::MIN);
+        self.cached_committed_only = None;
+    }
+
+    pub fn invalidate_cache(&mut self) {
+        self.cached_committed_only = None;
+    }
+
+    /// Rebuild compact pre-classified list from raw segments (used on startup seed or rule reload).
+    pub fn rebuild(&mut self, segments: &[ActivitySegment], rules: &RuleEngine) {
+        self.clear();
+        if segments.is_empty() {
+            return;
+        }
+        let mut raw_sorted: Vec<&ActivitySegment> = Vec::with_capacity(segments.len());
+        let mut is_sorted = true;
+        let mut last_key = (i64::MIN, i64::MIN);
+        for s in segments {
+            if s.e > s.s && (s.state.is_away() || !rules.is_ignored_app(&s.app)) {
+                let k = (s.s, s.e);
+                if k < last_key {
+                    is_sorted = false;
+                }
+                last_key = k;
+                raw_sorted.push(s);
+            }
+        }
+        if !is_sorted {
+            raw_sorted.sort_by_key(|s| (s.s, s.e));
+        }
+
+        self.committed.reserve(raw_sorted.len());
+        let mut prev_end = i64::MIN;
+        let mut max_raw_key = (i64::MIN, i64::MIN);
+        for raw in raw_sorted {
+            max_raw_key = (raw.s, raw.e);
+            let s = raw.s.max(prev_end);
+            let e = raw.e;
+            if e <= s {
+                continue;
+            }
+            let dur = (e - s).clamp(0, 86_400) as u32;
+            if dur == 0 {
+                continue;
+            }
+            prev_end = e;
+            let cls = rules.classify_borrowed(raw);
+            let is_companion = !raw.state.is_away() && is_companion_dev_tool(raw);
+            self.committed.push(LightSeg {
+                start_ts: s,
+                end_ts: e,
+                dur,
+                state: raw.state,
+                category: cls.category,
+                category_id: cls.category_id.to_string(),
+                focus_role: cls.focus_role,
+                project: cls.project.map(str::to_string),
+                app: raw.app.clone(),
+                is_distraction: cls.is_distraction,
+                is_companion,
+            });
+        }
+        self.last_end_ts = prev_end;
+        self.last_raw_key = max_raw_key;
+    }
+
+    /// Append a newly committed segment. Returns `false` if timestamps went backwards and
+    /// caller should call `rebuild()` with the full slice.
+    pub fn push_committed(&mut self, raw: &ActivitySegment, rules: &RuleEngine) -> bool {
+        self.cached_committed_only = None;
+        if raw.e <= raw.s {
+            return true;
+        }
+        if !raw.state.is_away() && rules.is_ignored_app(&raw.app) {
+            return true;
+        }
+        let raw_key = (raw.s, raw.e);
+        if raw_key < self.last_raw_key {
+            return false;
+        }
+        self.last_raw_key = raw_key;
+        let s = raw.s.max(self.last_end_ts);
+        let e = raw.e;
+        if e <= s {
+            return true;
+        }
+        let dur = (e - s).clamp(0, 86_400) as u32;
+        if dur == 0 {
+            return true;
+        }
+        self.last_end_ts = e;
+        let cls = rules.classify_borrowed(raw);
+        let is_companion = !raw.state.is_away() && is_companion_dev_tool(raw);
+        self.committed.push(LightSeg {
+            start_ts: s,
+            end_ts: e,
+            dur,
+            state: raw.state,
+            category: cls.category,
+            category_id: cls.category_id.to_string(),
+            focus_role: cls.focus_role,
+            project: cls.project.map(str::to_string),
+            app: raw.app.clone(),
+            is_distraction: cls.is_distraction,
+            is_companion,
+        });
+        true
+    }
+
+    /// Evaluate the exact 5 `LiveDayMetrics` (bit-for-bit identical to `analyze_day`),
+    /// reusing pre-classified committed segments and an optional pre-classified active segment.
+    pub fn evaluate(
+        &mut self,
+        current: Option<&ActivitySegment>,
+        current_cls: Option<&SegmentClassification>,
+        rules: &RuleEngine,
+        cfg: &CollectorConfig,
+    ) -> LiveDayMetrics {
+        if let Some(cur) = current {
+            if cur.e > cur.s && (cur.state.is_away() || !rules.is_ignored_app(&cur.app)) {
+                let can_append_tail = (cur.s, cur.e) >= self.last_raw_key;
+                if can_append_tail {
+                    let s = cur.s.max(self.last_end_ts);
+                    let e = cur.e;
+                    if e > s {
+                        let dur = (e - s).clamp(0, 86_400) as u32;
+                        if dur > 0 {
+                            let is_companion = !cur.state.is_away() && is_companion_dev_tool(cur);
+                            let tail = if let Some(cls) = current_cls {
+                                LightSegView {
+                                    start_ts: s,
+                                    end_ts: e,
+                                    dur,
+                                    state: cur.state,
+                                    category: cls.category,
+                                    category_id: cls
+                                        .category_id
+                                        .as_deref()
+                                        .unwrap_or_else(|| cls.category.builtin_id()),
+                                    focus_role: cls.focus_role,
+                                    project: cls.project.as_deref(),
+                                    app: cur.app.as_str(),
+                                    is_distraction: cls.is_distraction,
+                                    is_companion,
+                                }
+                            } else {
+                                let cls = rules.classify_borrowed(cur);
+                                LightSegView {
+                                    start_ts: s,
+                                    end_ts: e,
+                                    dur,
+                                    state: cur.state,
+                                    category: cls.category,
+                                    category_id: cls.category_id,
+                                    focus_role: cls.focus_role,
+                                    project: cls.project,
+                                    app: cur.app.as_str(),
+                                    is_distraction: cls.is_distraction,
+                                    is_companion,
+                                }
+                            };
+                            return compute_light_metrics(&self.committed, Some(tail), cfg);
+                        }
+                    }
+                } else {
+                    // Rare out-of-order active segment: build temporary sorted view
+                    let mut tmp = self.committed.clone();
+                    let cls = rules.classify_borrowed(cur);
+                    let is_companion = !cur.state.is_away() && is_companion_dev_tool(cur);
+                    tmp.push(LightSeg {
+                        start_ts: cur.s,
+                        end_ts: cur.e,
+                        dur: (cur.e - cur.s).clamp(0, 86_400) as u32,
+                        state: cur.state,
+                        category: cls.category,
+                        category_id: cls.category_id.to_string(),
+                        focus_role: cls.focus_role,
+                        project: cls.project.map(str::to_string),
+                        app: cur.app.clone(),
+                        is_distraction: cls.is_distraction,
+                        is_companion,
+                    });
+                    tmp.sort_by_key(|x| (x.start_ts, x.end_ts));
+                    let mut prev_end = i64::MIN;
+                    tmp.retain_mut(|x| {
+                        let ns = x.start_ts.max(prev_end);
+                        if x.end_ts <= ns {
+                            return false;
+                        }
+                        let dur = (x.end_ts - ns).clamp(0, 86_400) as u32;
+                        if dur == 0 {
+                            return false;
+                        }
+                        x.start_ts = ns;
+                        x.dur = dur;
+                        prev_end = x.end_ts;
+                        true
+                    });
+                    return compute_light_metrics(&tmp, None, cfg);
+                }
+            }
+        }
+
+        if let Some(cached) = self.cached_committed_only {
+            return cached;
+        }
+        let metrics = compute_light_metrics(&self.committed, None, cfg);
+        self.cached_committed_only = Some(metrics);
+        metrics
+    }
+}
+
+/// One-shot lightweight live KPI helper (zero `TimelineBlock` / `ProjectBreakdown` / `AppBreakdown`).
+pub fn compute_live_day_metrics(
+    committed: &[ActivitySegment],
+    current: Option<&ActivitySegment>,
+    rules: &RuleEngine,
+    cfg: &CollectorConfig,
+) -> LiveDayMetrics {
+    let mut tracker = LiveMetricsTracker::new();
+    tracker.rebuild(committed, rules);
+    tracker.evaluate(current, None, rules, cfg)
 }
 
 /// Clean factual Deep Focus percentage (`0..=100`, rounded) shared across UI, CLI, reports, and SVG cards.
@@ -684,32 +1432,28 @@ pub fn compute_focus_score_with_interruptions(
 }
 
 fn build_timeline_blocks(
-    norm: &[NormalizedSeg],
-    deep_blocks: &[DeepFocusBlock],
+    norm: &[NormalizedSeg<'_>],
     switch_ticks: &[SwitchTick],
     merge_gap_secs: u32,
 ) -> Vec<TimelineBlock> {
-    let mut out: Vec<TimelineBlock> = Vec::new();
+    let mut out: Vec<TimelineBlock> = Vec::with_capacity(norm.len().min(128));
     let merge_gap = merge_gap_secs.max(3);
 
     for item in norm {
         // Keep away blocks only if >= 60s so tiny micro-gaps don't clutter timeline.
-        if item.cls.segment.state.is_away() && item.dur < 60 {
+        if item.seg.state.is_away() && item.dur < 60 {
             continue;
         }
-        let is_deep = item.cls.segment.state == SegmentState::Active
-            && !item.cls.is_distraction
-            && overlaps_any_deep_block(item.start_ts, item.end_ts, deep_blocks);
-        let display_app = friendly_app_with_site(&item.cls.segment);
+        let is_deep = item.in_deep_block;
 
         let can_merge = out.last().is_some_and(|last| {
             let gap = item.start_sod.saturating_sub(last.end_sod);
             gap <= merge_gap
-                && last.category == item.cls.category
-                && last.category_id == item.cls.category_id
-                && last.state == item.cls.segment.state
-                && last.project == item.cls.project
-                && last.app_exe.eq_ignore_ascii_case(&item.cls.segment.app)
+                && last.category == item.category
+                && last.category_id.as_deref() == Some(item.category_id)
+                && last.state == item.seg.state
+                && last.project.as_deref() == item.project
+                && last.app_exe.eq_ignore_ascii_case(&item.seg.app)
                 && last.is_deep_focus == is_deep
         });
 
@@ -717,85 +1461,82 @@ fn build_timeline_blocks(
             if let Some(last) = out.last_mut() {
                 last.end_sod = last.end_sod.max(item.end_sod);
                 last.duration_secs = last.end_sod.saturating_sub(last.start_sod);
-                if last.title_sample.is_empty() && !item.cls.segment.title.is_empty() {
-                    last.title_sample = item.cls.segment.title.clone();
+                if last.title_sample.is_empty() && !item.seg.title.is_empty() {
+                    last.title_sample = item.seg.title.clone();
                 }
             }
         } else {
+            let display_app = friendly_app_with_site(item.seg);
             out.push(TimelineBlock {
                 start_sod: item.start_sod,
                 end_sod: item.end_sod,
                 duration_secs: item.dur,
-                category: item.cls.category,
-                category_id: item.cls.category_id.clone(),
-                state: item.cls.segment.state,
+                category: item.category,
+                category_id: Some(item.category_id.to_string()),
+                state: item.seg.state,
                 app_name: display_app,
-                app_exe: item.cls.segment.app.clone(),
-                project: item.cls.project.clone(),
-                domain: item.cls.segment.dom.clone(),
-                title_sample: item.cls.segment.title.clone(),
+                app_exe: item.seg.app.clone(),
+                project: item.project.map(str::to_string),
+                domain: item.seg.dom.clone(),
+                title_sample: item.seg.title.clone(),
                 is_deep_focus: is_deep,
-                is_distraction: item.cls.is_distraction,
+                is_distraction: item.is_distraction,
                 switches_inside: 0,
             });
         }
     }
 
-    // Count switches falling inside each timeline block
-    for block in &mut out {
-        let count = switch_ticks
-            .iter()
-            .filter(|t| t.sod >= block.start_sod && t.sod <= block.end_sod)
-            .count();
-        block.switches_inside = count.min(u16::MAX as usize) as u16;
+    // Count switches falling inside each timeline block via O(B log T) binary search
+    if !switch_ticks.is_empty() {
+        for block in &mut out {
+            let lo = switch_ticks.partition_point(|t| t.sod < block.start_sod);
+            let hi = switch_ticks[lo..].partition_point(|t| t.sod <= block.end_sod);
+            block.switches_inside = hi.min(u16::MAX as usize) as u16;
+        }
     }
 
     out
 }
 
 fn build_project_breakdowns(
-    norm: &[NormalizedSeg],
-    deep_blocks: &[DeepFocusBlock],
-    project_switches: &HashMap<String, u32>,
+    norm: &[NormalizedSeg<'_>],
+    project_switches: &HashMap<&str, u32>,
     total_active_secs: u32,
     rules: &RuleEngine,
 ) -> Vec<ProjectBreakdown> {
-    struct Acc {
+    struct Acc<'a> {
         total_secs: u32,
         deep_secs: u32,
-        cat_secs: HashMap<Category, u32>,
-        cat_id_secs: HashMap<String, u32>,
-        source_secs: HashMap<String, u32>,
+        cat_secs: [u32; 8],
+        cat_id_secs: HashMap<&'a str, u32>,
+        source_secs: HashMap<Cow<'a, str>, u32>,
     }
 
-    let mut map: HashMap<String, Acc> = HashMap::new();
+    let mut map: HashMap<&str, Acc<'_>> = HashMap::new();
 
     for item in norm {
         if !item.is_counted_active() {
             continue;
         }
-        let Some(proj) = item.cls.project.as_deref() else {
+        let Some(proj) = item.project else {
             continue;
         };
-        let acc = map.entry(proj.to_string()).or_insert_with(|| Acc {
+        let acc = map.entry(proj).or_insert_with(|| Acc {
             total_secs: 0,
             deep_secs: 0,
-            cat_secs: HashMap::new(),
+            cat_secs: [0u32; 8],
             cat_id_secs: HashMap::new(),
             source_secs: HashMap::new(),
         });
         acc.total_secs = acc.total_secs.saturating_add(item.dur);
-        if item.cls.segment.state == SegmentState::Active
-            && !item.cls.is_distraction
-            && overlaps_any_deep_block(item.start_ts, item.end_ts, deep_blocks)
-        {
+        if item.in_deep_block {
             acc.deep_secs = acc.deep_secs.saturating_add(item.dur);
         }
-        *acc.cat_secs.entry(item.cls.category).or_insert(0) += item.dur;
+        acc.cat_secs[item.category.index()] += item.dur;
         *acc.cat_id_secs
-            .entry(item.effective_category_id().to_string())
+            .entry(item.effective_category_id())
             .or_insert(0) += item.dur;
-        let src = friendly_source_label(&item.cls.segment);
+        let src = friendly_source_label_cow(item.seg);
         *acc.source_secs.entry(src).or_insert(0) += item.dur;
     }
 
@@ -803,34 +1544,37 @@ fn build_project_breakdowns(
     let mut rows: Vec<ProjectBreakdown> = map
         .into_iter()
         .map(|(name, acc)| {
-            let category = acc
-                .cat_secs
+            let meta = rules.project_meta(name);
+            let category = Category::ALL
                 .into_iter()
+                .filter_map(|c| {
+                    let s = acc.cat_secs[c.index()];
+                    (s > 0).then_some((c, s))
+                })
                 .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
                 .map(|(c, _)| c)
-                .or_else(|| {
-                    rules
-                        .project_meta(&name)
-                        .map(|m| m.category)
-                        .filter(|&c| c != Category::Uncategorized)
-                })
+                .or_else(|| meta.map(|m| m.category).filter(|&c| c != Category::Uncategorized))
                 .unwrap_or(Category::Engineering);
             let category_id = acc
                 .cat_id_secs
                 .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                .map(|(id, _)| id)
-                .or_else(|| rules.project_meta(&name).and_then(|m| m.category_id.clone()))
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(id, _)| id.to_string())
+                .or_else(|| meta.and_then(|m| m.category_id.clone()))
                 .or_else(|| Some(category.builtin_id().to_string()));
-            let mut sources: Vec<(String, u32)> = acc.source_secs.into_iter().collect();
-            sources.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let sources: Vec<String> = sources.into_iter().take(4).map(|(s, _)| s).collect();
+            let mut sources: Vec<(Cow<'_, str>, u32)> = acc.source_secs.into_iter().collect();
+            sources.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let sources: Vec<String> = sources
+                .into_iter()
+                .take(4)
+                .map(|(s, _)| s.into_owned())
+                .collect();
             let share_pct = ((acc.total_secs as u64 * 100 + denom / 2) / denom).min(100) as u8;
 
             ProjectBreakdown {
-                sensitive: rules.is_project_sensitive(&name),
-                switches: *project_switches.get(&name).unwrap_or(&0),
-                name,
+                sensitive: meta.is_some_and(|m| m.sensitive),
+                switches: *project_switches.get(name).unwrap_or(&0),
+                name: name.to_string(),
                 category,
                 category_id,
                 total_secs: acc.total_secs,
@@ -841,84 +1585,89 @@ fn build_project_breakdowns(
         })
         .collect();
 
-    rows.sort_by(|a, b| b.total_secs.cmp(&a.total_secs).then_with(|| a.name.cmp(&b.name)));
+    rows.sort_unstable_by(|a, b| b.total_secs.cmp(&a.total_secs).then_with(|| a.name.cmp(&b.name)));
     rows
 }
 
 fn build_app_breakdowns(
-    norm: &[NormalizedSeg],
+    norm: &[NormalizedSeg<'_>],
     app_switches: &HashMap<String, u32>,
 ) -> Vec<AppBreakdown> {
-    struct Acc {
-        app_exe: String,
+    struct Acc<'a> {
+        app_exe: &'a str,
         display_name: String,
         domain: Option<String>,
         total_secs: u32,
         run_count: u32,
-        cat_secs: HashMap<Category, u32>,
-        cat_id_secs: HashMap<String, u32>,
+        cat_secs: [u32; 8],
+        cat_id_secs: HashMap<&'a str, u32>,
         distraction_secs: u32,
         passive_secs: u32,
         best_hint_secs: u32,
-        best_hint: String,
-        proj_secs: HashMap<String, u32>,
+        best_hint_seg: Option<&'a ActivitySegment>,
+        proj_secs: HashMap<&'a str, u32>,
     }
 
-    let mut map: HashMap<String, Acc> = HashMap::new();
-    let mut prev_key: Option<String> = None;
+    let mut map: HashMap<String, Acc<'_>> = HashMap::new();
+    let mut prev_key: Option<Cow<'_, str>> = None;
 
     for item in norm {
         if !item.is_counted_active() {
             prev_key = None;
             continue;
         }
-        let key = app_group_key(&item.cls);
-        let display = friendly_app_with_site(&item.cls.segment);
-        let eff_dom = if is_browser_exe(&item.cls.segment.app.to_ascii_lowercase()) {
-            effective_browser_domain(&item.cls.segment).map(crate::rules::normalize_domain)
+        let key = app_group_key_cow(item.seg);
+        let is_new_run = prev_key.as_deref() != Some(key.as_ref());
+
+        let acc = if let Some(existing) = map.get_mut(key.as_ref()) {
+            if existing.domain.is_none() && is_browser_exe_ci(&item.seg.app) {
+                existing.domain =
+                    effective_browser_domain(item.seg).map(crate::rules::normalize_domain);
+            }
+            existing
         } else {
-            None
+            let display = friendly_app_with_site(item.seg);
+            let eff_dom = if is_browser_exe_ci(&item.seg.app) {
+                effective_browser_domain(item.seg).map(crate::rules::normalize_domain)
+            } else {
+                None
+            };
+            map.entry(key.clone().into_owned()).or_insert_with(|| Acc {
+                app_exe: &item.seg.app,
+                display_name: display,
+                domain: eff_dom,
+                total_secs: 0,
+                run_count: 0,
+                cat_secs: [0u32; 8],
+                cat_id_secs: HashMap::new(),
+                distraction_secs: 0,
+                passive_secs: 0,
+                best_hint_secs: 0,
+                best_hint_seg: None,
+                proj_secs: HashMap::new(),
+            })
         };
-        let is_new_run = prev_key.as_deref() != Some(key.as_str());
 
-        let acc = map.entry(key.clone()).or_insert_with(|| Acc {
-            app_exe: item.cls.segment.app.clone(),
-            display_name: display,
-            domain: eff_dom.clone(),
-            total_secs: 0,
-            run_count: 0,
-            cat_secs: HashMap::new(),
-            cat_id_secs: HashMap::new(),
-            distraction_secs: 0,
-            passive_secs: 0,
-            best_hint_secs: 0,
-            best_hint: String::new(),
-            proj_secs: HashMap::new(),
-        });
-
-        if acc.domain.is_none() && eff_dom.is_some() {
-            acc.domain = eff_dom;
-        }
         acc.total_secs = acc.total_secs.saturating_add(item.dur);
         if is_new_run {
             acc.run_count = acc.run_count.saturating_add(1);
         }
-        *acc.cat_secs.entry(item.cls.category).or_insert(0) += item.dur;
+        acc.cat_secs[item.category.index()] += item.dur;
         *acc.cat_id_secs
-            .entry(item.effective_category_id().to_string())
+            .entry(item.effective_category_id())
             .or_insert(0) += item.dur;
-        if item.cls.is_distraction {
+        if item.is_distraction {
             acc.distraction_secs = acc.distraction_secs.saturating_add(item.dur);
         }
-        if item.cls.segment.state.is_passive_or_meeting() {
+        if item.seg.state.is_passive_or_meeting() {
             acc.passive_secs = acc.passive_secs.saturating_add(item.dur);
         }
-        if !item.cls.segment.title.is_empty() && item.dur >= acc.best_hint_secs {
+        if !item.seg.title.is_empty() && item.dur >= acc.best_hint_secs {
             acc.best_hint_secs = item.dur;
-            acc.best_hint = extract_concise_hint(&item.cls.segment);
+            acc.best_hint_seg = Some(item.seg);
         }
-        if let Some(p) = item.cls.project.as_deref() {
-            *acc.proj_secs.entry(p.to_string()).or_insert(0) += item.dur;
+        if let Some(p) = item.project {
+            *acc.proj_secs.entry(p).or_insert(0) += item.dur;
         }
 
         prev_key = Some(key);
@@ -927,17 +1676,20 @@ fn build_app_breakdowns(
     let mut rows: Vec<AppBreakdown> = map
         .into_iter()
         .map(|(key, acc)| {
-            let category = acc
-                .cat_secs
+            let category = Category::ALL
                 .into_iter()
+                .filter_map(|c| {
+                    let s = acc.cat_secs[c.index()];
+                    (s > 0).then_some((c, s))
+                })
                 .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
                 .map(|(c, _)| c)
                 .unwrap_or(Category::Uncategorized);
             let category_id = acc
                 .cat_id_secs
                 .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                .map(|(id, _)| id)
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(id, _)| id.to_string())
                 .or_else(|| Some(category.builtin_id().to_string()));
             let avg_span_secs = if acc.run_count > 0 {
                 acc.total_secs / acc.run_count
@@ -951,11 +1703,15 @@ fn build_app_breakdowns(
             let project = acc
                 .proj_secs
                 .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                .map(|(p, _)| p);
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(p, _)| p.to_string());
+            let top_hint = acc
+                .best_hint_seg
+                .map(extract_concise_hint)
+                .unwrap_or_default();
 
             AppBreakdown {
-                app_exe: acc.app_exe,
+                app_exe: acc.app_exe.to_string(),
                 display_name: acc.display_name,
                 domain: acc.domain,
                 category,
@@ -965,13 +1721,13 @@ fn build_app_breakdowns(
                 switches,
                 is_distraction: acc.distraction_secs * 2 >= acc.total_secs.max(1),
                 is_passive_media: acc.passive_secs * 2 >= acc.total_secs.max(1),
-                top_hint: acc.best_hint,
+                top_hint,
                 project,
             }
         })
         .collect();
 
-    rows.sort_by(|a, b| {
+    rows.sort_unstable_by(|a, b| {
         b.total_secs
             .cmp(&a.total_secs)
             .then_with(|| a.display_name.cmp(&b.display_name))
@@ -979,6 +1735,7 @@ fn build_app_breakdowns(
     rows
 }
 
+#[inline]
 pub(crate) fn effective_browser_domain(seg: &ActivitySegment) -> Option<&str> {
     seg.dom
         .as_deref()
@@ -986,97 +1743,117 @@ pub(crate) fn effective_browser_domain(seg: &ActivitySegment) -> Option<&str> {
         .or_else(|| crate::rules::infer_domain_from_title(&seg.title))
 }
 
-fn app_group_key(cls: &ClassifiedSegment) -> String {
-    let exe = cls.segment.app.to_ascii_lowercase();
-    if is_browser_exe(&exe) {
-        if let Some(dom) = effective_browser_domain(&cls.segment) {
-            let site = friendly_site_name(dom);
-            return format!("{exe}::{}", site.to_ascii_lowercase());
+#[inline]
+fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_ascii_lowercase())
+    }
+}
+
+fn app_group_key_cow(seg: &ActivitySegment) -> Cow<'_, str> {
+    let exe = ascii_lower_cow(&seg.app);
+    if is_browser_exe_ci(&exe) {
+        if let Some(dom) = effective_browser_domain(seg) {
+            let site = friendly_site_name_cow(dom);
+            let mut key = String::with_capacity(exe.len() + 2 + site.len());
+            key.push_str(&exe);
+            key.push_str("::");
+            key.push_str(&site.to_ascii_lowercase());
+            return Cow::Owned(key);
         }
     }
     exe
 }
 
-fn is_browser_exe(exe_lower: &str) -> bool {
-    matches!(
-        exe_lower,
-        "msedge.exe"
-            | "chrome.exe"
-            | "firefox.exe"
-            | "brave.exe"
-            | "arc.exe"
-            | "vivaldi.exe"
-            | "opera.exe"
-            | "zen.exe"
-    )
+#[inline]
+fn is_browser_exe_ci(exe: &str) -> bool {
+    exe.eq_ignore_ascii_case("msedge.exe")
+        || exe.eq_ignore_ascii_case("chrome.exe")
+        || exe.eq_ignore_ascii_case("firefox.exe")
+        || exe.eq_ignore_ascii_case("brave.exe")
+        || exe.eq_ignore_ascii_case("arc.exe")
+        || exe.eq_ignore_ascii_case("vivaldi.exe")
+        || exe.eq_ignore_ascii_case("opera.exe")
+        || exe.eq_ignore_ascii_case("zen.exe")
 }
 
-fn friendly_site_name(dom: &str) -> String {
-    let d = dom.trim().to_ascii_lowercase();
-    let d = d.strip_prefix("www.").unwrap_or(&d);
-    match d {
-        "github.com" => "GitHub".into(),
-        "gitlab.com" => "GitLab".into(),
-        "docs.rs" => "Docs.rs".into(),
-        "learn.microsoft.com" => "Microsoft Learn".into(),
-        "developer.mozilla.org" => "MDN".into(),
-        "stackoverflow.com" => "Stack Overflow".into(),
-        "bilibili.com" => "Bilibili".into(),
-        "youtube.com" | "youtu.be" => "YouTube".into(),
-        "zhihu.com" => "知乎".into(),
-        "chatgpt.com" | "chat.openai.com" => "ChatGPT".into(),
-        "claude.ai" => "Claude".into(),
-        "gemini.google.com" => "Gemini".into(),
-        "figma.com" => "Figma".into(),
-        "notion.so" => "Notion".into(),
-        "linear.app" => "Linear".into(),
-        "linux.do" => "LINUX DO".into(),
-        other => other.to_string(),
+fn friendly_site_name_cow(dom: &str) -> Cow<'_, str> {
+    let norm = crate::rules::normalize_domain_cow(dom);
+    let mapped = match norm.as_ref() {
+        "github.com" => Some("GitHub"),
+        "gitlab.com" => Some("GitLab"),
+        "docs.rs" => Some("Docs.rs"),
+        "learn.microsoft.com" => Some("Microsoft Learn"),
+        "developer.mozilla.org" => Some("MDN"),
+        "stackoverflow.com" => Some("Stack Overflow"),
+        "bilibili.com" => Some("Bilibili"),
+        "youtube.com" | "youtu.be" => Some("YouTube"),
+        "zhihu.com" => Some("知乎"),
+        "chatgpt.com" | "chat.openai.com" => Some("ChatGPT"),
+        "claude.ai" => Some("Claude"),
+        "gemini.google.com" => Some("Gemini"),
+        "figma.com" => Some("Figma"),
+        "notion.so" => Some("Notion"),
+        "linear.app" => Some("Linear"),
+        "linux.do" => Some("LINUX DO"),
+        _ => None,
+    };
+    match mapped {
+        Some(s) => Cow::Borrowed(s),
+        None => norm,
     }
 }
 
 pub(crate) fn friendly_app_with_site(seg: &ActivitySegment) -> String {
-    let exe_lower = seg.app.to_ascii_lowercase();
-    let base = if exe_lower == "daydial.exe" {
+    let base = if seg.app.eq_ignore_ascii_case("daydial.exe") {
         "DayDial"
-    } else if exe_lower == "trace.exe" {
+    } else if seg.app.eq_ignore_ascii_case("trace.exe") {
         "Trace"
     } else if seg.name.trim().is_empty() {
         seg.app.as_str()
     } else {
         seg.name.as_str()
     };
-    if is_browser_exe(&exe_lower) {
+    if is_browser_exe_ci(&seg.app) {
         if let Some(dom) = effective_browser_domain(seg) {
-            return format!("{base} · {}", friendly_site_name(dom));
+            let site = friendly_site_name_cow(dom);
+            let mut out = String::with_capacity(base.len() + 5 + site.len());
+            out.push_str(base);
+            out.push_str(" · ");
+            out.push_str(&site);
+            return out;
         }
     }
     base.to_string()
 }
 
-fn friendly_source_label(seg: &ActivitySegment) -> String {
-    let exe = seg.app.to_ascii_lowercase();
-    if exe == "daydial.exe" {
-        return "DayDial".into();
+fn friendly_source_label_cow(seg: &ActivitySegment) -> Cow<'_, str> {
+    if seg.app.eq_ignore_ascii_case("daydial.exe") {
+        return Cow::Borrowed("DayDial");
     }
-    if exe == "trace.exe" {
-        return "Trace".into();
+    if seg.app.eq_ignore_ascii_case("trace.exe") {
+        return Cow::Borrowed("Trace");
     }
-    if matches!(
-        exe.as_str(),
-        "windowsterminal.exe" | "pwsh.exe" | "powershell.exe" | "cmd.exe" | "alacritty.exe" | "wezterm-gui.exe"
-    ) {
-        return "终端".into();
+    if seg.app.eq_ignore_ascii_case("windowsterminal.exe")
+        || seg.app.eq_ignore_ascii_case("pwsh.exe")
+        || seg.app.eq_ignore_ascii_case("powershell.exe")
+        || seg.app.eq_ignore_ascii_case("cmd.exe")
+        || seg.app.eq_ignore_ascii_case("alacritty.exe")
+        || seg.app.eq_ignore_ascii_case("wezterm-gui.exe")
+    {
+        return Cow::Borrowed("终端");
     }
-    if is_browser_exe(&exe) {
+    if is_browser_exe_ci(&seg.app) {
         if let Some(dom) = effective_browser_domain(seg) {
-            return friendly_site_name(dom);
+            return friendly_site_name_cow(dom);
         }
     }
     if seg.name.trim().is_empty() {
-        seg.app.clone()
+        Cow::Borrowed(seg.app.as_str())
     } else {
-        seg.name.clone()
+        Cow::Borrowed(seg.name.as_str())
     }
 }
 
@@ -1125,8 +1902,28 @@ fn distribute_hourly(buckets: &mut [u32; 24], start_sod: u32, end_sod: u32) {
     }
 }
 
+/// Build compact `DailyPeriodCache` breakdown from a computed `DaySummary`.
+pub(crate) fn period_detail_from_day(day: &DaySummary) -> DailyPeriodCache {
+    DailyPeriodCache {
+        away_secs: day.away_secs,
+        focus_interruptions: day.focus_interruptions,
+        longest_deep: day.longest_deep.clone(),
+        projects: day.projects.clone(),
+        apps: day.apps.clone(),
+    }
+}
+
 /// Convert a computed `DaySummary` into a compact `DailyCacheEntry` for `cache/daily_summaries.json`.
 pub fn summarize_for_cache(day: &DaySummary, file_len: u64, mtime_secs: i64) -> DailyCacheEntry {
+    summarize_for_cache_inner(day, file_len, mtime_secs, true)
+}
+
+pub(crate) fn summarize_for_cache_inner(
+    day: &DaySummary,
+    file_len: u64,
+    mtime_secs: i64,
+    include_period_detail: bool,
+) -> DailyCacheEntry {
     let (longest_deep_secs, longest_deep_start_sod, longest_deep_end_sod) = day
         .longest_deep
         .as_ref()
@@ -1140,6 +1937,7 @@ pub fn summarize_for_cache(day: &DaySummary, file_len: u64, mtime_secs: i64) -> 
         .collect();
 
     let mini_ribbon = build_mini_ribbon(&day.timeline);
+    let period_detail = include_period_detail.then(|| period_detail_from_day(day));
 
     DailyCacheEntry {
         file_len,
@@ -1161,6 +1959,7 @@ pub fn summarize_for_cache(day: &DaySummary, file_len: u64, mtime_secs: i64) -> 
         category_secs: day.category_secs.clone(),
         top_projects,
         mini_ribbon,
+        period_detail,
     }
 }
 
@@ -1180,9 +1979,9 @@ pub fn build_mini_ribbon(timeline: &[TimelineBlock]) -> Vec<(u32, u32, Category)
         ribbon.push((tb.start_sod, tb.end_sod, tb.category));
     }
     if ribbon.len() > 24 {
-        ribbon.sort_by_key(|&(s, e, _)| std::cmp::Reverse(e.saturating_sub(s)));
+        ribbon.sort_unstable_by_key(|&(s, e, _)| std::cmp::Reverse(e.saturating_sub(s)));
         ribbon.truncate(24);
-        ribbon.sort_by_key(|&(s, _, _)| s);
+        ribbon.sort_unstable_by_key(|&(s, _, _)| s);
     }
     ribbon
 }
@@ -1229,11 +2028,12 @@ pub fn build_rhythm_with_goal(
     let streak_min_deep_secs: u32 = daily_deep_goal_secs.max(600);
 
     let start_date = anchor - Duration::days(WINDOW_DAYS - 1);
-    let anchor_str = anchor.format("%Y-%m-%d").to_string();
-    let today_cache = summarize_for_cache(today, 0, 0);
+    let anchor_str = format_ymd(anchor);
+    let today_cache = summarize_for_cache_inner(today, 0, 0, false);
 
     let mut heatmap = Vec::with_capacity(WINDOW_DAYS as usize);
-    let mut day_entries: Vec<(NaiveDate, DailyCacheEntry)> = Vec::with_capacity(WINDOW_DAYS as usize);
+    let mut day_entries: Vec<(NaiveDate, Option<&DailyCacheEntry>)> =
+        Vec::with_capacity(WINDOW_DAYS as usize);
 
     let mut total_active_secs: u64 = 0;
     let mut total_deep_secs: u64 = 0;
@@ -1241,35 +2041,60 @@ pub fn build_rhythm_with_goal(
 
     for offset in 0..WINDOW_DAYS {
         let d = start_date + Duration::days(offset);
-        let ds = d.format("%Y-%m-%d").to_string();
-        let entry = if ds == today.date {
-            today_cache.clone()
-        } else {
-            cache.days.get(&ds).cloned().unwrap_or_default()
+        let ymd_buf = YmdBuf::from_date(d);
+        let ds_fallback;
+        let ds_ref: &str = match &ymd_buf {
+            Some(b) => b.as_str(),
+            None => {
+                ds_fallback = d.format("%Y-%m-%d").to_string();
+                &ds_fallback
+            }
         };
 
-        total_active_secs += entry.active_secs as u64;
-        total_deep_secs += entry.deep_focus_secs as u64;
-        if entry.active_secs > 0 {
-            active_day_count += 1;
-        }
+        let entry_opt: Option<&DailyCacheEntry> = if ds_ref == today.date {
+            Some(&today_cache)
+        } else {
+            cache.days.get(ds_ref)
+        };
 
-        let cell = HeatmapDay {
-            date: ds,
-            weekday_mon0: d.weekday().num_days_from_monday() as u8,
-            active_secs: entry.active_secs,
-            deep_focus_secs: entry.deep_focus_secs,
-            longest_deep_secs: entry.longest_deep_secs,
-            longest_deep_start_sod: entry.longest_deep_start_sod,
-            longest_deep_end_sod: entry.longest_deep_end_sod,
-            context_switches: entry.context_switches,
-            focus_score: entry.focus_score,
-            intensity_level: heatmap_intensity_level(entry.deep_focus_secs),
-            top_projects: entry.top_projects.clone(),
-            mini_ribbon: entry.mini_ribbon.clone(),
+        let cell = if let Some(entry) = entry_opt {
+            total_active_secs += entry.active_secs as u64;
+            total_deep_secs += entry.deep_focus_secs as u64;
+            if entry.active_secs > 0 {
+                active_day_count += 1;
+            }
+            HeatmapDay {
+                date: ds_ref.to_string(),
+                weekday_mon0: d.weekday().num_days_from_monday() as u8,
+                active_secs: entry.active_secs,
+                deep_focus_secs: entry.deep_focus_secs,
+                longest_deep_secs: entry.longest_deep_secs,
+                longest_deep_start_sod: entry.longest_deep_start_sod,
+                longest_deep_end_sod: entry.longest_deep_end_sod,
+                context_switches: entry.context_switches,
+                focus_score: entry.focus_score,
+                intensity_level: heatmap_intensity_level(entry.deep_focus_secs),
+                top_projects: entry.top_projects.clone(),
+                mini_ribbon: entry.mini_ribbon.clone(),
+            }
+        } else {
+            HeatmapDay {
+                date: ds_ref.to_string(),
+                weekday_mon0: d.weekday().num_days_from_monday() as u8,
+                active_secs: 0,
+                deep_focus_secs: 0,
+                longest_deep_secs: 0,
+                longest_deep_start_sod: 0,
+                longest_deep_end_sod: 0,
+                context_switches: 0,
+                focus_score: 0,
+                intensity_level: 0,
+                top_projects: Vec::new(),
+                mini_ribbon: Vec::new(),
+            }
         };
         heatmap.push(cell);
-        day_entries.push((d, entry));
+        day_entries.push((d, entry_opt));
     }
 
     // Streaks (consecutive days with deep_focus_secs >= configured daily_deep_goal_secs)
@@ -1320,14 +2145,14 @@ pub fn build_rhythm_with_goal(
     let recent_start = anchor - Duration::days(29);
     let mut chrono_samples: Vec<&DailyCacheEntry> = day_entries
         .iter()
-        .filter(|(d, e)| *d >= recent_start && e.active_secs > 0)
-        .map(|(_, e)| e)
+        .filter_map(|(d, e)| (*d >= recent_start).then_some(*e).flatten())
+        .filter(|e| e.active_secs > 0)
         .collect();
     if chrono_samples.is_empty() {
         chrono_samples = day_entries
             .iter()
-            .filter(|(_, e)| e.active_secs > 0)
-            .map(|(_, e)| e)
+            .filter_map(|(_, e)| *e)
+            .filter(|e| e.active_secs > 0)
             .collect();
     }
 
@@ -1339,29 +2164,21 @@ pub fn build_rhythm_with_goal(
     if !chrono_samples.is_empty() {
         let denom = chrono_samples.len() as u64;
         for h in 0..24usize {
-            let sum_active: u64 = chrono_samples
-                .iter()
-                .map(|e| e.hourly_active_secs[h] as u64)
-                .sum();
-            let sum_deep: u64 = chrono_samples
-                .iter()
-                .map(|e| e.hourly_deep_secs[h] as u64)
-                .sum();
+            let mut sum_active: u64 = 0;
+            let mut sum_deep: u64 = 0;
+            let mut sum_sw_x10: u64 = 0;
+            for e in &chrono_samples {
+                let ha = e.hourly_active_secs[h];
+                sum_active += ha as u64;
+                sum_deep += e.hourly_deep_secs[h] as u64;
+                if e.active_secs > 0 && ha > 0 {
+                    let share = ha as f64 / e.active_secs as f64;
+                    sum_sw_x10 += (e.context_switches as f64 * share * 10.0).round() as u64;
+                }
+            }
             let avg_active_mins = ((sum_active / denom) / 60).min(60) as u16;
             let avg_deep_mins = ((sum_deep / denom) / 60).min(60) as u16;
 
-            // Proportional switch density estimate per active hour
-            let sum_sw_x10: u64 = chrono_samples
-                .iter()
-                .map(|e| {
-                    if e.active_secs == 0 || e.hourly_active_secs[h] == 0 {
-                        0
-                    } else {
-                        let share = e.hourly_active_secs[h] as f64 / e.active_secs as f64;
-                        (e.context_switches as f64 * share * 10.0).round() as u64
-                    }
-                })
-                .sum();
             chronotype[h] = ChronotypeHour {
                 hour: h as u8,
                 avg_active_mins,
@@ -1395,7 +2212,7 @@ pub fn build_rhythm_with_goal(
     };
 
     // Last 8 ISO weeks Deep vs Normal vs Distraction trends
-    let weekly_trends = build_weekly_trends(anchor, &day_entries);
+    let weekly_trends = build_weekly_trends(anchor, start_date, &day_entries);
 
     let avg_daily_active_secs = if active_day_count > 0 {
         (total_active_secs / active_day_count).min(u32::MAX as u64) as u32
@@ -1405,7 +2222,7 @@ pub fn build_rhythm_with_goal(
 
     RhythmSummary {
         anchor_date: anchor_str,
-        start_date: start_date.format("%Y-%m-%d").to_string(),
+        start_date: format_ymd(start_date),
         current_streak_days,
         longest_streak_days,
         personal_best,
@@ -1423,7 +2240,8 @@ pub fn build_rhythm_with_goal(
 
 fn build_weekly_trends(
     anchor: NaiveDate,
-    day_entries: &[(NaiveDate, DailyCacheEntry)],
+    start_date: NaiveDate,
+    day_entries: &[(NaiveDate, Option<&DailyCacheEntry>)],
 ) -> Vec<WeeklyTrendPoint> {
     let anchor_mon = anchor - Duration::days(anchor.weekday().num_days_from_monday() as i64);
     let mut trends = Vec::with_capacity(8);
@@ -1440,14 +2258,18 @@ fn build_weekly_trends(
         let mut score_sum: u32 = 0;
         let mut score_days: u32 = 0;
 
-        for (d, e) in day_entries {
-            if *d >= mon && *d <= sun {
-                active_secs = active_secs.saturating_add(e.active_secs);
-                deep_secs = deep_secs.saturating_add(e.deep_focus_secs);
-                distraction_secs = distraction_secs.saturating_add(e.distraction_secs);
-                if e.active_secs >= 300 {
-                    score_sum += e.focus_score as u32;
-                    score_days += 1;
+        let lo_off = (mon - start_date).num_days().max(0) as usize;
+        let hi_off = ((sun - start_date).num_days() + 1).clamp(0, day_entries.len() as i64) as usize;
+        if lo_off < hi_off {
+            for (_, entry_opt) in &day_entries[lo_off..hi_off] {
+                if let Some(e) = entry_opt {
+                    active_secs = active_secs.saturating_add(e.active_secs);
+                    deep_secs = deep_secs.saturating_add(e.deep_focus_secs);
+                    distraction_secs = distraction_secs.saturating_add(e.distraction_secs);
+                    if e.active_secs >= 300 {
+                        score_sum += e.focus_score as u32;
+                        score_days += 1;
+                    }
                 }
             }
         }
@@ -1526,6 +2348,53 @@ pub fn period_date_range(
     (cal_start, cal_end.min(eff_cap))
 }
 
+/// Zero-copy borrowed per-day view consumed by `compute_period_summary_from_views`
+/// so period rollups can read seamlessly from live `DaySummary` OR cached `DailyCacheEntry`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DayPeriodView<'a> {
+    pub active_secs: u32,
+    pub deep_focus_secs: u32,
+    pub distraction_secs: u32,
+    pub away_secs: u32,
+    pub context_switches: u32,
+    pub focus_interruptions: u32,
+    pub longest_deep: Option<&'a DeepFocusBlock>,
+    pub projects: &'a [ProjectBreakdown],
+    pub apps: &'a [AppBreakdown],
+}
+
+impl<'a> DayPeriodView<'a> {
+    #[inline]
+    pub(crate) fn from_day(day: &'a DaySummary) -> Self {
+        Self {
+            active_secs: day.active_secs,
+            deep_focus_secs: day.deep_focus_secs,
+            distraction_secs: day.distraction_secs,
+            away_secs: day.away_secs,
+            context_switches: day.context_switches,
+            focus_interruptions: day.focus_interruptions,
+            longest_deep: day.longest_deep.as_ref(),
+            projects: &day.projects,
+            apps: &day.apps,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_cache(entry: &'a DailyCacheEntry, detail: &'a DailyPeriodCache) -> Self {
+        Self {
+            active_secs: entry.active_secs,
+            deep_focus_secs: entry.deep_focus_secs,
+            distraction_secs: entry.distraction_secs,
+            away_secs: detail.away_secs,
+            context_switches: entry.context_switches,
+            focus_interruptions: detail.focus_interruptions,
+            longest_deep: detail.longest_deep.as_ref(),
+            projects: &detail.projects,
+            apps: &detail.apps,
+        }
+    }
+}
+
 /// Aggregate analyzed daily summaries into a multi-day `PeriodSummary` (`Week` or `Month`).
 /// Produces a full calendar `daily_bars` strip (7 Mon–Sun bars for `Week`, 28–31 bars for `Month`)
 /// while aggregating metrics, projects, and apps across `start_date..=end_date` (capped at `cap_today`).
@@ -1536,6 +2405,21 @@ pub fn compute_period_summary(
     day_summaries: &BTreeMap<NaiveDate, DaySummary>,
     rules: &RuleEngine,
 ) -> PeriodSummary {
+    compute_period_summary_from_lookup(scope, anchor, cap_today, rules, |d| {
+        day_summaries.get(&d).map(DayPeriodView::from_day)
+    })
+}
+
+pub(crate) fn compute_period_summary_from_lookup<'a, F>(
+    scope: PeriodScope,
+    anchor: NaiveDate,
+    cap_today: NaiveDate,
+    rules: &RuleEngine,
+    mut lookup: F,
+) -> PeriodSummary
+where
+    F: FnMut(NaiveDate) -> Option<DayPeriodView<'a>>,
+{
     const WEEKDAY_ZH: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
     let (cal_start, cal_end) = period_calendar_frame(scope, anchor);
@@ -1548,42 +2432,43 @@ pub fn compute_period_summary(
     let mut away_secs: u32 = 0;
     let mut context_switches: u32 = 0;
     let mut focus_interruptions: u32 = 0;
-    let mut longest_deep_block: Option<DeepFocusBlock> = None;
+    let mut longest_deep_block: Option<&'a DeepFocusBlock> = None;
     let mut longest_deep_date: Option<String> = None;
 
-    struct ProjAcc {
-        name: String,
+    struct ProjAcc<'a> {
+        name: &'a str,
         total_secs: u32,
         deep_secs: u32,
         switches: u32,
-        cat_secs: HashMap<(Category, Option<String>), u32>,
-        sources: Vec<String>,
+        cat_secs: HashMap<(Category, Option<&'a str>), u32>,
+        sources: Vec<&'a str>,
         sensitive: bool,
     }
 
-    struct AppAcc {
-        app_exe: String,
-        display_name: String,
-        domain: Option<String>,
+    struct AppAcc<'a> {
+        app_exe: &'a str,
+        display_name: &'a str,
+        domain: Option<&'a str>,
         total_secs: u32,
         weighted_span_num: u64,
         switches: u32,
         distraction_secs: u32,
         passive_secs: u32,
-        cat_secs: HashMap<(Category, Option<String>), u32>,
+        cat_secs: HashMap<(Category, Option<&'a str>), u32>,
         best_hint_secs: u32,
-        best_hint: String,
+        best_hint: &'a str,
         best_proj_secs: u32,
-        project: Option<String>,
+        project: Option<&'a str>,
     }
 
-    let mut proj_map: HashMap<String, ProjAcc> = HashMap::new();
-    let mut app_map: HashMap<String, AppAcc> = HashMap::new();
-    let mut daily_bars = Vec::new();
+    let mut proj_map: HashMap<String, ProjAcc<'a>> = HashMap::new();
+    let mut app_map: HashMap<String, AppAcc<'a>> = HashMap::new();
+    let total_cal_days = ((cal_end - cal_start).num_days().max(0) + 1) as usize;
+    let mut daily_bars = Vec::with_capacity(total_cal_days);
 
     let mut cur = cal_start;
     while cur <= cal_end {
-        let ds = cur.format("%Y-%m-%d").to_string();
+        let ds = format_ymd(cur);
         let label = match scope {
             PeriodScope::Week => WEEKDAY_ZH[cur.weekday().num_days_from_monday() as usize].into(),
             PeriodScope::Month => cur.day().to_string(),
@@ -1595,7 +2480,7 @@ pub fn compute_period_summary(
         let mut bar_dist = 0u32;
 
         if cur <= end_date {
-            if let Some(day) = day_summaries.get(&cur) {
+            if let Some(day) = lookup(cur) {
                 bar_active = day.active_secs;
                 bar_deep = day.deep_focus_secs;
                 bar_dist = day.distraction_secs;
@@ -1609,70 +2494,95 @@ pub fn compute_period_summary(
                 context_switches = context_switches.saturating_add(day.context_switches);
                 focus_interruptions = focus_interruptions.saturating_add(day.focus_interruptions);
 
-                if let Some(ref best) = day.longest_deep {
+                if let Some(best) = day.longest_deep {
                     let take = longest_deep_block
-                        .as_ref()
                         .is_none_or(|prev| best.focus_secs >= prev.focus_secs);
                     if take {
-                        longest_deep_block = Some(best.clone());
+                        longest_deep_block = Some(best);
                         longest_deep_date = Some(ds.clone());
                     }
                 }
 
-                for p in &day.projects {
-                    let key = p.name.trim().to_lowercase();
-                    if key.is_empty() {
+                for p in day.projects {
+                    let key_trimmed = p.name.trim();
+                    if key_trimmed.is_empty() {
                         continue;
                     }
-                    let entry = proj_map.entry(key).or_insert_with(|| ProjAcc {
-                        name: p.name.clone(),
-                        total_secs: 0,
-                        deep_secs: 0,
-                        switches: 0,
-                        cat_secs: HashMap::new(),
-                        sources: Vec::new(),
-                        sensitive: p.sensitive || rules.is_project_sensitive(&p.name),
-                    });
+                    let key_cow = if key_trimmed.is_ascii()
+                        && key_trimmed.bytes().all(|b| !b.is_ascii_uppercase())
+                    {
+                        Cow::Borrowed(key_trimmed)
+                    } else {
+                        Cow::Owned(key_trimmed.to_lowercase())
+                    };
+                    let entry = if let Some(existing) = proj_map.get_mut(key_cow.as_ref()) {
+                        existing
+                    } else {
+                        proj_map
+                            .entry(key_cow.into_owned())
+                            .or_insert_with(|| ProjAcc {
+                                name: p.name.as_str(),
+                                total_secs: 0,
+                                deep_secs: 0,
+                                switches: 0,
+                                cat_secs: HashMap::new(),
+                                sources: Vec::new(),
+                                sensitive: p.sensitive || rules.is_project_sensitive(&p.name),
+                            })
+                    };
                     entry.total_secs = entry.total_secs.saturating_add(p.total_secs);
                     entry.deep_secs = entry.deep_secs.saturating_add(p.deep_secs);
                     entry.switches = entry.switches.saturating_add(p.switches);
                     entry.sensitive |= p.sensitive;
                     *entry
                         .cat_secs
-                        .entry((p.category, p.category_id.clone()))
+                        .entry((p.category, p.category_id.as_deref()))
                         .or_insert(0) += p.total_secs;
                     for src in &p.sources {
-                        if !entry.sources.contains(src) && entry.sources.len() < 6 {
-                            entry.sources.push(src.clone());
+                        let s = src.as_str();
+                        if !entry.sources.contains(&s) && entry.sources.len() < 6 {
+                            entry.sources.push(s);
                         }
                     }
                 }
 
-                for a in &day.apps {
-                    let dom_key = a
+                for a in day.apps {
+                    let exe_cow = ascii_lower_cow(&a.app_exe);
+                    let key_cow: Cow<'_, str> = match a
                         .domain
                         .as_deref()
-                        .map(|d| d.trim().to_ascii_lowercase())
-                        .filter(|d| !d.is_empty());
-                    let key = match &dom_key {
-                        Some(d) => format!("{}::{d}", a.app_exe.to_ascii_lowercase()),
-                        None => a.app_exe.to_ascii_lowercase(),
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                    {
+                        Some(d) => {
+                            let d_cow = ascii_lower_cow(d);
+                            let mut k = String::with_capacity(exe_cow.len() + 2 + d_cow.len());
+                            k.push_str(&exe_cow);
+                            k.push_str("::");
+                            k.push_str(&d_cow);
+                            Cow::Owned(k)
+                        }
+                        None => exe_cow,
                     };
-                    let entry = app_map.entry(key).or_insert_with(|| AppAcc {
-                        app_exe: a.app_exe.clone(),
-                        display_name: a.display_name.clone(),
-                        domain: a.domain.clone(),
-                        total_secs: 0,
-                        weighted_span_num: 0,
-                        switches: 0,
-                        distraction_secs: 0,
-                        passive_secs: 0,
-                        cat_secs: HashMap::new(),
-                        best_hint_secs: 0,
-                        best_hint: String::new(),
-                        best_proj_secs: 0,
-                        project: None,
-                    });
+                    let entry = if let Some(existing) = app_map.get_mut(key_cow.as_ref()) {
+                        existing
+                    } else {
+                        app_map.entry(key_cow.into_owned()).or_insert_with(|| AppAcc {
+                            app_exe: a.app_exe.as_str(),
+                            display_name: a.display_name.as_str(),
+                            domain: a.domain.as_deref(),
+                            total_secs: 0,
+                            weighted_span_num: 0,
+                            switches: 0,
+                            distraction_secs: 0,
+                            passive_secs: 0,
+                            cat_secs: HashMap::new(),
+                            best_hint_secs: 0,
+                            best_hint: "",
+                            best_proj_secs: 0,
+                            project: None,
+                        })
+                    };
                     entry.total_secs = entry.total_secs.saturating_add(a.total_secs);
                     entry.weighted_span_num = entry
                         .weighted_span_num
@@ -1686,16 +2596,16 @@ pub fn compute_period_summary(
                     }
                     *entry
                         .cat_secs
-                        .entry((a.category, a.category_id.clone()))
+                        .entry((a.category, a.category_id.as_deref()))
                         .or_insert(0) += a.total_secs;
                     if !a.top_hint.trim().is_empty() && a.total_secs >= entry.best_hint_secs {
                         entry.best_hint_secs = a.total_secs;
-                        entry.best_hint = a.top_hint.clone();
+                        entry.best_hint = a.top_hint.as_str();
                     }
-                    if let Some(ref proj) = a.project {
+                    if let Some(proj) = a.project.as_deref() {
                         if a.total_secs >= entry.best_proj_secs {
                             entry.best_proj_secs = a.total_secs;
-                            entry.project = Some(proj.clone());
+                            entry.project = Some(proj);
                         }
                     }
                 }
@@ -1722,7 +2632,7 @@ pub fn compute_period_summary(
                 .into_iter()
                 .max_by(|(k1, v1), (k2, v2)| v1.cmp(v2).then_with(|| k2.0.cmp(&k1.0)))
                 .map(|(k, _)| k);
-            let (category, category_id) = match rules.project_meta(&acc.name) {
+            let (category, category_id) = match rules.project_meta(acc.name) {
                 Some(meta) => {
                     let cid = meta
                         .category_id
@@ -1731,24 +2641,27 @@ pub fn compute_period_summary(
                     (meta.category, Some(cid))
                 }
                 None => match dominant {
-                    Some((c, cid)) => (c, cid.or_else(|| Some(c.builtin_id().to_string()))),
+                    Some((c, cid)) => (
+                        c,
+                        Some(cid.unwrap_or_else(|| c.builtin_id()).to_string()),
+                    ),
                     None => (Category::Engineering, Some("engineering".into())),
                 },
             };
             ProjectBreakdown {
-                name: acc.name,
+                name: acc.name.to_string(),
                 category,
                 category_id,
                 total_secs: acc.total_secs,
                 deep_secs: acc.deep_secs,
                 share_pct: deep_ratio_pct(acc.total_secs, active_secs),
                 switches: acc.switches,
-                sources: acc.sources,
+                sources: acc.sources.into_iter().map(str::to_string).collect(),
                 sensitive: acc.sensitive,
             }
         })
         .collect();
-    projects.sort_by(|a, b| {
+    projects.sort_unstable_by(|a, b| {
         b.total_secs
             .cmp(&a.total_secs)
             .then_with(|| a.name.cmp(&b.name))
@@ -1761,7 +2674,7 @@ pub fn compute_period_summary(
                 .cat_secs
                 .into_iter()
                 .max_by(|(k1, v1), (k2, v2)| v1.cmp(v2).then_with(|| k2.0.cmp(&k1.0)))
-                .map(|((c, cid), _)| (c, cid.or_else(|| Some(c.builtin_id().to_string()))))
+                .map(|((c, cid), _)| (c, Some(cid.unwrap_or_else(|| c.builtin_id()).to_string())))
                 .unwrap_or((Category::Uncategorized, Some("uncategorized".into())));
             let avg_span_secs = if acc.total_secs > 0 {
                 (acc.weighted_span_num / acc.total_secs as u64) as u32
@@ -1769,9 +2682,9 @@ pub fn compute_period_summary(
                 0
             };
             AppBreakdown {
-                app_exe: acc.app_exe,
-                display_name: acc.display_name,
-                domain: acc.domain,
+                app_exe: acc.app_exe.to_string(),
+                display_name: acc.display_name.to_string(),
+                domain: acc.domain.map(str::to_string),
                 category,
                 category_id,
                 total_secs: acc.total_secs,
@@ -1779,12 +2692,12 @@ pub fn compute_period_summary(
                 switches: acc.switches,
                 is_distraction: acc.distraction_secs * 2 >= acc.total_secs.max(1),
                 is_passive_media: acc.passive_secs * 2 >= acc.total_secs.max(1),
-                top_hint: acc.best_hint,
-                project: acc.project,
+                top_hint: acc.best_hint.to_string(),
+                project: acc.project.map(str::to_string),
             }
         })
         .collect();
-    apps.sort_by(|a, b| {
+    apps.sort_unstable_by(|a, b| {
         b.total_secs
             .cmp(&a.total_secs)
             .then_with(|| a.display_name.cmp(&b.display_name))
@@ -1792,8 +2705,8 @@ pub fn compute_period_summary(
 
     PeriodSummary {
         scope,
-        start_date: start_date.format("%Y-%m-%d").to_string(),
-        end_date: end_date.format("%Y-%m-%d").to_string(),
+        start_date: format_ymd(start_date),
+        end_date: format_ymd(end_date),
         days_count,
         active_days,
         active_secs,
@@ -1801,7 +2714,7 @@ pub fn compute_period_summary(
         away_secs,
         context_switches,
         focus_interruptions,
-        longest_deep_block,
+        longest_deep_block: longest_deep_block.cloned(),
         longest_deep_date,
         daily_bars,
         projects,
@@ -1816,12 +2729,19 @@ pub fn build_focus_card_data(
     scope: ReportScope,
     privacy_mode: bool,
 ) -> FocusCardData {
-    let default_colors: BTreeMap<String, String> = default_categories()
-        .into_iter()
-        .map(|c| (c.id, c.color_key))
-        .collect();
+    let mut default_colors = BTreeMap::new();
+    for (id, color) in [
+        ("engineering", "steel"),
+        ("design_writing", "amber"),
+        ("research_web", "violet"),
+        ("comms_chat", "coral"),
+        ("media_meeting", "slate"),
+        ("uncategorized", "muted"),
+    ] {
+        default_colors.insert(id.to_string(), color.to_string());
+    }
 
-    let raw_card = match scope {
+    let mut raw_card = match scope {
         ReportScope::Daily => {
             let date_label = format_date_with_weekday_zh(&day.date);
             let deep_pct = deep_ratio_pct(day.deep_focus_secs, day.active_secs);
@@ -1861,10 +2781,10 @@ pub fn build_focus_card_data(
             }
         }
         ReportScope::Weekly => {
-            let recent: Vec<&HeatmapDay> = if rhythm.heatmap.len() >= 7 {
-                rhythm.heatmap[rhythm.heatmap.len() - 7..].iter().collect()
+            let recent: &[HeatmapDay] = if rhythm.heatmap.len() >= 7 {
+                &rhythm.heatmap[rhythm.heatmap.len() - 7..]
             } else {
-                rhythm.heatmap.iter().collect()
+                &rhythm.heatmap
             };
 
             if recent.is_empty() {
@@ -1880,22 +2800,34 @@ pub fn build_focus_card_data(
                     short_mmdd(last_date)
                 );
 
-                let active_secs: u32 = recent.iter().map(|d| d.active_secs).fold(0, u32::saturating_add);
-                let deep_focus_secs: u32 = recent.iter().map(|d| d.deep_focus_secs).fold(0, u32::saturating_add);
-                let context_switches: u32 = recent.iter().map(|d| d.context_switches).fold(0, u32::saturating_add);
-                let deep_pct = deep_ratio_pct(deep_focus_secs, active_secs);
-                let scored: Vec<u32> = recent
+                let active_secs: u32 = recent
                     .iter()
-                    .filter(|d| d.active_secs >= 300)
-                    .map(|d| d.focus_score as u32)
-                    .collect();
-                let focus_score = if scored.is_empty() {
+                    .map(|d| d.active_secs)
+                    .fold(0, u32::saturating_add);
+                let deep_focus_secs: u32 = recent
+                    .iter()
+                    .map(|d| d.deep_focus_secs)
+                    .fold(0, u32::saturating_add);
+                let context_switches: u32 = recent
+                    .iter()
+                    .map(|d| d.context_switches)
+                    .fold(0, u32::saturating_add);
+                let deep_pct = deep_ratio_pct(deep_focus_secs, active_secs);
+                let (score_sum, score_cnt) =
+                    recent.iter().fold((0u32, 0u32), |(sum, cnt), d| {
+                        if d.active_secs >= 300 {
+                            (sum + d.focus_score as u32, cnt + 1)
+                        } else {
+                            (sum, cnt)
+                        }
+                    });
+                let focus_score = if score_cnt == 0 {
                     day.focus_score
                 } else {
-                    (scored.iter().sum::<u32>() / scored.len() as u32).min(100) as u8
+                    (score_sum / score_cnt).min(100) as u8
                 };
 
-                let best_block_day = recent.iter().max_by_key(|d| d.longest_deep_secs).copied();
+                let best_block_day = recent.iter().max_by_key(|d| d.longest_deep_secs);
                 let (longest_deep_secs, longest_deep_window) = match best_block_day {
                     Some(d) if d.longest_deep_secs > 0 => (
                         d.longest_deep_secs,
@@ -1909,29 +2841,29 @@ pub fn build_focus_card_data(
                 };
 
                 // Aggregate top 3 projects across the 7 days
-                let mut proj_totals: BTreeMap<String, u32> = BTreeMap::new();
-                for d in &recent {
+                let mut proj_totals: BTreeMap<&str, u32> = BTreeMap::new();
+                for d in recent {
                     for (name, secs) in &d.top_projects {
-                        *proj_totals.entry(name.clone()).or_insert(0) += *secs;
+                        *proj_totals.entry(name.as_str()).or_insert(0) += *secs;
                     }
                 }
-                let mut proj_vec: Vec<(String, u32)> = proj_totals.into_iter().collect();
-                proj_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let mut proj_vec: Vec<(&str, u32)> = proj_totals.into_iter().collect();
+                proj_vec.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
                 let denom = active_secs.max(1) as u64;
-                let mut top_projects = Vec::new();
-                let mut top_project_category_ids = Vec::new();
+                let mut top_projects = Vec::with_capacity(3);
+                let mut top_project_category_ids = Vec::with_capacity(3);
                 for (name, secs) in proj_vec.into_iter().take(3) {
                     let matched_proj = day
                         .projects
                         .iter()
-                        .find(|p| p.name.eq_ignore_ascii_case(&name));
+                        .find(|p| p.name.eq_ignore_ascii_case(name));
                     let cat = matched_proj.map_or(Category::Engineering, |p| p.category);
                     let cat_id = matched_proj
                         .and_then(|p| p.category_id.clone())
                         .or_else(|| Some(cat.builtin_id().to_string()));
                     let pct = ((secs as u64 * 100 + denom / 2) / denom).min(100) as u8;
-                    top_projects.push((name, cat, secs, pct));
+                    top_projects.push((name.to_string(), cat, secs, pct));
                     top_project_category_ids.push(cat_id);
                 }
 
@@ -1960,10 +2892,9 @@ pub fn build_focus_card_data(
         let mut redactor = Redactor::new(true, LanguageMode::Auto);
         let names: Vec<&str> = day.projects.iter().map(|p| p.name.as_str()).collect();
         redactor.seed_projects(names);
-        redactor.redact_focus_card(&raw_card)
-    } else {
-        raw_card
+        redactor.redact_focus_card_in_place(&mut raw_card);
     }
+    raw_card
 }
 
 /// Populate `card.category_colors` from a live `RulesConfig` (including custom categories)
@@ -2548,5 +3479,143 @@ mod tests {
         assert_eq!(month.daily_bars[0].label, "1");
         assert_eq!(month.daily_bars[29].label, "30");
         assert_eq!(month.active_secs, week.active_secs);
+    }
+
+    #[test]
+    fn live_metrics_tracker_matches_analyze_day_across_complex_sessions() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let d0 = local_day_start_unix(date);
+        let cfg = CollectorConfig::default();
+
+        // Include custom Deep and custom Distraction categories + ignored app
+        let mut rcfg = crate::rules::default_rules_config();
+        let deep_cat = crate::rules::create_custom_category(
+            &mut rcfg,
+            "系统架构",
+            "teal",
+            FocusRole::Deep,
+        );
+        let dist_cat = crate::rules::create_custom_category(
+            &mut rcfg,
+            "摸鱼资讯",
+            "rose",
+            FocusRole::Distraction,
+        );
+        rcfg.rules.push(crate::model::MatchRule {
+            id: "usr-arch".into(),
+            priority: 300,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["figma.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec![],
+            assign_category: Category::DesignWriting,
+            category_id: Some(deep_cat.id.clone()),
+            assign_project: Some("daydial-rs".into()),
+            mark_distraction: None,
+        });
+        rcfg.rules.push(crate::model::MatchRule {
+            id: "usr-news".into(),
+            priority: 300,
+            enabled: true,
+            builtin: false,
+            match_app: vec![],
+            match_domain: vec!["news.ycombinator.com".into()],
+            match_title_contains: vec![],
+            assign_category: Category::ResearchWeb,
+            category_id: Some(dist_cat.id.clone()),
+            assign_project: None,
+            mark_distraction: None,
+        });
+        let engine = RuleEngine::from_config(rcfg.clone());
+
+        let timeline = vec![
+            // Deep focus block 1 with intra-project hop, companion AI hop, 60s neutral grace, custom deep
+            mk_seg(d0, 540, 560, "Code.exe", "VS Code", Some("daydial-rs"), None, SegmentState::Active),
+            mk_seg(d0, 560, 565, "WindowsTerminal.exe", "Terminal", Some("daydial-rs"), None, SegmentState::Active),
+            mk_seg(d0, 565, 566, "WeChat.exe", "微信", None, None, SegmentState::Active), // 60s brief non-focus
+            mk_seg(d0, 566, 575, "figma.exe", "Figma", Some("daydial-rs"), None, SegmentState::Active),
+            mk_seg(d0, 575, 578, "gemini.exe", "Gemini", None, None, SegmentState::Active),
+            mk_seg(d0, 578, 595, "Code.exe", "VS Code", Some("daydial-rs"), None, SegmentState::Active),
+            // Ignored self-app in the middle
+            mk_seg(d0, 595, 597, "daydial.exe", "DayDial", None, None, SegmentState::Active),
+            // Custom distraction interruption
+            mk_seg(d0, 597, 605, "msedge.exe", "Edge", None, Some("news.ycombinator.com"), SegmentState::Active),
+            // Away gap
+            mk_seg(d0, 605, 620, "__system__", "锁屏", None, None, SegmentState::Locked),
+            // Second deep block + overlapping segment
+            mk_seg(d0, 620, 660, "Code.exe", "VS Code", Some("alpha"), None, SegmentState::Active),
+            mk_seg(d0, 655, 675, "Code.exe", "VS Code", Some("alpha"), None, SegmentState::Active),
+            // Passive media
+            mk_seg(d0, 675, 695, "wemeetapp.exe", "腾讯会议", None, None, SegmentState::PassiveMedia),
+        ];
+
+        let assert_matches = |label: &str, tracker: &mut LiveMetricsTracker, committed: &[ActivitySegment], cur: Option<&ActivitySegment>, eng: &RuleEngine| {
+            let mut full = committed.to_vec();
+            if let Some(c) = cur {
+                if c.duration_secs() > 0 {
+                    full.push(c.clone());
+                }
+            }
+            let expected = analyze_day(date, &full, eng, &cfg);
+            let cur_cls = cur.map(|c| eng.classify_meta(c));
+            let got = tracker.evaluate(cur, cur_cls.as_ref(), eng, &cfg);
+            assert_eq!(got.active_secs, expected.active_secs, "{label}: active_secs");
+            assert_eq!(got.deep_focus_secs, expected.deep_focus_secs, "{label}: deep_focus_secs");
+            assert_eq!(
+                got.longest_deep_secs,
+                expected.longest_deep.as_ref().map_or(0, |b| b.focus_secs),
+                "{label}: longest_deep_secs"
+            );
+            assert_eq!(got.context_switches, expected.context_switches, "{label}: context_switches");
+            assert_eq!(got.focus_score, expected.focus_score, "{label}: focus_score");
+        };
+
+        // 1. Step-by-step incremental push + live active tail evaluation
+        let mut tracker = LiveMetricsTracker::new();
+        let mut committed = Vec::new();
+        for (idx, seg) in timeline.iter().enumerate() {
+            // Simulate partial active segment at midpoint before commit
+            let mut partial = seg.clone();
+            partial.e = (seg.s + seg.e) / 2;
+            assert_matches(&format!("step-{idx}-partial"), &mut tracker, &committed, Some(&partial), &engine);
+
+            // Commit full segment
+            let ok = tracker.push_committed(seg, &engine);
+            committed.push(seg.clone());
+            if !ok {
+                tracker.rebuild(&committed, &engine);
+            }
+            assert_matches(&format!("step-{idx}-committed"), &mut tracker, &committed, None, &engine);
+        }
+
+        // 2. Out-of-order segment triggers fallback cleanly and matches analyze_day
+        let ooo = mk_seg(d0, 550, 555, "notepad.exe", "Notepad", None, None, SegmentState::Active);
+        assert_matches("ooo-active", &mut tracker, &committed, Some(&ooo), &engine);
+        assert!(!tracker.push_committed(&ooo, &engine));
+        committed.push(ooo);
+        tracker.rebuild(&committed, &engine);
+        assert_matches("ooo-rebuilt", &mut tracker, &committed, None, &engine);
+
+        // 3. Rule reload rebuild equivalence
+        let mut rcfg2 = rcfg;
+        crate::rules::add_ignored_app(&mut rcfg2, "figma.exe");
+        let engine2 = RuleEngine::from_config(rcfg2);
+        tracker.rebuild(&committed, &engine2);
+        assert_matches("post-rule-reload", &mut tracker, &committed, None, &engine2);
+
+        // 4. Full demo day dataset equivalence
+        let demo_segs = crate::demo::build_demo_today_segments(date);
+        let demo_engine = RuleEngine::from_config(crate::demo::build_demo_rules_config());
+        let one_shot = compute_live_day_metrics(&demo_segs, None, &demo_engine, &cfg);
+        let demo_expected = analyze_day(date, &demo_segs, &demo_engine, &cfg);
+        assert_eq!(one_shot.active_secs, demo_expected.active_secs);
+        assert_eq!(one_shot.deep_focus_secs, demo_expected.deep_focus_secs);
+        assert_eq!(
+            one_shot.longest_deep_secs,
+            demo_expected.longest_deep.as_ref().map_or(0, |b| b.focus_secs)
+        );
+        assert_eq!(one_shot.context_switches, demo_expected.context_switches);
+        assert_eq!(one_shot.focus_score, demo_expected.focus_score);
     }
 }

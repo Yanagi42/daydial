@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use daydial_core::model::{
     CapsuleDisplayMode, Category, CategoryDef, DashboardSnapshot, DomainSource, FocusRole,
@@ -204,6 +205,27 @@ fn find_recent_uia_domain(snapshot: &DashboardSnapshot) -> Option<String> {
         }
     }
     None
+}
+
+static BUILTIN_RULE_DEFAULTS: OnceLock<HashMap<String, MatchRule>> = OnceLock::new();
+static BUILTIN_CAT_DEFAULTS: OnceLock<HashMap<String, CategoryDef>> = OnceLock::new();
+
+fn builtin_rule_defaults() -> &'static HashMap<String, MatchRule> {
+    BUILTIN_RULE_DEFAULTS.get_or_init(|| {
+        default_builtin_rules()
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect()
+    })
+}
+
+fn builtin_cat_defaults() -> &'static HashMap<String, CategoryDef> {
+    BUILTIN_CAT_DEFAULTS.get_or_init(|| {
+        default_categories()
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect()
+    })
 }
 
 fn is_builtin_rule_modified(rule: &MatchRule, defaults: &HashMap<String, MatchRule>) -> bool {
@@ -1680,10 +1702,7 @@ fn draw_rules_mode_body(
             theme.muted,
         );
     } else {
-        let builtin_defaults: HashMap<String, MatchRule> = default_builtin_rules()
-            .into_iter()
-            .map(|r| (r.id.clone(), r))
-            .collect();
+        let builtin_defaults = builtin_rule_defaults();
 
         push_clip(rt, vp);
         for (vis_idx, (orig_idx, rule)) in visible_rules.iter().enumerate() {
@@ -2237,10 +2256,7 @@ fn draw_categories_mode_body(
         .map(|(mx, my)| hit_rect(&vp, mx, my))
         .unwrap_or(false);
 
-    let default_cat_map: HashMap<String, CategoryDef> = default_categories()
-        .into_iter()
-        .map(|c| (c.id.clone(), c))
-        .collect();
+    let default_cat_map = builtin_cat_defaults();
 
     push_clip(rt, vp);
     for (vis_idx, cat) in cats.iter().enumerate() {

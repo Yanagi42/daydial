@@ -4,19 +4,21 @@
 //!
 //! Strictly ZERO Direct2D / DirectWrite / WIC / WARP imports so the 4–5 MB resident daemon stays lean.
 
-use std::mem::{size_of, zeroed};
+use std::ffi::c_void;
+use std::mem::{size_of, transmute, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::OnceLock;
 
 use daydial_core::model::DockAnchor;
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{s, w, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT,
     RECT,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_CAPTION_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
@@ -25,7 +27,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Memory::{
+    GetProcessHeap, GlobalAlloc, GlobalLock, GlobalUnlock, HeapCompact, GMEM_MOVEABLE, HEAP_FLAGS,
+};
 use windows::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -35,7 +40,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::Controls::Dialogs::{
-    GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -149,7 +154,13 @@ pub fn read_self_working_set_mb() -> f32 {
 }
 
 pub fn compact_heap_and_trim_working_set() {
+    // SAFETY: `GetProcessHeap()` returns the default process heap handle valid for the lifetime
+    // of the process; `HeapCompact(heap, 0)` coalesces and decommits free blocks; `K32EmptyWorkingSet`
+    // trims working-set pages for the current process pseudo-handle.
     unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
         let _ = K32EmptyWorkingSet(GetCurrentProcess());
     }
 }
@@ -158,35 +169,61 @@ pub fn compact_heap_and_trim_working_set() {
 // Win11 DWM Frame & DPI Helpers
 // ============================================================================
 
+type DwmSetWindowAttributeFn =
+    unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> HRESULT;
+
+static DWM_SET_ATTR_FN: OnceLock<Option<usize>> = OnceLock::new();
+
+fn resolve_dwm_set_window_attribute() -> Option<DwmSetWindowAttributeFn> {
+    let addr = *DWM_SET_ATTR_FN.get_or_init(|| {
+        // SAFETY: `LoadLibraryW` loads system `dwmapi.dll` on demand (keeping it out of daemon/CLI
+        // static IAT); `GetProcAddress` looks up the documented `DwmSetWindowAttribute` export.
+        // The module remains loaded for process lifetime, so the cached function pointer stays valid.
+        unsafe {
+            let module = LoadLibraryW(w!("dwmapi.dll")).ok()?;
+            let proc = GetProcAddress(module, s!("DwmSetWindowAttribute"))?;
+            Some(proc as usize)
+        }
+    });
+    // SAFETY: `addr` was returned by `GetProcAddress(dwmapi.dll, "DwmSetWindowAttribute")`, whose
+    // ABI matches `DwmSetWindowAttributeFn` (`HRESULT WINAPI (HWND, DWORD, LPCVOID, DWORD)`).
+    addr.map(|p| unsafe { transmute::<usize, DwmSetWindowAttributeFn>(p) })
+}
+
 pub fn apply_win11_frame(hwnd: HWND, dark: bool, caption_colorref: u32) {
     if hwnd.0.is_null() {
         return;
     }
+    let Some(set_attr) = resolve_dwm_set_window_attribute() else {
+        return;
+    };
+    // SAFETY: `hwnd` is non-null; each attribute pointer points to a valid stack `i32`/`u32`
+    // whose exact byte length is passed as `cbAttribute`.
     unsafe {
         let dark_val: i32 = if dark { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
+        let _ = set_attr(
             hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE.0 as u32,
             (&dark_val as *const i32).cast(),
             size_of::<i32>() as u32,
         );
         let round: i32 = DWMWCP_ROUND.0;
-        let _ = DwmSetWindowAttribute(
+        let _ = set_attr(
             hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWA_WINDOW_CORNER_PREFERENCE.0 as u32,
             (&round as *const i32).cast(),
             size_of::<i32>() as u32,
         );
-        let _ = DwmSetWindowAttribute(
+        let _ = set_attr(
             hwnd,
-            DWMWA_CAPTION_COLOR,
+            DWMWA_CAPTION_COLOR.0 as u32,
             (&caption_colorref as *const u32).cast(),
             size_of::<u32>() as u32,
         );
         let no_anim: i32 = 1;
-        let _ = DwmSetWindowAttribute(
+        let _ = set_attr(
             hwnd,
-            DWMWA_TRANSITIONS_FORCEDISABLED,
+            DWMWA_TRANSITIONS_FORCEDISABLED.0 as u32,
             (&no_anim as *const i32).cast(),
             size_of::<i32>() as u32,
         );
@@ -308,6 +345,21 @@ pub fn get_work_area(monitor_index: usize) -> RECT {
 
 pub fn monitor_work_center(work: RECT) -> (i32, i32) {
     ((work.left + work.right) / 2, (work.top + work.bottom) / 2)
+}
+
+/// Fast allocation-free work-area query for a screen point via `MonitorFromPoint` + `GetMonitorInfoW`.
+pub fn work_area_for_point(x: i32, y: i32) -> RECT {
+    // SAFETY: `MonitorFromPoint` always returns a valid `HMONITOR` with `MONITOR_DEFAULTTONEAREST`
+    // when at least one display exists; `info.cbSize` is initialized before `GetMonitorInfoW`.
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return info.rcWork;
+        }
+    }
+    default_monitor_desc().work
 }
 
 fn default_monitor_desc() -> MonitorDesc {
@@ -687,12 +739,32 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
     copy_text_to_clipboard_hwnd(HWND::default(), text)
 }
 
+type GetSaveFileNameWFn = unsafe extern "system" fn(*mut OPENFILENAMEW) -> BOOL;
+
+static GET_SAVE_FILE_NAME_FN: OnceLock<Option<usize>> = OnceLock::new();
+
+fn resolve_get_save_file_name_w() -> Option<GetSaveFileNameWFn> {
+    let addr = *GET_SAVE_FILE_NAME_FN.get_or_init(|| {
+        // SAFETY: `LoadLibraryW` loads `comdlg32.dll` only when the user actually opens a Save
+        // dialog, removing `comdlg32.dll` + transitive `comctl32.dll` from daemon/CLI/panel static IAT.
+        unsafe {
+            let module = LoadLibraryW(w!("comdlg32.dll")).ok()?;
+            let proc = GetProcAddress(module, s!("GetSaveFileNameW"))?;
+            Some(proc as usize)
+        }
+    });
+    // SAFETY: `addr` was returned by `GetProcAddress(comdlg32.dll, "GetSaveFileNameW")`, matching
+    // `BOOL WINAPI GetSaveFileNameW(LPOPENFILENAMEW)`.
+    addr.map(|p| unsafe { transmute::<usize, GetSaveFileNameWFn>(p) })
+}
+
 pub fn prompt_save_file(
     owner: HWND,
     default_name: &str,
     filter_label: &str,
     ext: &str,
 ) -> Option<PathBuf> {
+    let get_save_file_name = resolve_get_save_file_name_w()?;
     let clean_ext = ext.trim_start_matches('.');
     let pattern = format!("*.{clean_ext}");
 
@@ -716,6 +788,8 @@ pub fn prompt_save_file(
     filter_wide.push(0);
 
     let ext_wide = to_wide_null(clean_ext);
+    // SAFETY: `ofn.lStructSize` matches `size_of::<OPENFILENAMEW>()`; `filter_wide`, `file_buf`,
+    // and `ext_wide` stay alive and properly NUL-terminated for the entire synchronous modal call.
     unsafe {
         let mut ofn: OPENFILENAMEW = zeroed();
         ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
@@ -725,7 +799,7 @@ pub fn prompt_save_file(
         ofn.nMaxFile = file_buf.len() as u32;
         ofn.lpstrDefExt = PCWSTR(ext_wide.as_ptr());
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if GetSaveFileNameW(&mut ofn).as_bool() {
+        if get_save_file_name(&mut ofn).as_bool() {
             let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
             if len > 0 {
                 return Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..len])));

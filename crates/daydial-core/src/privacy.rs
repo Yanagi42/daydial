@@ -355,15 +355,20 @@ impl Redactor {
         out
     }
 
-    /// Produce a zero-leak redacted copy of `FocusCardData`.
-    pub fn redact_focus_card(&mut self, card: &FocusCardData) -> FocusCardData {
+    /// Redact a `FocusCardData` in place (zero clone of `timeline_blocks` / `deep_blocks`).
+    pub(crate) fn redact_focus_card_in_place(&mut self, out: &mut FocusCardData) {
         if !self.enabled {
-            return card.clone();
+            return;
         }
-        let names: Vec<&str> = card.top_projects.iter().map(|(n, _, _, _)| n.as_str()).collect();
-        self.seed_projects(names);
+        // Seed projects in rank order before rewriting
+        for i in 0..out.top_projects.len() {
+            let trimmed = out.top_projects[i].0.trim();
+            if !trimmed.is_empty() && !is_redacted_project_alias(trimmed) {
+                let raw = out.top_projects[i].0.clone();
+                let _ = self.project(&raw);
+            }
+        }
 
-        let mut out = card.clone();
         out.privacy_mode = true;
 
         for (name, _, _, _) in &mut out.top_projects {
@@ -375,13 +380,21 @@ impl Redactor {
         }
 
         for tb in &mut out.timeline_blocks {
-            let orig_dom = tb.domain.clone();
+            let orig_dom = tb.domain.take();
             tb.app_name = self.app_display_name(&tb.app_name, orig_dom.as_deref());
             tb.project = tb.project.as_deref().map(|p| self.project(p));
             tb.domain = orig_dom.as_deref().map(|d| self.domain(d));
             tb.title_sample = self.title(&tb.title_sample, tb.category);
         }
+    }
 
+    /// Produce a zero-leak redacted copy of `FocusCardData`.
+    pub fn redact_focus_card(&mut self, card: &FocusCardData) -> FocusCardData {
+        if !self.enabled {
+            return card.clone();
+        }
+        let mut out = card.clone();
+        self.redact_focus_card_in_place(&mut out);
         out
     }
 
@@ -424,40 +437,49 @@ impl Redactor {
         let cfg_names: Vec<&str> = snap.rules.projects.iter().map(|p| p.name.as_str()).collect();
         self.seed_projects(cfg_names);
 
-        let mut out = snap.clone();
-        out.config.privacy_mode = true;
-        out.day = self.redact_day_summary(&snap.day);
-        out.rhythm = self.redact_rhythm_summary(&snap.rhythm);
-        out.period_week = snap
+        let day = self.redact_day_summary(&snap.day);
+        let rhythm = self.redact_rhythm_summary(&snap.rhythm);
+        let period_week = snap
             .period_week
             .as_ref()
             .map(|p| self.redact_period_summary(p));
-        out.period_month = snap
+        let period_month = snap
             .period_month
             .as_ref()
             .map(|p| self.redact_period_summary(p));
-        out.app_paths.clear();
-        out.data_dir_display = self.path(&snap.data_dir_display);
+        let data_dir_display = self.path(&snap.data_dir_display);
 
-        if let Some(ref mut live) = out.live {
-            if let Some(ref seg) = live.current_segment {
+        let mut config = snap.config.clone();
+        config.privacy_mode = true;
+
+        let live = snap.live.as_ref().map(|lv| {
+            let mut out_lv = lv.clone();
+            if let Some(ref seg) = lv.current_segment {
                 let cat = seg.cat.unwrap_or(Category::Uncategorized);
-                live.current_segment = Some(self.redact_segment(seg, cat));
+                out_lv.current_segment = Some(self.redact_segment(seg, cat));
             }
-        }
+            out_lv
+        });
 
-        for proj in &mut out.rules.projects {
+        let mut rules = crate::model::RulesConfig {
+            v: snap.rules.v,
+            categories: snap.rules.categories.clone(),
+            rules: snap.rules.rules.clone(),
+            projects: snap.rules.projects.clone(),
+            project_aliases: BTreeMap::new(),
+            ignore_apps: snap.rules.ignore_apps.clone(),
+        };
+
+        for proj in &mut rules.projects {
             proj.name = self.project(&proj.name);
             proj.aliases.clear();
         }
 
-        let mut redacted_aliases = BTreeMap::new();
         for (canon, _) in &snap.rules.project_aliases {
-            redacted_aliases.insert(self.project(canon), Vec::new());
+            rules.project_aliases.insert(self.project(canon), Vec::new());
         }
-        out.rules.project_aliases = redacted_aliases;
 
-        for rule in &mut out.rules.rules {
+        for rule in &mut rules.rules {
             if let Some(p) = rule.assign_project.clone() {
                 rule.assign_project = Some(self.project(&p));
             }
@@ -476,7 +498,19 @@ impl Redactor {
             }
         }
 
-        out
+        DashboardSnapshot {
+            date: snap.date.clone(),
+            day,
+            rhythm,
+            rules,
+            config,
+            live,
+            is_demo: snap.is_demo,
+            data_dir_display,
+            period_week,
+            period_month,
+            app_paths: BTreeMap::new(),
+        }
     }
 }
 

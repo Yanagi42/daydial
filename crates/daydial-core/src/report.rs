@@ -1,7 +1,9 @@
 //! Crisp Daily & Weekly Markdown standup report generator (`Compact`, `Standard`, `Detailed`)
 //! and privacy-aware CSV / JSON exporters.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use crate::analytics::{format_hhmm, format_time_window};
 use crate::model::{
@@ -101,35 +103,39 @@ pub fn generate_markdown_report_styled(
     redactor: &mut Redactor,
     lang: LanguageMode,
 ) -> String {
-    // Seed redactor in project rank order so aliases match Dashboard / SVG Card identically
-    let seed_names: Vec<&str> = day.projects.iter().map(|p| p.name.as_str()).collect();
-    redactor.seed_projects(seed_names);
+    let privacy = redactor.is_enabled();
+    if privacy {
+        // Seed redactor in project rank order so aliases match Dashboard / SVG Card identically
+        let seed_names: Vec<&str> = day.projects.iter().map(|p| p.name.as_str()).collect();
+        redactor.seed_projects(seed_names);
+    }
 
-    let effective_day = if redactor.is_enabled() {
-        redactor.redact_day_summary(day)
+    let effective_day: Cow<'_, DaySummary> = if privacy {
+        Cow::Owned(redactor.redact_day_summary(day))
     } else {
-        day.clone()
-    };
-    let effective_rhythm = if redactor.is_enabled() {
-        redactor.redact_rhythm_summary(rhythm)
-    } else {
-        rhythm.clone()
+        Cow::Borrowed(day)
     };
 
     let is_en = matches!(lang, LanguageMode::En);
     match scope {
         ReportScope::Daily => {
             if is_en {
-                render_daily_en(&effective_day, style, redactor.is_enabled())
+                render_daily_en(&effective_day, style, privacy)
             } else {
-                render_daily_zh(&effective_day, style, redactor.is_enabled())
+                render_daily_zh(&effective_day, style, privacy)
             }
         }
         ReportScope::Weekly => {
-            if is_en {
-                render_weekly_en(&effective_day, &effective_rhythm, style, redactor.is_enabled())
+            // Only redact/clone RhythmSummary when actually generating a Weekly report!
+            let effective_rhythm: Cow<'_, RhythmSummary> = if privacy {
+                Cow::Owned(redactor.redact_rhythm_summary(rhythm))
             } else {
-                render_weekly_zh(&effective_day, &effective_rhythm, style, redactor.is_enabled())
+                Cow::Borrowed(rhythm)
+            };
+            if is_en {
+                render_weekly_en(&effective_day, &effective_rhythm, style, privacy)
+            } else {
+                render_weekly_zh(&effective_day, &effective_rhythm, style, privacy)
             }
         }
     }
@@ -243,7 +249,7 @@ fn render_daily_zh(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
             .filter(|(c, secs)| !c.is_idle() && **secs > 0)
             .map(|(&c, &s)| (c, s))
             .collect();
-        cats.sort_by(|a, b| b.1.cmp(&a.1));
+        cats.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         if !cats.is_empty() {
             out.push_str("\n### 分类时间分布\n");
             for (c, secs) in cats {
@@ -576,7 +582,7 @@ fn aggregate_week(days: &[&HeatmapDay]) -> WeekAggregate {
     }
 
     let mut top_projects: Vec<(String, u32)> = proj_map.into_iter().collect();
-    top_projects.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_projects.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let avg_daily_switches = if active_days > 0 {
         (total_switches + (active_days as u32) / 2) / (active_days as u32)
@@ -672,43 +678,51 @@ fn pct(part: u32, total: u32) -> u8 {
 
 /// Export raw segments as RFC 4180 CSV, strictly respecting Privacy Mode (`redactor`).
 pub fn export_segments_csv(segments: &[ActivitySegment], redactor: &mut Redactor) -> String {
-    let mut out = String::from(
+    let mut out = String::with_capacity(segments.len() * 128 + 96);
+    out.push_str(
         "start_unix,end_unix,duration_secs,app,name,category,project,domain,state,title\n",
     );
+    let privacy = redactor.is_enabled();
     for seg in segments {
         let cat = seg.cat.unwrap_or(Category::Uncategorized);
-        let eff = if redactor.is_enabled() {
-            redactor.redact_segment(seg, cat)
+        let eff: Cow<'_, ActivitySegment> = if privacy {
+            Cow::Owned(redactor.redact_segment(seg, cat))
         } else {
-            seg.clone()
+            Cow::Borrowed(seg)
         };
-        let state_str = serde_json::to_string(&eff.state)
-            .unwrap_or_else(|_| "\"active\"".into())
-            .trim_matches('"')
-            .to_string();
-
-        out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{}\n",
-            eff.s,
-            eff.e,
-            eff.duration_secs(),
-            csv_escape(&eff.app),
-            csv_escape(&eff.name),
-            csv_escape(cat.id()),
-            csv_escape(eff.proj.as_deref().unwrap_or("")),
-            csv_escape(eff.dom.as_deref().unwrap_or("")),
-            csv_escape(&state_str),
-            csv_escape(&eff.title),
-        ));
+        let _ = write!(out, "{},{},{},", eff.s, eff.e, eff.duration_secs());
+        push_csv_escaped(&mut out, &eff.app);
+        out.push(',');
+        push_csv_escaped(&mut out, &eff.name);
+        out.push(',');
+        push_csv_escaped(&mut out, cat.id());
+        out.push(',');
+        push_csv_escaped(&mut out, eff.proj.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_escaped(&mut out, eff.dom.as_deref().unwrap_or(""));
+        out.push(',');
+        push_csv_escaped(&mut out, eff.state.as_snake_str());
+        out.push(',');
+        push_csv_escaped(&mut out, &eff.title);
+        out.push('\n');
     }
     out
 }
 
-fn csv_escape(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
+#[inline]
+fn push_csv_escaped(out: &mut String, field: &str) {
+    if field.as_bytes().iter().any(|&b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
     } else {
-        field.to_string()
+        out.push_str(field);
     }
 }
 

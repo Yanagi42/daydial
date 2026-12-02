@@ -2,7 +2,7 @@
 //! atomic JSON persistence (`config.json`, `rules.json`, `live_state.json`),
 //! crash-salvage recovery, and `(file_len, mtime_secs, rules_hash)` daily summary cache.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -13,16 +13,38 @@ use chrono::{Duration, Local, NaiveDate};
 use memchr::memchr_iter;
 
 use crate::analytics::{
-    analyze_day, compute_period_summary, compute_rhythm_summary, effective_browser_domain,
-    friendly_app_with_site, period_date_range, summarize_for_cache,
+    analyze_day, compute_period_summary_from_lookup, compute_rhythm_summary,
+    effective_browser_domain, format_ymd, friendly_app_with_site, period_date_range,
+    period_detail_from_day, summarize_for_cache_inner, DayPeriodView, YmdBuf,
 };
-use crate::merger::{local_date_of_unix, split_at_local_midnight};
+use crate::merger::{local_date_of_unix, next_local_midnight_unix, split_at_local_midnight};
 use crate::model::{
-    ActivitySegment, AppConfig, CollectorConfig, DailyCache, DashboardSnapshot, LanguageMode,
-    LiveState, PeriodScope, PeriodSummary, RulesConfig, SearchHit,
+    ActivitySegment, AppConfig, CollectorConfig, DailyCache, DashboardSnapshot, DaySummary,
+    LanguageMode, LiveState, PeriodScope, PeriodSummary, RulesConfig, SearchHit,
 };
 use crate::privacy::Redactor;
-use crate::rules::{default_rules_config, ensure_builtin_categories, RuleEngine};
+use crate::rules::{
+    contains_ascii_ci_prelowered, default_rules_config, ensure_builtin_categories, RuleEngine,
+};
+
+const PERIOD_DETAIL_RETENTION_DAYS: i64 = 62;
+
+/// Fast zero-alloc ASCII `YYYY-MM-DD` date parser avoiding `chrono`'s format-string parser.
+#[inline]
+fn parse_ymd_ascii(s: &str) -> Option<NaiveDate> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    #[inline]
+    fn digit(c: u8) -> Option<u32> {
+        c.checked_sub(b'0').filter(|&d| d <= 9).map(u32::from)
+    }
+    let y = digit(b[0])? * 1000 + digit(b[1])? * 100 + digit(b[2])? * 10 + digit(b[3])?;
+    let m = digit(b[5])? * 10 + digit(b[6])?;
+    let d = digit(b[8])? * 10 + digit(b[9])?;
+    NaiveDate::from_ymd_opt(y as i32, m, d)
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -99,8 +121,9 @@ impl DataDir {
     }
 
     pub fn event_file_for(&self, date: NaiveDate) -> PathBuf {
-        self.events_dir()
-            .join(format!("{}.jsonl", date.format("%Y-%m-%d")))
+        let mut name = format_ymd(date);
+        name.push_str(".jsonl");
+        self.events_dir().join(name)
     }
 }
 
@@ -139,7 +162,6 @@ impl DataStore {
     }
 
     pub fn save_config(&self, cfg: &AppConfig) -> io::Result<()> {
-        self.ensure_dirs()?;
         let bytes = serde_json::to_vec_pretty(cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic(&self.dir.config_path(), &bytes)
@@ -154,7 +176,6 @@ impl DataStore {
     }
 
     pub fn save_rules(&self, rules: &RulesConfig) -> io::Result<()> {
-        self.ensure_dirs()?;
         let bytes = serde_json::to_vec_pretty(rules)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic(&self.dir.rules_path(), &bytes)
@@ -168,7 +189,6 @@ impl DataStore {
 
     /// Atomically write `live_state.json` via sibling temp file + rename.
     pub fn save_live_state(&self, live: &LiveState) -> io::Result<()> {
-        self.ensure_dirs()?;
         let bytes = serde_json::to_vec(live)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic(&self.dir.live_state_path(), &bytes)
@@ -189,8 +209,9 @@ impl DataStore {
             return Ok(None);
         }
 
-        let seg_date = NaiveDate::parse_from_str(&live.date, "%Y-%m-%d")
-            .unwrap_or_else(|_| local_date_of_unix(seg.s));
+        let seg_date = parse_ymd_ascii(&live.date)
+            .or_else(|| NaiveDate::parse_from_str(&live.date, "%Y-%m-%d").ok())
+            .unwrap_or_else(|| local_date_of_unix(seg.s));
         let existing = self.read_day_segments(seg_date)?;
         let last_persisted_s = existing.iter().map(|s| s.s).max();
         let already_persisted = last_persisted_s.is_some_and(|last_s| seg.s <= last_s);
@@ -211,22 +232,45 @@ impl DataStore {
         if segments.is_empty() {
             return Ok(());
         }
-        self.ensure_dirs()?;
+
+        // Fast path for the common single-segment, single-day daemon commit (zero BTreeMap/clone)
+        if segments.len() == 1 {
+            let seg = &segments[0];
+            if seg.e <= seg.s {
+                return Ok(());
+            }
+            if seg.e <= next_local_midnight_unix(seg.s) {
+                let mut buf = Vec::with_capacity(256);
+                serde_json::to_writer(&mut buf, seg)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                buf.push(b'\n');
+                let date = local_date_of_unix(seg.s);
+                return self.append_raw_bytes_to_day(date, &buf);
+            }
+        }
 
         let mut by_day: BTreeMap<NaiveDate, Vec<u8>> = BTreeMap::new();
         for seg in segments {
             if seg.e <= seg.s {
                 continue;
             }
-            for part in split_at_local_midnight(seg.clone()) {
-                if part.e <= part.s {
-                    continue;
-                }
-                let date = local_date_of_unix(part.s);
+            if seg.e <= next_local_midnight_unix(seg.s) {
+                let date = local_date_of_unix(seg.s);
                 let buf = by_day.entry(date).or_default();
-                serde_json::to_writer(&mut *buf, &part)
+                serde_json::to_writer(&mut *buf, seg)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 buf.push(b'\n');
+            } else {
+                for part in split_at_local_midnight(seg.clone()) {
+                    if part.e <= part.s {
+                        continue;
+                    }
+                    let date = local_date_of_unix(part.s);
+                    let buf = by_day.entry(date).or_default();
+                    serde_json::to_writer(&mut *buf, &part)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    buf.push(b'\n');
+                }
             }
         }
 
@@ -234,11 +278,23 @@ impl DataStore {
             if bytes.is_empty() {
                 continue;
             }
-            let path = self.dir.event_file_for(date);
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-            file.write_all(&bytes)?;
-            file.flush()?;
+            self.append_raw_bytes_to_day(date, &bytes)?;
         }
+        Ok(())
+    }
+
+    fn append_raw_bytes_to_day(&self, date: NaiveDate, bytes: &[u8]) -> io::Result<()> {
+        let path = self.dir.event_file_for(date);
+        let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(self.dir.events_dir())?;
+                OpenOptions::new().create(true).append(true).open(&path)?
+            }
+            Err(e) => return Err(e),
+        };
+        file.write_all(bytes)?;
+        file.flush()?;
         Ok(())
     }
 
@@ -293,10 +349,40 @@ impl DataStore {
 
     /// Atomically persist `cache/daily_summaries.json`.
     pub fn save_daily_cache(&self, cache: &DailyCache) -> io::Result<()> {
-        self.ensure_dirs()?;
         let bytes = serde_json::to_vec(cache)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic(&self.dir.cache_path(), &bytes)
+    }
+
+    /// Single `read_dir` scan over `events/` extracting `(file_len, mtime_secs)` directly from
+    /// directory entries (`WIN32_FIND_DATA` on Windows -> zero per-file `stat` syscalls).
+    fn scan_event_files_meta(&self) -> HashMap<NaiveDate, (u64, i64)> {
+        let mut map = HashMap::new();
+        let Ok(rd) = fs::read_dir(self.dir.events_dir()) else {
+            return map;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            let Some(stem) = s.strip_suffix(".jsonl") else {
+                continue;
+            };
+            let Some(date) = parse_ymd_ascii(stem) else {
+                continue;
+            };
+            if let Ok(meta) = entry.metadata() {
+                let file_len = meta.len();
+                let mtime_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs() as i64);
+                map.insert(date, (file_len, mtime_secs));
+            }
+        }
+        map
     }
 
     /// Incrementally refresh the 20-week (or `window_days`) `DailyCache` keyed by
@@ -308,6 +394,21 @@ impl DataStore {
         rules: &RuleEngine,
         cfg: &CollectorConfig,
     ) -> DailyCache {
+        let (cache, _, _) = self.refresh_daily_cache_collecting(anchor, window_days, rules, cfg);
+        cache
+    }
+
+    fn refresh_daily_cache_collecting(
+        &self,
+        anchor: NaiveDate,
+        window_days: u32,
+        rules: &RuleEngine,
+        cfg: &CollectorConfig,
+    ) -> (
+        DailyCache,
+        BTreeMap<NaiveDate, DaySummary>,
+        HashMap<NaiveDate, (u64, i64)>,
+    ) {
         let mut cache = self.load_daily_cache();
         let mut dirty = false;
 
@@ -322,49 +423,66 @@ impl DataStore {
 
         let span = window_days.max(1) as i64;
         let start_date = anchor - Duration::days(span - 1);
+        let period_cutoff = anchor - Duration::days(PERIOD_DETAIL_RETENTION_DAYS);
+        let event_files = self.scan_event_files_meta();
+        let mut computed_days: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
 
-        for offset in 0..span {
-            let d = start_date + Duration::days(offset);
-            if d == anchor {
-                // Anchor day is always computed live (merged with live_state.json)
+        // Update or insert entries for existing event files inside `[start_date, anchor)`
+        for (&d, &(file_len, mtime_secs)) in &event_files {
+            if d < start_date || d >= anchor {
                 continue;
             }
-            let ds = d.format("%Y-%m-%d").to_string();
-            let path = self.dir.event_file_for(d);
-            match fs::metadata(&path) {
-                Ok(meta) => {
-                    let file_len = meta.len();
-                    let mtime_secs = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs() as i64);
-
-                    let cache_hit = cache
-                        .days
-                        .get(&ds)
-                        .is_some_and(|e| e.file_len == file_len && e.mtime_secs == mtime_secs);
-
-                    if !cache_hit {
-                        let segs = self.read_day_segments(d).unwrap_or_default();
-                        let summary = analyze_day(d, &segs, rules, cfg);
-                        let entry = summarize_for_cache(&summary, file_len, mtime_secs);
-                        cache.days.insert(ds, entry);
-                        dirty = true;
-                    }
+            let ymd_buf = YmdBuf::from_date(d);
+            let ds_fallback;
+            let ds_ref: &str = match &ymd_buf {
+                Some(b) => b.as_str(),
+                None => {
+                    ds_fallback = d.format("%Y-%m-%d").to_string();
+                    &ds_fallback
                 }
-                Err(_) => {
-                    if cache.days.remove(&ds).is_some() {
-                        dirty = true;
-                    }
+            };
+            let cache_hit = cache
+                .days
+                .get(ds_ref)
+                .is_some_and(|e| e.file_len == file_len && e.mtime_secs == mtime_secs);
+
+            if !cache_hit {
+                let segs = self.read_day_segments(d).unwrap_or_default();
+                let summary = analyze_day(d, &segs, rules, cfg);
+                let keep_detail = d >= period_cutoff;
+                let entry = summarize_for_cache_inner(&summary, file_len, mtime_secs, keep_detail);
+                cache.days.insert(ds_ref.to_string(), entry);
+                if keep_detail {
+                    computed_days.insert(d, summary);
                 }
+                dirty = true;
             }
         }
 
-        // Keep cache compact (retain up to 365 days before anchor)
-        let cutoff = (anchor - Duration::days(365)).format("%Y-%m-%d").to_string();
+        // Remove cache entries inside `[start_date, anchor)` whose event files were deleted,
+        // prune entries older than 365 days, and strip aged `period_detail` beyond 62 days.
+        let cutoff_str = format_ymd(anchor - Duration::days(365));
+        let period_cutoff_str = format_ymd(period_cutoff);
+        let start_str = format_ymd(start_date);
+        let anchor_str = format_ymd(anchor);
         let before = cache.days.len();
-        cache.days.retain(|k, _| k.as_str() >= cutoff.as_str());
+        cache.days.retain(|k, entry| {
+            if k.as_str() < cutoff_str.as_str() {
+                return false;
+            }
+            if k.as_str() >= start_str.as_str() && k.as_str() < anchor_str.as_str() {
+                if let Some(d) = parse_ymd_ascii(k) {
+                    if !event_files.contains_key(&d) {
+                        return false;
+                    }
+                }
+            }
+            if k.as_str() < period_cutoff_str.as_str() && entry.period_detail.is_some() {
+                entry.period_detail = None;
+                dirty = true;
+            }
+            true
+        });
         if cache.days.len() != before {
             dirty = true;
         }
@@ -372,7 +490,7 @@ impl DataStore {
         if dirty {
             let _ = self.save_daily_cache(&cache);
         }
-        cache
+        (cache, computed_days, event_files)
     }
 
     /// List all calendar dates that currently have an `events/YYYY-MM-DD.jsonl` file, sorted ascending.
@@ -387,12 +505,12 @@ impl DataStore {
                 continue;
             };
             if let Some(stem) = s.strip_suffix(".jsonl") {
-                if let Ok(d) = NaiveDate::parse_from_str(stem, "%Y-%m-%d") {
+                if let Some(d) = parse_ymd_ascii(stem) {
                     dates.push(d);
                 }
             }
         }
-        dates.sort();
+        dates.sort_unstable();
         dates
     }
 
@@ -419,15 +537,15 @@ impl DataStore {
             return Ok(false);
         }
         map.insert(key, val.to_string());
-        self.ensure_dirs()?;
         let bytes = serde_json::to_vec_pretty(&map)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic(&self.dir.app_paths_cache_path(), &bytes)?;
         Ok(true)
     }
 
-    /// Aggregate a calendar `Week` (Mon–Sun) or `Month` summary capped at `cap_today`
-    /// directly from daily JSONL files (reusing `anchor_day_override` for `anchor` when supplied).
+    /// Aggregate a calendar `Week` (Mon–Sun) or `Month` summary capped at `cap_today`,
+    /// reusing warm `DailyCache` period breakdowns when valid and falling back to daily JSONL
+    /// reads only on cache miss (reusing `anchor_day_override` for `anchor` when supplied).
     pub fn load_period_summary(
         &self,
         scope: PeriodScope,
@@ -438,24 +556,62 @@ impl DataStore {
         anchor_day_override: Option<&crate::model::DaySummary>,
     ) -> PeriodSummary {
         let (start_date, end_date) = period_date_range(scope, anchor, cap_today);
-        let mut day_summaries = BTreeMap::new();
+        let cache = self.load_daily_cache();
+        let cache_valid = cache.v == 1 && cache.rules_hash == rules.rules_hash();
+        let event_files = self.scan_event_files_meta();
+
+        let mut fallback_days: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
         let mut cur = start_date;
         while cur <= end_date {
-            if cur == anchor {
-                if let Some(day) = anchor_day_override {
-                    day_summaries.insert(cur, day.clone());
-                    cur += Duration::days(1);
-                    continue;
-                }
+            if cur == anchor && anchor_day_override.is_some() {
+                cur += Duration::days(1);
+                continue;
             }
-            if let Ok(segs) = self.read_day_segments(cur) {
-                if !segs.is_empty() {
-                    day_summaries.insert(cur, analyze_day(cur, &segs, rules, cfg));
+            let Some(&(file_len, mtime_secs)) = event_files.get(&cur) else {
+                cur += Duration::days(1);
+                continue;
+            };
+            let hit = cache_valid
+                && YmdBuf::from_date(cur)
+                    .and_then(|b| cache.days.get(b.as_str()))
+                    .is_some_and(|e| {
+                        e.file_len == file_len
+                            && e.mtime_secs == mtime_secs
+                            && e.period_detail.is_some()
+                    });
+            if !hit {
+                if let Ok(segs) = self.read_day_segments(cur) {
+                    if !segs.is_empty() {
+                        fallback_days.insert(cur, analyze_day(cur, &segs, rules, cfg));
+                    }
                 }
             }
             cur += Duration::days(1);
         }
-        compute_period_summary(scope, anchor, cap_today, &day_summaries, rules)
+
+        compute_period_summary_from_lookup(scope, anchor, cap_today, rules, |d| {
+            if d == anchor {
+                if let Some(day) = anchor_day_override {
+                    return Some(DayPeriodView::from_day(day));
+                }
+            }
+            if let Some(day) = fallback_days.get(&d) {
+                return Some(DayPeriodView::from_day(day));
+            }
+            if cache_valid {
+                if let Some(entry) = YmdBuf::from_date(d).and_then(|b| cache.days.get(b.as_str())) {
+                    if let Some(detail) = entry.period_detail.as_ref() {
+                        if event_files
+                            .get(&d)
+                            .is_some_and(|&(fl, mt)| entry.file_len == fl && entry.mtime_secs == mt)
+                        {
+                            return Some(DayPeriodView::from_cache(entry, detail));
+                        }
+                    }
+                }
+            }
+            None
+        })
     }
 
     /// Convenience wrapper around `storage::purge_date`.
@@ -496,7 +652,7 @@ impl DataStore {
         let engine = RuleEngine::from_config(rules_cfg.clone());
         let live = self.load_live_state();
 
-        let date_str = date.format("%Y-%m-%d").to_string();
+        let date_str = format_ymd(date);
         let mut segments = self.read_day_segments(date).unwrap_or_default();
 
         // Merge in-flight live segment if it belongs to `date` and isn't already persisted
@@ -515,21 +671,30 @@ impl DataStore {
 
         let mut day = analyze_day(date, &segments, &engine, &config.collector);
 
-        let cache = if include_rhythm {
-            self.refresh_daily_cache(date, 140, &engine, &config.collector)
+        let (mut cache, mut computed_days, event_files) = if include_rhythm {
+            let (c, d, ef) =
+                self.refresh_daily_cache_collecting(date, 140, &engine, &config.collector);
+            (c, d, Some(ef))
         } else {
-            self.load_daily_cache()
+            (self.load_daily_cache(), BTreeMap::new(), None)
         };
 
         // Populate prev_day_delta_secs vs yesterday
         let prev_date = date - Duration::days(1);
-        let prev_key = prev_date.format("%Y-%m-%d").to_string();
         let prev_active = if cache.rules_hash == engine.rules_hash() {
-            cache.days.get(&prev_key).map(|e| e.active_secs)
+            YmdBuf::from_date(prev_date)
+                .and_then(|b| cache.days.get(b.as_str()))
+                .or_else(|| cache.days.get(&format_ymd(prev_date)))
+                .map(|e| e.active_secs)
         } else {
             None
         }
         .or_else(|| {
+            if let Some(ref ef) = event_files {
+                if !ef.contains_key(&prev_date) {
+                    return None;
+                }
+            }
             let prev_segs = self.read_day_segments(prev_date).ok()?;
             if prev_segs.is_empty() {
                 None
@@ -554,22 +719,99 @@ impl DataStore {
 
         let cap_today = Local::now().date_naive();
         let (period_week, period_month) = if include_rhythm {
+            let (ws, we) = period_date_range(PeriodScope::Week, date, cap_today);
+            let (ms, me) = period_date_range(PeriodScope::Month, date, cap_today);
+            let union_start = ws.min(ms);
+            let union_end = we.max(me);
+            let period_cutoff = date - Duration::days(PERIOD_DETAIL_RETENTION_DAYS);
+            let ef = event_files.as_ref();
+            let mut cache_backfilled = false;
+
+            // Populate any missing days in `union_start..=union_end` at most ONCE across Week + Month.
+            let mut cur = union_start;
+            while cur <= union_end {
+                if cur == date || computed_days.contains_key(&cur) {
+                    cur += Duration::days(1);
+                    continue;
+                }
+                let file_meta = ef.and_then(|m| m.get(&cur).copied());
+                let Some((file_len, mtime_secs)) = file_meta else {
+                    cur += Duration::days(1);
+                    continue;
+                };
+                let ymd_buf = YmdBuf::from_date(cur);
+                let ds_ref = ymd_buf.as_ref().map(YmdBuf::as_str);
+                let cache_has_detail = ds_ref
+                    .and_then(|k| cache.days.get(k))
+                    .is_some_and(|e| {
+                        e.file_len == file_len
+                            && e.mtime_secs == mtime_secs
+                            && e.period_detail.is_some()
+                    });
+                if !cache_has_detail {
+                    if let Ok(segs) = self.read_day_segments(cur) {
+                        if !segs.is_empty() {
+                            let summary = analyze_day(cur, &segs, &engine, &config.collector);
+                            // Lazily backfill legacy v1 cache entries inside retention window
+                            if cur < date && cur >= period_cutoff {
+                                if let Some(k) = ds_ref {
+                                    if let Some(entry) = cache.days.get_mut(k) {
+                                        if entry.file_len == file_len
+                                            && entry.mtime_secs == mtime_secs
+                                        {
+                                            entry.period_detail =
+                                                Some(period_detail_from_day(&summary));
+                                            cache_backfilled = true;
+                                        }
+                                    }
+                                }
+                            }
+                            computed_days.insert(cur, summary);
+                        }
+                    }
+                }
+                cur += Duration::days(1);
+            }
+
+            if cache_backfilled {
+                let _ = self.save_daily_cache(&cache);
+            }
+
+            let lookup = |d: NaiveDate| -> Option<DayPeriodView<'_>> {
+                if d == date {
+                    return Some(DayPeriodView::from_day(&day));
+                }
+                if let Some(comp) = computed_days.get(&d) {
+                    return Some(DayPeriodView::from_day(comp));
+                }
+                if let Some((fl, mt)) = ef.and_then(|m| m.get(&d).copied()) {
+                    if let Some(entry) =
+                        YmdBuf::from_date(d).and_then(|b| cache.days.get(b.as_str()))
+                    {
+                        if entry.file_len == fl && entry.mtime_secs == mt {
+                            if let Some(detail) = entry.period_detail.as_ref() {
+                                return Some(DayPeriodView::from_cache(entry, detail));
+                            }
+                        }
+                    }
+                }
+                None
+            };
+
             (
-                Some(self.load_period_summary(
+                Some(compute_period_summary_from_lookup(
                     PeriodScope::Week,
                     date,
                     cap_today,
                     &engine,
-                    &config.collector,
-                    Some(&day),
+                    lookup,
                 )),
-                Some(self.load_period_summary(
+                Some(compute_period_summary_from_lookup(
                     PeriodScope::Month,
                     date,
                     cap_today,
                     &engine,
-                    &config.collector,
-                    Some(&day),
+                    lookup,
                 )),
             )
         } else {
@@ -783,6 +1025,15 @@ pub fn search_history_anchored(
         return Vec::new();
     }
     let q_lower = q_trim.to_lowercase();
+    let q_is_ascii = q_lower.is_ascii();
+    let q_bytes = q_lower.as_bytes();
+    let matches_q = |hay: &str| -> bool {
+        if q_is_ascii {
+            contains_ascii_ci_prelowered(hay.as_bytes(), q_bytes)
+        } else {
+            hay.to_lowercase().contains(&q_lower)
+        }
+    };
 
     let engine = RuleEngine::from_config(rules.clone());
     let mut redactor = Redactor::new(privacy, LanguageMode::Auto);
@@ -809,45 +1060,58 @@ pub fn search_history_anchored(
         let Ok(segs) = store.read_day_segments(d) else {
             continue;
         };
-        let ds = d.format("%Y-%m-%d").to_string();
+        let ds = format_ymd(d);
         for seg in segs {
             if seg.e <= seg.s || seg.state.is_away() || engine.is_ignored_app(&seg.app) {
                 continue;
             }
-            let cls = engine.classify(&seg);
+            let cls = engine.classify_borrowed(&seg);
             if cls.category.is_idle() {
                 continue;
             }
-            let eff_domain = effective_browser_domain(&seg).map(str::to_string);
-            let display_name = friendly_app_with_site(&seg);
 
-            let matched = seg.app.to_lowercase().contains(&q_lower)
-                || seg.name.to_lowercase().contains(&q_lower)
-                || display_name.to_lowercase().contains(&q_lower)
-                || seg.title.to_lowercase().contains(&q_lower)
-                || eff_domain
-                    .as_deref()
-                    .is_some_and(|dom| dom.to_lowercase().contains(&q_lower))
-                || cls
-                    .project
-                    .as_deref()
-                    .is_some_and(|p| p.to_lowercase().contains(&q_lower))
-                || cls.category.label_zh().to_lowercase().contains(&q_lower)
-                || cls.category.label_en().to_lowercase().contains(&q_lower);
+            let cheap_matched = matches_q(&seg.app)
+                || matches_q(&seg.name)
+                || matches_q(&seg.title)
+                || cls.project.is_some_and(matches_q)
+                || matches_q(cls.category.label_zh())
+                || matches_q(cls.category.label_en());
+
+            let (matched, eff_domain_opt, display_name_opt) = if cheap_matched {
+                (true, None, None)
+            } else {
+                let eff_dom = effective_browser_domain(&seg);
+                if eff_dom.is_some_and(matches_q) {
+                    (true, eff_dom.map(str::to_string), None)
+                } else {
+                    let disp = friendly_app_with_site(&seg);
+                    if matches_q(&disp) {
+                        (true, eff_dom.map(str::to_string), Some(disp))
+                    } else {
+                        (false, None, None)
+                    }
+                }
+            };
 
             if !matched {
                 continue;
             }
 
+            let eff_domain =
+                eff_domain_opt.or_else(|| effective_browser_domain(&seg).map(str::to_string));
+            let display_name =
+                display_name_opt.unwrap_or_else(|| friendly_app_with_site(&seg));
+            let project_owned = cls.project.map(str::to_string);
+
             let duration_secs = seg.duration_secs();
             let (out_display, out_domain, out_project, out_title) = if privacy {
                 let d_name = redactor.app_display_name(&display_name, eff_domain.as_deref());
                 let dom = eff_domain.as_deref().map(|dom| redactor.domain(dom));
-                let proj = cls.project.as_deref().map(|p| redactor.project(p));
+                let proj = project_owned.as_deref().map(|p| redactor.project(p));
                 let title = redactor.title(&seg.title, cls.category);
                 (d_name, dom, proj, title)
             } else {
-                (display_name, eff_domain, cls.project, seg.title)
+                (display_name, eff_domain, project_owned, seg.title)
             };
 
             hits.push(SearchHit {
@@ -864,14 +1128,18 @@ pub fn search_history_anchored(
         }
     }
 
-    hits.sort_by(|a, b| b.end_unix.cmp(&a.end_unix).then_with(|| b.start_unix.cmp(&a.start_unix)));
+    hits.sort_unstable_by(|a, b| {
+        b.end_unix
+            .cmp(&a.end_unix)
+            .then_with(|| b.start_unix.cmp(&a.start_unix))
+    });
     hits
 }
 
 /// Parse all complete `\n`-terminated JSONL lines using `memchr`.
 /// Returns `(parsed_segments, bytes_consumed_up_to_last_newline)`.
 fn parse_jsonl_complete_lines(bytes: &[u8]) -> (Vec<ActivitySegment>, usize) {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((bytes.len() / 160).min(8192));
     let mut start = 0usize;
     let mut consumed = 0usize;
 
@@ -917,9 +1185,6 @@ where
 
 /// Atomic sibling-temp-file + rename write (with transient Windows sharing-violation retry).
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = dest
@@ -929,7 +1194,16 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp_path = dest.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
 
     {
-        let mut f = File::create(&tmp_path)?;
+        let mut f = match File::create(&tmp_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                File::create(&tmp_path)?
+            }
+            Err(e) => return Err(e),
+        };
         f.write_all(bytes)?;
         f.flush()?;
     }
@@ -1504,5 +1778,110 @@ mod tests {
         let month = snap.period_month.as_ref().expect("snapshot period_month");
         assert_eq!(month.scope, PeriodScope::Month);
         assert_eq!(month.active_secs, 3600);
+    }
+
+    #[test]
+    fn warm_period_detail_cache_matches_cold_jsonl_and_backfills_legacy_entries() {
+        let tmp = TempDirGuard::new("period-detail-cache");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let rules_cfg = default_rules_config();
+        store.save_rules(&rules_cfg).unwrap();
+
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(); // Thu
+        let d_mon = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(); // Mon (in Week, prev Month)
+        let d_tue = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();  // Tue (in Week & Month)
+        let d_wed = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();  // Wed (in Week & Month)
+
+        let mk = |d: NaiveDate, s_off: i64, e_off: i64, app: &str, name: &str, proj: Option<&str>, dom: Option<&str>, state: SegmentState| {
+            let d0 = local_day_start_unix(d);
+            ActivitySegment {
+                v: 1,
+                s: d0 + s_off,
+                e: d0 + e_off,
+                app: app.into(),
+                name: name.into(),
+                title: format!("{name} work"),
+                proj: proj.map(Into::into),
+                dom: dom.map(Into::into),
+                src: dom.map(|_| crate::model::DomainSource::Title),
+                cat: None,
+                state,
+            }
+        };
+
+        store
+            .append_segments(&[
+                mk(d_mon, 36_000, 39_600, "Code.exe", "VS Code", Some("daydial"), None, SegmentState::Active),
+                mk(d_mon, 39_600, 40_200, "WeChat.exe", "微信", None, None, SegmentState::Active),
+                mk(d_tue, 32_400, 36_900, "Code.exe", "VS Code", Some("daydial"), None, SegmentState::Active),
+                mk(d_tue, 36_900, 38_100, "msedge.exe", "Edge", None, Some("github.com"), SegmentState::Active),
+                mk(d_tue, 38_100, 39_000, "__system__", "锁屏", None, None, SegmentState::Locked),
+                mk(d_wed, 36_000, 39_000, "Code.exe", "VS Code", Some("alpha"), None, SegmentState::Active),
+                mk(d_wed, 39_000, 40_800, "wemeetapp.exe", "腾讯会议", None, None, SegmentState::PassiveMedia),
+                mk(anchor, 36_000, 38_400, "Code.exe", "VS Code", Some("daydial"), None, SegmentState::Active),
+            ])
+            .unwrap();
+
+        // Build ground-truth cold PeriodSummary directly from raw JSONL files
+        let engine = RuleEngine::from_config(rules_cfg.clone());
+        let cfg = CollectorConfig::default();
+        let mut raw_days = BTreeMap::new();
+        for d in [d_mon, d_tue, d_wed, anchor] {
+            let segs = store.read_day_segments(d).unwrap();
+            raw_days.insert(d, analyze_day(d, &segs, &engine, &cfg));
+        }
+        let expected_week =
+            crate::analytics::compute_period_summary(PeriodScope::Week, anchor, anchor, &raw_days, &engine);
+        let expected_month =
+            crate::analytics::compute_period_summary(PeriodScope::Month, anchor, anchor, &raw_days, &engine);
+
+        // 1. Cold open populates cache with `period_detail` and matches ground truth bit-for-bit
+        let snap_cold = store.load_dashboard_snapshot(anchor, true);
+        assert_eq!(snap_cold.period_week.as_ref().unwrap(), &expected_week);
+        assert_eq!(snap_cold.period_month.as_ref().unwrap(), &expected_month);
+
+        let cache1 = store.load_daily_cache();
+        assert!(cache1.days.get("2026-12-01").and_then(|e| e.period_detail.as_ref()).is_some());
+        assert!(cache1.days.get("2026-12-02").and_then(|e| e.period_detail.as_ref()).is_some());
+
+        // 2. Warm open reads from `DailyPeriodCache` and matches ground truth bit-for-bit
+        let snap_warm = store.load_dashboard_snapshot(anchor, true);
+        assert_eq!(snap_warm.period_week.as_ref().unwrap(), &expected_week);
+        assert_eq!(snap_warm.period_month.as_ref().unwrap(), &expected_month);
+
+        // 3. Legacy v1 cache without `period_detail`: falls back to JSONL AND lazily backfills cache
+        let mut legacy_cache = store.load_daily_cache();
+        for entry in legacy_cache.days.values_mut() {
+            entry.period_detail = None;
+        }
+        store.save_daily_cache(&legacy_cache).unwrap();
+
+        let snap_legacy = store.load_dashboard_snapshot(anchor, true);
+        assert_eq!(snap_legacy.period_week.as_ref().unwrap(), &expected_week);
+        assert_eq!(snap_legacy.period_month.as_ref().unwrap(), &expected_month);
+
+        let backfilled = store.load_daily_cache();
+        assert!(
+            backfilled.days.get("2026-12-01").and_then(|e| e.period_detail.as_ref()).is_some(),
+            "legacy v1 cache entry should be lazily backfilled with period_detail"
+        );
+
+        // 4. Editing a past day's JSONL invalidates `period_detail` and updates rollups immediately
+        store
+            .append_segments(&[mk(
+                d_tue,
+                40_000,
+                41_800,
+                "Code.exe",
+                "VS Code",
+                Some("beta"),
+                None,
+                SegmentState::Active,
+            )])
+            .unwrap();
+        let snap_after_edit = store.load_dashboard_snapshot(anchor, true);
+        let month_after = snap_after_edit.period_month.as_ref().unwrap();
+        assert_eq!(month_after.active_secs, expected_month.active_secs + 1800);
+        assert!(month_after.projects.iter().any(|p| p.name == "beta" && p.total_secs == 1800));
     }
 }

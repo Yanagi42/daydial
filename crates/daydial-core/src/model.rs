@@ -63,32 +63,91 @@ impl Category {
         self.id()
     }
 
+    /// Stable array index (`0..8`) for stack-allocated category counters.
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::DeepFocus => 0,
+            Self::Engineering => 1,
+            Self::DesignWriting => 2,
+            Self::ResearchWeb => 3,
+            Self::CommsChat => 4,
+            Self::MediaMeeting => 5,
+            Self::Uncategorized => 6,
+            Self::IdleAfk => 7,
+        }
+    }
+
     /// Strict parser returning `Some(Category)` only for known built-in IDs
     /// (returns `None` for custom category IDs such as `"cat-study"`).
     pub fn from_builtin_id(id: &str) -> Option<Self> {
-        match id.trim().to_ascii_lowercase().as_str() {
-            "deep_focus" => Some(Self::DeepFocus),
-            "engineering" => Some(Self::Engineering),
-            "design_writing" => Some(Self::DesignWriting),
-            "research_web" => Some(Self::ResearchWeb),
-            "comms_chat" => Some(Self::CommsChat),
-            "media_meeting" => Some(Self::MediaMeeting),
-            "uncategorized" => Some(Self::Uncategorized),
-            "idle_afk" => Some(Self::IdleAfk),
-            _ => None,
+        let t = id.trim();
+        if t.eq_ignore_ascii_case("deep_focus") {
+            Some(Self::DeepFocus)
+        } else if t.eq_ignore_ascii_case("engineering") {
+            Some(Self::Engineering)
+        } else if t.eq_ignore_ascii_case("design_writing") {
+            Some(Self::DesignWriting)
+        } else if t.eq_ignore_ascii_case("research_web") {
+            Some(Self::ResearchWeb)
+        } else if t.eq_ignore_ascii_case("comms_chat") {
+            Some(Self::CommsChat)
+        } else if t.eq_ignore_ascii_case("media_meeting") {
+            Some(Self::MediaMeeting)
+        } else if t.eq_ignore_ascii_case("uncategorized") {
+            Some(Self::Uncategorized)
+        } else if t.eq_ignore_ascii_case("idle_afk") {
+            Some(Self::IdleAfk)
+        } else {
+            None
         }
     }
 
     pub fn from_id(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "deep_focus" | "deepfocus" | "focus" => Self::DeepFocus,
-            "engineering" | "coding" | "code" | "dev" => Self::Engineering,
-            "design_writing" | "design" | "writing" | "docs" => Self::DesignWriting,
-            "research_web" | "research" | "browser" | "web" => Self::ResearchWeb,
-            "comms_chat" | "comms" | "chat" | "communication" => Self::CommsChat,
-            "media_meeting" | "media" | "meeting" | "video" => Self::MediaMeeting,
-            "idle_afk" | "idle" | "afk" | "locked" => Self::IdleAfk,
-            _ => Self::Uncategorized,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("deep_focus")
+            || t.eq_ignore_ascii_case("deepfocus")
+            || t.eq_ignore_ascii_case("focus")
+        {
+            Self::DeepFocus
+        } else if t.eq_ignore_ascii_case("engineering")
+            || t.eq_ignore_ascii_case("coding")
+            || t.eq_ignore_ascii_case("code")
+            || t.eq_ignore_ascii_case("dev")
+        {
+            Self::Engineering
+        } else if t.eq_ignore_ascii_case("design_writing")
+            || t.eq_ignore_ascii_case("design")
+            || t.eq_ignore_ascii_case("writing")
+            || t.eq_ignore_ascii_case("docs")
+        {
+            Self::DesignWriting
+        } else if t.eq_ignore_ascii_case("research_web")
+            || t.eq_ignore_ascii_case("research")
+            || t.eq_ignore_ascii_case("browser")
+            || t.eq_ignore_ascii_case("web")
+        {
+            Self::ResearchWeb
+        } else if t.eq_ignore_ascii_case("comms_chat")
+            || t.eq_ignore_ascii_case("comms")
+            || t.eq_ignore_ascii_case("chat")
+            || t.eq_ignore_ascii_case("communication")
+        {
+            Self::CommsChat
+        } else if t.eq_ignore_ascii_case("media_meeting")
+            || t.eq_ignore_ascii_case("media")
+            || t.eq_ignore_ascii_case("meeting")
+            || t.eq_ignore_ascii_case("video")
+        {
+            Self::MediaMeeting
+        } else if t.eq_ignore_ascii_case("idle_afk")
+            || t.eq_ignore_ascii_case("idle")
+            || t.eq_ignore_ascii_case("afk")
+            || t.eq_ignore_ascii_case("locked")
+        {
+            Self::IdleAfk
+        } else {
+            Self::Uncategorized
         }
     }
 
@@ -248,6 +307,17 @@ impl SegmentState {
 
     pub const fn is_passive_or_meeting(self) -> bool {
         matches!(self, Self::PassiveMedia | Self::Meeting)
+    }
+
+    pub const fn as_snake_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::PassiveMedia => "passive_media",
+            Self::Meeting => "meeting",
+            Self::Idle => "idle",
+            Self::Locked => "locked",
+            Self::Sleep => "sleep",
+        }
     }
 }
 
@@ -908,6 +978,20 @@ pub struct DaySummary {
     pub hourly_switches: [u16; 24],
 }
 
+/// Cached per-day breakdown fields required by `compute_period_summary` (`Week`/`Month`)
+/// so warm dashboard loads perform zero past-day JSONL parses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DailyPeriodCache {
+    pub away_secs: u32,
+    pub focus_interruptions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longest_deep: Option<DeepFocusBlock>,
+    #[serde(default)]
+    pub projects: Vec<ProjectBreakdown>,
+    #[serde(default)]
+    pub apps: Vec<AppBreakdown>,
+}
+
 /// Compact per-day persisted cache row (`cache/daily_summaries.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DailyCacheEntry {
@@ -932,6 +1016,9 @@ pub struct DailyCacheEntry {
     /// Compact 24-bucket dominant category silhouette for View 2 Day Spotlight mini ribbon.
     #[serde(default)]
     pub mini_ribbon: Vec<(u32, u32, Category)>,
+    /// Optional cached period-rollup breakdown (projects/apps/longest_deep/away/interruptions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_detail: Option<DailyPeriodCache>,
 }
 
 /// Full daily summary cache file (`cache/daily_summaries.json`).

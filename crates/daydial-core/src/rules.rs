@@ -2,7 +2,9 @@
 //! `project_aliases` unification, built-in Windows ruleset, live CRUD helpers,
 //! and deterministic FNV-1a `rules_hash`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use crate::model::{
     ActivitySegment, Category, CategoryDef, ClassifiedSegment, FocusRole, MatchRule, ProjectMeta,
@@ -74,31 +76,96 @@ fn wildcard_match_slice(p: &[char], t: &[char]) -> bool {
     pi == p.len()
 }
 
-/// Case-insensitive substring search (fast zero-alloc path for ASCII).
+/// Zero-allocation SIMD-accelerated case-insensitive ASCII substring search.
+/// `needle_lower` MUST be pure ASCII lowercase. Safe to run on arbitrary UTF-8 `haystack`
+/// because multi-byte UTF-8 bytes are all `>= 0x80` and never collide with ASCII `0x00..=0x7F`.
+#[inline]
+pub(crate) fn contains_ascii_ci_prelowered(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > haystack.len() {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let max_start = haystack.len() - nlen;
+    let search_slice = &haystack[..=max_start];
+    let mut offset = 0usize;
+    while offset <= max_start {
+        let found = if first_lo == first_hi {
+            memchr::memchr(first_lo, &search_slice[offset..])
+        } else {
+            memchr::memchr2(first_lo, first_hi, &search_slice[offset..])
+        };
+        let Some(rel) = found else {
+            return false;
+        };
+        let idx = offset + rel;
+        if haystack[idx + 1..idx + nlen].eq_ignore_ascii_case(&needle_lower[1..]) {
+            return true;
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
+/// Zero-allocation case-insensitive suffix check (ASCII case folding, exact match on non-ASCII bytes).
+#[inline]
+fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let sb = suffix.as_bytes();
+    hb.len() >= sb.len() && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+}
+
+/// Zero-allocation case-insensitive prefix check (ASCII case folding, exact match on non-ASCII bytes).
+#[inline]
+fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let pb = prefix.as_bytes();
+    hb.len() >= pb.len() && hb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
+/// Case-insensitive substring search (fast zero-alloc path for ASCII needles).
 pub fn contains_ci(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if haystack.is_ascii() && needle.is_ascii() {
-        let hb = haystack.as_bytes();
+    if needle.is_ascii() {
         let nb = needle.as_bytes();
-        if nb.len() > hb.len() {
-            return false;
+        let mut stack_buf = [0u8; 64];
+        if nb.len() <= stack_buf.len() {
+            for (dst, &src) in stack_buf.iter_mut().zip(nb.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            return contains_ascii_ci_prelowered(haystack.as_bytes(), &stack_buf[..nb.len()]);
         }
-        return hb
-            .windows(nb.len())
-            .any(|w| w.eq_ignore_ascii_case(nb));
+        let lower = needle.to_ascii_lowercase();
+        return contains_ascii_ci_prelowered(haystack.as_bytes(), lower.as_bytes());
     }
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
+/// Zero-alloc fast-path domain normalization (`Cow::Borrowed` when already lowercase & no `www.`).
+#[inline]
+pub(crate) fn normalize_domain_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed.strip_prefix("www.").unwrap_or(trimmed))
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("www.") {
+            Cow::Owned(rest.to_string())
+        } else {
+            Cow::Owned(lower)
+        }
+    }
+}
+
 /// Normalize domain string (trim, lowercase, strip leading `www.`).
 pub fn normalize_domain(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    trimmed
-        .strip_prefix("www.")
-        .unwrap_or(&trimmed)
-        .to_string()
+    normalize_domain_cow(raw).into_owned()
 }
 
 /// Match a single `match_app` pattern against `app_exe` and friendly `app_name`.
@@ -123,7 +190,7 @@ pub fn match_app_pattern(pattern: &str, app_exe: &str, app_name: &str) -> bool {
 }
 
 fn strip_exe_suffix(exe: &str) -> Option<&str> {
-    if exe.len() > 4 && exe[exe.len() - 4..].eq_ignore_ascii_case(".exe") {
+    if exe.len() > 4 && exe.as_bytes()[exe.len() - 4..].eq_ignore_ascii_case(b".exe") {
         Some(&exe[..exe.len() - 4])
     } else {
         None
@@ -138,19 +205,22 @@ pub fn match_domain_pattern(pattern: &str, domain: &str) -> bool {
     if pat.is_empty() || domain.is_empty() {
         return false;
     }
-    let dom = normalize_domain(domain);
+    let dom = normalize_domain_cow(domain);
     if pat.contains('*') || pat.contains('?') {
-        let pat_norm = pat.to_ascii_lowercase();
-        return wildcard_match_ci(&pat_norm, &dom)
-            || wildcard_match_ci(&pat_norm, domain.trim());
+        return wildcard_match_ci(pat, &dom) || wildcard_match_ci(pat, domain.trim());
     }
-    let pat_norm = normalize_domain(pat);
-    if dom == pat_norm {
+    let pat_norm = normalize_domain_cow(pat);
+    domain_matches_exact_or_sub(&dom, &pat_norm)
+}
+
+#[inline]
+fn domain_matches_exact_or_sub(dom_norm: &str, pat_norm: &str) -> bool {
+    if dom_norm == pat_norm {
         return true;
     }
-    if dom.len() > pat_norm.len() + 1 && dom.ends_with(&pat_norm) {
-        let dot_pos = dom.len() - pat_norm.len() - 1;
-        return dom.as_bytes()[dot_pos] == b'.';
+    if dom_norm.len() > pat_norm.len() + 1 && dom_norm.ends_with(pat_norm) {
+        let dot_pos = dom_norm.len() - pat_norm.len() - 1;
+        return dom_norm.as_bytes()[dot_pos] == b'.';
     }
     false
 }
@@ -169,73 +239,82 @@ pub fn match_title_pattern(pattern: &str, title: &str) -> bool {
 }
 
 /// Infer a canonical domain from a window title when `seg.dom` is `None`
-/// (e.g., Browser UIA OFF or unusual page title format). Zero-regex, pure ASCII/UTF-8 scan.
+/// (e.g., Browser UIA OFF or unusual page title format). Zero-regex, zero-allocation scan.
 pub fn infer_domain_from_title(title: &str) -> Option<&'static str> {
     let t = title.trim();
     if t.is_empty() {
         return None;
     }
-    let lower = t.to_lowercase();
-    if lower.contains("github.com")
-        || lower.contains("github")
-        || lower.starts_with("your repositories")
+    let tb = t.as_bytes();
+    if contains_ascii_ci_prelowered(tb, b"github")
+        || starts_with_ascii_ci(t, "your repositories")
     {
         return Some("github.com");
     }
-    if lower.contains("linux.do") || lower.contains("linux do") {
+    if contains_ascii_ci_prelowered(tb, b"linux.do")
+        || contains_ascii_ci_prelowered(tb, b"linux do")
+    {
         return Some("linux.do");
     }
-    if lower.contains("gitlab.com") || lower.contains("gitlab") {
+    if contains_ascii_ci_prelowered(tb, b"gitlab") {
         return Some("gitlab.com");
     }
-    if lower.contains("docs.rs") {
+    if contains_ascii_ci_prelowered(tb, b"docs.rs") {
         return Some("docs.rs");
     }
-    if lower.contains("developer.mozilla.org") || lower.contains("mdn web docs") {
+    if contains_ascii_ci_prelowered(tb, b"developer.mozilla.org")
+        || contains_ascii_ci_prelowered(tb, b"mdn web docs")
+    {
         return Some("developer.mozilla.org");
     }
-    if lower.contains("learn.microsoft.com") || lower.contains("microsoft learn") {
+    if contains_ascii_ci_prelowered(tb, b"learn.microsoft.com")
+        || contains_ascii_ci_prelowered(tb, b"microsoft learn")
+    {
         return Some("learn.microsoft.com");
     }
-    if lower.contains("stackoverflow.com") || lower.contains("stack overflow") {
+    if contains_ascii_ci_prelowered(tb, b"stackoverflow.com")
+        || contains_ascii_ci_prelowered(tb, b"stack overflow")
+    {
         return Some("stackoverflow.com");
     }
-    if lower.contains("chatgpt.com") || lower.contains("chatgpt") {
+    if contains_ascii_ci_prelowered(tb, b"chatgpt") {
         return Some("chatgpt.com");
     }
-    if lower.contains("claude.ai")
-        || lower.ends_with(" - claude")
-        || lower.ends_with(" · claude")
-        || lower == "claude"
+    if contains_ascii_ci_prelowered(tb, b"claude.ai")
+        || ends_with_ascii_ci(t, " - claude")
+        || ends_with_ascii_ci(t, " · claude")
+        || t.eq_ignore_ascii_case("claude")
     {
         return Some("claude.ai");
     }
-    if lower.contains("gemini.google.com")
-        || lower.contains("google gemini")
-        || lower.ends_with(" - gemini")
-        || lower == "gemini"
+    if contains_ascii_ci_prelowered(tb, b"gemini.google.com")
+        || contains_ascii_ci_prelowered(tb, b"google gemini")
+        || ends_with_ascii_ci(t, " - gemini")
+        || t.eq_ignore_ascii_case("gemini")
     {
         return Some("gemini.google.com");
     }
-    if lower.contains("bilibili.com") || lower.contains("bilibili") || t.contains("哔哩哔哩") {
+    if contains_ascii_ci_prelowered(tb, b"bilibili") || t.contains("哔哩哔哩") {
         return Some("bilibili.com");
     }
-    if lower.contains("youtube.com") || lower.contains("youtube") {
+    if contains_ascii_ci_prelowered(tb, b"youtube") {
         return Some("youtube.com");
     }
-    if lower.contains("zhihu.com") || t.contains("知乎") {
+    if contains_ascii_ci_prelowered(tb, b"zhihu.com") || t.contains("知乎") {
         return Some("zhihu.com");
     }
-    if lower.contains("figma.com") {
+    if contains_ascii_ci_prelowered(tb, b"figma.com") {
         return Some("figma.com");
     }
-    if lower.contains("notion.so") || lower.contains("notion.site") {
+    if contains_ascii_ci_prelowered(tb, b"notion.so")
+        || contains_ascii_ci_prelowered(tb, b"notion.site")
+    {
         return Some("notion.so");
     }
     None
 }
 
-fn title_contains_domain_literal(title: &str, pattern: &str) -> bool {
+fn clean_domain_literal(pattern: &str) -> Option<String> {
     let clean = pattern
         .trim()
         .trim_start_matches("*.")
@@ -243,22 +322,232 @@ fn title_contains_domain_literal(title: &str, pattern: &str) -> bool {
         .trim_end_matches('*')
         .trim_end_matches('.');
     if clean.len() < 4 || !clean.contains('.') {
+        return None;
+    }
+    Some(clean.to_ascii_lowercase())
+}
+
+#[inline]
+fn title_contains_domain_literal_ascii(title_bytes: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 || nlen > title_bytes.len() {
         return false;
     }
-    let hay = title.to_lowercase();
-    let needle = clean.to_ascii_lowercase();
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let max_start = title_bytes.len() - nlen;
+    let search_slice = &title_bytes[..=max_start];
     let mut start = 0usize;
-    while let Some(rel) = hay[start..].find(&needle) {
+    while start <= max_start {
+        let found = if first_lo == first_hi {
+            memchr::memchr(first_lo, &search_slice[start..])
+        } else {
+            memchr::memchr2(first_lo, first_hi, &search_slice[start..])
+        };
+        let Some(rel) = found else {
+            return false;
+        };
         let idx = start + rel;
-        let end = idx + needle.len();
-        let left_ok = idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphanumeric();
-        let right_ok = end == hay.len() || !hay.as_bytes()[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
+        let end = idx + nlen;
+        if title_bytes[idx + 1..end].eq_ignore_ascii_case(&needle_lower[1..]) {
+            let left_ok = idx == 0 || !title_bytes[idx - 1].is_ascii_alphanumeric();
+            let right_ok = end == title_bytes.len() || !title_bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
         }
         start = idx + 1;
     }
     false
+}
+
+/// Rule classification metadata returned without cloning `ActivitySegment`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentClassification {
+    pub category: Category,
+    pub category_id: Option<String>,
+    pub focus_role: FocusRole,
+    pub project: Option<String>,
+    pub is_distraction: bool,
+}
+
+/// Zero-allocation borrowed classification metadata used on hot analytics & search paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BorrowedClassification<'a> {
+    pub category: Category,
+    pub category_id: &'a str,
+    pub focus_role: FocusRole,
+    pub project: Option<&'a str>,
+    pub is_distraction: bool,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledAppPattern {
+    Exact(String),
+    Glob(String),
+}
+
+impl CompiledAppPattern {
+    fn compile(raw: &str) -> Option<Self> {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            return None;
+        }
+        if pat.contains('*') || pat.contains('?') {
+            Some(Self::Glob(pat.to_string()))
+        } else {
+            Some(Self::Exact(pat.to_string()))
+        }
+    }
+
+    #[inline]
+    fn matches(&self, app_exe: &str, app_stem: Option<&str>, app_name: &str) -> bool {
+        match self {
+            Self::Exact(pat) => {
+                app_exe.eq_ignore_ascii_case(pat)
+                    || app_name.eq_ignore_ascii_case(pat)
+                    || app_stem.is_some_and(|s| s.eq_ignore_ascii_case(pat))
+            }
+            Self::Glob(pat) => wildcard_match_ci(pat, app_exe) || wildcard_match_ci(pat, app_name),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CompiledDomainPattern {
+    ExactOrSub {
+        norm: String,
+        literal_lower: Option<String>,
+    },
+    Glob {
+        pat_lower: String,
+        literal_lower: Option<String>,
+    },
+}
+
+impl CompiledDomainPattern {
+    fn compile(raw: &str) -> Option<Self> {
+        let pat = raw.trim().trim_end_matches('.');
+        if pat.is_empty() {
+            return None;
+        }
+        let literal_lower = clean_domain_literal(pat);
+        if pat.contains('*') || pat.contains('?') {
+            Some(Self::Glob {
+                pat_lower: pat.to_ascii_lowercase(),
+                literal_lower,
+            })
+        } else {
+            Some(Self::ExactOrSub {
+                norm: normalize_domain(pat),
+                literal_lower,
+            })
+        }
+    }
+
+    #[inline]
+    fn matches_domain(&self, dom_norm: &str, dom_raw_trimmed: &str) -> bool {
+        match self {
+            Self::ExactOrSub { norm, .. } => domain_matches_exact_or_sub(dom_norm, norm),
+            Self::Glob { pat_lower, .. } => {
+                wildcard_match_ci(pat_lower, dom_norm)
+                    || wildcard_match_ci(pat_lower, dom_raw_trimmed)
+            }
+        }
+    }
+
+    #[inline]
+    fn literal_lower(&self) -> Option<&str> {
+        match self {
+            Self::ExactOrSub { literal_lower, .. } | Self::Glob { literal_lower, .. } => {
+                literal_lower.as_deref()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CompiledTitlePattern {
+    AsciiSub(String),
+    UnicodeSub(String),
+    Glob(String),
+}
+
+impl CompiledTitlePattern {
+    fn compile(raw: &str) -> Option<Self> {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            return None;
+        }
+        if pat.contains('*') || pat.contains('?') {
+            Some(Self::Glob(pat.to_string()))
+        } else if pat.is_ascii() {
+            Some(Self::AsciiSub(pat.to_ascii_lowercase()))
+        } else {
+            Some(Self::UnicodeSub(pat.to_lowercase()))
+        }
+    }
+
+    #[inline]
+    fn matches_str(&self, hay: &str, hay_lower_cache: &mut Option<String>, is_title: bool) -> bool {
+        match self {
+            Self::AsciiSub(needle) => {
+                contains_ascii_ci_prelowered(hay.as_bytes(), needle.as_bytes())
+            }
+            Self::UnicodeSub(needle) => {
+                if is_title {
+                    let lower = hay_lower_cache.get_or_insert_with(|| hay.to_lowercase());
+                    lower.contains(needle.as_str())
+                } else {
+                    hay.to_lowercase().contains(needle.as_str())
+                }
+            }
+            Self::Glob(pat) => wildcard_match_ci(pat, hay),
+        }
+    }
+}
+
+struct ClassifyContext<'a> {
+    seg: &'a ActivitySegment,
+    app_stem: Option<&'a str>,
+    effective_dom: Option<Option<(Cow<'a, str>, &'a str)>>,
+    title_has_dot: Option<bool>,
+    title_lower: Option<String>,
+}
+
+impl<'a> ClassifyContext<'a> {
+    #[inline]
+    fn new(seg: &'a ActivitySegment) -> Self {
+        Self {
+            seg,
+            app_stem: strip_exe_suffix(&seg.app),
+            effective_dom: None,
+            title_has_dot: None,
+            title_lower: None,
+        }
+    }
+
+    #[inline]
+    fn effective_domain(&mut self) -> Option<(&str, &str)> {
+        let entry = self.effective_dom.get_or_insert_with(|| {
+            if let Some(d) = self.seg.dom.as_deref() {
+                let trimmed = d.trim();
+                if !trimmed.is_empty() {
+                    return Some((normalize_domain_cow(trimmed), trimmed));
+                }
+            }
+            infer_domain_from_title(&self.seg.title)
+                .map(|inferred| (Cow::Borrowed(inferred), inferred))
+        });
+        entry.as_ref().map(|(norm, raw)| (norm.as_ref(), *raw))
+    }
+
+    #[inline]
+    fn title_has_dot(&mut self) -> bool {
+        *self
+            .title_has_dot
+            .get_or_insert_with(|| memchr::memchr(b'.', self.seg.title.as_bytes()).is_some())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +556,14 @@ struct CompiledRule {
     /// True when this is a built-in rule whose classification or match parameters
     /// have been edited by the user away from factory defaults.
     modified_builtin: bool,
+    has_app: bool,
+    has_dom: bool,
+    has_title: bool,
+    app_patterns: Vec<CompiledAppPattern>,
+    dom_patterns: Vec<CompiledDomainPattern>,
+    title_patterns: Vec<CompiledTitlePattern>,
+    /// Precomputed `effective_rule_distraction` against the rule's own resolved category.
+    matched_is_distraction: bool,
 }
 
 impl CompiledRule {
@@ -280,54 +577,67 @@ impl CompiledRule {
         }
     }
 
-    fn matches(&self, seg: &ActivitySegment) -> bool {
-        if !self.rule.enabled {
+    #[inline]
+    fn matches(&self, ctx: &mut ClassifyContext<'_>) -> bool {
+        if !self.has_app && !self.has_dom && !self.has_title {
             return false;
         }
-        let has_app = !self.rule.match_app.is_empty();
-        let has_dom = !self.rule.match_domain.is_empty();
-        let has_title = !self.rule.match_title_contains.is_empty();
-        if !has_app && !has_dom && !has_title {
-            return false;
-        }
-        if has_app
+        if self.has_app
             && !self
-                .rule
-                .match_app
+                .app_patterns
                 .iter()
-                .any(|p| match_app_pattern(p, &seg.app, &seg.name))
+                .any(|p| p.matches(&ctx.seg.app, ctx.app_stem, &ctx.seg.name))
         {
             return false;
         }
-        if has_dom {
-            let effective_dom = seg
-                .dom
-                .as_deref()
-                .filter(|d| !d.trim().is_empty())
-                .or_else(|| infer_domain_from_title(&seg.title));
-            let dom_ok = match effective_dom {
-                Some(dom) => self
-                    .rule
-                    .match_domain
+        if self.has_dom {
+            let dom_ok = if let Some((dom_norm, dom_raw)) = ctx.effective_domain() {
+                self.dom_patterns
                     .iter()
-                    .any(|p| match_domain_pattern(p, dom)),
-                None => self
-                    .rule
-                    .match_domain
-                    .iter()
-                    .any(|p| title_contains_domain_literal(&seg.title, p)),
+                    .any(|p| p.matches_domain(dom_norm, dom_raw))
+            } else if ctx.title_has_dot() {
+                let title_bytes = ctx.seg.title.as_bytes();
+                self.dom_patterns.iter().any(|p| {
+                    let Some(lit) = p.literal_lower() else {
+                        return false;
+                    };
+                    if lit.is_ascii() {
+                        title_contains_domain_literal_ascii(title_bytes, lit.as_bytes())
+                    } else {
+                        let hay = ctx
+                            .title_lower
+                            .get_or_insert_with(|| ctx.seg.title.to_lowercase());
+                        let mut start = 0usize;
+                        while let Some(rel) = hay[start..].find(lit) {
+                            let idx = start + rel;
+                            let end = idx + lit.len();
+                            let left_ok =
+                                idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphanumeric();
+                            let right_ok =
+                                end == hay.len() || !hay.as_bytes()[end].is_ascii_alphanumeric();
+                            if left_ok && right_ok {
+                                return true;
+                            }
+                            start = idx + 1;
+                        }
+                        false
+                    }
+                })
+            } else {
+                false
             };
             if !dom_ok {
                 return false;
             }
         }
-        if has_title {
-            let title_ok = self.rule.match_title_contains.iter().any(|p| {
-                match_title_pattern(p, &seg.title)
-                    || seg
+        if self.has_title {
+            let title_ok = self.title_patterns.iter().any(|p| {
+                p.matches_str(&ctx.seg.title, &mut ctx.title_lower, true)
+                    || ctx
+                        .seg
                         .dom
                         .as_deref()
-                        .is_some_and(|d| match_title_pattern(p, d))
+                        .is_some_and(|d| p.matches_str(d, &mut ctx.title_lower, false))
             });
             if !title_ok {
                 return false;
@@ -342,10 +652,11 @@ impl CompiledRule {
 pub struct RuleEngine {
     config: RulesConfig,
     compiled: Vec<CompiledRule>,
+    compiled_ignore_apps: Vec<CompiledAppPattern>,
     /// Lowercased alias -> canonical project name.
     alias_lookup: HashMap<String, String>,
-    /// Ordered list of `(alias_lower, canonical_name)` for title fallback matching (longest first).
-    title_aliases: Vec<(String, String)>,
+    /// Ordered list of `(alias_lower, canonical_name, is_ascii)` for title fallback matching (longest first, >= 3 chars).
+    title_aliases: Vec<(String, String, bool)>,
     /// Lowercased canonical project name -> `ProjectMeta`.
     project_meta_lookup: HashMap<String, ProjectMeta>,
     hash: String,
@@ -357,6 +668,7 @@ impl RuleEngine {
         let mut engine = Self {
             config,
             compiled: Vec::new(),
+            compiled_ignore_apps: Vec::new(),
             alias_lookup: HashMap::new(),
             title_aliases: Vec::new(),
             project_meta_lookup: HashMap::new(),
@@ -384,35 +696,54 @@ impl RuleEngine {
         if trimmed.eq_ignore_ascii_case("daydial.exe") || trimmed.eq_ignore_ascii_case("trace.exe") {
             return true;
         }
-        self.config
-            .ignore_apps
+        let stem = strip_exe_suffix(app_exe);
+        self.compiled_ignore_apps
             .iter()
-            .any(|a| match_app_pattern(a, app_exe, app_exe))
+            .any(|p| p.matches(app_exe, stem, app_exe))
     }
 
     pub fn is_project_sensitive(&self, project: &str) -> bool {
-        let canonical = self.resolve_project_alias(project);
-        self.project_meta_lookup
-            .get(&canonical.to_lowercase())
-            .map_or(false, |m| m.sensitive)
+        self.project_meta(project).is_some_and(|m| m.sensitive)
     }
 
     pub fn project_meta(&self, project: &str) -> Option<&ProjectMeta> {
-        let canonical = self.resolve_project_alias(project);
-        self.project_meta_lookup.get(&canonical.to_lowercase())
+        if self.project_meta_lookup.is_empty() {
+            return None;
+        }
+        let canonical = self.resolve_project_alias_ref(project);
+        if canonical.is_empty() {
+            return None;
+        }
+        if canonical.is_ascii() && canonical.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.project_meta_lookup.get(canonical)
+        } else {
+            self.project_meta_lookup.get(&canonical.to_lowercase())
+        }
+    }
+
+    /// Borrow-based project alias resolution (zero allocation on fast path).
+    #[inline]
+    pub(crate) fn resolve_project_alias_ref<'a>(&'a self, raw: &'a str) -> &'a str {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || self.alias_lookup.is_empty() {
+            return trimmed;
+        }
+        if trimmed.is_ascii() && trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            if let Some(canonical) = self.alias_lookup.get(trimmed) {
+                return canonical.as_str();
+            }
+            return trimmed;
+        }
+        let key = trimmed.to_lowercase();
+        if let Some(canonical) = self.alias_lookup.get(&key) {
+            return canonical.as_str();
+        }
+        trimmed
     }
 
     /// Resolve a raw project hint through `project_aliases` and `ProjectMeta.aliases`.
     pub fn resolve_project_alias(&self, raw: &str) -> String {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return String::new();
-        }
-        let key = trimmed.to_lowercase();
-        if let Some(canonical) = self.alias_lookup.get(&key) {
-            return canonical.clone();
-        }
-        trimmed.to_string()
+        self.resolve_project_alias_ref(raw).to_string()
     }
 
     /// Resolve a `CategoryDef` from this engine's `RulesConfig` (supports custom & built-in IDs).
@@ -420,30 +751,35 @@ impl RuleEngine {
         resolve_category(&self.config, cat, cat_id)
     }
 
-    /// Classify a single `ActivitySegment` non-destructively using priority rules,
-    /// `ProjectMeta` overrides, and custom/built-in `CategoryDef` registry.
-    pub fn classify(&self, seg: &ActivitySegment) -> ClassifiedSegment {
+    /// Zero-allocation category lookup returning `(id, focus_role)` borrowed from `self.config` or static.
+    #[inline]
+    fn resolve_category_meta(&self, cat: Category, cat_id: Option<&str>) -> (&str, FocusRole) {
+        resolve_category_meta(&self.config, cat, cat_id)
+    }
+
+    /// Zero-allocation classification returning borrowed references into `self` and `seg`.
+    pub(crate) fn classify_borrowed<'a>(&'a self, seg: &'a ActivitySegment) -> BorrowedClassification<'a> {
         if seg.state.is_away() {
-            return ClassifiedSegment {
-                segment: seg.clone(),
+            return BorrowedClassification {
                 category: Category::IdleAfk,
-                category_id: Some(Category::IdleAfk.builtin_id().to_string()),
+                category_id: Category::IdleAfk.builtin_id(),
                 focus_role: FocusRole::Neutral,
                 project: None,
                 is_distraction: false,
             };
         }
 
-        let matched = self.compiled.iter().find(|r| r.matches(seg));
+        let mut ctx = ClassifyContext::new(seg);
+        let matched = self.compiled.iter().find(|r| r.matches(&mut ctx));
 
         // 1. Resolve raw project candidate: explicit rule > segment hint > alias scan in title
-        let raw_project = matched
-            .and_then(|r| r.rule.assign_project.clone())
+        let raw_project: Option<&'a str> = matched
+            .and_then(|r| r.rule.assign_project.as_deref())
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| seg.proj.clone().filter(|s| !s.trim().is_empty()))
-            .or_else(|| self.infer_project_from_title(&seg.title));
+            .or_else(|| seg.proj.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| self.infer_project_from_title_ref(&seg.title, &mut ctx.title_lower));
 
-        let project = raw_project.map(|p| self.resolve_project_alias(&p));
+        let project = raw_project.map(|p| self.resolve_project_alias_ref(p));
 
         // 2. Resolve `(category, category_id)` with transparent precedence:
         //    (1) Custom user rule (`!builtin`)
@@ -452,60 +788,51 @@ impl RuleEngine {
         //    (4) Unmodified built-in rule (Meeting state stays MediaMeeting unless overridden by user)
         //    (5) Fallback (`PassiveMedia`/`Meeting` -> `MediaMeeting`, else `seg.cat`, else `Uncategorized`)
         let explicit_user_rule = matched.is_some_and(|m| !m.rule.builtin || m.modified_builtin);
-        let project_override = project.as_deref().and_then(|p| self.project_meta(p)).and_then(|m| {
-            let has_custom = m.category_id.as_deref().is_some_and(|id| !id.trim().is_empty());
-            if has_custom || m.category != Category::Uncategorized {
-                Some((m.category, m.category_id.clone()))
-            } else {
-                None
-            }
-        });
+        let project_override = if explicit_user_rule
+            || (matched.is_some() && seg.state == SegmentState::Meeting)
+            || (matched.is_none() && seg.state.is_passive_or_meeting())
+        {
+            None
+        } else {
+            project.and_then(|p| self.project_meta(p)).and_then(|m| {
+                let has_custom = m
+                    .category_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty());
+                if has_custom || m.category != Category::Uncategorized {
+                    Some((m.category, m.category_id.as_deref()))
+                } else {
+                    None
+                }
+            })
+        };
 
-        let matched_is_distraction = matched.is_some_and(|m| {
-            let def = resolve_category(
-                &self.config,
-                m.rule.assign_category,
-                m.rule.category_id.as_deref(),
-            );
-            effective_rule_distraction(&m.rule, m.modified_builtin, &def)
-        });
-
-        let (raw_cat, raw_cat_id) = if let Some(m) = matched {
+        let (raw_cat, raw_cat_id): (Category, Option<&str>) = if let Some(m) = matched {
             if explicit_user_rule {
-                (m.rule.assign_category, m.rule.category_id.clone())
+                (m.rule.assign_category, m.rule.category_id.as_deref())
             } else if seg.state == SegmentState::Meeting {
-                (
-                    Category::MediaMeeting,
-                    Some(Category::MediaMeeting.builtin_id().to_string()),
-                )
+                (Category::MediaMeeting, Some(Category::MediaMeeting.builtin_id()))
             } else if let Some((proj_cat, proj_cat_id)) = project_override {
-                if !matched_is_distraction {
+                if !m.matched_is_distraction {
                     (proj_cat, proj_cat_id)
                 } else {
-                    (m.rule.assign_category, m.rule.category_id.clone())
+                    (m.rule.assign_category, m.rule.category_id.as_deref())
                 }
             } else {
-                (m.rule.assign_category, m.rule.category_id.clone())
+                (m.rule.assign_category, m.rule.category_id.as_deref())
             }
         } else if seg.state.is_passive_or_meeting() {
-            (
-                Category::MediaMeeting,
-                Some(Category::MediaMeeting.builtin_id().to_string()),
-            )
+            (Category::MediaMeeting, Some(Category::MediaMeeting.builtin_id()))
         } else if let Some((proj_cat, proj_cat_id)) = project_override {
             (proj_cat, proj_cat_id)
         } else {
             (seg.cat.unwrap_or(Category::Uncategorized), None)
         };
 
-        let cat_def = resolve_category(&self.config, raw_cat, raw_cat_id.as_deref());
-        let category = Category::from_builtin_id(&cat_def.id).unwrap_or(raw_cat);
-        let category_id = Some(cat_def.id.clone());
+        let (cat_def_id, cat_focus_role) = self.resolve_category_meta(raw_cat, raw_cat_id);
+        let category = Category::from_builtin_id(cat_def_id).unwrap_or(raw_cat);
 
-        // 3. Focus role & distraction flag:
-        //    - Derived from resolved `CategoryDef.focus_role`
-        //    - Explicit per-rule distraction override (`mark_distraction`) still takes precedence
-        //      on custom/modified rules or built-in exception rules (e.g. Bilibili video, Email).
+        // 3. Focus role & distraction flag
         let is_distraction = if seg.state == SegmentState::Meeting {
             matched
                 .and_then(|m| {
@@ -517,24 +844,49 @@ impl RuleEngine {
                 })
                 .unwrap_or(false)
         } else if let Some(m) = matched {
-            effective_rule_distraction(&m.rule, m.modified_builtin, &cat_def)
+            effective_rule_distraction_role(&m.rule, m.modified_builtin, cat_focus_role)
         } else {
-            cat_def.focus_role == FocusRole::Distraction
+            cat_focus_role == FocusRole::Distraction
         };
 
         let focus_role = if is_distraction {
             FocusRole::Distraction
         } else {
-            cat_def.focus_role
+            cat_focus_role
         };
 
-        ClassifiedSegment {
-            segment: seg.clone(),
+        BorrowedClassification {
             category,
-            category_id,
+            category_id: cat_def_id,
             focus_role,
             project,
             is_distraction,
+        }
+    }
+
+    /// Classify a single `ActivitySegment` without cloning the segment itself.
+    pub fn classify_meta(&self, seg: &ActivitySegment) -> SegmentClassification {
+        let b = self.classify_borrowed(seg);
+        SegmentClassification {
+            category: b.category,
+            category_id: Some(b.category_id.to_string()),
+            focus_role: b.focus_role,
+            project: b.project.map(str::to_string),
+            is_distraction: b.is_distraction,
+        }
+    }
+
+    /// Classify a single `ActivitySegment` non-destructively using priority rules,
+    /// `ProjectMeta` overrides, and custom/built-in `CategoryDef` registry.
+    pub fn classify(&self, seg: &ActivitySegment) -> ClassifiedSegment {
+        let meta = self.classify_meta(seg);
+        ClassifiedSegment {
+            segment: seg.clone(),
+            category: meta.category,
+            category_id: meta.category_id,
+            focus_role: meta.focus_role,
+            project: meta.project,
+            is_distraction: meta.is_distraction,
         }
     }
 
@@ -681,21 +1033,32 @@ impl RuleEngine {
         }
     }
 
-    fn infer_project_from_title(&self, title: &str) -> Option<String> {
+    fn infer_project_from_title_ref(
+        &self,
+        title: &str,
+        title_lower_cache: &mut Option<String>,
+    ) -> Option<&str> {
         if title.is_empty() || self.title_aliases.is_empty() {
             return None;
         }
-        let lower = title.to_lowercase();
-        for (alias_lower, canonical) in &self.title_aliases {
-            if alias_lower.chars().count() >= 3 && lower.contains(alias_lower.as_str()) {
-                return Some(canonical.clone());
+        let tb = title.as_bytes();
+        for (alias_lower, canonical, is_ascii) in &self.title_aliases {
+            if *is_ascii {
+                if contains_ascii_ci_prelowered(tb, alias_lower.as_bytes()) {
+                    return Some(canonical.as_str());
+                }
+            } else {
+                let lower = title_lower_cache.get_or_insert_with(|| title.to_lowercase());
+                if lower.contains(alias_lower.as_str()) {
+                    return Some(canonical.as_str());
+                }
             }
         }
         None
     }
 
     fn rebuild_indices(&mut self) {
-        // 1. Compile and sort rules deterministically:
+        // 1. Compile and sort enabled rules deterministically:
         //    tier desc (custom user > modified built-in > factory built-in)
         //    -> priority desc -> id asc
         let factory_defaults = all_known_factory_builtins();
@@ -703,25 +1066,65 @@ impl RuleEngine {
             .config
             .rules
             .iter()
+            .filter(|r| r.enabled)
             .cloned()
             .map(|rule| {
                 let modified_builtin = rule.builtin
                     && factory_defaults
                         .get(rule.id.as_str())
                         .is_some_and(|orig| !rules_semantically_equal(&rule, orig));
+                let has_app = !rule.match_app.is_empty();
+                let has_dom = !rule.match_domain.is_empty();
+                let has_title = !rule.match_title_contains.is_empty();
+                let app_patterns: Vec<CompiledAppPattern> = rule
+                    .match_app
+                    .iter()
+                    .filter_map(|p| CompiledAppPattern::compile(p))
+                    .collect();
+                let dom_patterns: Vec<CompiledDomainPattern> = rule
+                    .match_domain
+                    .iter()
+                    .filter_map(|p| CompiledDomainPattern::compile(p))
+                    .collect();
+                let title_patterns: Vec<CompiledTitlePattern> = rule
+                    .match_title_contains
+                    .iter()
+                    .filter_map(|p| CompiledTitlePattern::compile(p))
+                    .collect();
+                let (_, role) = resolve_category_meta(
+                    &self.config,
+                    rule.assign_category,
+                    rule.category_id.as_deref(),
+                );
+                let matched_is_distraction =
+                    effective_rule_distraction_role(&rule, modified_builtin, role);
                 CompiledRule {
                     rule,
                     modified_builtin,
+                    has_app,
+                    has_dom,
+                    has_title,
+                    app_patterns,
+                    dom_patterns,
+                    title_patterns,
+                    matched_is_distraction,
                 }
             })
             .collect();
-        compiled.sort_by(|a, b| {
+        compiled.sort_unstable_by(|a, b| {
             b.tier()
                 .cmp(&a.tier())
                 .then_with(|| b.rule.priority.cmp(&a.rule.priority))
                 .then_with(|| a.rule.id.cmp(&b.rule.id))
         });
         self.compiled = compiled;
+
+        self.compiled_ignore_apps = self
+            .config
+            .ignore_apps
+            .iter()
+            .filter_map(|p| CompiledAppPattern::compile(p))
+            .collect();
 
         // 2. Build project alias & metadata maps
         self.alias_lookup.clear();
@@ -734,16 +1137,23 @@ impl RuleEngine {
                 continue;
             }
             let canon_lower = canon_trim.to_lowercase();
+            let canon_ascii = canon_lower.is_ascii();
             self.alias_lookup
                 .insert(canon_lower.clone(), canon_trim.to_string());
-            self.title_aliases
-                .push((canon_lower, canon_trim.to_string()));
+            if canon_lower.chars().count() >= 3 {
+                self.title_aliases
+                    .push((canon_lower, canon_trim.to_string(), canon_ascii));
+            }
             for alias in aliases {
                 let a = alias.trim();
                 if !a.is_empty() {
                     let al = a.to_lowercase();
+                    let al_ascii = al.is_ascii();
                     self.alias_lookup.insert(al.clone(), canon_trim.to_string());
-                    self.title_aliases.push((al, canon_trim.to_string()));
+                    if al.chars().count() >= 3 {
+                        self.title_aliases
+                            .push((al, canon_trim.to_string(), al_ascii));
+                    }
                 }
             }
         }
@@ -754,21 +1164,28 @@ impl RuleEngine {
                 continue;
             }
             let canon_lower = canon_trim.to_lowercase();
+            let canon_ascii = canon_lower.is_ascii();
             self.project_meta_lookup
                 .insert(canon_lower.clone(), meta.clone());
             self.alias_lookup
                 .entry(canon_lower.clone())
                 .or_insert_with(|| canon_trim.to_string());
-            self.title_aliases
-                .push((canon_lower, canon_trim.to_string()));
+            if canon_lower.chars().count() >= 3 {
+                self.title_aliases
+                    .push((canon_lower, canon_trim.to_string(), canon_ascii));
+            }
             for alias in &meta.aliases {
                 let a = alias.trim();
                 if !a.is_empty() {
                     let al = a.to_lowercase();
+                    let al_ascii = al.is_ascii();
                     self.alias_lookup
                         .entry(al.clone())
                         .or_insert_with(|| canon_trim.to_string());
-                    self.title_aliases.push((al, canon_trim.to_string()));
+                    if al.chars().count() >= 3 {
+                        self.title_aliases
+                            .push((al, canon_trim.to_string(), al_ascii));
+                    }
                 }
             }
         }
@@ -783,7 +1200,7 @@ impl RuleEngine {
     }
 }
 
-/// Compute a deterministic 64-bit FNV-1a hex hash over a `RulesConfig`.
+/// Compute a deterministic 64-bit FNV-1a hex hash over a `RulesConfig` (zero deep clones).
 pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -809,15 +1226,25 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
         }
         feed(h, &[0x1e]);
     }
+    #[inline]
+    fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+        for (ba, bb) in a.bytes().zip(b.bytes()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    }
 
     let mut h = FNV_OFFSET;
     feed(&mut h, &[cfg.v]);
 
     // Hash all category definitions (names, short_names, color_keys, focus_roles, builtins)
-    let mut cats_sorted = cfg.categories.clone();
-    cats_sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut cats_sorted: Vec<&CategoryDef> = cfg.categories.iter().collect();
+    cats_sorted.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     feed(&mut h, &(cats_sorted.len() as u32).to_le_bytes());
-    for c in &cats_sorted {
+    for c in cats_sorted {
         feed_str(&mut h, &c.id);
         feed_str(&mut h, &c.name);
         feed_str(&mut h, &c.short_name);
@@ -830,15 +1257,15 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
         feed(&mut h, &[role_tag, c.builtin as u8]);
     }
 
-    let mut rules_sorted = cfg.rules.clone();
-    rules_sorted.sort_by(|a, b| {
+    let mut rules_sorted: Vec<&MatchRule> = cfg.rules.iter().collect();
+    rules_sorted.sort_unstable_by(|a, b| {
         b.priority
             .cmp(&a.priority)
             .then_with(|| a.builtin.cmp(&b.builtin))
             .then_with(|| a.id.cmp(&b.id))
     });
     feed(&mut h, &(rules_sorted.len() as u32).to_le_bytes());
-    for r in &rules_sorted {
+    for r in rules_sorted {
         feed_str(&mut h, &r.id);
         feed(&mut h, &r.priority.to_le_bytes());
         feed(&mut h, &[r.enabled as u8, r.builtin as u8]);
@@ -867,10 +1294,10 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
         }
     }
 
-    let mut projects_sorted = cfg.projects.clone();
-    projects_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut projects_sorted: Vec<&ProjectMeta> = cfg.projects.iter().collect();
+    projects_sorted.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     feed(&mut h, &(projects_sorted.len() as u32).to_le_bytes());
-    for p in &projects_sorted {
+    for p in projects_sorted {
         feed_str(&mut h, &p.name);
         feed_str(&mut h, p.category.id());
         match &p.category_id {
@@ -890,9 +1317,13 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
         feed_vec(&mut h, v);
     }
 
-    let mut ignored = cfg.ignore_apps.clone();
-    ignored.sort_by_key(|s| s.to_ascii_lowercase());
-    feed_vec(&mut h, &ignored);
+    let mut ignored: Vec<&str> = cfg.ignore_apps.iter().map(String::as_str).collect();
+    ignored.sort_unstable_by(|a, b| cmp_ascii_ci(a, b).then_with(|| a.cmp(b)));
+    feed(&mut h, &(ignored.len() as u32).to_le_bytes());
+    for s in ignored {
+        feed_str(&mut h, s);
+    }
+    feed(&mut h, &[0x1e]);
 
     format!("{h:016x}")
 }
@@ -1004,6 +1435,51 @@ pub fn ensure_builtin_categories(rules: &mut RulesConfig) {
             rules.categories.push(def);
         }
     }
+}
+
+#[inline]
+const fn builtin_default_focus_role(cat: Category) -> FocusRole {
+    match cat {
+        Category::DeepFocus | Category::Engineering | Category::DesignWriting => FocusRole::Deep,
+        Category::CommsChat => FocusRole::Distraction,
+        Category::ResearchWeb
+        | Category::MediaMeeting
+        | Category::Uncategorized
+        | Category::IdleAfk => FocusRole::Neutral,
+    }
+}
+
+/// Zero-allocation category lookup returning `(id, focus_role)` borrowed from `rules.categories`
+/// or static fallback.
+#[inline]
+fn resolve_category_meta<'a>(
+    rules: &'a RulesConfig,
+    cat: Category,
+    cat_id: Option<&str>,
+) -> (&'a str, FocusRole) {
+    if let Some(id) = cat_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = rules
+            .categories
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(id))
+        {
+            return (&found.id, found.focus_role);
+        }
+        if let Some(builtin_cat) = Category::from_builtin_id(id) {
+            return (
+                builtin_cat.builtin_id(),
+                builtin_default_focus_role(builtin_cat),
+            );
+        }
+    }
+    if let Some(found) = rules
+        .categories
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(cat.builtin_id()))
+    {
+        return (&found.id, found.focus_role);
+    }
+    (cat.builtin_id(), builtin_default_focus_role(cat))
 }
 
 /// Resolve a `CategoryDef` from `rules.categories` by `cat_id` (custom or built-in) or `cat`,
@@ -1380,8 +1856,13 @@ pub fn quick_assign_app_category(
     }
 }
 
-fn effective_rule_distraction(rule: &MatchRule, modified_builtin: bool, cat_def: &CategoryDef) -> bool {
-    let role_is_distraction = cat_def.focus_role == FocusRole::Distraction;
+#[inline]
+fn effective_rule_distraction_role(
+    rule: &MatchRule,
+    modified_builtin: bool,
+    cat_focus_role: FocusRole,
+) -> bool {
+    let role_is_distraction = cat_focus_role == FocusRole::Distraction;
     if !rule.builtin || modified_builtin {
         return rule.mark_distraction.unwrap_or(role_is_distraction);
     }
@@ -1495,22 +1976,22 @@ fn legacy_title_builtin_rules() -> Vec<MatchRule> {
     ]
 }
 
-fn all_known_factory_builtins() -> HashMap<String, MatchRule> {
-    let mut map = HashMap::new();
-    for r in default_builtin_rules()
-        .into_iter()
-        .chain(legacy_title_builtin_rules())
-    {
-        map.insert(r.id.clone(), r);
-    }
-    map
+fn all_known_factory_builtins() -> &'static HashMap<String, MatchRule> {
+    static CACHE: OnceLock<HashMap<String, MatchRule>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut map = HashMap::with_capacity(40);
+        for r in default_builtin_rules()
+            .into_iter()
+            .chain(legacy_title_builtin_rules())
+        {
+            map.insert(r.id.clone(), r);
+        }
+        map
+    })
 }
 
 fn factory_builtin_by_id(rule_id: &str) -> Option<MatchRule> {
-    default_builtin_rules()
-        .into_iter()
-        .chain(legacy_title_builtin_rules())
-        .find(|r| r.id == rule_id)
+    all_known_factory_builtins().get(rule_id).cloned()
 }
 
 /// Curated factory built-in rules covering Windows IDEs, terminals, browsers, design/writing,
@@ -2394,5 +2875,90 @@ mod tests {
         // Re-adding via RuleEngine updates hash identically
         assert!(engine.add_ignored_app("Steam.exe"));
         assert_eq!(engine.rules_hash(), h1);
+    }
+
+    #[test]
+    fn classify_borrowed_and_meta_match_classify_across_edge_cases() {
+        let mut cfg = default_rules_config();
+        let custom_cat = create_custom_category(&mut cfg, "深度阅读", "amber", FocusRole::Deep);
+        cfg.rules.push(MatchRule {
+            id: "usr-custom-read".into(),
+            priority: 260,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["msedge.exe".into()],
+            match_domain: vec!["*.arxiv.org".into(), "arxiv.org".into()],
+            match_title_contains: vec!["Paper".into()],
+            assign_category: Category::ResearchWeb,
+            category_id: Some(custom_cat.id.clone()),
+            assign_project: Some("thesis-2026".into()),
+            mark_distraction: Some(false),
+        });
+        cfg.rules.push(MatchRule {
+            id: "usr-disabled".into(),
+            priority: 999,
+            enabled: false,
+            builtin: false,
+            match_app: vec!["Code.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec![],
+            assign_category: Category::MediaMeeting,
+            category_id: None,
+            assign_project: None,
+            mark_distraction: Some(true),
+        });
+        cfg.project_aliases
+            .insert("daydial-rs".into(), vec!["daydial-core".into()]);
+        cfg.projects.push(ProjectMeta {
+            name: "client-audit".into(),
+            category: Category::DesignWriting,
+            category_id: None,
+            sensitive: true,
+            aliases: vec!["审计报告".into()],
+        });
+
+        let engine = RuleEngine::from_config(cfg);
+
+        let samples = vec![
+            seg("Code.exe", "VS Code", "analytics.rs - daydial-core - Visual Studio Code", None, None),
+            seg("msedge.exe", "Edge", "Attention Paper - arXiv - Edge", None, Some("WWW.ARXIV.ORG")),
+            seg("msedge.exe", "Edge", "github.com/rust-lang/rust - Microsoft Edge", None, None),
+            seg("msedge.exe", "Edge", "LINUX DO - 社区讨论 - Microsoft Edge", None, None),
+            seg("msedge.exe", "Edge", "哔哩哔哩 (゜-゜)つロ 干杯~ - Edge", None, Some("www.bilibili.com")),
+            seg("WINWORD.EXE", "Word", "2026 审计报告 v3.docx", None, None),
+            seg("WeChat.exe", "微信", "群聊", None, None),
+            seg("UnknownApp.exe", "Unknown", "plain title without dots", None, None),
+        ];
+
+        for s in &samples {
+            let owned = engine.classify(s);
+            let meta = engine.classify_meta(s);
+            let borrowed = engine.classify_borrowed(s);
+
+            assert_eq!(meta.category, owned.category);
+            assert_eq!(meta.category_id, owned.category_id);
+            assert_eq!(meta.focus_role, owned.focus_role);
+            assert_eq!(meta.project, owned.project);
+            assert_eq!(meta.is_distraction, owned.is_distraction);
+
+            assert_eq!(borrowed.category, owned.category);
+            assert_eq!(
+                borrowed.category_id,
+                owned.category_id.as_deref().unwrap_or(owned.category.builtin_id())
+            );
+            assert_eq!(borrowed.focus_role, owned.focus_role);
+            assert_eq!(borrowed.project, owned.project.as_deref());
+            assert_eq!(borrowed.is_distraction, owned.is_distraction);
+        }
+
+        // Verify zero-alloc Category::from_builtin_id roundtrip
+        for cat in Category::ALL {
+            assert_eq!(Category::from_builtin_id(cat.builtin_id()), Some(cat));
+            assert_eq!(
+                Category::from_builtin_id(&cat.builtin_id().to_ascii_uppercase()),
+                Some(cat)
+            );
+        }
+        assert_eq!(Category::from_builtin_id("custom_xyz"), None);
     }
 }

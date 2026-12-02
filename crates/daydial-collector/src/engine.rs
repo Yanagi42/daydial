@@ -10,12 +10,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
-use daydial_core::analytics::analyze_day;
+use daydial_core::analytics::LiveMetricsTracker;
 use daydial_core::model::{
     ActivitySegment, AfkState, AppConfig, CapsuleStatus, Category, DomainSource, LiveCapsuleState,
     LiveState, RulesConfig, SegmentState,
 };
-use daydial_core::rules::RuleEngine;
+use daydial_core::rules::{RuleEngine, SegmentClassification};
 use daydial_core::storage::{DataDir, DataStore};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 use crate::afk::{AfkAction, AfkMachine, OsClock, OsIdleProbe};
 use crate::hook::{HookPumpHandle, OverflowTracker};
-use crate::title::{build_activity_key, clean_title, fnv1a_64, parse_window_context};
+use crate::title::{build_activity_key, clean_title, fnv1a_64, parse_window_context_cleaned};
 use crate::traits::{
     ActivityKey, Clock, CollectorEvent, IdleProbe, ParsedContext, ProcessResolution, RawHwnd,
     SegmentSink, SessionEventSource, WindowInfo, WindowInspector,
@@ -63,6 +63,7 @@ struct ActiveTrack {
     start_unix: i64,
     last_seen_mono: Duration,
     segment: ActivitySegment,
+    classified: SegmentClassification,
     is_browser: bool,
     is_media_or_meeting: bool,
     uwp_unresolved: bool,
@@ -105,7 +106,9 @@ pub struct CollectorEngine {
     pending: Option<PendingCandidate>,
     recent_commit: Option<RecentCommit>,
     today_date: NaiveDate,
+    today_date_str: String,
     today_committed: Vec<ActivitySegment>,
+    metrics_tracker: LiveMetricsTracker,
     focus_streak_start_unix: Option<i64>,
     distraction_streak_start_unix: Option<i64>,
     continuous_screen_start_unix: Option<i64>,
@@ -127,6 +130,7 @@ pub struct CollectorEngine {
 impl CollectorEngine {
     pub fn new(config: AppConfig, rules: RulesConfig, today: NaiveDate) -> Self {
         let afk = AfkMachine::new(config.collector.clone());
+        let today_date_str = format!("{:04}-{:02}-{:02}", today.year(), today.month(), today.day());
         Self {
             config,
             rules: RuleEngine::from_config(rules),
@@ -137,7 +141,9 @@ impl CollectorEngine {
             pending: None,
             recent_commit: None,
             today_date: today,
+            today_date_str,
             today_committed: Vec::new(),
+            metrics_tracker: LiveMetricsTracker::new(),
             focus_streak_start_unix: None,
             distraction_streak_start_unix: None,
             continuous_screen_start_unix: None,
@@ -178,6 +184,8 @@ impl CollectorEngine {
     /// capsule counters match the day's real totals from the first second.
     pub fn seed_today_segments(&mut self, segments: Vec<ActivitySegment>) {
         self.today_committed = segments;
+        self.metrics_tracker
+            .rebuild(&self.today_committed, &self.rules);
     }
 
     /// Attaches a callback invoked ONLY when `enable_browser_uia == true` and a browser
@@ -259,6 +267,7 @@ impl CollectorEngine {
         let now_uia = config.collector.enable_browser_uia;
         self.afk.update_config(config.collector.clone());
         self.config = config;
+        self.metrics_tracker.invalidate_cache();
         if !was_uia && now_uia {
             if let Some(act) = &mut self.active {
                 if act.is_browser {
@@ -287,13 +296,16 @@ impl CollectorEngine {
 
     pub fn update_rules(&mut self, rules: RulesConfig) {
         self.rules = RuleEngine::from_config(rules);
-        if let Some(act) = &self.active {
-            let classified = self.rules.classify(&act.segment);
+        self.metrics_tracker
+            .rebuild(&self.today_committed, &self.rules);
+        if let Some(act) = &mut self.active {
+            let classified = self.rules.classify_meta(&act.segment);
             if classified.is_distraction {
                 self.distraction_streak_start_unix.get_or_insert(act.start_unix);
             } else {
                 self.distraction_streak_start_unix = None;
             }
+            act.classified = classified;
         }
     }
 
@@ -530,16 +542,14 @@ impl CollectorEngine {
         // 4. Opt-in UIA browser dwell gate (`>= 2.0s` stable same HWND + title_hash)
         self.maybe_trigger_uia(now_mono);
 
-        // 5. Periodic live checkpoint (keeps capsule & `live_state.json` fresh during long sprints)
+        // 5. Periodic live checkpoint (keeps capsule & `live_state.json` fresh during active sprints;
+        //    zero idle churn / disk writes when `self.active` is `None` and already pushed!)
         let cp = Duration::from_secs(self.config.collector.checkpoint_secs.max(5) as u64);
         if let Some(act) = &self.active {
             if now_mono.saturating_sub(act.last_checkpoint_mono) >= cp {
                 self.checkpoint_active(now_unix, now_mono, sink);
             }
-        } else if self
-            .last_live_push_mono
-            .is_none_or(|prev| now_mono.saturating_sub(prev) >= cp)
-        {
+        } else if self.last_live_push_mono.is_none() {
             self.push_live(now_unix, now_mono, sink);
         }
     }
@@ -601,7 +611,23 @@ impl CollectorEngine {
     fn roll_day_if_needed(&mut self, date: NaiveDate) {
         if date != self.today_date {
             self.today_date = date;
+            self.today_date_str = format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
             self.today_committed.clear();
+            self.today_committed.shrink_to_fit();
+            self.metrics_tracker.clear();
+            // Ensure idle/background state refreshes `live_state.json` once after midnight rollover
+            if self.active.is_none() {
+                self.last_live_push_mono = None;
+            }
+        }
+    }
+
+    fn record_today_committed(&mut self, piece: ActivitySegment) {
+        let ok = self.metrics_tracker.push_committed(&piece, &self.rules);
+        self.today_committed.push(piece);
+        if !ok {
+            self.metrics_tracker
+                .rebuild(&self.today_committed, &self.rules);
         }
     }
 
@@ -644,7 +670,7 @@ impl CollectorEngine {
                 if let Some(fresh) = inspector.inspect(pend.hwnd) {
                     if !fresh.is_shell_chrome && !fresh.exe_basename.is_empty() {
                         let cleaned = clean_title(&fresh.title);
-                        let ctx = parse_window_context(
+                        let ctx = parse_window_context_cleaned(
                             &fresh.exe_basename,
                             &fresh.app_display_name,
                             &cleaned,
@@ -666,7 +692,7 @@ impl CollectorEngine {
                 if let Some(fresh) = inspector.inspect(act.hwnd) {
                     if !fresh.uwp_unresolved && !fresh.exe_basename.is_empty() {
                         let cleaned = clean_title(&fresh.title);
-                        let ctx = parse_window_context(
+                        let ctx = parse_window_context_cleaned(
                             &fresh.exe_basename,
                             &fresh.app_display_name,
                             &cleaned,
@@ -678,6 +704,7 @@ impl CollectorEngine {
                         act.segment.title = cleaned;
                         act.segment.proj = ctx.project;
                         act.segment.cat = ctx.category_hint;
+                        act.classified = self.rules.classify_meta(&act.segment);
                         act.uwp_unresolved = false;
                         active_upgraded = true;
                     }
@@ -784,7 +811,11 @@ impl CollectorEngine {
         }
 
         let cleaned_title = clean_title(&info.title);
-        let ctx = parse_window_context(&info.exe_basename, &info.app_display_name, &cleaned_title);
+        let ctx = parse_window_context_cleaned(
+            &info.exe_basename,
+            &info.app_display_name,
+            &cleaned_title,
+        );
         let key = build_activity_key(&info.exe_basename, &ctx);
         let title_hash = fnv1a_64(&cleaned_title);
 
@@ -828,6 +859,7 @@ impl CollectorEngine {
                 if act.title_hash != title_hash {
                     act.title_hash = title_hash;
                     act.segment.title = cleaned_title;
+                    act.classified = self.rules.classify_meta(&act.segment);
                     act.uia_stable_since_mono = at_mono;
                     act.uia_probed = false;
                 }
@@ -903,7 +935,7 @@ impl CollectorEngine {
             if let Some(fresh) = inspector.inspect(cand.hwnd) {
                 if !fresh.is_shell_chrome && !fresh.exe_basename.is_empty() {
                     let cleaned = clean_title(&fresh.title);
-                    let ctx = parse_window_context(
+                    let ctx = parse_window_context_cleaned(
                         &fresh.exe_basename,
                         &fresh.app_display_name,
                         &cleaned,
@@ -981,7 +1013,7 @@ impl CollectorEngine {
         };
 
         // Update focus, distraction, and continuous-screen streak tracking
-        let classified = self.rules.classify(&segment);
+        let classified = self.rules.classify_meta(&segment);
         if classified.category.is_focus() {
             if self.focus_streak_start_unix.is_none() {
                 self.focus_streak_start_unix = Some(start_unix);
@@ -1005,6 +1037,7 @@ impl CollectorEngine {
             start_unix,
             last_seen_mono: now_mono,
             segment,
+            classified,
             is_browser: ctx.is_browser,
             is_media_or_meeting: ctx.is_media_or_meeting,
             uwp_unresolved: info.uwp_unresolved,
@@ -1031,10 +1064,9 @@ impl CollectorEngine {
         // & rule classification (including title-matching rules), then scrub raw `title` before
         // persisting to JSONL.
         if !self.config.collector.record_window_titles {
-            let classified = self.rules.classify(&act.segment);
-            act.segment.cat = Some(classified.category);
-            if classified.project.is_some() {
-                act.segment.proj = classified.project;
+            act.segment.cat = Some(act.classified.category);
+            if act.classified.project.is_some() {
+                act.segment.proj = act.classified.project;
             }
             act.segment.title.clear();
         }
@@ -1047,7 +1079,7 @@ impl CollectorEngine {
             }
             if let Some(dt) = Local.timestamp_opt(piece.s, 0).earliest() {
                 if dt.date_naive() == self.today_date {
-                    self.today_committed.push(piece.clone());
+                    self.record_today_committed(piece.clone());
                 }
             }
             self.recent_commit = Some(RecentCommit {
@@ -1095,7 +1127,7 @@ impl CollectorEngine {
             }
             if let Some(dt) = Local.timestamp_opt(piece.s, 0).earliest() {
                 if dt.date_naive() == self.today_date {
-                    self.today_committed.push(piece.clone());
+                    self.record_today_committed(piece.clone());
                 }
             }
             sink.on_segment_commit(piece);
@@ -1166,6 +1198,7 @@ impl CollectorEngine {
             AfkAction::EnterPassiveMedia => {
                 if let Some(act) = &mut self.active {
                     act.segment.state = SegmentState::PassiveMedia;
+                    act.classified = self.rules.classify_meta(&act.segment);
                 }
                 self.push_live(now_unix, now_mono, sink);
             }
@@ -1183,6 +1216,7 @@ impl CollectorEngine {
                 } else {
                     if let Some(act) = &mut self.active {
                         act.segment.state = SegmentState::Active;
+                        act.classified = self.rules.classify_meta(&act.segment);
                     }
                     self.push_live(now_unix, now_mono, sink);
                 }
@@ -1225,8 +1259,8 @@ impl CollectorEngine {
                 act.segment.dom = Some(domain.clone());
                 act.segment.src = Some(DomainSource::Uia);
                 act.key.site = Some(domain);
-                let classified = self.rules.classify(&act.segment);
-                if classified.is_distraction {
+                act.classified = self.rules.classify_meta(&act.segment);
+                if act.classified.is_distraction {
                     self.distraction_streak_start_unix.get_or_insert(act.start_unix);
                     self.focus_streak_start_unix = None;
                 } else {
@@ -1243,11 +1277,17 @@ impl CollectorEngine {
             {
                 recent.segment.dom = Some(domain.clone());
                 recent.segment.src = Some(DomainSource::Uia);
+                let mut updated_committed = false;
                 if let Some(last) = self.today_committed.last_mut() {
                     if last.s == recent.segment.s && last.app == recent.segment.app {
                         last.dom = Some(domain);
                         last.src = Some(DomainSource::Uia);
+                        updated_committed = true;
                     }
+                }
+                if updated_committed {
+                    self.metrics_tracker
+                        .rebuild(&self.today_committed, &self.rules);
                 }
             }
         }
@@ -1275,27 +1315,13 @@ impl CollectorEngine {
             seg
         });
 
-        let mut all_today = self.today_committed.clone();
-        if let Some(cur) = &current_seg {
-            if cur.duration_secs() > 0 {
-                all_today.push(cur.clone());
-            }
-        }
-
-        let summary = analyze_day(
-            self.today_date,
-            &all_today,
+        let metrics = self.metrics_tracker.evaluate(
+            current_seg.as_ref(),
+            self.active.as_ref().map(|a| &a.classified),
             &self.rules,
             &self.config.collector,
         );
-
-        // Fallback active total when `analyze_day` has not yet been populated by a stub
-        let fallback_active: u32 = all_today
-            .iter()
-            .filter(|s| s.state.is_counted_active())
-            .map(ActivitySegment::duration_secs)
-            .sum();
-        let today_active_secs = summary.active_secs.max(fallback_active);
+        let today_active_secs = metrics.active_secs;
         let streak_secs = self
             .focus_streak_start_unix
             .map(|s| now_unix.saturating_sub(s).clamp(0, u32::MAX as i64) as u32)
@@ -1308,9 +1334,9 @@ impl CollectorEngine {
             .map(|dt| format!("{:02}:{:02}", dt.hour(), dt.minute()))
             .unwrap_or_default();
 
-        let (mut label, app_name, category) = match &current_seg {
-            Some(seg) => {
-                let classified = self.rules.classify(seg);
+        let (mut label, app_name, category) = match (&current_seg, &self.active) {
+            (Some(seg), Some(act)) => {
+                let classified = &act.classified;
                 let lbl = classified
                     .project
                     .clone()
@@ -1318,7 +1344,7 @@ impl CollectorEngine {
                     .unwrap_or_else(|| seg.name.clone());
                 (lbl, seg.name.clone(), classified.category)
             }
-            None => (String::new(), String::new(), Category::IdleAfk),
+            _ => (String::new(), String::new(), Category::IdleAfk),
         };
 
         let mut capsule_streak_secs = streak_secs;
@@ -1354,35 +1380,34 @@ impl CollectorEngine {
             }
         };
 
-        let persisted_current_seg = current_seg.map(|mut seg| {
-            if !self.config.collector.record_window_titles {
-                let classified = self.rules.classify(&seg);
-                seg.cat = Some(classified.category);
-                if classified.project.is_some() {
-                    seg.proj = classified.project;
+        let persisted_current_seg = match (current_seg, &self.active) {
+            (Some(mut seg), Some(act)) => {
+                if !self.config.collector.record_window_titles {
+                    seg.cat = Some(act.classified.category);
+                    if let Some(proj) = &act.classified.project {
+                        seg.proj = Some(proj.clone());
+                    }
+                    seg.title.clear();
                 }
-                seg.title.clear();
+                Some(seg)
             }
-            seg
-        });
+            (seg, _) => seg,
+        };
 
         let live = LiveState {
             v: 1,
             pid: std::process::id(),
             updated_at: now_unix,
-            date: self.today_date.format("%Y-%m-%d").to_string(),
+            date: self.today_date_str.clone(),
             afk_state: self.afk.state(),
             tracking_paused: self.paused,
             current_segment: persisted_current_seg,
             current_focus_streak_secs: streak_secs,
             today_active_secs,
-            today_deep_secs: summary.deep_focus_secs,
-            today_longest_deep_secs: summary
-                .longest_deep
-                .as_ref()
-                .map_or(0, |b| b.focus_secs),
-            today_switches: summary.context_switches,
-            today_focus_score: summary.focus_score,
+            today_deep_secs: metrics.deep_focus_secs,
+            today_longest_deep_secs: metrics.longest_deep_secs,
+            today_switches: metrics.context_switches,
+            today_focus_score: metrics.focus_score,
         };
 
         let distraction_streak_secs = if self.paused
@@ -1412,11 +1437,11 @@ impl CollectorEngine {
             streak_secs: capsule_streak_secs,
             streak_start_hhmm,
             today_active_secs,
-            today_deep_secs: summary.deep_focus_secs,
+            today_deep_secs: metrics.deep_focus_secs,
             today_deep_goal_secs: self.config.collector.daily_deep_goal_secs,
-            today_longest_deep_secs: live.today_longest_deep_secs,
-            today_switches: summary.context_switches,
-            today_focus_score: summary.focus_score,
+            today_longest_deep_secs: metrics.longest_deep_secs,
+            today_switches: metrics.context_switches,
+            today_focus_score: metrics.focus_score,
             distraction_streak_secs,
             continuous_screen_secs,
             timer_phase: daydial_core::model::FocusTimerPhase::Idle,
@@ -1438,7 +1463,25 @@ pub fn split_segment_at_local_midnight(seg: ActivitySegment) -> Vec<ActivitySegm
     if seg.e <= seg.s {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let Some(first_dt) = Local.timestamp_opt(seg.s, 0).earliest() else {
+        return vec![seg];
+    };
+    let first_next_mid = first_dt
+        .date_naive()
+        .succ_opt()
+        .and_then(|next_day| {
+            Local
+                .with_ymd_and_hms(next_day.year(), next_day.month(), next_day.day(), 0, 0, 0)
+                .earliest()
+        })
+        .map(|dt| dt.timestamp());
+
+    // Zero-clone fast path for the 99.9% same-day segment case
+    if !matches!(first_next_mid, Some(mid) if mid > seg.s && mid < seg.e) {
+        return vec![seg];
+    }
+
+    let mut out = Vec::with_capacity(2);
     let mut cur_s = seg.s;
     // Cap iterations to prevent pathological loop on extreme bogus timestamps
     for _ in 0..32 {
@@ -1502,13 +1545,29 @@ impl SessionEventSource for ChannelEventSource {
     }
 }
 
+fn live_state_materially_equal(a: &LiveState, b: &LiveState) -> bool {
+    a.v == b.v
+        && a.pid == b.pid
+        && a.date == b.date
+        && a.afk_state == b.afk_state
+        && a.tracking_paused == b.tracking_paused
+        && a.current_focus_streak_secs == b.current_focus_streak_secs
+        && a.today_active_secs == b.today_active_secs
+        && a.today_deep_secs == b.today_deep_secs
+        && a.today_longest_deep_secs == b.today_longest_deep_secs
+        && a.today_switches == b.today_switches
+        && a.today_focus_score == b.today_focus_score
+        && a.current_segment == b.current_segment
+}
+
 struct PersistentSink {
     store: DataStore,
     latest_capsule: Arc<Mutex<LiveCapsuleState>>,
     notify_hwnd: Option<RawHwnd>,
     notify_msg: u32,
     panel_data_msg: u32,
-    pending_writes: Vec<ActivitySegment>,
+    last_persisted_live: Option<LiveState>,
+    last_capsule: Option<LiveCapsuleState>,
 }
 
 impl PersistentSink {
@@ -1543,31 +1602,29 @@ impl PersistentSink {
 
 impl SegmentSink for PersistentSink {
     fn on_live_update(&mut self, live: &LiveState, capsule: &LiveCapsuleState) {
-        if let Ok(mut guard) = self.latest_capsule.lock() {
-            *guard = capsule.clone();
+        if self.last_capsule.as_ref() != Some(capsule) {
+            if let Ok(mut guard) = self.latest_capsule.lock() {
+                *guard = capsule.clone();
+            }
+            self.last_capsule = Some(capsule.clone());
+            self.notify_ui();
         }
-        let _ = self.store.save_live_state(live);
-        self.notify_ui();
+        let should_persist = self
+            .last_persisted_live
+            .as_ref()
+            .is_none_or(|prev| !live_state_materially_equal(prev, live));
+        if should_persist && self.store.save_live_state(live).is_ok() {
+            self.last_persisted_live = Some(live.clone());
+        }
     }
 
     fn on_segment_commit(&mut self, seg: ActivitySegment) {
-        self.pending_writes.push(seg);
-        if !self.pending_writes.is_empty() {
-            let batch = std::mem::take(&mut self.pending_writes);
-            if self.store.append_segments(&batch).is_ok() {
-                self.notify_panel();
-            }
+        if self.store.append_segments(std::slice::from_ref(&seg)).is_ok() {
+            self.notify_panel();
         }
     }
 
-    fn on_flush(&mut self) {
-        if !self.pending_writes.is_empty() {
-            let batch = std::mem::take(&mut self.pending_writes);
-            if self.store.append_segments(&batch).is_ok() {
-                self.notify_panel();
-            }
-        }
-    }
+    fn on_flush(&mut self) {}
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1808,7 +1865,8 @@ fn run_collector_worker(
         notify_hwnd: opts.notify_hwnd,
         notify_msg: opts.notify_msg,
         panel_data_msg: opts.panel_data_msg,
-        pending_writes: Vec::new(),
+        last_persisted_live: None,
+        last_capsule: None,
     };
     let mut source = ChannelEventSource { rx };
 
@@ -2086,11 +2144,13 @@ mod tests {
         committed: Vec<ActivitySegment>,
         last_live: Option<LiveState>,
         last_capsule: Option<LiveCapsuleState>,
+        live_updates: usize,
         flushes: usize,
     }
 
     impl SegmentSink for MemorySink {
         fn on_live_update(&mut self, live: &LiveState, capsule: &LiveCapsuleState) {
+            self.live_updates += 1;
             self.last_live = Some(live.clone());
             self.last_capsule = Some(capsule.clone());
         }
@@ -3070,5 +3130,287 @@ mod tests {
         let c4 = sink.last_capsule.as_ref().unwrap();
         assert_eq!(c4.distraction_streak_secs, 0);
         assert_eq!(c4.continuous_screen_secs, 0);
+    }
+
+    #[test]
+    fn idle_ticks_skip_redundant_live_updates_and_reset_across_midnight() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 23, 50, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(
+            1,
+            10,
+            "C:\\Apps\\Code.exe",
+            "engine.rs - daydial - Visual Studio Code",
+            "Chrome_WidgetWin_1",
+        );
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let mut cfg = AppConfig::default();
+        cfg.collector.idle_soft_secs = 60;
+        cfg.collector.idle_timeout_secs = 120;
+        cfg.collector.checkpoint_secs = 15;
+        let mut engine = CollectorEngine::new(cfg, RulesConfig::default(), clock.now_wall().date_naive());
+
+        // Start active in VS Code, then stop user input until Idle
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_secs(125);
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(engine.afk_state(), AfkState::Idle);
+        assert!(engine.active_segment().is_none());
+
+        // Stay idle for 5 minutes (20 × 15s ticks): must emit ZERO redundant live updates!
+        let updates_at_idle = sink.live_updates;
+        for _ in 0..20 {
+            clock.advance_secs(15);
+            engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        }
+        assert_eq!(
+            sink.live_updates, updates_at_idle,
+            "idle ticks must not push redundant live updates"
+        );
+
+        // Cross midnight while still idle (23:57:05 -> 00:00:20): pushes ONCE for new date, then stays silent
+        clock.advance_secs(200);
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(sink.live_updates, updates_at_idle + 1);
+        let post_mid = sink.last_live.as_ref().unwrap();
+        assert_eq!(post_mid.date, "2026-12-02");
+        assert_eq!(post_mid.today_active_secs, 0);
+
+        for _ in 0..5 {
+            clock.advance_secs(15);
+            engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        }
+        assert_eq!(sink.live_updates, updates_at_idle + 1);
+    }
+
+    #[test]
+    fn persistent_sink_skips_unchanged_live_writes_but_persists_checkpoint_progress() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("daydial-sink-test-{unique}"));
+        let store = DataStore::new(DataDir::resolve(Some(tmp_dir.clone()), false));
+        store.ensure_dirs().unwrap();
+
+        let latest_capsule = Arc::new(Mutex::new(LiveCapsuleState::default()));
+        let mut sink = PersistentSink {
+            store: store.clone(),
+            latest_capsule: Arc::clone(&latest_capsule),
+            notify_hwnd: None,
+            notify_msg: 0,
+            panel_data_msg: 0,
+            last_persisted_live: None,
+            last_capsule: None,
+        };
+
+        let seg1 = ActivitySegment {
+            v: 1,
+            s: 1_764_580_000,
+            e: 1_764_580_015,
+            app: "code.exe".into(),
+            name: "VS Code".into(),
+            title: "engine.rs".into(),
+            proj: Some("daydial".into()),
+            dom: None,
+            src: None,
+            cat: Some(Category::Engineering),
+            state: SegmentState::Active,
+        };
+        let mut live1 = LiveState {
+            v: 1,
+            pid: 1234,
+            updated_at: 1_764_580_015,
+            date: "2026-12-01".into(),
+            afk_state: AfkState::Active,
+            tracking_paused: false,
+            current_segment: Some(seg1.clone()),
+            current_focus_streak_secs: 15,
+            today_active_secs: 15,
+            today_deep_secs: 0,
+            today_longest_deep_secs: 0,
+            today_switches: 0,
+            today_focus_score: 0,
+        };
+        let capsule1 = LiveCapsuleState {
+            status: CapsuleStatus::Shallow,
+            label: "daydial".into(),
+            app_name: "VS Code".into(),
+            category: Category::Engineering,
+            streak_secs: 15,
+            today_active_secs: 15,
+            ..LiveCapsuleState::default()
+        };
+
+        // 1. First push writes `live_state.json`
+        sink.on_live_update(&live1, &capsule1);
+        let loaded1 = store.load_live_state().expect("live_state.json written");
+        assert_eq!(loaded1.updated_at, 1_764_580_015);
+
+        // 2. Identical state with only `updated_at` bumped -> materially equal -> skips disk rewrite
+        let mut live_same = live1.clone();
+        live_same.updated_at = 1_764_580_030;
+        assert!(live_state_materially_equal(&live1, &live_same));
+        sink.on_live_update(&live_same, &capsule1);
+        let loaded_same = store.load_live_state().unwrap();
+        assert_eq!(
+            loaded_same.updated_at, 1_764_580_015,
+            "unchanged live state must skip redundant disk write"
+        );
+
+        // 3. Active checkpoint advances `current_segment.e` -> materially changed -> persists immediately!
+        live1.updated_at = 1_764_580_030;
+        live1.today_active_secs = 30;
+        live1.current_focus_streak_secs = 30;
+        if let Some(s) = &mut live1.current_segment {
+            s.e = 1_764_580_030;
+        }
+        assert!(!live_state_materially_equal(&loaded_same, &live1));
+        sink.on_live_update(&live1, &capsule1);
+        let loaded2 = store.load_live_state().unwrap();
+        assert_eq!(loaded2.updated_at, 1_764_580_030);
+        assert_eq!(loaded2.current_segment.unwrap().e, 1_764_580_030);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn collector_engine_live_metrics_match_analyze_day_across_active_sprints() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 9, 0, 0);
+        let date = clock.now_wall().date_naive();
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(
+            1,
+            10,
+            "C:\\Apps\\Code.exe",
+            "engine.rs - daydial - Visual Studio Code",
+            "Chrome_WidgetWin_1",
+        );
+        raw.add_win(
+            2,
+            20,
+            "C:\\Apps\\WindowsTerminal.exe",
+            "daydial - PowerShell",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+        );
+        raw.add_win(
+            3,
+            30,
+            "C:\\Apps\\WeChat.exe",
+            "WeChat",
+            "WeChatMainWndForPC",
+        );
+        raw.add_win(
+            4,
+            40,
+            "C:\\Apps\\msedge.exe",
+            "New Tab - Microsoft Edge",
+            "Chrome_WidgetWin_1",
+        );
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let cfg = AppConfig::default();
+        let rules_cfg = daydial_core::rules::default_rules_config();
+        let rule_engine = RuleEngine::from_config(rules_cfg.clone());
+        let mut engine = CollectorEngine::new(cfg.clone(), rules_cfg.clone(), date);
+
+        let verify_live = |label: &str, sink: &MemorySink, rules: &RuleEngine| {
+            let live = sink.last_live.as_ref().expect("live pushed");
+            let mut all = sink.committed.clone();
+            if let Some(cur) = &live.current_segment {
+                if cur.duration_secs() > 0 {
+                    all.push(cur.clone());
+                }
+            }
+            let expected = daydial_core::analytics::analyze_day(date, &all, rules, &cfg.collector);
+            assert_eq!(live.today_active_secs, expected.active_secs, "{label}: active");
+            assert_eq!(live.today_deep_secs, expected.deep_focus_secs, "{label}: deep");
+            assert_eq!(
+                live.today_longest_deep_secs,
+                expected.longest_deep.as_ref().map_or(0, |b| b.focus_secs),
+                "{label}: longest_deep"
+            );
+            assert_eq!(live.today_switches, expected.context_switches, "{label}: switches");
+            assert_eq!(live.today_focus_score, expected.focus_score, "{label}: score");
+        };
+
+        // 1) 26m VS Code (crosses 25m deep_focus_min_secs threshold!) with checkpoint ticks
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        for _ in 0..26 {
+            clock.advance_secs(60);
+            probe.last_input_tick = clock.tick_u32;
+            engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        }
+        verify_live("vscode-26m", &sink, &rule_engine);
+        assert!(sink.last_live.as_ref().unwrap().today_deep_secs >= 1560);
+
+        // 2) Intra-project hop to WindowsTerminal for 3m -> stays deep, 0 switches
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 2, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_ms(2000);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        clock.advance_secs(180);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        verify_live("terminal-companion", &sink, &rule_engine);
+
+        // 3) Switch to WeChat (distraction) for 4m -> counts interruption & switch
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 3, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_ms(2000);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        clock.advance_secs(240);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        verify_live("wechat-distraction", &sink, &rule_engine);
+
+        // 4) Switch to Edge + live UIA domain enrichment to bilibili.com
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 4, at_mono: clock.now_mono() },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        clock.advance_ms(2000);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        clock.advance_secs(120);
+        probe.last_input_tick = clock.tick_u32;
+        let edge_hash = fnv1a_64(&clean_title("New Tab - Microsoft Edge"));
+        engine.handle_event(
+            CollectorEvent::DomainEnriched {
+                hwnd: 4,
+                title_hash: edge_hash,
+                domain: "bilibili.com".into(),
+            },
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        verify_live("edge-enriched", &sink, &rule_engine);
+
+        // 5) Reload rules ignoring WeChat.exe -> live KPIs immediately recompute identically!
+        let mut rules_cfg2 = rules_cfg;
+        daydial_core::rules::add_ignored_app(&mut rules_cfg2, "WeChat.exe");
+        let rule_engine2 = RuleEngine::from_config(rules_cfg2.clone());
+        engine.update_rules(rules_cfg2);
+        engine.handle_event(
+            CollectorEvent::ReloadRules,
+            &clock, &mut inspector, &mut probe, &mut sink,
+        );
+        verify_live("after-rule-reload", &sink, &rule_engine2);
     }
 }

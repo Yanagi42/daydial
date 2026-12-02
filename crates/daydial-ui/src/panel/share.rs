@@ -2,6 +2,8 @@
 //! (Light & Dark, 3× PNG & Vector SVG export), Live Privacy Redaction Audit Checklist,
 //! and Live Scrollable Markdown Standup Report Preview with 1-Click Clipboard Copy.
 
+use std::cell::RefCell;
+
 use daydial_core::model::{DashboardSnapshot, ReportScope, ReportVerbosity, ThemeMode};
 use daydial_core::privacy::Redactor;
 use daydial_core::report::generate_markdown_report;
@@ -60,6 +62,17 @@ fn classify_md_line(line: &str, privacy_mode: bool) -> MdLineKind {
     MdLineKind::Body
 }
 
+struct WrappedMdCache {
+    md: String,
+    max_w_tenths: i32,
+    privacy_mode: bool,
+    lines: Vec<(String, MdLineKind)>,
+}
+
+thread_local! {
+    static WRAPPED_MD_CACHE: RefCell<Option<WrappedMdCache>> = const { RefCell::new(None) };
+}
+
 fn build_wrapped_markdown(
     factories: &D2DFactories,
     md: &str,
@@ -69,6 +82,9 @@ fn build_wrapped_markdown(
 ) -> Vec<(String, MdLineKind)> {
     let safe_w = max_w.max(120.0);
     let mut out = Vec::new();
+    let mut char_bounds: Vec<usize> = Vec::new();
+    let mut scratch = String::new();
+
     for raw in md.lines() {
         if raw.is_empty() {
             out.push((String::new(), MdLineKind::Body));
@@ -79,33 +95,86 @@ fn build_wrapped_markdown(
             MdLineKind::Heading | MdLineKind::HeadingRedacted => &fonts.ui_reg_semi,
             _ => &fonts.mono_small,
         };
-        if factories.measure_text_width(raw, fmt) <= safe_w {
+        // Use uncached measurement so long markdown lines never pollute or thrash MeasureCache.
+        if factories.measure_text_width_uncached(raw, fmt) <= safe_w {
             out.push((raw.to_string(), kind));
             continue;
         }
-        // Greedy character wrap keeping indent clean for continuation lines
+
+        // O(log L) binary-search wrap preserving identical continuation indentation.
         let indent = if raw.trim_start().starts_with("- ") {
             "  "
         } else {
             ""
         };
-        let mut cur = String::new();
-        for ch in raw.chars() {
-            let mut next = cur.clone();
-            next.push(ch);
-            if !cur.is_empty() && factories.measure_text_width(&next, fmt) > safe_w {
-                out.push((cur, kind));
-                cur = indent.to_string();
-                cur.push(ch);
-            } else {
-                cur = next;
+        let mut rest = raw;
+        let mut is_first = true;
+        while !rest.is_empty() {
+            let prefix = if is_first { "" } else { indent };
+            scratch.clear();
+            scratch.push_str(prefix);
+            scratch.push_str(rest);
+            if factories.measure_text_width_uncached(&scratch, fmt) <= safe_w {
+                out.push((scratch.clone(), kind));
+                break;
             }
-        }
-        if !cur.is_empty() {
-            out.push((cur, kind));
+            char_bounds.clear();
+            for (idx, ch) in rest.char_indices() {
+                char_bounds.push(idx + ch.len_utf8());
+            }
+            // Binary search for largest count `k` in `1..=char_bounds.len()` fitting in `safe_w`.
+            let mut lo = 1usize;
+            let mut hi = char_bounds.len();
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2;
+                scratch.clear();
+                scratch.push_str(prefix);
+                scratch.push_str(&rest[..char_bounds[mid - 1]]);
+                if factories.measure_text_width_uncached(&scratch, fmt) <= safe_w {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let cut = char_bounds[lo - 1];
+            scratch.clear();
+            scratch.push_str(prefix);
+            scratch.push_str(&rest[..cut]);
+            out.push((scratch.clone(), kind));
+            rest = &rest[cut..];
+            is_first = false;
         }
     }
     out
+}
+
+fn with_wrapped_markdown<R>(
+    factories: &D2DFactories,
+    md: String,
+    fonts: &DashFonts,
+    max_w: f32,
+    privacy_mode: bool,
+    f: impl FnOnce(&[(String, MdLineKind)]) -> R,
+) -> R {
+    let max_w_tenths = (max_w.max(120.0) * 10.0).round() as i32;
+    WRAPPED_MD_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let hit = slot.as_ref().is_some_and(|c| {
+            c.max_w_tenths == max_w_tenths
+                && c.privacy_mode == privacy_mode
+                && c.md == md
+        });
+        if !hit {
+            let lines = build_wrapped_markdown(factories, &md, fonts, max_w, privacy_mode);
+            *slot = Some(WrappedMdCache {
+                md,
+                max_w_tenths,
+                privacy_mode,
+                lines,
+            });
+        }
+        f(&slot.as_ref().expect("wrapped markdown cached").lines)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -540,39 +609,47 @@ fn draw_markdown_report_studio(
         (ledger_h - text_pad_y * 2.0).max(60.0),
     );
     let view_h = vp.bottom - vp.top;
-    let wrapped = build_wrapped_markdown(factories, &md, fonts, vp.right - vp.left, privacy_mode);
-
     let line_h = 18.5;
-    let content_h = wrapped.len() as f32 * line_h;
-    let max_scroll = (content_h - view_h).max(0.0);
-    ui.report_scroll = ui.report_scroll.clamp(0.0, max_scroll);
+    let content_h = with_wrapped_markdown(
+        factories,
+        md,
+        fonts,
+        vp.right - vp.left,
+        privacy_mode,
+        |wrapped| {
+            let content_h = wrapped.len() as f32 * line_h;
+            let max_scroll = (content_h - view_h).max(0.0);
+            ui.report_scroll = ui.report_scroll.clamp(0.0, max_scroll);
 
-    push_clip(rt, vp);
-    for (idx, (line, kind)) in wrapped.iter().enumerate() {
-        let ly = vp.top + idx as f32 * line_h - ui.report_scroll;
-        if ly + line_h < vp.top || ly > vp.bottom {
-            continue;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        let (fmt, col) = match kind {
-            MdLineKind::Heading => (&fonts.ui_reg_semi, theme.text),
-            MdLineKind::HeadingRedacted => (&fonts.ui_reg_semi, theme.amber_text),
-            MdLineKind::Redacted => (&fonts.mono_small, theme.amber_text),
-            MdLineKind::Highlight => (&fonts.mono_small, theme.accent),
-            MdLineKind::Quote => (&fonts.mono_small, theme.muted),
-            MdLineKind::Body => (&fonts.mono_small, theme.sub),
-        };
-        draw_text(
-            rt,
-            line,
-            fmt,
-            rect_f(vp.left, ly, vp.right - vp.left, line_h),
-            col,
-        );
-    }
-    pop_clip(rt);
+            push_clip(rt, vp);
+            for (idx, (line, kind)) in wrapped.iter().enumerate() {
+                let ly = vp.top + idx as f32 * line_h - ui.report_scroll;
+                if ly + line_h < vp.top || ly > vp.bottom {
+                    continue;
+                }
+                if line.is_empty() {
+                    continue;
+                }
+                let (fmt, col) = match kind {
+                    MdLineKind::Heading => (&fonts.ui_reg_semi, theme.text),
+                    MdLineKind::HeadingRedacted => (&fonts.ui_reg_semi, theme.amber_text),
+                    MdLineKind::Redacted => (&fonts.mono_small, theme.amber_text),
+                    MdLineKind::Highlight => (&fonts.mono_small, theme.accent),
+                    MdLineKind::Quote => (&fonts.mono_small, theme.muted),
+                    MdLineKind::Body => (&fonts.mono_small, theme.sub),
+                };
+                draw_text(
+                    rt,
+                    line,
+                    fmt,
+                    rect_f(vp.left, ly, vp.right - vp.left, line_h),
+                    col,
+                );
+            }
+            pop_clip(rt);
+            content_h
+        },
+    );
 
     draw_scrollbar(
         rt,

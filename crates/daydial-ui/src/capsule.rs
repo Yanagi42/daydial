@@ -6,6 +6,7 @@
 use std::f32::consts::PI;
 use std::mem::{size_of, zeroed};
 use std::ptr;
+use std::sync::OnceLock;
 
 use daydial_core::model::{
     CapsuleConfig, CapsuleDisplayMode, CapsuleStatus, Category, DockAnchor, FocusTimerPhase,
@@ -234,9 +235,29 @@ unsafe fn create_bgra_dib_with_bits(
     Ok((bmp, bits as *mut u32))
 }
 
-unsafe fn pick_gdi_family(dc: HDC, candidates: &[(&str, PCWSTR)], fallback: PCWSTR) -> PCWSTR {
+static GDI_FONT_INDICES: OnceLock<(usize, usize)> = OnceLock::new();
+
+fn ui_family_by_idx(idx: usize) -> PCWSTR {
+    match idx {
+        0 => w!("Segoe UI Variable Text"),
+        1 => w!("Segoe UI"),
+        _ => w!("Microsoft YaHei UI"),
+    }
+}
+
+fn mono_family_by_idx(idx: usize) -> PCWSTR {
+    match idx {
+        0 => w!("Cascadia Mono"),
+        1 => w!("Cascadia Code"),
+        _ => w!("Consolas"),
+    }
+}
+
+/// # Safety
+/// `dc` must be a valid GDI memory device context handle.
+unsafe fn pick_gdi_family_idx(dc: HDC, candidates: &[(&str, PCWSTR)], fallback_idx: usize) -> usize {
     let mut face_buf = [0u16; 64];
-    for &(expected, wide) in candidates {
+    for (idx, &(expected, wide)) in candidates.iter().enumerate() {
         let hf = CreateFontW(
             -16,
             0,
@@ -261,12 +282,39 @@ unsafe fn pick_gdi_family(dc: HDC, candidates: &[(&str, PCWSTR)], fallback: PCWS
             if n > 0 {
                 let actual = String::from_utf16_lossy(&face_buf[..(n as usize).saturating_sub(1)]);
                 if actual.eq_ignore_ascii_case(expected) {
-                    return wide;
+                    return idx;
                 }
             }
         }
     }
-    fallback
+    fallback_idx
+}
+
+/// # Safety
+/// `dc` must be a valid GDI memory device context handle.
+unsafe fn resolved_gdi_families(dc: HDC) -> (PCWSTR, PCWSTR) {
+    let &(ui_idx, mono_idx) = GDI_FONT_INDICES.get_or_init(|| {
+        let ui = pick_gdi_family_idx(
+            dc,
+            &[
+                ("Segoe UI Variable Text", w!("Segoe UI Variable Text")),
+                ("Segoe UI", w!("Segoe UI")),
+                ("Microsoft YaHei UI", w!("Microsoft YaHei UI")),
+            ],
+            2,
+        );
+        let mono = pick_gdi_family_idx(
+            dc,
+            &[
+                ("Cascadia Mono", w!("Cascadia Mono")),
+                ("Cascadia Code", w!("Cascadia Code")),
+                ("Consolas", w!("Consolas")),
+            ],
+            2,
+        );
+        (ui, mono)
+    });
+    (ui_family_by_idx(ui_idx), mono_family_by_idx(mono_idx))
 }
 
 #[derive(Clone, Copy)]
@@ -301,80 +349,42 @@ struct CpuCapsuleSurface {
 }
 
 impl CpuCapsuleSurface {
-    fn new(width_px: i32, height_px: i32, dpi: f32) -> Result<Self> {
-        let w = width_px.max(1);
-        let h = height_px.max(1);
-        let tw = (w * 2).max(2);
-        let th = (h * 2).max(2);
+    /// Creates memory DCs and scaled GDI fonts without allocating any DIB bitmaps yet,
+    /// allowing callers to measure text and compute exact pixel dimensions before the first DIB alloc.
+    fn new_unallocated(dpi: f32) -> Result<Self> {
+        // SAFETY: `CreateCompatibleDC(HDC::default())` creates an owned screen-compatible memory DC.
+        // On partial failure we destroy `dc` before returning. `resolved_gdi_families` receives a
+        // valid memory DC (`text_dc`). All bitmap/pointer fields start null until `resize`/`ensure_text_strip`.
         unsafe {
             let dc = CreateCompatibleDC(HDC::default());
             if dc.is_invalid() {
                 return Err(windows::core::Error::from_win32());
             }
-            let (bmp, bits) = match create_bgra_dib_with_bits(dc, w, h) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = DeleteDC(dc);
-                    return Err(e);
-                }
-            };
-            let old_obj = SelectObject(dc, bmp);
-
             let text_dc = CreateCompatibleDC(HDC::default());
             if text_dc.is_invalid() {
-                let _ = SelectObject(dc, old_obj);
-                let _ = DeleteObject(bmp);
                 let _ = DeleteDC(dc);
                 return Err(windows::core::Error::from_win32());
             }
-            let (text_bmp, text_bits) = match create_bgra_dib_with_bits(text_dc, tw, th) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = DeleteDC(text_dc);
-                    let _ = SelectObject(dc, old_obj);
-                    let _ = DeleteObject(bmp);
-                    let _ = DeleteDC(dc);
-                    return Err(e);
-                }
-            };
-            let text_old = SelectObject(text_dc, text_bmp);
             SetBkMode(text_dc, TRANSPARENT);
             SetBkColor(text_dc, COLORREF(0x0000_0000));
             SetTextColor(text_dc, COLORREF(0x00FF_FFFF));
 
-            let ui_family = pick_gdi_family(
-                text_dc,
-                &[
-                    ("Segoe UI Variable Text", w!("Segoe UI Variable Text")),
-                    ("Segoe UI", w!("Segoe UI")),
-                    ("Microsoft YaHei UI", w!("Microsoft YaHei UI")),
-                ],
-                w!("Microsoft YaHei UI"),
-            );
-            let mono_family = pick_gdi_family(
-                text_dc,
-                &[
-                    ("Cascadia Mono", w!("Cascadia Mono")),
-                    ("Cascadia Code", w!("Cascadia Code")),
-                    ("Consolas", w!("Consolas")),
-                ],
-                w!("Consolas"),
-            );
+            let (ui_family, mono_family) = resolved_gdi_families(text_dc);
 
             let mut surf = Self {
                 dc,
-                bmp,
-                old_obj,
-                bits,
-                width_px: w,
-                height_px: h,
+                bmp: HBITMAP::default(),
+                old_obj: HGDIOBJ::default(),
+                bits: ptr::null_mut(),
+                width_px: 0,
+                height_px: 0,
                 dpi,
                 text_dc,
-                text_bmp,
-                text_old,
-                text_bits,
-                text_w: tw,
-                text_h: th,
+                text_bmp: HBITMAP::default(),
+                text_old: HGDIOBJ::default(),
+                text_bits: ptr::null_mut(),
+                text_w: 0,
+                text_h: 0,
                 ui_family,
                 mono_family,
                 font_ui_label_2x: HFONT::default(),
@@ -385,6 +395,12 @@ impl CpuCapsuleSurface {
             surf.ensure_fonts(dpi);
             Ok(surf)
         }
+    }
+
+    fn new(width_px: i32, height_px: i32, dpi: f32) -> Result<Self> {
+        let mut surf = Self::new_unallocated(dpi)?;
+        surf.resize(width_px, height_px, dpi)?;
+        Ok(surf)
     }
 
     fn ensure_fonts(&mut self, dpi: f32) {
@@ -434,30 +450,60 @@ impl CpuCapsuleSurface {
         let h = height_px.max(1);
         self.dpi = dpi;
         self.ensure_fonts(dpi);
-        if self.width_px != w || self.height_px != h {
+        if self.bmp.0.is_null() || self.width_px != w || self.height_px != h {
+            // SAFETY: `self.dc` is an owned valid memory DC. `create_bgra_dib_with_bits` returns a
+            // top-down 32bpp DIB with `w * h` valid `u32` pixels in `new_bits`. When replacing an
+            // existing DIB, `SelectObject` returns the prior owned DIB which we immediately delete;
+            // on first bind we preserve the DC's original stock object in `self.old_obj` for `Drop`.
             unsafe {
                 let (new_bmp, new_bits) = create_bgra_dib_with_bits(self.dc, w, h)?;
                 let prev = SelectObject(self.dc, new_bmp);
-                let _ = DeleteObject(prev);
+                if self.bmp.0.is_null() {
+                    self.old_obj = prev;
+                } else {
+                    let _ = DeleteObject(prev);
+                }
                 self.bmp = new_bmp;
                 self.bits = new_bits;
                 self.width_px = w;
                 self.height_px = h;
-
-                let tw = (w * 2).max(2);
-                let th = (h * 2).max(2);
-                if self.text_w < tw || self.text_h < th || self.text_w > tw + 256 {
-                    let (nb, nbits) = create_bgra_dib_with_bits(self.text_dc, tw, th)?;
-                    let prev_t = SelectObject(self.text_dc, nb);
-                    let _ = DeleteObject(prev_t);
-                    self.text_bmp = nb;
-                    self.text_bits = nbits;
-                    self.text_w = tw;
-                    self.text_h = th;
-                }
             }
         }
         Ok(())
+    }
+
+    /// Lazily allocates (or resizes) a compact 2× text scratch DIB sized to a single drawn text
+    /// strip rather than the entire `2w × 2h` window, cutting tooltip & contact-sheet RAM 4×–15×.
+    fn ensure_text_strip(&mut self, need_w: i32, need_h: i32) -> bool {
+        let req_w = need_w.max(2);
+        let req_h = need_h.max(2);
+        if !self.text_bmp.0.is_null()
+            && self.text_w >= req_w
+            && self.text_h >= req_h
+            && self.text_w <= req_w + 256
+            && self.text_h <= req_h + 128
+        {
+            return true;
+        }
+        // SAFETY: `self.text_dc` is an owned valid memory DC. On success, `nbits` points to
+        // `req_w * req_h` valid `u32` pixels owned by `nb` and selected into `self.text_dc`.
+        // Prior owned `text_bmp` is deselected and deleted; original stock bitmap stays in `text_old`.
+        unsafe {
+            let Ok((nb, nbits)) = create_bgra_dib_with_bits(self.text_dc, req_w, req_h) else {
+                return false;
+            };
+            let prev_t = SelectObject(self.text_dc, nb);
+            if self.text_bmp.0.is_null() {
+                self.text_old = prev_t;
+            } else {
+                let _ = DeleteObject(prev_t);
+            }
+            self.text_bmp = nb;
+            self.text_bits = nbits;
+            self.text_w = req_w;
+            self.text_h = req_h;
+        }
+        true
     }
 
     fn font_handle(&self, kind: CapsuleFontKind) -> HFONT {
@@ -507,6 +553,10 @@ impl CpuCapsuleSurface {
     }
 
     fn clear_transparent(&mut self) {
+        if self.bits.is_null() || self.width_px <= 0 || self.height_px <= 0 {
+            return;
+        }
+        // SAFETY: `self.bits` was allocated by `create_bgra_dib_with_bits` with `width_px * height_px` `u32` elements.
         unsafe {
             std::slice::from_raw_parts_mut(self.bits, (self.width_px * self.height_px) as usize)
                 .fill(0);
@@ -514,11 +564,15 @@ impl CpuCapsuleSurface {
     }
 
     fn fill_solid_bg(&mut self, col: ColorF) {
+        if self.bits.is_null() || self.width_px <= 0 || self.height_px <= 0 {
+            return;
+        }
         let a = (col.a.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let r = ((col.r * col.a).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let g = ((col.g * col.a).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let b = ((col.b * col.a).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let px = (a << 24) | (r.min(a) << 16) | (g.min(a) << 8) | b.min(a);
+        // SAFETY: `self.bits` was allocated by `create_bgra_dib_with_bits` with `width_px * height_px` `u32` elements.
         unsafe {
             std::slice::from_raw_parts_mut(self.bits, (self.width_px * self.height_px) as usize)
                 .fill(px);
@@ -839,7 +893,8 @@ impl CpuCapsuleSurface {
         self.fill_round_rect_vgrad(x_right, y0, bar_w, bar_h, 0.75, col, col);
     }
 
-    /// Renders grayscale-AA text via 2× supersampled GDI `ExtTextOutW` + 2×2 box downsample.
+    /// Renders grayscale-AA text via 2× supersampled GDI `ExtTextOutW` + 2×2 box downsample
+    /// using a compact lazily-allocated single-line scratch DIB strip.
     #[allow(clippy::too_many_arguments)]
     fn draw_text_2x(
         &mut self,
@@ -852,30 +907,79 @@ impl CpuCapsuleSurface {
         col: ColorF,
         is_dark_bg: bool,
     ) {
-        if text.is_empty() || w_dip <= 0.0 || h_dip <= 0.0 {
+        if text.is_empty()
+            || w_dip <= 0.0
+            || h_dip <= 0.0
+            || self.bits.is_null()
+            || self.width_px <= 0
+            || self.height_px <= 0
+        {
             return;
         }
         let s2 = (self.dpi / 96.0) * 2.0;
-        let bx0 = ((x_dip * s2).floor() as i32).clamp(0, self.text_w);
-        let by0 = ((y_dip * s2).floor() as i32).clamp(0, self.text_h);
-        let bx1 = (((x_dip + w_dip) * s2).ceil() as i32).clamp(bx0, self.text_w);
-        let by1 = (((y_dip + h_dip) * s2).ceil() as i32).clamp(by0, self.text_h);
+        let max_x2 = self.width_px * 2;
+        let max_y2 = self.height_px * 2;
+        let bx0 = ((x_dip * s2).floor() as i32).clamp(0, max_x2);
+        let by0 = ((y_dip * s2).floor() as i32).clamp(0, max_y2);
+        let bx1 = (((x_dip + w_dip) * s2).ceil() as i32).clamp(bx0, max_x2);
+        let by1 = (((y_dip + h_dip) * s2).ceil() as i32).clamp(by0, max_y2);
         if bx1 <= bx0 || by1 <= by0 {
             return;
         }
+
+        // Align scratch origin to even 2× canvas coordinates so 2×2 downsample matches `(px, py)` exactly.
+        let ox2 = bx0 & !1;
+        let oy2 = by0 & !1;
+        let rw = ((bx1 - ox2) + 1) & !1;
+        let rh = ((by1 - oy2) + 1) & !1;
+        if rw <= 0 || rh <= 0 || !self.ensure_text_strip(rw, rh) || self.text_bits.is_null() {
+            return;
+        }
+
+        let lx0 = bx0 - ox2;
+        let ly0 = by0 - oy2;
+        let lx1 = bx1 - ox2;
+        let ly1 = by1 - oy2;
+        let tw = self.text_w as usize;
+
+        // Zero any 1-px outer border inside `(0..rw, 0..rh)` outside `clip_rc` so odd `bx0`/`by0`/`bx1`/`by1`
+        // never pick up stale pixels from a prior text draw.
+        // SAFETY: `ensure_text_strip(rw, rh)` guarantees `self.text_bits` is non-null with
+        // `self.text_w >= rw` and `self.text_h >= rh`, and `rw >= 2`, `rh >= 2`.
+        unsafe {
+            if ly0 > 0 {
+                std::slice::from_raw_parts_mut(self.text_bits, rw as usize).fill(0);
+            }
+            if ly1 < rh {
+                let last_row = self.text_bits.add((rh as usize - 1) * tw);
+                std::slice::from_raw_parts_mut(last_row, rw as usize).fill(0);
+            }
+            if lx0 > 0 {
+                for y in 0..rh as usize {
+                    *self.text_bits.add(y * tw) = 0;
+                }
+            }
+            if lx1 < rw {
+                let col_x = rw as usize - 1;
+                for y in 0..rh as usize {
+                    *self.text_bits.add(y * tw + col_x) = 0;
+                }
+            }
+        }
+
         let hf = self.font_handle(kind);
         let clip_rc = RECT {
-            left: bx0,
-            top: by0,
-            right: bx1,
-            bottom: by1,
+            left: lx0,
+            top: ly0,
+            right: lx1,
+            bottom: ly1,
         };
         with_utf16(text, |wide| unsafe {
             let prev = SelectObject(self.text_dc, hf);
             let mut sz = SIZE::default();
             let _ = GetTextExtentPoint32W(self.text_dc, wide, &mut sz);
-            let ty2 = (y_dip * s2 + ((h_dip * s2) - sz.cy as f32) * 0.5).round() as i32;
-            let tx2 = (x_dip * s2).round() as i32;
+            let ty2 = (y_dip * s2 + ((h_dip * s2) - sz.cy as f32) * 0.5).round() as i32 - oy2;
+            let tx2 = (x_dip * s2).round() as i32 - ox2;
             let _ = ExtTextOutW(
                 self.text_dc,
                 tx2,
@@ -890,23 +994,27 @@ impl CpuCapsuleSurface {
             let _ = GdiFlush();
         });
 
-        let dx0 = (bx0 / 2).clamp(0, self.width_px);
-        let dy0 = (by0 / 2).clamp(0, self.height_px);
+        let dx0 = (ox2 / 2).clamp(0, self.width_px);
+        let dy0 = (oy2 / 2).clamp(0, self.height_px);
         let dx1 = ((bx1 + 1) / 2).clamp(dx0, self.width_px);
         let dy1 = ((by1 + 1) / 2).clamp(dy0, self.height_px);
         let gamma = if is_dark_bg { 0.86_f32 } else { 0.92_f32 };
-        let tw = self.text_w as usize;
         for py in dy0..dy1 {
-            let sy0 = (py * 2).min(self.text_h - 1) as usize;
-            let sy1 = (py * 2 + 1).min(self.text_h - 1) as usize;
+            let sy0 = (py * 2 - oy2) as usize;
+            let sy1 = sy0 + 1;
+            let row0 = sy0 * tw;
+            let row1 = sy1 * tw;
             for px in dx0..dx1 {
-                let sx0 = (px * 2).min(self.text_w - 1) as usize;
-                let sx1 = (px * 2 + 1).min(self.text_w - 1) as usize;
+                let sx0 = (px * 2 - ox2) as usize;
+                let sx1 = sx0 + 1;
+                // SAFETY: `dy0 = oy2/2`, `dx0 = ox2/2`, `dy1 <= (by1+1)/2`, `dx1 <= (bx1+1)/2`,
+                // and `rh = ((by1 - oy2) + 1) & !1 <= self.text_h`, `rw = ((bx1 - ox2) + 1) & !1 <= self.text_w`,
+                // so `sy1 < rh <= text_h` and `sx1 < rw <= text_w`.
                 let sum = unsafe {
-                    ((*self.text_bits.add(sy0 * tw + sx0)) & 0xFF)
-                        + ((*self.text_bits.add(sy0 * tw + sx1)) & 0xFF)
-                        + ((*self.text_bits.add(sy1 * tw + sx0)) & 0xFF)
-                        + ((*self.text_bits.add(sy1 * tw + sx1)) & 0xFF)
+                    ((*self.text_bits.add(row0 + sx0)) & 0xFF)
+                        + ((*self.text_bits.add(row0 + sx1)) & 0xFF)
+                        + ((*self.text_bits.add(row1 + sx0)) & 0xFF)
+                        + ((*self.text_bits.add(row1 + sx1)) & 0xFF)
                 };
                 if sum > 0 {
                     let cov = (sum as f32 * (1.0 / 1020.0)).powf(gamma);
@@ -917,11 +1025,18 @@ impl CpuCapsuleSurface {
     }
 
     fn as_bgra_vec(&self) -> Vec<u8> {
+        if self.bits.is_null() || self.width_px <= 0 || self.height_px <= 0 {
+            return Vec::new();
+        }
         let bytes = (self.width_px * self.height_px * 4) as usize;
+        // SAFETY: `self.bits` points to `width_px * height_px * 4` valid initialized bytes.
         unsafe { std::slice::from_raw_parts(self.bits as *const u8, bytes).to_vec() }
     }
 
     fn present_to_layered(&self, hwnd: HWND, x: i32, y: i32) {
+        if self.bmp.0.is_null() || self.width_px <= 0 || self.height_px <= 0 {
+            return;
+        }
         let dst_pt = POINT { x, y };
         let sz = SIZE {
             cx: self.width_px,
@@ -952,6 +1067,8 @@ impl CpuCapsuleSurface {
 
 impl Drop for CpuCapsuleSurface {
     fn drop(&mut self) {
+        // SAFETY: Every non-null `HFONT` / `HBITMAP` / `HDC` is exclusively owned by `self`.
+        // Prior stock objects (`text_old` / `old_obj`) are restored before deleting owned bitmaps and DCs.
         unsafe {
             for hf in [
                 self.font_ui_label_2x,
@@ -962,12 +1079,24 @@ impl Drop for CpuCapsuleSurface {
                     let _ = DeleteObject(hf);
                 }
             }
-            let _ = SelectObject(self.text_dc, self.text_old);
-            let _ = DeleteObject(self.text_bmp);
-            let _ = DeleteDC(self.text_dc);
-            let _ = SelectObject(self.dc, self.old_obj);
-            let _ = DeleteObject(self.bmp);
-            let _ = DeleteDC(self.dc);
+            if !self.text_bmp.0.is_null() {
+                if !self.text_old.0.is_null() {
+                    let _ = SelectObject(self.text_dc, self.text_old);
+                }
+                let _ = DeleteObject(self.text_bmp);
+            }
+            if !self.text_dc.0.is_null() {
+                let _ = DeleteDC(self.text_dc);
+            }
+            if !self.bmp.0.is_null() {
+                if !self.old_obj.0.is_null() {
+                    let _ = SelectObject(self.dc, self.old_obj);
+                }
+                let _ = DeleteObject(self.bmp);
+            }
+            if !self.dc.0.is_null() {
+                let _ = DeleteDC(self.dc);
+            }
         }
     }
 }
@@ -1654,6 +1783,19 @@ impl CapsuleRenderer {
         self.tooltip_surface = None;
     }
 
+    /// Releases only the hover tooltip's GDI DIB & font handles while keeping the pill surface alive.
+    pub fn release_tooltip_surface(&mut self) {
+        self.tooltip_surface = None;
+    }
+
+    pub fn has_surface(&self) -> bool {
+        self.surface.is_some()
+    }
+
+    pub fn has_tooltip_surface(&self) -> bool {
+        self.tooltip_surface.is_some()
+    }
+
     fn compute_body_dip(
         surf: &CpuCapsuleSurface,
         state: &LiveCapsuleState,
@@ -1675,9 +1817,9 @@ impl CapsuleRenderer {
         (pw, PILL_H_STD_DIP)
     }
 
-    /// Renders capsule directly into a premultiplied BGRA pixel buffer `(width_px, height_px, bgra)`.
-    /// Used by both `UpdateLayeredWindow` and headless `--capture` Shot 09 contact sheet.
-    pub fn render_to_bgra(
+    /// Renders directly into the owned GDI DIB surface with zero heap BGRA copy.
+    #[allow(clippy::too_many_arguments)]
+    fn render_into_surface(
         &mut self,
         state: &LiveCapsuleState,
         cfg: &CapsuleConfig,
@@ -1685,7 +1827,7 @@ impl CapsuleRenderer {
         dpi: f32,
         hovered: bool,
         top_peek_collapsed: bool,
-    ) -> (i32, i32, Vec<u8>) {
+    ) -> Option<(i32, i32)> {
         let dpi = dpi.max(96.0);
         let scale = dpi / 96.0;
         let theme = theme_for(theme_mode);
@@ -1693,16 +1835,11 @@ impl CapsuleRenderer {
         let pulse_phase = (self.pulse_tick % 8) as f32 / 8.0;
 
         if self.surface.is_none() {
-            if let Ok(s) = CpuCapsuleSurface::new(32, 32, dpi) {
+            if let Ok(s) = CpuCapsuleSurface::new_unallocated(dpi) {
                 self.surface = Some(s);
             }
         }
-        let Some(surf) = self.surface.as_mut() else {
-            let w = (240.0 * scale).round() as i32;
-            let h = (52.0 * scale).round() as i32;
-            self.last_px_size = (w, h);
-            return (w, h, vec![0u8; (w * h * 4) as usize]);
-        };
+        let surf = self.surface.as_mut()?;
         surf.ensure_fonts(dpi);
 
         let (dip_w, dip_h, pw, ph) = if top_peek_collapsed {
@@ -1713,7 +1850,9 @@ impl CapsuleRenderer {
         };
         let px_w = (dip_w * scale).round().max(16.0) as i32;
         let px_h = (dip_h * scale).round().max(8.0) as i32;
-        let _ = surf.resize(px_w, px_h, dpi);
+        if surf.resize(px_w, px_h, dpi).is_err() {
+            return None;
+        }
         surf.clear_transparent();
 
         if top_peek_collapsed {
@@ -1736,7 +1875,32 @@ impl CapsuleRenderer {
         }
 
         self.last_px_size = (px_w, px_h);
-        (px_w, px_h, surf.as_bgra_vec())
+        Some((px_w, px_h))
+    }
+
+    /// Renders capsule directly into a premultiplied BGRA pixel buffer `(width_px, height_px, bgra)`.
+    /// Used by headless `--capture` Shot 09 contact sheet and unit tests.
+    pub fn render_to_bgra(
+        &mut self,
+        state: &LiveCapsuleState,
+        cfg: &CapsuleConfig,
+        theme_mode: ThemeMode,
+        dpi: f32,
+        hovered: bool,
+        top_peek_collapsed: bool,
+    ) -> (i32, i32, Vec<u8>) {
+        if let Some((px_w, px_h)) =
+            self.render_into_surface(state, cfg, theme_mode, dpi, hovered, top_peek_collapsed)
+        {
+            if let Some(surf) = &self.surface {
+                return (px_w, px_h, surf.as_bgra_vec());
+            }
+        }
+        let scale = dpi.max(96.0) / 96.0;
+        let w = (240.0 * scale).round() as i32;
+        let h = (52.0 * scale).round() as i32;
+        self.last_px_size = (w, h);
+        (w, h, vec![0u8; (w * h * 4) as usize])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1751,8 +1915,15 @@ impl CapsuleRenderer {
         hovered: bool,
         top_peek_collapsed: bool,
     ) -> Result<(i32, i32)> {
-        let (px_w, px_h, _) =
-            self.render_to_bgra(state, cfg, theme_mode, dpi, hovered, top_peek_collapsed);
+        let Some((px_w, px_h)) =
+            self.render_into_surface(state, cfg, theme_mode, dpi, hovered, top_peek_collapsed)
+        else {
+            let scale = dpi.max(96.0) / 96.0;
+            let w = (240.0 * scale).round() as i32;
+            let h = (52.0 * scale).round() as i32;
+            self.last_px_size = (w, h);
+            return Ok((w, h));
+        };
         if let Some(surf) = &self.surface {
             if !hwnd.0.is_null() {
                 surf.present_to_layered(hwnd, pos.0, pos.1);
@@ -2721,5 +2892,60 @@ mod tests {
             assert_ne!(ibuf, ubuf, "Paused SDF glyph must render visually distinct from Idle");
             assert_ne!(pbuf, ubuf, "Timed pause countdown must render distinct from indefinite pause");
         }
+    }
+
+    #[test]
+    fn capsule_renderer_is_zero_alloc_when_hidden_and_releases_surfaces_cleanly() {
+        let mut renderer = CapsuleRenderer::new();
+        assert!(!renderer.has_surface());
+        assert!(!renderer.has_tooltip_surface());
+
+        let st = LiveCapsuleState {
+            status: CapsuleStatus::DeepFocus,
+            label: "daydial-rs".into(),
+            app_name: "VS Code".into(),
+            streak_secs: 32 * 60,
+            today_active_secs: 3 * 3600,
+            today_deep_secs: 2 * 3600,
+            ..Default::default()
+        };
+        let cfg = CapsuleConfig::default();
+
+        // Presenting with null HWND renders into surface with zero BGRA Vec copy
+        let (pw, ph) = renderer
+            .present_to_hwnd(HWND::default(), (0, 0), &st, &cfg, ThemeMode::Paper, 144.0, false, false)
+            .expect("present pill");
+        assert!(pw > 0 && ph > 0);
+        assert!(renderer.has_surface());
+        assert!(!renderer.has_tooltip_surface());
+
+        // Tooltip surface allocates lazily and keeps its 2x text strip strictly smaller than full 2w*2h
+        let (tw, th) = renderer
+            .present_tooltip_to_hwnd(HWND::default(), (0, 0), &st, ThemeMode::Paper, 144.0)
+            .expect("present tooltip");
+        assert!(tw > 0 && th > 0);
+        assert!(renderer.has_tooltip_surface());
+        if let Some(tsurf) = &renderer.tooltip_surface {
+            assert!(
+                tsurf.text_h < th * 2,
+                "tooltip text strip ({}px) should stay compact vs full 2x height ({}px)",
+                tsurf.text_h,
+                th * 2
+            );
+        }
+
+        // Releasing tooltip frees tooltip surface while keeping pill surface
+        renderer.release_tooltip_surface();
+        assert!(renderer.has_surface());
+        assert!(!renderer.has_tooltip_surface());
+
+        // Releasing all surfaces returns to zero GDI DIBs / HFONTs, and re-rendering works cleanly
+        renderer.release_surfaces();
+        assert!(!renderer.has_surface());
+        assert!(!renderer.has_tooltip_surface());
+        let (w2, h2, buf2) = renderer.render_to_bgra(&st, &cfg, ThemeMode::Obsidian, 144.0, false, false);
+        assert_premultiplied_bgra_valid(w2, h2, &buf2);
+        renderer.release_surfaces();
+        assert!(!renderer.has_surface());
     }
 }

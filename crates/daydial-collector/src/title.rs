@@ -251,9 +251,18 @@ fn is_volatile_counter(s: &str) -> bool {
 
 /// Main zero-plugin title & app context extractor.
 pub fn parse_window_context(app_exe: &str, app_display_name: &str, raw_title: &str) -> ParsedContext {
-    let exe = app_exe.trim().to_ascii_lowercase();
     let cleaned_owned = clean_title(raw_title);
-    let title = strip_leading_badges(&cleaned_owned);
+    parse_window_context_cleaned(app_exe, app_display_name, &cleaned_owned)
+}
+
+/// Fast path when caller has already run `clean_title` on the window caption.
+pub fn parse_window_context_cleaned(
+    app_exe: &str,
+    app_display_name: &str,
+    cleaned_title: &str,
+) -> ParsedContext {
+    let exe = app_exe.trim().to_ascii_lowercase();
+    let title = strip_leading_badges(cleaned_title);
 
     let mut ctx = ParsedContext {
         app_name: app_display_name.to_string(),

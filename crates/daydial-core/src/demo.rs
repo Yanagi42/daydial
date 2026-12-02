@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use chrono::{Datelike, Duration, NaiveDate};
 
 use crate::analytics::{
-    analyze_day, compute_period_summary, compute_rhythm_summary, deep_ratio_pct, period_date_range,
+    analyze_day, compute_rhythm_summary, deep_ratio_pct, format_ymd, period_date_range, YmdBuf,
 };
 use crate::merger::local_day_start_unix;
 use crate::model::{
@@ -673,7 +673,7 @@ fn build_demo_historical_cache(anchor: NaiveDate, rules_hash: &str) -> DailyCach
     // Generate offsets 139 down to 1 (chronological order for deterministic RNG sequence)
     for offset in (1..=139i64).rev() {
         let d = anchor - Duration::days(offset);
-        let ds = d.format("%Y-%m-%d").to_string();
+        let ds = format_ymd(d);
         let wk = d.weekday().num_days_from_monday(); // 0=Mon..6=Sun
         let is_weekend = wk >= 5;
 
@@ -862,6 +862,7 @@ fn build_demo_historical_cache(anchor: NaiveDate, rules_hash: &str) -> DailyCach
                 category_secs,
                 top_projects,
                 mini_ribbon,
+                period_detail: None,
             },
         );
     }
@@ -937,6 +938,7 @@ fn build_personal_best_entry() -> DailyCacheEntry {
             (15 * 3600, 16 * 3600 + 48 * 60, Category::Engineering),
             (17 * 3600, 17 * 3600 + 42 * 60, Category::DesignWriting),
         ],
+        period_detail: None,
     }
 }
 
@@ -1023,18 +1025,93 @@ pub fn build_demo_period_summary_capped(
 
     let mut cur = start_date;
     while cur <= end_date {
-        let ds = cur.format("%Y-%m-%d").to_string();
-        if ds == today.date {
-            day_summaries.insert(cur, today.clone());
-        } else if let Some(entry) = cache.days.get(&ds) {
-            if entry.active_secs > 0 {
-                day_summaries.insert(cur, synthesize_day_summary_from_cache(cur, entry, rules));
+        let ymd = YmdBuf::from_date(cur);
+        let ds_fallback;
+        let ds_ref: &str = match &ymd {
+            Some(b) => b.as_str(),
+            None => {
+                ds_fallback = cur.format("%Y-%m-%d").to_string();
+                &ds_fallback
+            }
+        };
+        if ds_ref != today.date {
+            if let Some(entry) = cache.days.get(ds_ref) {
+                if entry.active_secs > 0 {
+                    day_summaries.insert(cur, synthesize_day_summary_from_cache(cur, entry, rules));
+                }
             }
         }
         cur += Duration::days(1);
     }
 
-    compute_period_summary(scope, anchor, cap_today, &day_summaries, rules)
+    crate::analytics::compute_period_summary_from_lookup(scope, anchor, cap_today, rules, |d| {
+        if YmdBuf::from_date(d).is_some_and(|b| b.as_str() == today.date) {
+            Some(crate::analytics::DayPeriodView::from_day(today))
+        } else {
+            day_summaries
+                .get(&d)
+                .map(crate::analytics::DayPeriodView::from_day)
+        }
+    })
+}
+
+fn build_demo_week_and_month_summaries(
+    anchor: NaiveDate,
+    today: &DaySummary,
+    cache: &DailyCache,
+    rules: &RuleEngine,
+) -> (PeriodSummary, PeriodSummary) {
+    let (ws, we) = period_date_range(PeriodScope::Week, anchor, anchor);
+    let (ms, me) = period_date_range(PeriodScope::Month, anchor, anchor);
+    let union_start = ws.min(ms);
+    let union_end = we.max(me);
+
+    let mut day_summaries: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
+    let mut cur = union_start;
+    while cur <= union_end {
+        let ymd = YmdBuf::from_date(cur);
+        let ds_fallback;
+        let ds_ref: &str = match &ymd {
+            Some(b) => b.as_str(),
+            None => {
+                ds_fallback = cur.format("%Y-%m-%d").to_string();
+                &ds_fallback
+            }
+        };
+        if ds_ref != today.date {
+            if let Some(entry) = cache.days.get(ds_ref) {
+                if entry.active_secs > 0 {
+                    day_summaries.insert(cur, synthesize_day_summary_from_cache(cur, entry, rules));
+                }
+            }
+        }
+        cur += Duration::days(1);
+    }
+
+    let lookup = |d: NaiveDate| {
+        if YmdBuf::from_date(d).is_some_and(|b| b.as_str() == today.date) {
+            Some(crate::analytics::DayPeriodView::from_day(today))
+        } else {
+            day_summaries
+                .get(&d)
+                .map(crate::analytics::DayPeriodView::from_day)
+        }
+    };
+    let week = crate::analytics::compute_period_summary_from_lookup(
+        PeriodScope::Week,
+        anchor,
+        anchor,
+        rules,
+        lookup,
+    );
+    let month = crate::analytics::compute_period_summary_from_lookup(
+        PeriodScope::Month,
+        anchor,
+        anchor,
+        rules,
+        lookup,
+    );
+    (week, month)
 }
 
 fn synthesize_day_summary_from_cache(
@@ -1042,7 +1119,7 @@ fn synthesize_day_summary_from_cache(
     entry: &DailyCacheEntry,
     rules: &RuleEngine,
 ) -> DaySummary {
-    let ds = date.format("%Y-%m-%d").to_string();
+    let ds = format_ymd(date);
     let d0 = local_day_start_unix(date);
 
     let longest_deep = if entry.longest_deep_secs > 0 {
@@ -1193,23 +1270,23 @@ fn synthesize_day_summary_from_cache(
                 SegmentState::Active
             },
         };
-        let cls = rules.classify(&probe);
+        let cls = rules.classify_borrowed(&probe);
         apps.push(AppBreakdown {
             app_exe: exe.into(),
             display_name: display.into(),
             domain: dom.map(Into::into),
             category: cls.category,
-            category_id: cls.category_id,
+            category_id: Some(cls.category_id.to_string()),
             total_secs: secs,
             avg_span_secs: (secs / 3).max(120),
             switches: if cls.is_distraction { 4 } else { 2 },
             is_distraction: cls.is_distraction,
             is_passive_media: is_passive,
             top_hint: String::new(),
-            project: cls.project,
+            project: cls.project.map(str::to_string),
         });
     }
-    apps.sort_by(|a, b| b.total_secs.cmp(&a.total_secs));
+    apps.sort_unstable_by(|a, b| b.total_secs.cmp(&a.total_secs));
 
     DaySummary {
         date: ds,
@@ -1267,35 +1344,29 @@ pub fn build_demo_snapshot_with_rules(
     let mut day = analyze_day(anchor, &today_segments, &engine, &config.collector);
 
     let cache = build_demo_historical_cache(anchor, engine.rules_hash());
-    let prev_key = (anchor - Duration::days(1)).format("%Y-%m-%d").to_string();
-    if let Some(prev_entry) = cache.days.get(&prev_key) {
+    let prev_date = anchor - Duration::days(1);
+    let prev_entry = YmdBuf::from_date(prev_date)
+        .and_then(|b| cache.days.get(b.as_str()))
+        .or_else(|| cache.days.get(&format_ymd(prev_date)));
+    if let Some(prev_entry) = prev_entry {
         if prev_entry.active_secs > 0 {
             day.prev_day_delta_secs = Some(day.active_secs as i32 - prev_entry.active_secs as i32);
         }
     }
 
     let rhythm = compute_rhythm_summary(anchor, &cache, &day, &config.collector);
-    let period_week = Some(build_demo_period_summary(
-        PeriodScope::Week,
-        anchor,
-        &day,
-        &cache,
-        &engine,
-    ));
-    let period_month = Some(build_demo_period_summary(
-        PeriodScope::Month,
-        anchor,
-        &day,
-        &cache,
-        &engine,
-    ));
+    let (week_summary, month_summary) =
+        build_demo_week_and_month_summaries(anchor, &day, &cache, &engine);
+    let period_week = Some(week_summary);
+    let period_month = Some(month_summary);
 
+    let anchor_str = format_ymd(anchor);
     let d0 = local_day_start_unix(anchor);
     let live = LiveState {
         v: 1,
         pid: 4096,
         updated_at: d0 + 17 * 3600 + 39 * 60,
-        date: anchor.format("%Y-%m-%d").to_string(),
+        date: anchor_str.clone(),
         afk_state: AfkState::Active,
         tracking_paused: false,
         current_segment: Some(ActivitySegment {
@@ -1320,7 +1391,7 @@ pub fn build_demo_snapshot_with_rules(
     };
 
     DashboardSnapshot {
-        date: anchor.format("%Y-%m-%d").to_string(),
+        date: anchor_str,
         day,
         rhythm,
         rules,

@@ -13,16 +13,43 @@ mod ipc;
 mod panel_host;
 mod self_test;
 
-use cli::{parse_args, RunMode};
+use cli::{parse_args, AppOptions, RunMode};
+
+#[inline(never)]
+fn dispatch_cli(opts: &AppOptions) -> i32 {
+    cli::run_cli(opts)
+}
+
+#[cold]
+#[inline(never)]
+fn dispatch_capture(opts: &AppOptions) -> i32 {
+    capture::run_capture(opts)
+}
+
+#[cold]
+#[inline(never)]
+fn dispatch_self_test(opts: &AppOptions) -> i32 {
+    self_test::run_self_test(opts)
+}
+
+#[inline(never)]
+fn dispatch_panel(opts: &AppOptions) -> i32 {
+    panel_host::run_panel(opts)
+}
+
+#[inline(never)]
+fn dispatch_daemon(opts: &AppOptions) -> i32 {
+    daemon_host::run_daemon(opts)
+}
 
 fn main() {
     let opts = parse_args();
     let code = match opts.mode {
-        RunMode::Help | RunMode::Version | RunMode::Cli(_) => cli::run_cli(&opts),
-        RunMode::Capture => capture::run_capture(&opts),
-        RunMode::SelfTest | RunMode::SelfTestPanel => self_test::run_self_test(&opts),
-        RunMode::Panel => panel_host::run_panel(&opts),
-        RunMode::Daemon => daemon_host::run_daemon(&opts),
+        RunMode::Help | RunMode::Version | RunMode::Cli(_) => dispatch_cli(&opts),
+        RunMode::Capture => dispatch_capture(&opts),
+        RunMode::SelfTest | RunMode::SelfTestPanel => dispatch_self_test(&opts),
+        RunMode::Panel => dispatch_panel(&opts),
+        RunMode::Daemon => dispatch_daemon(&opts),
     };
     if code != 0 {
         std::process::exit(code);

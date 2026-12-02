@@ -19,13 +19,15 @@ use daydial_core::privacy::Redactor;
 use daydial_core::report::{export_day_json, generate_markdown_report};
 use daydial_core::rules::RuleEngine;
 use daydial_core::storage::{DataDir, DataStore};
-use daydial_ui::d2d::{is_recreate_target_err, D2DFactories, Fonts, WindowSurface};
+use daydial_ui::d2d::{
+    create_d2d_factory, init_dwrite_and_fonts_bg, D2DFactories, Fonts, WindowSurface,
+};
 use daydial_ui::panel::{projects as panel_projects, PanelAction, PanelView};
 use daydial_ui::platform::{
     apply_win11_frame, copy_text_to_clipboard, dpi_for_point, enable_dpi_awareness,
-    get_cursor_pos, get_work_area, is_autostart_enabled, monitor_index_and_desc_for_point,
-    monitor_work_center, open_folder_in_explorer, prompt_save_file, read_self_private_mb,
-    set_autostart_enabled, to_wide_null, window_dpi_scale,
+    get_cursor_pos, get_work_area, is_autostart_enabled, monitor_work_center,
+    open_folder_in_explorer, prompt_save_file, read_self_private_mb, set_autostart_enabled,
+    to_wide_null, window_dpi_scale, work_area_for_point,
 };
 use daydial_ui::theme::theme_for;
 use daydial_ui::widgets::HitId;
@@ -326,6 +328,7 @@ struct PanelHostState {
     current_date: NaiveDate,
     is_demo: bool,
     self_test: bool,
+    suppress_initial_activate: bool,
     tracking_mouse: bool,
     ribbon_captured: bool,
     toast_until: Option<Instant>,
@@ -541,27 +544,22 @@ impl PanelHostState {
     }
 
     fn paint_now(&mut self) -> Option<RuleEditSyncRequest> {
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut rc);
-        }
-        let w = (rc.right - rc.left).max(1);
-        let h = (rc.bottom - rc.top).max(1);
         let dpi = self.dpi();
 
-        let need_create = self.surface.is_none();
-        if need_create {
-            self.surface = WindowSurface::new(&self.factories, self.hwnd, w, h, dpi).ok();
-        } else if let Some(s) = &mut self.surface {
-            if !s.matches(w, h, dpi) && s.resize(w, h, dpi).is_err() {
-                self.surface = WindowSurface::new(&self.factories, self.hwnd, w, h, dpi).ok();
+        if self.surface.is_none() {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.hwnd, &mut rc);
             }
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+            self.surface = WindowSurface::new(&self.factories, self.hwnd, w, h, dpi).ok();
         }
 
         let Some(mut surf) = self.surface.take() else {
             return None;
         };
-        let res = self.view.render_to_hwnd(
+        let _ = self.view.render_to_hwnd(
             &self.factories,
             &self.fonts,
             &mut surf,
@@ -569,29 +567,7 @@ impl PanelHostState {
             dpi,
             &self.snapshot,
         );
-        match res {
-            Ok(()) => {
-                self.surface = Some(surf);
-            }
-            Err(e) if is_recreate_target_err(&e) => {
-                self.view.icon_cache.clear_bitmaps();
-                drop(surf);
-                if let Ok(mut fresh) = WindowSurface::new(&self.factories, self.hwnd, w, h, dpi) {
-                    let _ = self.view.render_to_hwnd(
-                        &self.factories,
-                        &self.fonts,
-                        &mut fresh,
-                        self.hwnd,
-                        dpi,
-                        &self.snapshot,
-                    );
-                    self.surface = Some(fresh);
-                }
-            }
-            Err(_) => {
-                self.surface = Some(surf);
-            }
-        }
+        self.surface = Some(surf);
         if !self.self_test {
             let edit_rect = if self.view.active_tab == DashboardTab::Projects
                 && self.view.ui.active_text_editor_open()
@@ -1142,7 +1118,9 @@ unsafe extern "system" fn panel_wndproc(
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) != 0 {
                 with_panel(|p| {
-                    if !p.is_demo && !p.self_test && p.current_date == Local::now().date_naive() {
+                    if p.suppress_initial_activate {
+                        p.suppress_initial_activate = false;
+                    } else if !p.is_demo && !p.self_test && p.current_date == Local::now().date_naive() {
                         p.reload_date(p.current_date, false);
                     }
                 });
@@ -1247,8 +1225,11 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
     let opt_theme = opts.theme;
     let opt_privacy = opts.privacy;
 
-    // Overlapped cold start: load data on a background thread while the UI thread initializes
-    // Direct2D / DirectWrite / Fonts / Win32 HWND / Win11 DWM frame!
+    // Overlapped cold start:
+    // - Background thread: load snapshot (pure CPU/disk first to avoid loader-lock contention)
+    //   then initialize agile DirectWrite (`DWRITE_FACTORY_TYPE_SHARED`) + prewarm `DashFonts`.
+    // - UI thread: immediately create Win32 HWND + `ID2D1Factory` + software `WindowSurface`
+    //   (~40 ms WARP setup), hiding both snapshot loading and DirectWrite/font init behind it.
     let load_thread = std::thread::spawn(move || {
         let cfg = store_bg.load_config();
         let theme = opt_theme.unwrap_or(cfg.theme);
@@ -1269,35 +1250,16 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             s.config.autostart = is_autostart_enabled();
             s
         };
-        (date, snap)
+        let dwrite_init = init_dwrite_and_fonts_bg();
+        (date, snap, dwrite_init)
     });
 
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
 
-    let init_res = (|| -> windows::core::Result<(D2DFactories, Fonts)> {
-        let f = D2DFactories::new()?;
-        let fnt = Fonts::new(&f)?;
-        fnt.prewarm(&f)?;
-        Ok((f, fnt))
-    })();
-    let Ok((factories, fonts)) = init_res else {
-        if com_ok {
-            unsafe { CoUninitialize() };
-        }
-        return 1;
-    };
-
-    let (current_date, snapshot) = load_thread.join().unwrap_or_else(|_| {
-        let d = default_demo_date();
-        (d, build_demo_snapshot(d, ThemeMode::Paper, false))
-    });
-
-    let init_theme = snapshot.config.theme;
-    let init_privacy = snapshot.config.privacy_mode;
-    let target_work = if let Some((cx, cy)) = get_cursor_pos() {
-        monitor_index_and_desc_for_point(cx, cy).1.work
+    let (used_cursor, target_work) = if let Some((cx, cy)) = get_cursor_pos() {
+        (true, work_area_for_point(cx, cy))
     } else {
-        get_work_area(snapshot.config.capsule.monitor_index)
+        (false, get_work_area(0))
     };
     let (twcx, twcy) = monitor_work_center(target_work);
     let target_dpi = dpi_for_point(twcx, twcy).max(96.0);
@@ -1355,26 +1317,101 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             hinst,
             None,
         ) else {
+            if !icon_big.0.is_null() {
+                let _ = DestroyIcon(icon_big);
+            }
+            if !icon_sm.0.is_null() && icon_sm != icon_big {
+                let _ = DestroyIcon(icon_sm);
+            }
             if com_ok {
                 CoUninitialize();
             }
             return 1;
         };
 
-        let th = theme_for(init_theme);
-        apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
+        let mut frame_theme_applied = None;
+        if let Some(t) = opt_theme {
+            let th = theme_for(t);
+            apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
+            frame_theme_applied = Some(t);
+        }
+
+        // Kick off Direct2D + software render target creation immediately while `load_thread`
+        // finishes snapshot loading & DirectWrite font initialization on another core.
+        let Ok(d2d) = create_d2d_factory() else {
+            let _ = DestroyWindow(hwnd);
+            if !icon_big.0.is_null() {
+                let _ = DestroyIcon(icon_big);
+            }
+            if !icon_sm.0.is_null() && icon_sm != icon_big {
+                let _ = DestroyIcon(icon_sm);
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+            return 1;
+        };
+
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let cw = (rc.right - rc.left).max(1);
+        let ch = (rc.bottom - rc.top).max(1);
+        let init_dpi = (window_dpi_scale(hwnd) * 96.0).max(96.0);
+        let mut surface = WindowSurface::new_from_d2d(&d2d, hwnd, cw, ch, init_dpi).ok();
+
+        let (current_date, snapshot, dwrite_res) = load_thread.join().unwrap_or_else(|_| {
+            let d = default_demo_date();
+            (
+                d,
+                build_demo_snapshot(d, ThemeMode::Paper, false),
+                init_dwrite_and_fonts_bg(),
+            )
+        });
+
+        let Ok(dwrite_init) = dwrite_res else {
+            surface.take();
+            let _ = DestroyWindow(hwnd);
+            if !icon_big.0.is_null() {
+                let _ = DestroyIcon(icon_big);
+            }
+            if !icon_sm.0.is_null() && icon_sm != icon_big {
+                let _ = DestroyIcon(icon_sm);
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+            return 1;
+        };
+        let (factories, fonts) = D2DFactories::from_d2d_and_dwrite_init(d2d, dwrite_init);
+
+        // If cursor position was unavailable, honor saved monitor preference before showing.
+        if !used_cursor && snapshot.config.capsule.monitor_index != 0 {
+            let mon_work = get_work_area(snapshot.config.capsule.monitor_index);
+            let (mcx, mcy) = monitor_work_center(mon_work);
+            let mdpi = dpi_for_point(mcx, mcy).max(96.0);
+            let (mx, my, mw, mh) = centered_window_rect_for_work(mon_work, mdpi);
+            let _ = SetWindowPos(hwnd, None, mx, my, mw, mh, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
+        let init_theme = snapshot.config.theme;
+        let init_privacy = snapshot.config.privacy_mode;
+        if frame_theme_applied != Some(init_theme) {
+            let th = theme_for(init_theme);
+            apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
+        }
 
         let state = PanelHostState {
             hwnd,
             factories,
             fonts,
-            surface: None,
+            surface,
             view: PanelView::new(opts.tab, init_theme, init_privacy),
             snapshot,
             store: DataStore::new(dir),
             current_date,
             is_demo: demo,
             self_test,
+            suppress_initial_activate: !self_test && !demo,
             tracking_mouse: false,
             ribbon_captured: false,
             toast_until: None,
