@@ -732,8 +732,13 @@ fn show_context_menu_outside_borrow() {
 
 impl DaemonState {
     fn spawn_args(&self, tab: DashboardTab) -> PanelSpawnArgs {
+        self.spawn_args_mode(tab, false)
+    }
+
+    fn spawn_args_mode(&self, tab: DashboardTab, popover: bool) -> PanelSpawnArgs {
         PanelSpawnArgs {
             tab,
+            popover,
             date: None,
             demo: self.demo,
             theme: Some(self.config.theme),
@@ -1590,7 +1595,7 @@ unsafe extern "system" fn capsule_wndproc(
                             d.assert_capsule_zorder(true);
                             d.sync_top_auto_hide_timer();
                         }
-                        d.spawn_args(DashboardTab::Today)
+                        d.spawn_args_mode(DashboardTab::Today, true)
                     });
                     if let Some(a) = args {
                         let _ = toggle_panel(&a);
@@ -1721,7 +1726,7 @@ unsafe extern "system" fn capsule_wndproc(
         }
         WM_APP_ACTIVATE_INSTANCE => {
             let tab = DashboardTab::from_u8(wparam.0 as u8);
-            let args = with_daemon(|d| d.spawn_args(tab));
+            let args = with_daemon(|d| d.spawn_args_mode(tab, tab == DashboardTab::Today));
             if let Some(a) = args {
                 let _ = open_or_focus_panel(&a);
             }
@@ -2094,7 +2099,9 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
 
     let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
     let store = DataStore::new(dir);
-    let _ = store.ensure_dirs();
+    if !opts.demo {
+        let _ = store.ensure_dirs();
+    }
 
     let mut config = store.load_config();
     if let Some(t) = opts.theme {
@@ -2124,7 +2131,7 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
         config.capsule.visible = false;
     }
     let open_panel_on_launch =
-        !opts.silent && !opts.no_ui && !opts.allow_multiple && !config.capsule.visible;
+        opts.popover || opts.demo || (!opts.silent && !opts.no_ui && !opts.allow_multiple);
     let rules = store.load_rules();
 
     unsafe {
@@ -2211,15 +2218,19 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             None
         };
 
-        let collector = CollectorHandle::start(CollectorOptions {
-            data_dir: store.dir().clone(),
-            config: config.clone(),
-            rules,
-            notify_hwnd: Some(hwnd.0 as isize),
-            notify_msg: WM_APP_COLLECTOR_EVENT,
-            panel_data_msg: WM_APP_DATA_UPDATED,
-        })
-        .ok();
+        let collector = if opts.demo {
+            None
+        } else {
+            CollectorHandle::start(CollectorOptions {
+                data_dir: store.dir().clone(),
+                config: config.clone(),
+                rules,
+                notify_hwnd: Some(hwnd.0 as isize),
+                notify_msg: WM_APP_COLLECTOR_EVENT,
+                panel_data_msg: WM_APP_DATA_UPDATED,
+            })
+            .ok()
+        };
 
         let state = DaemonState {
             hwnd,
@@ -2264,7 +2275,7 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             d.sync_tray_icon_and_tip();
             d.sync_visibility_and_topmost();
             if open_panel_on_launch {
-                Some(d.spawn_args(opts.tab))
+                Some(d.spawn_args_mode(opts.tab, opts.tab == DashboardTab::Today))
             } else {
                 None
             }

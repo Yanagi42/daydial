@@ -45,6 +45,7 @@ pub const WM_APP_FOCUS_TIMER: u32 = WM_APP + 11;
 #[derive(Debug, Clone, Default)]
 pub struct PanelSpawnArgs {
     pub tab: DashboardTab,
+    pub popover: bool,
     pub date: Option<NaiveDate>,
     pub demo: bool,
     pub theme: Option<ThemeMode>,
@@ -154,13 +155,18 @@ pub fn activate_existing_daemon(tab: DashboardTab) -> bool {
     post_to_class(CLASS_CAPSULE, WM_APP_ACTIVATE_INSTANCE, tab as usize, 0)
 }
 
-pub fn activate_existing_panel(tab: DashboardTab) -> bool {
+pub fn activate_existing_panel_mode(tab: DashboardTab, force_expanded: bool) -> bool {
     unsafe {
         if let Ok(hwnd) = FindWindowW(CLASS_PANEL, None) {
             if !hwnd.0.is_null() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
-                let _ = PostMessageW(hwnd, WM_APP_ACTIVATE_INSTANCE, WPARAM(tab as usize), LPARAM(0));
+                let _ = PostMessageW(
+                    hwnd,
+                    WM_APP_ACTIVATE_INSTANCE,
+                    WPARAM(tab as usize),
+                    LPARAM(isize::from(force_expanded)),
+                );
                 return true;
             }
         }
@@ -168,11 +174,18 @@ pub fn activate_existing_panel(tab: DashboardTab) -> bool {
     false
 }
 
+pub fn activate_existing_panel(tab: DashboardTab) -> bool {
+    activate_existing_panel_mode(tab, false)
+}
+
 /// Spawns `daydial.exe --panel` as a detached GUI child process so closing it frees 100% RAM.
 pub fn spawn_panel_process(args: &PanelSpawnArgs) -> std::io::Result<Child> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg("--panel").creation_flags(CREATE_NO_WINDOW);
+    if args.popover {
+        cmd.arg("--popover");
+    }
     let tab_str = match args.tab {
         DashboardTab::Today => "today",
         DashboardTab::Rhythm => "rhythm",
@@ -206,7 +219,7 @@ pub fn spawn_panel_process(args: &PanelSpawnArgs) -> std::io::Result<Child> {
 
 /// Opens `--panel` or focuses it if already open.
 pub fn open_or_focus_panel(args: &PanelSpawnArgs) -> bool {
-    if !args.allow_multiple && activate_existing_panel(args.tab) {
+    if !args.allow_multiple && activate_existing_panel_mode(args.tab, !args.popover) {
         return true;
     }
     spawn_panel_process(args).is_ok()

@@ -336,23 +336,64 @@ pub fn render(
     let bw = (body.right - body.left).max(320.0);
     let bh = (body.bottom - body.top).max(260.0);
 
+    let mut redactor = make_seeded_redactor(snapshot, privacy_mode);
+
+    // Default calm Preferences landing view (clean centered single-column layout);
+    // power users click into the full Rules / Categories / Projects Studio on demand.
+    if !ui.settings_advanced_open {
+        draw_calm_preferences(
+            factories,
+            rt,
+            fonts,
+            theme,
+            body,
+            snapshot,
+            privacy_mode,
+            &mut redactor,
+            ui,
+            hits,
+        );
+        return;
+    }
+
+    // Advanced Studio Back Bar (`‹ 返回偏好设置`)
+    let back_h = 26.0;
+    let back_r = rect_f(body.left, body.top, 118.0, back_h);
+    let back_hov = ui.is_hovered(&back_r);
+    if back_hov {
+        fill_round_rect(rt, back_r, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "‹ 返回偏好设置",
+        &fonts.ui_small_center,
+        back_r,
+        if back_hov { theme.text } else { theme.sub },
+    );
+    hits.push(back_r, HitId::SettingsAdvancedMode(false));
+
+    let studio_body = rect_f(
+        body.left,
+        body.top + back_h + 8.0,
+        bw,
+        (bh - back_h - 8.0).max(200.0),
+    );
+    let sbh = studio_body.bottom - studio_body.top;
     let ignored = user_ignored_apps(snapshot);
     let has_ignored = !ignored.is_empty();
     let left_w = (bw * 0.42).floor().clamp(340.0, 420.0);
     let right_w = (bw - left_w - GUTTER).max(320.0);
-    let settings_h = match (bh < 540.0, has_ignored) {
-        (true, false) => 226.0,
-        (true, true) => 252.0,
-        (false, false) => 244.0,
-        (false, true) => 272.0,
+    let settings_h = match (sbh < 520.0, has_ignored) {
+        (true, false) => 216.0,
+        (true, true) => 240.0,
+        (false, false) => 236.0,
+        (false, true) => 260.0,
     };
-    let proj_h = (bh - settings_h - GUTTER).max(150.0);
+    let proj_h = (sbh - settings_h - GUTTER).max(140.0);
 
-    let proj_rect = rect_f(body.left, body.top, left_w, proj_h);
-    let settings_rect = rect_f(body.left, proj_rect.bottom + GUTTER, left_w, settings_h);
-    let rules_rect = rect_f(body.left + left_w + GUTTER, body.top, right_w, bh);
-
-    let mut redactor = make_seeded_redactor(snapshot, privacy_mode);
+    let proj_rect = rect_f(studio_body.left, studio_body.top, left_w, proj_h);
+    let settings_rect = rect_f(studio_body.left, proj_rect.bottom + GUTTER, left_w, settings_h);
+    let rules_rect = rect_f(studio_body.left + left_w + GUTTER, studio_body.top, right_w, sbh);
 
     // Card 3A: Auto-Detected Projects Gallery
     let lock_tip = draw_projects_gallery(
@@ -402,6 +443,240 @@ pub fn render(
             draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
         }
     }
+}
+
+/// Serene centered single-column Preferences sheet (zero admin-panel table wall at first glance).
+#[allow(clippy::too_many_arguments)]
+fn draw_calm_preferences(
+    _factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    body: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    redactor: &mut Redactor,
+    ui: &PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let bw = body.right - body.left;
+    let col_w = bw.min(680.0);
+    let x0 = body.left + ((bw - col_w) * 0.5).floor();
+    let pad = 20.0;
+
+    // Open-canvas top title + subtle link to Advanced Rules Studio
+    let hy = body.top + 2.0;
+    draw_text(rt, "偏好设置", &fonts.ui_brand, rect_f(x0 + 2.0, hy, 120.0, 24.0), theme.text);
+    let adv_r = rect_f(x0 + col_w - 132.0, hy, 132.0, 24.0);
+    let adv_hov = ui.is_hovered(&adv_r);
+    if adv_hov {
+        fill_round_rect(rt, adv_r, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "管理分类与规则 ›",
+        &fonts.ui_small_right,
+        rect_f(adv_r.left, adv_r.top, 126.0, 24.0),
+        if adv_hov { theme.accent } else { theme.sub },
+    );
+    hits.push(adv_r, HitId::SettingsAdvancedMode(true));
+
+    // --- Card 1: 采集与隐私 ---
+    let c1_y = hy + 34.0;
+    let c1_h = 198.0;
+    let c1 = rect_f(x0, c1_y, col_w, c1_h);
+    draw_card(rt, c1, 12.0, theme);
+
+    let (uia_sub, uia_live) = uia_status_caption(snapshot, privacy_mode, redactor);
+    let toggle_w = 36.0;
+    let toggle_h = 19.0;
+
+    // Row 1: Browser UIA Hostname
+    let r1_y = c1.top + 14.0;
+    draw_text(rt, "浏览器站点域名识别", &fonts.ui_reg_semi, rect_f(x0 + pad, r1_y, 240.0, 18.0), theme.text);
+    draw_text(
+        rt,
+        &uia_sub,
+        &fonts.ui_micro,
+        rect_f(x0 + pad, r1_y + 18.0, col_w - pad * 2.0 - 52.0, 14.0),
+        if uia_live { theme.accent } else { theme.muted },
+    );
+    let sw1 = rect_f(x0 + col_w - pad - toggle_w, r1_y + 6.0, toggle_w, toggle_h);
+    draw_toggle_switch(rt, sw1, snapshot.config.collector.enable_browser_uia, ui.is_hovered(&sw1), theme);
+    hits.push(sw1, HitId::ToggleBrowserUia);
+
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 54.0, theme.grid);
+
+    // Row 2: Record Window Titles
+    let r2_y = c1.top + 64.0;
+    draw_text(rt, "记录窗口标题", &fonts.ui_reg, rect_f(x0 + pad, r2_y, 200.0, 20.0), theme.text);
+    draw_text(
+        rt,
+        "关闭后仅在内存识别项目，落盘自动置空",
+        &fonts.ui_micro,
+        rect_f(x0 + pad + 104.0, r2_y + 2.0, 260.0, 16.0),
+        theme.muted,
+    );
+    let sw2 = rect_f(x0 + col_w - pad - toggle_w, r2_y + 1.0, toggle_w, toggle_h);
+    draw_toggle_switch(rt, sw2, snapshot.config.collector.record_window_titles, ui.is_hovered(&sw2), theme);
+    hits.push(sw2, HitId::SettingsToggleRecordTitles);
+
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 96.0, theme.grid);
+
+    // Row 3: Media / Meeting AFK Guard
+    let r3_y = c1.top + 106.0;
+    draw_text(rt, "影音与会议防误判离开", &fonts.ui_reg, rect_f(x0 + pad, r3_y, 260.0, 20.0), theme.text);
+    let sw3 = rect_f(x0 + col_w - pad - toggle_w, r3_y + 1.0, toggle_w, toggle_h);
+    draw_toggle_switch(rt, sw3, snapshot.config.collector.media_afk_guard, ui.is_hovered(&sw3), theme);
+    hits.push(sw3, HitId::ToggleMediaAfkGuard);
+
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 138.0, theme.grid);
+
+    // Row 4: Daily Deep Goal (left) + AFK Timeout (right)
+    let r4_y = c1.top + 152.0;
+    draw_text(rt, "每日深度目标", &fonts.ui_reg, rect_f(x0 + pad, r4_y, 92.0, 24.0), theme.text);
+    let goal_idx = match snapshot.config.collector.daily_deep_goal_secs {
+        0..=5400 => 0,
+        5401..=9000 => 1,
+        _ => 2,
+    };
+    let goal_r = rect_f(x0 + pad + 96.0, r4_y, 126.0, 24.0);
+    let gsegs = draw_segmented_control(rt, fonts, theme, goal_r, &["1h", "2h", "3h"], goal_idx, ui.mouse_dip);
+    if gsegs.len() == 3 {
+        hits.push(gsegs[0], HitId::SettingsDeepGoal(3600));
+        hits.push(gsegs[1], HitId::SettingsDeepGoal(7200));
+        hits.push(gsegs[2], HitId::SettingsDeepGoal(10800));
+    }
+
+    let afk_lbl_x = x0 + col_w - pad - 126.0 - 68.0;
+    draw_text(rt, "离开超时", &fonts.ui_reg, rect_f(afk_lbl_x, r4_y, 64.0, 24.0), theme.text);
+    let afk_idx = match snapshot.config.collector.idle_timeout_secs {
+        0..=239 => 0,
+        240..=449 => 1,
+        _ => 2,
+    };
+    let afk_r = rect_f(x0 + col_w - pad - 126.0, r4_y, 126.0, 24.0);
+    let asegs = draw_segmented_control(rt, fonts, theme, afk_r, &["3m", "5m", "10m"], afk_idx, ui.mouse_dip);
+    if asegs.len() == 3 {
+        hits.push(asegs[0], HitId::SetAfkTimeout(180));
+        hits.push(asegs[1], HitId::SetAfkTimeout(300));
+        hits.push(asegs[2], HitId::SetAfkTimeout(600));
+    }
+
+    // --- Card 2: 桌面浮条与提醒 ---
+    let c2_y = c1.bottom + 14.0;
+    let c2_h = 152.0;
+    let c2 = rect_f(x0, c2_y, col_w, c2_h);
+    draw_card(rt, c2, 12.0, theme);
+
+    let cap = &snapshot.config.capsule;
+    let f1_y = c2.top + 14.0;
+    draw_text(rt, "常驻桌面浮条", &fonts.ui_reg_semi, rect_f(x0 + pad, f1_y, 140.0, 18.0), theme.text);
+    draw_text(
+        rt,
+        "关闭时保持桌面清净，仅专注计时与软提醒时自动露头",
+        &fonts.ui_micro,
+        rect_f(x0 + pad, f1_y + 18.0, col_w - pad * 2.0 - 52.0, 14.0),
+        theme.muted,
+    );
+    let sw_cap = rect_f(x0 + col_w - pad - toggle_w, f1_y + 6.0, toggle_w, toggle_h);
+    draw_toggle_switch(rt, sw_cap, cap.visible, ui.is_hovered(&sw_cap), theme);
+    hits.push(sw_cap, HitId::SettingsToggleCapsuleVisible);
+
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c2.top + 54.0, theme.grid);
+
+    let f2_y = c2.top + 66.0;
+    draw_text(rt, "分心提醒", &fonts.ui_reg, rect_f(x0 + pad, f2_y, 68.0, 24.0), theme.text);
+    let dist_idx = match cap.auto_surface_distraction_mins {
+        0 => 0,
+        1..=20 => 1,
+        _ => 2,
+    };
+    let d_r = rect_f(x0 + pad + 72.0, f2_y, 132.0, 24.0);
+    let dsegs = draw_segmented_control(rt, fonts, theme, d_r, &["关", "15m", "25m"], dist_idx, ui.mouse_dip);
+    if dsegs.len() == 3 {
+        hits.push(dsegs[0], HitId::SettingsDistractionNudge(0));
+        hits.push(dsegs[1], HitId::SettingsDistractionNudge(15));
+        hits.push(dsegs[2], HitId::SettingsDistractionNudge(25));
+    }
+
+    let str_lbl_x = x0 + col_w - pad - 132.0 - 68.0;
+    draw_text(rt, "久坐护眼", &fonts.ui_reg, rect_f(str_lbl_x, f2_y, 64.0, 24.0), theme.text);
+    let str_idx = match cap.auto_surface_stretch_mins {
+        0 => 0,
+        1..=75 => 1,
+        _ => 2,
+    };
+    let s_r = rect_f(x0 + col_w - pad - 132.0, f2_y, 132.0, 24.0);
+    let ssegs = draw_segmented_control(rt, fonts, theme, s_r, &["关", "60m", "90m"], str_idx, ui.mouse_dip);
+    if ssegs.len() == 3 {
+        hits.push(ssegs[0], HitId::SettingsStretchNudge(0));
+        hits.push(ssegs[1], HitId::SettingsStretchNudge(60));
+        hits.push(ssegs[2], HitId::SettingsStretchNudge(90));
+    }
+
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c2.top + 102.0, theme.grid);
+
+    let f3_y = c2.top + 114.0;
+    draw_text(rt, "暂停或脱敏时自动露头提示", &fonts.ui_reg, rect_f(x0 + pad, f3_y, 260.0, 20.0), theme.text);
+    let sw_tmp = rect_f(x0 + col_w - pad - toggle_w, f3_y + 1.0, toggle_w, toggle_h);
+    draw_toggle_switch(rt, sw_tmp, cap.auto_surface_temp_states, ui.is_hovered(&sw_tmp), theme);
+    hits.push(sw_tmp, HitId::SettingsToggleTempSurface);
+
+    // --- Card 3: 规则、分类与本地数据（收进次级钻取入口）---
+    let c3_y = c2.bottom + 14.0;
+    let c3_h = (body.bottom - c3_y).clamp(88.0, 100.0);
+    let c3 = rect_f(x0, c3_y, col_w, c3_h);
+    draw_card(rt, c3, 12.0, theme);
+
+    let row_a = rect_f(x0 + 8.0, c3.top + 6.0, col_w - 16.0, 38.0);
+    if ui.is_hovered(&row_a) {
+        fill_round_rect(rt, row_a, 7.0, theme.hover);
+    }
+    draw_text(rt, "自定义分类、归类规则与项目", &fonts.ui_reg_semi, rect_f(x0 + pad, row_a.top + 9.0, 260.0, 20.0), theme.text);
+    let rule_summary = format!(
+        "{} 条规则 · {} 个分类 ›",
+        snapshot.rules.rules.len(),
+        snapshot.rules.categories.len().max(6)
+    );
+    draw_text(
+        rt,
+        &rule_summary,
+        &fonts.ui_small_right,
+        rect_f(x0 + col_w - pad - 180.0, row_a.top + 9.0, 180.0, 20.0),
+        if ui.is_hovered(&row_a) { theme.accent } else { theme.sub },
+    );
+    hits.push(row_a, HitId::SettingsAdvancedMode(true));
+
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c3.top + 48.0, theme.grid);
+
+    let row_b = rect_f(x0 + 8.0, c3.top + 52.0, col_w - 16.0, 38.0);
+    if ui.is_hovered(&row_b) {
+        fill_round_rect(rt, row_b, 7.0, theme.hover);
+    }
+    draw_text(rt, "本地数据目录", &fonts.ui_reg, rect_f(x0 + pad, row_b.top + 9.0, 120.0, 20.0), theme.text);
+    let dir_txt = if snapshot.is_demo {
+        "%LOCALAPPDATA%\\DayDial (Demo)"
+    } else if privacy_mode {
+        "%LOCALAPPDATA%\\DayDial"
+    } else {
+        "%LOCALAPPDATA%\\DayDial"
+    };
+    draw_text(
+        rt,
+        dir_txt,
+        &fonts.mono_small,
+        rect_f(x0 + pad + 108.0, row_b.top + 10.0, 260.0, 18.0),
+        theme.muted,
+    );
+    draw_text(
+        rt,
+        "打开目录 ›",
+        &fonts.ui_small_right,
+        rect_f(x0 + col_w - pad - 88.0, row_b.top + 9.0, 88.0, 20.0),
+        if ui.is_hovered(&row_b) { theme.accent } else { theme.sub },
+    );
+    hits.push(row_b, HitId::OpenDataDir);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2482,6 +2757,14 @@ pub fn handle_click(
     ui: &mut PanelUiState,
 ) -> PanelAction {
     match hit {
+        HitId::SettingsAdvancedMode(open) => {
+            if ui.settings_advanced_open != *open {
+                ui.settings_advanced_open = *open;
+                ui.close_cat_picker();
+                ui.close_inline_editors();
+            }
+            PanelAction::Redraw
+        }
         HitId::ProjectsRightMode(mode) => {
             if ui.projects_right_mode != *mode {
                 ui.projects_right_mode = *mode;

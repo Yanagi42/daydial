@@ -14,12 +14,12 @@ use crate::d2d::{
 use crate::panel::PanelAction;
 use crate::theme::{ColorF, Theme};
 use crate::widgets::{
-    draw_card, draw_h_divider, draw_inset_well, draw_pill_badge, draw_segmented_control,
-    draw_tooltip_card, draw_v_divider, fmt_duration, fmt_duration_badge, fmt_sod_range,
-    fmt_weekday_zh, HitId, HitRegistry, PanelUiState, TooltipLine,
+    draw_card, draw_h_divider, draw_inset_well, draw_pill_badge, draw_tooltip_card,
+    draw_v_divider, fmt_duration, fmt_duration_badge, fmt_sod_range, fmt_weekday_zh, HitId,
+    HitRegistry, PanelUiState, TooltipLine,
 };
 
-const GUTTER: f32 = 12.0;
+const GUTTER: f32 = 14.0;
 
 struct ChartTooltip {
     anchor_x: f32,
@@ -152,37 +152,25 @@ fn draw_streak_kpi_strip(
     rhythm: &RhythmSummary,
     daily_deep_goal_secs: u32,
 ) {
-    draw_card(rt, r, 10.0, theme);
-
+    // Open-canvas borderless editorial typography matching Today view
     let bw = r.right - r.left;
-    let col_w = (bw * 0.25).floor();
-    let pad = if bw < 900.0 { 13.0 } else { 16.0 };
+    let x0 = r.left + 2.0;
+    let col_step = ((bw - 170.0) / 3.0).clamp(175.0, 250.0);
+    let x1 = x0 + col_step;
+    let x2 = x1 + col_step;
 
-    for i in 1..4 {
-        let vx = r.left + i as f32 * col_w;
-        draw_v_divider(rt, vx, r.top + 13.0, r.bottom - 13.0, theme.border);
-    }
+    let lbl_y = r.top + 2.0;
+    let val_y = r.top + 19.0;
+    let sub_y = r.top + 53.0;
 
-    // Col 1: Current Streak (dynamically reflects configurable `daily_deep_goal_secs`)
-    let x0 = r.left;
-    let in_w = col_w - pad * 2.0;
-    draw_text(
-        rt,
-        "连续达标天数",
-        &fonts.ui_micro,
-        rect_f(x0 + pad, r.top + 9.0, in_w, 13.0),
-        theme.muted,
-    );
+    // Metric 1: Current Streak (Chronometer Emerald)
+    draw_text(rt, "连续达标", &fonts.ui_small, rect_f(x0, lbl_y, col_step - 16.0, 16.0), theme.muted);
     draw_text(
         rt,
         &format!("{} 天", rhythm.current_streak_days),
-        &fonts.mono_kpi_lg,
-        rect_f(x0 + pad, r.top + 23.0, in_w, 26.0),
-        if rhythm.current_streak_days > 0 {
-            theme.accent
-        } else {
-            theme.muted
-        },
+        &fonts.mono_hero,
+        rect_f(x0, val_y, col_step - 16.0, 32.0),
+        if rhythm.current_streak_days > 0 { theme.accent } else { theme.muted },
     );
     let goal_secs = daily_deep_goal_secs.max(600);
     let goal_lbl = if goal_secs % 3600 == 0 {
@@ -192,27 +180,20 @@ fn draw_streak_kpi_strip(
     };
     draw_text(
         rt,
-        &format!("每日深度 ≥{goal_lbl} · 最长纪录 {} 天", rhythm.longest_streak_days),
-        &fonts.ui_micro,
-        rect_f(x0 + pad, r.top + 52.0, in_w, 14.0),
+        &format!("每日 ≥{goal_lbl} · 最长 {} 天", rhythm.longest_streak_days),
+        &fonts.ui_small,
+        rect_f(x0, sub_y, col_step - 16.0, 16.0),
         theme.sub,
     );
 
-    // Col 2: Single-Day Deep Personal Best
-    let x1 = x0 + col_w;
-    draw_text(
-        rt,
-        "单日深度纪录",
-        &fonts.ui_micro,
-        rect_f(x1 + pad, r.top + 9.0, in_w, 13.0),
-        theme.muted,
-    );
+    // Metric 2: Single-Day Deep Personal Best (Amber)
+    draw_text(rt, "单日纪录", &fonts.ui_small, rect_f(x1, lbl_y, col_step - 16.0, 16.0), theme.muted);
     if let Some(pb) = &rhythm.personal_best {
         draw_text(
             rt,
             &fmt_duration(pb.deep_focus_secs),
-            &fonts.mono_kpi_lg,
-            rect_f(x1 + pad, r.top + 23.0, in_w, 26.0),
+            &fonts.mono_hero,
+            rect_f(x1, val_y, col_step - 16.0, 32.0),
             theme.amber_text,
         );
         let pb_sub = if pb.longest_deep_secs > 0 {
@@ -220,39 +201,15 @@ fn draw_streak_kpi_strip(
         } else {
             format!("{} · 活跃 {}", pb.date, fmt_duration(pb.active_secs))
         };
-        draw_text(
-            rt,
-            &pb_sub,
-            &fonts.mono_small,
-            rect_f(x1 + pad, r.top + 52.0, in_w, 14.0),
-            theme.sub,
-        );
+        draw_text(rt, &pb_sub, &fonts.mono_small, rect_f(x1, sub_y, col_step - 16.0, 16.0), theme.sub);
     } else {
-        draw_text(
-            rt,
-            "—",
-            &fonts.mono_kpi_lg,
-            rect_f(x1 + pad, r.top + 23.0, in_w, 26.0),
-            theme.muted,
-        );
-        draw_text(
-            rt,
-            "持续记录后自动更新",
-            &fonts.ui_micro,
-            rect_f(x1 + pad, r.top + 52.0, in_w, 14.0),
-            theme.sub,
-        );
+        draw_text(rt, "—", &fonts.mono_hero, rect_f(x1, val_y, col_step - 16.0, 32.0), theme.muted);
+        draw_text(rt, "持续记录后自动更新", &fonts.ui_small, rect_f(x1, sub_y, col_step - 16.0, 16.0), theme.sub);
     }
 
-    // Col 3: Golden Chronotype Focus Window
-    let x2 = x1 + col_w;
-    draw_text(
-        rt,
-        "黄金专注时段",
-        &fonts.ui_micro,
-        rect_f(x2 + pad, r.top + 9.0, in_w, 13.0),
-        theme.muted,
-    );
+    // Metric 3: Golden Chronotype Focus Window
+    let c3_w = (r.right - 160.0 - x2).max(140.0);
+    draw_text(rt, "黄金时段", &fonts.ui_small, rect_f(x2, lbl_y, c3_w, 16.0), theme.muted);
     let win_txt = format!(
         "{:02}:00–{:02}:00",
         rhythm.golden_window_start_hour, rhythm.golden_window_end_hour
@@ -260,53 +217,35 @@ fn draw_streak_kpi_strip(
     draw_text(
         rt,
         &win_txt,
-        &fonts.mono_kpi_lg,
-        rect_f(x2 + pad, r.top + 23.0, in_w, 26.0),
-        if rhythm.total_active_secs > 0 {
-            theme.text
-        } else {
-            theme.muted
-        },
+        &fonts.mono_hero,
+        rect_f(x2, val_y, c3_w, 32.0),
+        if rhythm.total_active_secs > 0 { theme.text } else { theme.muted },
     );
     draw_text(
         rt,
         &format!("近 30 日窗口专注度 {}%", rhythm.golden_window_focus_pct),
-        &fonts.ui_micro,
-        rect_f(x2 + pad, r.top + 52.0, in_w, 14.0),
+        &fonts.ui_small,
+        rect_f(x2, sub_y, c3_w, 16.0),
         theme.sub,
     );
 
-    // Col 4: 20-Week Cumulative Total & Daily Average
-    let x3 = x2 + col_w;
-    let c4_in = (r.right - x3) - pad * 2.0;
-    draw_text(
-        rt,
-        "近 20 周总计",
-        &fonts.ui_micro,
-        rect_f(x3 + pad, r.top + 9.0, c4_in, 13.0),
-        theme.muted,
-    );
+    // Quiet right-aligned 20-week total block (secondary weight)
+    let rw = 152.0;
+    let rx = r.right - rw;
+    draw_text(rt, "近 20 周总计", &fonts.ui_small_right, rect_f(rx, lbl_y + 2.0, rw, 16.0), theme.muted);
     draw_text(
         rt,
         &fmt_duration(rhythm.total_active_secs),
-        &fonts.mono_kpi_lg,
-        rect_f(x3 + pad, r.top + 23.0, c4_in, 26.0),
-        if rhythm.total_active_secs > 0 {
-            theme.text
-        } else {
-            theme.muted
-        },
+        &fonts.mono_med_right,
+        rect_f(rx, val_y + 8.0, rw, 20.0),
+        if rhythm.total_active_secs > 0 { theme.text } else { theme.muted },
     );
     let deep_pct = pct_u8(rhythm.total_deep_secs, rhythm.total_active_secs);
     draw_text(
         rt,
-        &format!(
-            "深度 {}% · 日均 {}",
-            deep_pct,
-            fmt_duration(rhythm.avg_daily_active_secs)
-        ),
-        &fonts.ui_micro,
-        rect_f(x3 + pad, r.top + 52.0, c4_in, 14.0),
+        &format!("深度 {}% · 日均 {}", deep_pct, fmt_duration(rhythm.avg_daily_active_secs)),
+        &fonts.ui_small_right,
+        rect_f(rx, sub_y, rw, 16.0),
         theme.sub,
     );
 }
@@ -322,7 +261,7 @@ fn draw_heatmap_and_spotlight(
     ui: &PanelUiState,
     hits: &mut HitRegistry,
 ) {
-    draw_card(rt, r, 10.0, theme);
+    draw_card(rt, r, 12.0, theme);
 
     let rhythm = &snapshot.rhythm;
     let bw = r.right - r.left;
@@ -331,30 +270,45 @@ fn draw_heatmap_and_spotlight(
     // Responsive internal split: Left Heatmap + Vertical Hairline + Right Day Spotlight
     let left_w = (bw * 0.595).floor().clamp(480.0, 600.0);
     let split_x = r.left + left_w;
-    draw_v_divider(rt, split_x, r.top + 12.0, r.bottom - 12.0, theme.border);
+    draw_v_divider(rt, split_x, r.top + 16.0, r.bottom - 16.0, theme.border);
 
     // --- Left Sub-Panel: 20-Week Heatmap ---
-    let pad_l = 16.0;
+    let pad_l = 18.0;
     draw_text(
         rt,
         "近 20 周专注热力图",
         &fonts.ui_section,
-        rect_f(r.left + pad_l, r.top + 10.0, 148.0, 22.0),
+        rect_f(r.left + pad_l, r.top + 12.0, 148.0, 20.0),
         theme.text,
     );
 
-    let seg_w = 112.0;
-    let seg_r = rect_f(split_x - 16.0 - seg_w, r.top + 10.0, seg_w, 22.0);
-    let metric_rects = draw_segmented_control(
-        rt,
-        fonts,
-        theme,
-        seg_r,
-        &["深度专注", "总活跃"],
-        ui.heatmap_metric.min(1) as usize,
-        ui.mouse_dip,
-    );
-    for (idx, mr) in metric_rects.into_iter().enumerate() {
+    // Quiet borderless text toggle (`深度专注  总活跃`)
+    let m1_r = rect_f(split_x - 16.0 - 108.0, r.top + 12.0, 56.0, 20.0);
+    let m2_r = rect_f(split_x - 16.0 - 46.0, r.top + 12.0, 46.0, 20.0);
+    for (idx, (mr, lbl)) in [(m1_r, "深度专注"), (m2_r, "总活跃")].into_iter().enumerate() {
+        let act = ui.heatmap_metric.min(1) as usize == idx;
+        let hov = ui.is_hovered(&mr);
+        draw_text(
+            rt,
+            lbl,
+            &fonts.ui_small_center,
+            mr,
+            if act {
+                theme.text
+            } else if hov {
+                theme.sub
+            } else {
+                theme.muted
+            },
+        );
+        if act {
+            fill_round_rect(
+                rt,
+                rect_f(mr.left + 10.0, mr.bottom - 1.5, (mr.right - mr.left - 20.0).max(16.0), 1.8),
+                0.9,
+                theme.accent,
+            );
+        }
         hits.push(mr, HitId::HeatmapMetric(idx as u8));
     }
 

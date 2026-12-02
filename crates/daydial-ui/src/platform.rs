@@ -230,6 +230,110 @@ pub fn apply_win11_frame(hwnd: HWND, dark: bool, caption_colorref: u32) {
     }
 }
 
+/// Applies Win11 rounded corners, immersive dark mode, and crisp subtle hairline border to a
+/// borderless `WS_POPUP` tray popover window (preserving native Win11 DWM drop shadow).
+pub fn apply_win11_popover_frame(hwnd: HWND, dark: bool) {
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    if hwnd.0.is_null() {
+        return;
+    }
+    let Some(set_attr) = resolve_dwm_set_window_attribute() else {
+        return;
+    };
+    // SAFETY: `hwnd` is non-null; each attribute pointer points to a valid stack `i32`/`u32`
+    // whose exact byte length is passed as `cbAttribute`.
+    unsafe {
+        let dark_val: i32 = if dark { 1 } else { 0 };
+        let _ = set_attr(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE.0 as u32,
+            (&dark_val as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        let round: i32 = DWMWCP_ROUND.0;
+        let _ = set_attr(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE.0 as u32,
+            (&round as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+        // Subtle theme-matched border COLORREF (0x00BBGGRR): #D7D4CC (Paper) / #2A2C34 (Obsidian)
+        let border_col: u32 = if dark { 0x0034_2C2A } else { 0x00CC_D4D7 };
+        let _ = set_attr(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_col as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+        let no_anim: i32 = 1;
+        let _ = set_attr(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED.0 as u32,
+            (&no_anim as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// Computes the exact screen pixel rect `(x, y, w, h)` for the tray-anchored popover.
+/// Anchors near the taskbar tray edge (aligned horizontally to `cursor` when invoked from the
+/// tray corner, otherwise cleanly docked bottom-right of `work` with `12 DIP` margin).
+pub fn popover_rect_near_tray(
+    cursor: Option<(i32, i32)>,
+    work: RECT,
+    monitor: RECT,
+    dpi: f32,
+    w_dip: f32,
+    h_dip: f32,
+) -> (i32, i32, i32, i32) {
+    let scale = (dpi / 96.0).max(1.0);
+    let margin = (12.0 * scale).round() as i32;
+    let avail_w = (work.right - work.left - margin * 2).max(320);
+    let avail_h = (work.bottom - work.top - margin * 2).max(360);
+    let ww = ((w_dip * scale).round() as i32).min(avail_w);
+    let wh = ((h_dip * scale).round() as i32).min(avail_h);
+
+    let taskbar_top = work.top > monitor.top;
+    let wy = if taskbar_top {
+        work.top + margin
+    } else {
+        work.bottom - wh - margin
+    };
+
+    let wx = if let Some((cx, cy)) = cursor {
+        let near_taskbar = if taskbar_top {
+            cy <= work.top + (64.0 * scale).round() as i32
+        } else {
+            cy >= work.bottom - (64.0 * scale).round() as i32
+        };
+        if near_taskbar && cx >= monitor.left && cx <= monitor.right {
+            (cx - ww / 2).clamp(work.left + margin, work.right - ww - margin)
+        } else {
+            work.right - ww - margin
+        }
+    } else {
+        work.right - ww - margin
+    };
+
+    (wx, wy, ww, wh)
+}
+
+/// Returns `(monitor_rect, work_rect)` for the display nearest `(x, y)`.
+pub fn monitor_and_work_for_point(x: i32, y: i32) -> (RECT, RECT) {
+    // SAFETY: `MonitorFromPoint` returns a valid `HMONITOR` with `MONITOR_DEFAULTTONEAREST`
+    // and `info.cbSize` is initialized before `GetMonitorInfoW`.
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return (info.rcMonitor, info.rcWork);
+        }
+    }
+    let d = default_monitor_desc();
+    (d.monitor, d.work)
+}
+
 pub fn window_dpi(hwnd: HWND) -> f32 {
     unsafe {
         let d = if !hwnd.0.is_null() {
@@ -1129,5 +1233,41 @@ mod tests {
         );
         assert_eq!(rescued_idx, 0);
         assert_eq!((rx, ry), ((1920 - 220) / 2, 4));
+    }
+
+    #[test]
+    fn popover_rect_anchors_near_tray_and_clamps_to_work_area() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        // Cursor clicking right-corner tray icon clamps cleanly to right margin
+        let (x, y, w, h) = popover_rect_near_tray(Some((1820, 1055)), work, monitor, 96.0, 416.0, 544.0);
+        assert_eq!((w, h), (416, 544));
+        assert_eq!(x, 1920 - 416 - 12);
+        assert_eq!(y, 1032 - 544 - 12);
+
+        // Top taskbar shifts anchor cleanly to top work edge
+        let top_work = RECT {
+            left: 0,
+            top: 48,
+            right: 1920,
+            bottom: 1080,
+        };
+        let (_tx, ty, _, _) = popover_rect_near_tray(Some((1600, 20)), top_work, monitor, 96.0, 416.0, 544.0);
+        assert_eq!(ty, 48 + 12);
+
+        // Cursor far from taskbar falls back to bottom-right dock
+        let (fx, fy, _, _) = popover_rect_near_tray(Some((300, 300)), work, monitor, 96.0, 416.0, 544.0);
+        assert_eq!(fx, 1920 - 416 - 12);
+        assert_eq!(fy, 1032 - 544 - 12);
     }
 }

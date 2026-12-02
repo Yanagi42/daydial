@@ -14,7 +14,8 @@ use daydial_core::model::{DashboardSnapshot, DashboardTab, PeriodScope, ReportSc
 use daydial_core::privacy::Redactor;
 use daydial_ui::capsule::CapsuleRenderer;
 use daydial_ui::d2d::{encode_bgra_png_wic, render_offscreen_png, D2DFactories, Fonts};
-use daydial_ui::panel::PanelView;
+use daydial_ui::panel::popover::{POPOVER_H_DIP, POPOVER_W_DIP};
+use daydial_ui::panel::{PanelView, DEFAULT_H_DIP, DEFAULT_W_DIP};
 use daydial_ui::platform::enable_dpi_awareness;
 use daydial_ui::widgets::SettingsCardMode;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -40,8 +41,10 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
     let anchor = opts.date.unwrap_or_else(default_demo_date);
     let scale = opts.capture_scale.clamp(1.0, 3.0);
     let dpi = 96.0 * scale;
-    let w_px = (1040.0 * scale).round() as u32;
-    let h_px = (680.0 * scale).round() as u32;
+    let w_px = (DEFAULT_W_DIP * scale).round() as u32;
+    let h_px = (DEFAULT_H_DIP * scale).round() as u32;
+    let pop_w_px = (POPOVER_W_DIP * scale).round() as u32;
+    let pop_h_px = (POPOVER_H_DIP * scale).round() as u32;
 
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
 
@@ -101,6 +104,20 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             println!("  [OK] {}", path.display());
             Ok(())
         };
+
+        // 00: Primary 416×544 Tray Popover (Light, Dark, Privacy)
+        for (fname, theme, privacy, snap) in [
+            ("00-popover-light.png", ThemeMode::Paper, false, &snap_light),
+            ("00-popover-dark.png", ThemeMode::Obsidian, false, &snap_dark),
+            ("00-popover-privacy-light.png", ThemeMode::Paper, true, &snap_priv_light),
+        ] {
+            let mut pv = PanelView::new_popover(theme, privacy);
+            let path = out_dir.join(fname);
+            render_offscreen_png(&factories, pop_w_px, pop_h_px, dpi, &path, |rt| {
+                pv.render_to_target(&factories, rt, &fonts, POPOVER_W_DIP, POPOVER_H_DIP, snap);
+            })?;
+            println!("  [OK] {}", path.display());
+        }
 
         // 01: View 1 Today Light (scrubber pinned on longest deep block)
         capture_panel(

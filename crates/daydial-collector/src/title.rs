@@ -886,6 +886,121 @@ fn parse_browser(title: &str, ctx: &mut ParsedContext) {
         return;
     }
 
+    // 8b. Additional high-frequency Chinese & Global daily sites (zero-plugin fallback when UIA OFF)
+    if page.ends_with(" - 抖音") || page.contains("抖音-记录美好生活") {
+        ctx.site = Some("douyin.com".into());
+        ctx.category_hint = Some(Category::MediaMeeting);
+        ctx.is_media_or_meeting = true;
+        return;
+    }
+    if let Some(rest) = strip_any_suffix_opt(page, &[" (豆瓣)", " - 豆瓣"]) {
+        ctx.site = Some("douban.com".into());
+        ctx.document = Some(rest.to_string());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if page.ends_with(" - 豆包") || page == "豆包" {
+        ctx.site = Some("doubao.com".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if page.contains("Kimi.ai") || page.ends_with(" - Kimi") || page == "Kimi" {
+        ctx.site = Some("kimi.moonshot.cn".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if page.contains("通义千问") || page.ends_with(" - 通义") {
+        ctx.site = Some("tongyi.aliyun.com".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if page.ends_with("_百度搜索") || page.ends_with(" - 百度") {
+        ctx.site = Some("baidu.com".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if let Some(rest) = strip_any_suffix_opt(page, &[" - Google 搜索", " - Google Search"]) {
+        ctx.site = Some("google.com".into());
+        ctx.document = Some(rest.to_string());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if page.ends_with(" - Gmail") || page.contains(" - Gmail") {
+        ctx.site = Some("mail.google.com".into());
+        ctx.category_hint = Some(Category::CommsChat);
+        return;
+    }
+    if page.contains("Google Calendar") || page.contains("Google 日历") {
+        ctx.site = Some("calendar.google.com".into());
+        ctx.category_hint = Some(Category::DesignWriting);
+        return;
+    }
+    if page.ends_with(" - Google Drive") || page.ends_with(" - Google 云端硬盘") {
+        ctx.site = Some("drive.google.com".into());
+        ctx.category_hint = Some(Category::DesignWriting);
+        return;
+    }
+    if page.contains("Google AI Studio") {
+        ctx.site = Some("aistudio.google.com".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if let Some(rest) = strip_any_suffix_opt(
+        page,
+        &[" - Wikipedia", " - 维基百科，自由的百科全书", " - 维基百科"],
+    ) {
+        ctx.site = Some("wikipedia.org".into());
+        ctx.document = Some(rest.to_string());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if page.ends_with(" | Discord") || page.ends_with(" - Discord") || page == "Discord" {
+        ctx.site = Some("discord.com".into());
+        ctx.category_hint = Some(Category::CommsChat);
+        return;
+    }
+    if page.ends_with(" – Telegram") || page.ends_with(" - Telegram") || page == "Telegram Web" {
+        ctx.site = Some("web.telegram.org".into());
+        ctx.category_hint = Some(Category::CommsChat);
+        return;
+    }
+    if page.ends_with(" - Hugging Face") || page.contains("Hugging Face") {
+        ctx.site = Some("huggingface.co".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if page.contains("arXiv:") || page.ends_with(" - arXiv") {
+        ctx.site = Some("arxiv.org".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if let Some(rest) = strip_any_suffix_opt(page, &[" - npm", " | npm"]) {
+        ctx.site = Some("npmjs.com".into());
+        ctx.document = Some(rest.to_string());
+        ctx.category_hint = Some(Category::Engineering);
+        return;
+    }
+    if page.ends_with(" · PyPI") || page.ends_with(" - PyPI") {
+        ctx.site = Some("pypi.org".into());
+        ctx.category_hint = Some(Category::Engineering);
+        return;
+    }
+    if page.ends_with(" – Vercel") || page.ends_with(" - Vercel") {
+        ctx.site = Some("vercel.com".into());
+        ctx.category_hint = Some(Category::Engineering);
+        return;
+    }
+    if page.ends_with(" | Microsoft Learn") || page.ends_with(" - Microsoft Learn") {
+        ctx.site = Some("learn.microsoft.com".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if page.ends_with(" | Apple Developer Documentation") {
+        ctx.site = Some("developer.apple.com".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+
     // 9. Exact standalone GitHub top-level navigation pages (checked after Linear/Jira/etc.
     //    so prefixed/suffixed third-party pages never false-positive).
     if matches!(

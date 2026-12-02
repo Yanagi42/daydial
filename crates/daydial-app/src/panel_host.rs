@@ -22,12 +22,17 @@ use daydial_core::storage::{DataDir, DataStore};
 use daydial_ui::d2d::{
     create_d2d_factory, init_dwrite_and_fonts_bg, D2DFactories, Fonts, WindowSurface,
 };
-use daydial_ui::panel::{projects as panel_projects, PanelAction, PanelView};
+use daydial_ui::panel::popover::{POPOVER_H_DIP, POPOVER_W_DIP};
+use daydial_ui::panel::{
+    projects as panel_projects, PanelAction, PanelMode, PanelView, DEFAULT_H_DIP, DEFAULT_W_DIP,
+    MIN_H_DIP, MIN_W_DIP,
+};
 use daydial_ui::platform::{
-    apply_win11_frame, copy_text_to_clipboard, dpi_for_point, enable_dpi_awareness,
-    get_cursor_pos, get_work_area, is_autostart_enabled, monitor_work_center,
-    open_folder_in_explorer, prompt_save_file, read_self_private_mb, set_autostart_enabled,
-    to_wide_null, window_dpi_scale, work_area_for_point,
+    apply_win11_frame, apply_win11_popover_frame, copy_text_to_clipboard, dpi_for_point,
+    enable_dpi_awareness, get_cursor_pos, get_work_area, is_autostart_enabled,
+    monitor_and_work_for_point, monitor_work_center, open_folder_in_explorer,
+    popover_rect_near_tray, prompt_save_file, read_self_private_mb, set_autostart_enabled,
+    to_wide_null, window_dpi_scale,
 };
 use daydial_ui::theme::theme_for;
 use daydial_ui::widgets::HitId;
@@ -50,13 +55,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect,
     GetMessageW, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MoveWindow,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, HCURSOR, HICON, HMENU, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, ES_AUTOHSCROLL, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, HMENU, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
+    WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
 };
 
 use crate::cli::AppOptions;
@@ -74,11 +81,6 @@ const EN_CHANGE: u16 = 0x0300;
 const IDC_RULE_EDIT: usize = 5101;
 const TIMER_LIVE_REFRESH: usize = 10;
 const TIMER_TOAST_CLEAR: usize = 11;
-
-const DEFAULT_W_DIP: f32 = 1040.0;
-const DEFAULT_H_DIP: f32 = 680.0;
-const MIN_W_DIP: f32 = 880.0;
-const MIN_H_DIP: f32 = 580.0;
 
 #[derive(Default)]
 struct RuleEditControl {
@@ -329,6 +331,9 @@ struct PanelHostState {
     is_demo: bool,
     self_test: bool,
     suppress_initial_activate: bool,
+    popover_activated_once: bool,
+    popover_opened_at: Instant,
+    suppress_deactivate_dismiss: bool,
     tracking_mouse: bool,
     ribbon_captured: bool,
     toast_until: Option<Instant>,
@@ -477,7 +482,70 @@ impl PanelHostState {
 
     fn sync_dwm_frame(&self) {
         let th = theme_for(self.view.theme_mode);
-        apply_win11_frame(self.hwnd, th.is_dark, th.caption_colorref);
+        if self.view.mode == PanelMode::Popover {
+            apply_win11_popover_frame(self.hwnd, th.is_dark);
+        } else {
+            apply_win11_frame(self.hwnd, th.is_dark, th.caption_colorref);
+        }
+    }
+
+    fn transition_mode(&mut self, next_mode: PanelMode, target_tab: Option<DashboardTab>) {
+        if let Some(tab) = target_tab {
+            self.view.set_tab(tab);
+        }
+        if self.view.mode == next_mode {
+            self.invalidate();
+            return;
+        }
+        self.suppress_deactivate_dismiss = true;
+        self.view.set_mode(next_mode);
+
+        let cursor = get_cursor_pos();
+        let (monitor, work) = if let Some((cx, cy)) = cursor {
+            monitor_and_work_for_point(cx, cy)
+        } else {
+            let w = get_work_area(0);
+            (w, w)
+        };
+        let (wcx, wcy) = monitor_work_center(work);
+        let dpi = dpi_for_point(wcx, wcy).max(96.0);
+
+        let (style, ex_style, z_insert, (wx, wy, ww, wh)) = match next_mode {
+            PanelMode::Popover => (
+                (WS_POPUP | WS_CLIPCHILDREN).0 as i32,
+                (WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0 as i32,
+                HWND_TOPMOST,
+                popover_rect_near_tray(cursor, work, monitor, dpi, POPOVER_W_DIP, POPOVER_H_DIP),
+            ),
+            PanelMode::Expanded => (
+                (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN).0 as i32,
+                WS_EX_APPWINDOW.0 as i32,
+                HWND_NOTOPMOST,
+                centered_window_rect_for_work(work, dpi),
+            ),
+        };
+
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = SetWindowLongW(self.hwnd, GWL_STYLE, style);
+            let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex_style);
+            self.sync_dwm_frame();
+            let _ = SetWindowPos(
+                self.hwnd,
+                z_insert,
+                wx,
+                wy,
+                ww,
+                wh,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.popover_activated_once = next_mode == PanelMode::Popover;
+        self.popover_opened_at = Instant::now();
+        self.suppress_deactivate_dismiss = false;
+        self.invalidate();
     }
 
     fn reclassify_live_segment_in_memory(snap: &mut DashboardSnapshot) {
@@ -860,6 +928,12 @@ impl PanelHostState {
                 self.reload_date(default_demo_date(), true);
                 self.show_toast("已载入 20 周演示数据（零写入）");
             }
+            PanelAction::ExpandToFull(tab) => {
+                self.transition_mode(PanelMode::Expanded, Some(tab));
+            }
+            PanelAction::CollapseToPopover => {
+                self.transition_mode(PanelMode::Popover, Some(DashboardTab::Today));
+            }
             PanelAction::ClosePanel => unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     self.hwnd,
@@ -896,8 +970,14 @@ unsafe extern "system" fn panel_wndproc(
             if lparam.0 != 0 {
                 let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
                 let scale = window_dpi_scale(hwnd).max(1.0);
-                mmi.ptMinTrackSize.x = (MIN_W_DIP * scale).round() as i32;
-                mmi.ptMinTrackSize.y = (MIN_H_DIP * scale).round() as i32;
+                let is_popover = with_panel(|p| p.view.mode == PanelMode::Popover).unwrap_or(false);
+                if is_popover {
+                    mmi.ptMinTrackSize.x = (360.0 * scale).round() as i32;
+                    mmi.ptMinTrackSize.y = (420.0 * scale).round() as i32;
+                } else {
+                    mmi.ptMinTrackSize.x = (MIN_W_DIP * scale).round() as i32;
+                    mmi.ptMinTrackSize.y = (MIN_H_DIP * scale).round() as i32;
+                }
             }
             LRESULT(0)
         }
@@ -1019,9 +1099,7 @@ unsafe extern "system" fn panel_wndproc(
         WM_MOUSELEAVE => {
             with_panel(|p| {
                 p.tracking_mouse = false;
-                if p.view.hovered_timeline_idx.take().is_some()
-                    || p.view.hovered_heatmap_date.take().is_some()
-                {
+                if p.view.on_mouse_leave() {
                     p.invalidate();
                 }
             });
@@ -1116,14 +1194,33 @@ unsafe extern "system" fn panel_wndproc(
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) != 0 {
+            let active_state = (wparam.0 & 0xFFFF) as u16;
+            if active_state != 0 {
                 with_panel(|p| {
+                    p.popover_activated_once = true;
                     if p.suppress_initial_activate {
                         p.suppress_initial_activate = false;
                     } else if !p.is_demo && !p.self_test && p.current_date == Local::now().date_naive() {
                         p.reload_date(p.current_date, false);
                     }
                 });
+            } else {
+                let should_dismiss = with_panel(|p| {
+                    p.view.mode == PanelMode::Popover
+                        && p.popover_activated_once
+                        && p.popover_opened_at.elapsed() >= Duration::from_millis(350)
+                        && !p.self_test
+                        && !p.suppress_deactivate_dismiss
+                })
+                .unwrap_or(false);
+                if should_dismiss {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        hwnd,
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -1169,9 +1266,14 @@ unsafe extern "system" fn panel_wndproc(
         }
         WM_APP_ACTIVATE_INSTANCE => {
             let tab = DashboardTab::from_u8(wparam.0 as u8);
+            let force_expanded = lparam.0 != 0;
             with_panel(|p| {
-                p.view.set_tab(tab);
-                p.invalidate();
+                if force_expanded && p.view.mode == PanelMode::Popover {
+                    p.transition_mode(PanelMode::Expanded, Some(tab));
+                } else {
+                    p.view.set_tab(tab);
+                    p.invalidate();
+                }
             });
             LRESULT(0)
         }
@@ -1256,10 +1358,14 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
 
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
 
-    let (used_cursor, target_work) = if let Some((cx, cy)) = get_cursor_pos() {
-        (true, work_area_for_point(cx, cy))
+    let initial_popover = opts.popover && !self_test;
+    let cursor_pos = get_cursor_pos();
+    let (used_cursor, target_monitor, target_work) = if let Some((cx, cy)) = cursor_pos {
+        let (m, w) = monitor_and_work_for_point(cx, cy);
+        (true, m, w)
     } else {
-        (false, get_work_area(0))
+        let w = get_work_area(0);
+        (false, w, w)
     };
     let (twcx, twcy) = monitor_work_center(target_work);
     let target_dpi = dpi_for_point(twcx, twcy).max(96.0);
@@ -1297,17 +1403,39 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         };
         RegisterClassExW(&cls);
 
-        let (wx, wy, ww, wh) = centered_window_rect_for_work(target_work, target_dpi);
+        let (wx, wy, ww, wh) = if initial_popover {
+            popover_rect_near_tray(
+                cursor_pos,
+                target_work,
+                target_monitor,
+                target_dpi,
+                POPOVER_W_DIP,
+                POPOVER_H_DIP,
+            )
+        } else {
+            centered_window_rect_for_work(target_work, target_dpi)
+        };
+        let (win_ex_style, win_style) = if initial_popover {
+            (
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_POPUP | WS_CLIPCHILDREN,
+            )
+        } else {
+            (
+                WINDOW_EX_STYLE::default(),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            )
+        };
         let title = if demo {
             w!("DayDial — Focus Chronometer (Demo)")
         } else {
             w!("DayDial")
         };
         let Ok(hwnd) = CreateWindowExW(
-            Default::default(),
+            win_ex_style,
             CLASS_PANEL,
             title,
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            win_style,
             wx,
             wy,
             ww,
@@ -1332,7 +1460,11 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         let mut frame_theme_applied = None;
         if let Some(t) = opt_theme {
             let th = theme_for(t);
-            apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
+            if initial_popover {
+                apply_win11_popover_frame(hwnd, th.is_dark);
+            } else {
+                apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
+            }
             frame_theme_applied = Some(t);
         }
 
@@ -1385,7 +1517,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         let (factories, fonts) = D2DFactories::from_d2d_and_dwrite_init(d2d, dwrite_init);
 
         // If cursor position was unavailable, honor saved monitor preference before showing.
-        if !used_cursor && snapshot.config.capsule.monitor_index != 0 {
+        if !used_cursor && !initial_popover && snapshot.config.capsule.monitor_index != 0 {
             let mon_work = get_work_area(snapshot.config.capsule.monitor_index);
             let (mcx, mcy) = monitor_work_center(mon_work);
             let mdpi = dpi_for_point(mcx, mcy).max(96.0);
@@ -1397,21 +1529,34 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         let init_privacy = snapshot.config.privacy_mode;
         if frame_theme_applied != Some(init_theme) {
             let th = theme_for(init_theme);
-            apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
+            if initial_popover {
+                apply_win11_popover_frame(hwnd, th.is_dark);
+            } else {
+                apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
+            }
         }
+
+        let init_view = if initial_popover {
+            PanelView::new_popover(init_theme, init_privacy)
+        } else {
+            PanelView::new(opts.tab, init_theme, init_privacy)
+        };
 
         let state = PanelHostState {
             hwnd,
             factories,
             fonts,
             surface,
-            view: PanelView::new(opts.tab, init_theme, init_privacy),
+            view: init_view,
             snapshot,
             store: DataStore::new(dir),
             current_date,
             is_demo: demo,
             self_test,
             suppress_initial_activate: !self_test && !demo,
+            popover_activated_once: false,
+            popover_opened_at: Instant::now(),
+            suppress_deactivate_dismiss: false,
             tracking_mouse: false,
             ribbon_captured: false,
             toast_until: None,

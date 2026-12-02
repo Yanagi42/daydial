@@ -90,6 +90,7 @@ pub enum RunMode {
 #[derive(Debug, Clone)]
 pub struct AppOptions {
     pub mode: RunMode,
+    pub popover: bool,
     pub tab: DashboardTab,
     pub date: Option<NaiveDate>,
     pub demo: bool,
@@ -115,6 +116,7 @@ impl Default for AppOptions {
     fn default() -> Self {
         Self {
             mode: RunMode::Daemon,
+            popover: false,
             tab: DashboardTab::Today,
             date: None,
             demo: false,
@@ -148,7 +150,6 @@ where
     S: Into<String>,
 {
     let mut opts = AppOptions::default();
-    let mut explicit_mode = false;
     let mut report_weekly = false;
     let mut report_verbosity = ReportVerbosity::Compact;
     let mut report_copy = false;
@@ -184,7 +185,6 @@ where
             .or_else(|| arg.strip_prefix("--capture-dir="))
         {
             opts.mode = RunMode::Capture;
-            explicit_mode = true;
             opts.capture_dir = Some(PathBuf::from(v));
             continue;
         }
@@ -230,29 +230,26 @@ where
         match arg.as_str() {
             "-h" | "--help" => {
                 opts.mode = RunMode::Help;
-                explicit_mode = true;
-            }
+                }
             "-V" | "--version" => {
                 opts.mode = RunMode::Version;
-                explicit_mode = true;
-            }
+                }
             "--panel" => {
                 opts.mode = RunMode::Panel;
-                explicit_mode = true;
+                }
+            "--popover" => {
+                opts.popover = true;
             }
             "--self-test" => {
                 opts.mode = RunMode::SelfTest;
-                explicit_mode = true;
-            }
+                }
             "--self-test-panel" => {
                 opts.mode = RunMode::SelfTestPanel;
-                explicit_mode = true;
-            }
+                }
             "--self-test-quick" => opts.self_test_quick = true,
             "--capture" | "--capture-dir" => {
                 opts.mode = RunMode::Capture;
-                explicit_mode = true;
-                if let Some(dir) = args.next() {
+                    if let Some(dir) = args.next() {
                     opts.capture_dir = Some(PathBuf::from(dir));
                 }
             }
@@ -390,12 +387,10 @@ where
             }
             "today" => {
                 opts.mode = RunMode::Cli(CliCommand::Today);
-                explicit_mode = true;
-            }
+                }
             "summary" => {
                 opts.mode = RunMode::Cli(CliCommand::Summary { days: summary_days });
-                explicit_mode = true;
-            }
+                }
             "report" => {
                 opts.mode = RunMode::Cli(CliCommand::Report {
                     scope: ReportScope::Daily,
@@ -403,39 +398,33 @@ where
                     copy: false,
                     out: None,
                 });
-                explicit_mode = true;
-            }
+                }
             "status" => {
                 opts.mode = RunMode::Cli(CliCommand::Status);
-                explicit_mode = true;
-            }
+                }
             "export" => {
                 opts.mode = RunMode::Cli(CliCommand::Export {
                     format: ExportFormat::Json,
                     scope: ReportScope::Daily,
                     out: None,
                 });
-                explicit_mode = true;
-            }
+                }
             "search" => {
                 opts.mode = RunMode::Cli(CliCommand::Search {
                     query: String::new(),
                     days: 30,
                 });
-                explicit_mode = true;
-            }
+                }
             "purge" => {
                 opts.mode = RunMode::Cli(CliCommand::Purge {
                     app: None,
                     date: None,
                     before_days: None,
                 });
-                explicit_mode = true;
-            }
+                }
             "doctor" => {
                 opts.mode = RunMode::Cli(CliCommand::Doctor);
-                explicit_mode = true;
-            }
+                }
             other => {
                 if !other.starts_with('-')
                     && matches!(opts.mode, RunMode::Cli(CliCommand::Search { .. }))
@@ -489,10 +478,6 @@ where
             *app = purge_app_arg;
             *date = opts.date;
             *before_days = purge_before_days;
-        }
-        RunMode::Daemon if !explicit_mode && opts.demo => {
-            // Running `daydial.exe --demo` directly opens the interactive showcase dashboard!
-            opts.mode = RunMode::Panel;
         }
         _ => {}
     }
@@ -1460,7 +1445,7 @@ mod tests {
         assert_eq!(o.theme, Some(ThemeMode::Obsidian));
 
         let o = parse_args_from(["--demo"]);
-        assert_eq!(o.mode, RunMode::Panel);
+        assert_eq!(o.mode, RunMode::Daemon);
         assert!(o.demo);
 
         let o = parse_args_from(["--capture", "shots", "--demo", "--allow-multiple"]);
@@ -1513,6 +1498,17 @@ mod tests {
             })
         );
         assert_eq!(o.privacy, Some(true));
+
+        // Both `--demo` and `--popover --demo` must start the resident tray daemon (not standalone Panel)
+        let d1 = parse_args_from(["--demo"]);
+        assert_eq!(d1.mode, RunMode::Daemon);
+        assert!(d1.demo);
+        let d2 = parse_args_from(["--popover", "--demo"]);
+        assert_eq!(d2.mode, RunMode::Daemon);
+        assert!(d2.popover && d2.demo);
+        let p1 = parse_args_from(["--panel", "--popover", "--demo"]);
+        assert_eq!(p1.mode, RunMode::Panel);
+        assert!(p1.popover && p1.demo);
     }
 
     #[test]

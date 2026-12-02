@@ -209,8 +209,12 @@ pub struct CategoryPickerState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitId {
-    // Top Chrome
+    // Top Chrome & Window Mode Transitions
     Tab(DashboardTab),
+    ExpandToFull(DashboardTab),
+    CollapseToPopover,
+    PopoverListMode(bool),
+    PopoverAppQuickCat(usize),
     PeriodScope(PeriodScope),
     DatePrev,
     DateNext,
@@ -235,6 +239,8 @@ pub enum HitId {
     AppClearFilter,
     AppRow(usize),
     TodayAppQuickCat(usize),
+    EnableBrowserUiaPrompt,
+    DismissBrowserUiaPrompt,
     EmptyJumpToday,
     EmptySwitchDemo,
     EmptyToggleAutostart,
@@ -259,6 +265,7 @@ pub enum HitId {
     SettingsToggleRecordTitles,
     SettingsRemoveIgnoredApp(String),
     SettingsCardMode(SettingsCardMode),
+    SettingsAdvancedMode(bool),
     SettingsToggleCapsuleVisible,
     SettingsCapsuleDisplayMode(CapsuleDisplayMode),
     SettingsDistractionNudge(u32),
@@ -357,11 +364,17 @@ pub struct PanelUiState {
     pub cat_picker: Option<CategoryPickerState>,
     pub cat_picker_bounds: Option<D2D_RECT_F>,
 
+    // Tray Popover state
+    pub popover_show_projects: bool,
+    pub popover_scroll: f32,
+
     // View 1: Today (Day / Week / Month rollup + ribbon drag-to-measure)
     pub period_scope: PeriodScope,
     pub timeline_24h: bool,
     pub timeline_cat_filter: Option<Category>,
     pub selected_project: Option<String>,
+    pub selected_app: Option<(String, Option<String>)>,
+    pub browser_uia_tip_dismissed: bool,
     pub hovered_timeline_idx: Option<usize>,
     pub pinned_timeline_idx: Option<usize>,
     pub timeline_ribbon_rect: Option<D2D_RECT_F>,
@@ -383,6 +396,7 @@ pub struct PanelUiState {
     pub hovered_week_idx: Option<usize>,
 
     // View 3: Projects, Rules & Category Manager
+    pub settings_advanced_open: bool,
     pub projects_right_mode: ProjectsRightMode,
     pub settings_card_mode: SettingsCardMode,
     pub project_list_scroll: f32,
@@ -423,10 +437,14 @@ impl Default for PanelUiState {
             export_menu_open: false,
             cat_picker: None,
             cat_picker_bounds: None,
+            popover_show_projects: false,
+            popover_scroll: 0.0,
             period_scope: PeriodScope::Day,
             timeline_24h: false,
             timeline_cat_filter: None,
             selected_project: None,
+            selected_app: None,
+            browser_uia_tip_dismissed: false,
             hovered_timeline_idx: None,
             pinned_timeline_idx: None,
             timeline_ribbon_rect: None,
@@ -444,6 +462,7 @@ impl Default for PanelUiState {
             weekly_show_score: false,
             hovered_chrono_hour: None,
             hovered_week_idx: None,
+            settings_advanced_open: false,
             projects_right_mode: ProjectsRightMode::Rules,
             settings_card_mode: SettingsCardMode::Collector,
             project_list_scroll: 0.0,
@@ -943,6 +962,68 @@ pub fn draw_export_icon(
     draw_round_line(factories, rt, cx - 3.0, cy + 3.0, cx + 3.0, cy - 3.0, color, 1.25);
     draw_round_line(factories, rt, cx - 0.5, cy - 3.0, cx + 3.0, cy - 3.0, color, 1.25);
     draw_round_line(factories, rt, cx + 3.0, cy - 3.0, cx + 3.0, cy + 0.5, color, 1.25);
+}
+
+/// Crisp diagonal expand icon (`⤢`) centered at `(cx, cy)`.
+pub fn draw_expand_icon(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    color: ColorF,
+) {
+    // Top-right corner arrow
+    draw_round_line(factories, rt, cx + 0.8, cy - 0.8, cx + 4.2, cy - 4.2, color, 1.25);
+    draw_round_line(factories, rt, cx + 1.0, cy - 4.2, cx + 4.2, cy - 4.2, color, 1.25);
+    draw_round_line(factories, rt, cx + 4.2, cy - 4.2, cx + 4.2, cy - 1.0, color, 1.25);
+    // Bottom-left corner arrow
+    draw_round_line(factories, rt, cx - 0.8, cy + 0.8, cx - 4.2, cy + 4.2, color, 1.25);
+    draw_round_line(factories, rt, cx - 4.2, cy + 1.0, cx - 4.2, cy + 4.2, color, 1.25);
+    draw_round_line(factories, rt, cx - 4.2, cy + 4.2, cx - 1.0, cy + 4.2, color, 1.25);
+}
+
+/// Crisp inward collapse-to-popover icon (`⤡`) centered at `(cx, cy)`.
+pub fn draw_collapse_icon(
+    _factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    color: ColorF,
+) {
+    // Outer soft frame corner + bottom-right dock target
+    stroke_round_rect(rt, rect_f(cx - 5.0, cy - 4.5, 10.0, 9.0), 2.0, color.with_alpha(0.65), 1.1);
+    fill_round_rect(rt, rect_f(cx + 0.2, cy - 0.3, 3.6, 3.6), 1.0, color);
+}
+
+/// Crisp 2-track horizontal sliders icon for Settings/Rules centered at `(cx, cy)`.
+pub fn draw_settings_icon(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    color: ColorF,
+    bg_cutout: ColorF,
+) {
+    draw_round_line(factories, rt, cx - 4.8, cy - 2.6, cx + 4.8, cy - 2.6, color, 1.2);
+    fill_circle(rt, cx - 1.6, cy - 2.6, 2.0, bg_cutout);
+    stroke_circle(rt, cx - 1.6, cy - 2.6, 1.7, color, 1.2);
+
+    draw_round_line(factories, rt, cx - 4.8, cy + 2.6, cx + 4.8, cy + 2.6, color, 1.2);
+    fill_circle(rt, cx + 1.8, cy + 2.6, 2.0, bg_cutout);
+    stroke_circle(rt, cx + 1.8, cy + 2.6, 1.7, color, 1.2);
+}
+
+/// Crisp minimal play triangle centered at `(cx, cy)` for focus quick-start.
+pub fn draw_play_icon(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    color: ColorF,
+) {
+    draw_round_line(factories, rt, cx - 2.2, cy - 3.2, cx + 3.2, cy, color, 1.35);
+    draw_round_line(factories, rt, cx + 3.2, cy, cx - 2.2, cy + 3.2, color, 1.35);
+    draw_round_line(factories, rt, cx - 2.2, cy + 3.2, cx - 2.2, cy - 3.2, color, 1.35);
 }
 
 /// Crisp vector `<` or `>` chevron centered at `(cx, cy)`.

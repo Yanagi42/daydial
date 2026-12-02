@@ -5,6 +5,7 @@
 //! top-layer Floating Category Picker Popover routing, keyboard shortcuts, hover/click routing,
 //! toast overlay, and 3× PNG Share Card export.
 
+pub mod popover;
 pub mod projects;
 pub mod rhythm;
 pub mod share;
@@ -37,25 +38,34 @@ use crate::d2d::{
 };
 use crate::theme::{theme_for, ColorF, Theme};
 use crate::widgets::{
-    build_focus_card_data, draw_category_picker_popover, draw_chevron, draw_export_icon,
-    draw_h_divider, draw_lock_icon, draw_segmented_control, draw_share_focus_card, draw_theme_icon,
-    draw_toast_banner, draw_daydial_brand_mark, draw_v_divider, fmt_period_nav_zh,
-    CategoryPickerTarget, HitId, HitRegistry, PanelUiState, ProjectsRightMode,
+    build_focus_card_data, draw_category_picker_popover, draw_chevron, draw_collapse_icon,
+    draw_daydial_brand_mark, draw_export_icon, draw_h_divider, draw_lock_icon, draw_settings_icon,
+    draw_share_focus_card, draw_theme_icon, draw_toast_banner, draw_tooltip_card,
+    fmt_period_nav_zh, CategoryPickerTarget, HitId, HitRegistry, PanelUiState, ProjectsRightMode,
+    TooltipLine,
 };
 
 // ============================================================================
-// Exact Layout Constants (`docs/DESIGN.md` Section 4.1 & 4.2)
+// Exact Layout Constants
 // ============================================================================
 
-pub const DEFAULT_W_DIP: f32 = 1040.0;
-pub const DEFAULT_H_DIP: f32 = 680.0;
-pub const MIN_W_DIP: f32 = 880.0;
-pub const MIN_H_DIP: f32 = 580.0;
+pub const DEFAULT_W_DIP: f32 = 980.0;
+pub const DEFAULT_H_DIP: f32 = 640.0;
+pub const MIN_W_DIP: f32 = 840.0;
+pub const MIN_H_DIP: f32 = 540.0;
 pub const HEADER_H_DIP: f32 = 48.0;
-pub const PAD_X_DIP: f32 = 20.0;
-pub const BODY_Y_DIP: f32 = 62.0;
-pub const BODY_PAD_BOTTOM_DIP: f32 = 16.0;
-pub const GUTTER_DIP: f32 = 12.0;
+pub const PAD_X_DIP: f32 = 24.0;
+pub const BODY_Y_DIP: f32 = 60.0;
+pub const BODY_PAD_BOTTOM_DIP: f32 = 18.0;
+pub const GUTTER_DIP: f32 = 14.0;
+
+/// Presentation surface mode of `--panel`: compact tray-anchored popover or full calm review window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelMode {
+    Popover,
+    #[default]
+    Expanded,
+}
 
 // Win32 Virtual-Key Codes
 const VK_ESCAPE: u16 = 0x1B;
@@ -94,12 +104,16 @@ pub enum PanelAction {
     SwitchToDemo,
     ToggleAutostart,
     OpenDemo,
+    ExpandToFull(DashboardTab),
+    CollapseToPopover,
     ClosePanel,
 }
 
 #[derive(Debug, Default)]
 pub struct PanelView {
+    pub mode: PanelMode,
     pub active_tab: DashboardTab,
+    last_primary_tab: DashboardTab,
     pub privacy_mode: bool,
     pub theme_mode: ThemeMode,
     pub toast_text: Option<String>,
@@ -114,8 +128,15 @@ pub struct PanelView {
 
 impl PanelView {
     pub fn new(initial_tab: DashboardTab, theme_mode: ThemeMode, privacy_mode: bool) -> Self {
+        let last_primary = if matches!(initial_tab, DashboardTab::Today | DashboardTab::Rhythm) {
+            initial_tab
+        } else {
+            DashboardTab::Today
+        };
         Self {
+            mode: PanelMode::Expanded,
             active_tab: initial_tab,
+            last_primary_tab: last_primary,
             privacy_mode,
             theme_mode,
             toast_text: None,
@@ -129,10 +150,33 @@ impl PanelView {
         }
     }
 
+    pub fn new_popover(theme_mode: ThemeMode, privacy_mode: bool) -> Self {
+        let mut v = Self::new(DashboardTab::Today, theme_mode, privacy_mode);
+        v.mode = PanelMode::Popover;
+        v.last_size_dip = (popover::POPOVER_W_DIP, popover::POPOVER_H_DIP);
+        v
+    }
+
+    pub fn set_mode(&mut self, mode: PanelMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.ui.export_menu_open = false;
+            self.ui.close_cat_picker();
+            self.ui.close_inline_editors();
+            self.ui.clear_timeline_drag();
+            self.ui.pinned_timeline_idx = None;
+            self.ui.hovered_timeline_idx = None;
+            self.hovered_timeline_idx = None;
+        }
+    }
+
     pub fn set_tab(&mut self, tab: DashboardTab) {
         if self.active_tab != tab {
             self.ui.close_inline_editors();
             self.ui.clear_timeline_drag();
+        }
+        if matches!(tab, DashboardTab::Today | DashboardTab::Rhythm) {
+            self.last_primary_tab = tab;
         }
         self.active_tab = tab;
         self.ui.export_menu_open = false;
@@ -205,73 +249,98 @@ impl PanelView {
         let theme = theme_for(self.theme_mode);
         let privacy_mode = self.privacy_mode;
         let active_tab = self.active_tab;
+        let mode = self.mode;
 
         let _ = fonts.with_dash(factories, |df| {
-            clear(rt, theme.bg);
-
-            // 1. Top Chrome Bar (`y = 0..48`)
-            self.draw_header(factories, rt, df, theme, width_dip, snapshot);
-
-            // 2. Active View Body (`x = 20..w-20`, `y = 62..h-16`)
-            let body = rect_f(
-                PAD_X_DIP,
-                BODY_Y_DIP,
-                (width_dip - PAD_X_DIP * 2.0).max(320.0),
-                (height_dip - BODY_Y_DIP - BODY_PAD_BOTTOM_DIP).max(200.0),
-            );
-
-            match active_tab {
-                DashboardTab::Today => today::render(
+            if mode == PanelMode::Popover {
+                popover::render(
                     factories,
                     rt,
                     df,
                     theme,
-                    body,
+                    width_dip,
+                    height_dip,
                     snapshot,
                     privacy_mode,
                     &mut self.icon_cache,
                     &mut self.ui,
                     &mut self.hits,
-                ),
-                DashboardTab::Rhythm => rhythm::render(
-                    factories,
-                    rt,
-                    df,
-                    theme,
-                    body,
-                    snapshot,
-                    privacy_mode,
-                    &mut self.ui,
-                    &mut self.hits,
-                ),
-                DashboardTab::Projects => projects::render(
-                    factories,
-                    rt,
-                    df,
-                    theme,
-                    body,
-                    snapshot,
-                    privacy_mode,
-                    &mut self.ui,
-                    &mut self.hits,
-                ),
-                DashboardTab::Share => share::render(
-                    factories,
-                    rt,
-                    df,
-                    theme,
-                    body,
-                    snapshot,
-                    privacy_mode,
-                    self.theme_mode,
-                    &mut self.ui,
-                    &mut self.hits,
-                ),
-            }
+                );
+            } else {
+                clear(rt, theme.bg);
 
-            // 3. Export dropdown overlay (if open)
-            if self.ui.export_menu_open {
-                self.draw_export_menu(rt, df, theme, width_dip);
+                // 1. Calm Top Chrome Bar (`y = 0..48`)
+                let header_tip = self.draw_header(factories, rt, df, theme, width_dip, snapshot);
+
+                // 2. Active View Body (`x = 24..w-24`, `y = 60..h-18`)
+                let body = rect_f(
+                    PAD_X_DIP,
+                    BODY_Y_DIP,
+                    (width_dip - PAD_X_DIP * 2.0).max(320.0),
+                    (height_dip - BODY_Y_DIP - BODY_PAD_BOTTOM_DIP).max(200.0),
+                );
+
+                match active_tab {
+                    DashboardTab::Today => today::render(
+                        factories,
+                        rt,
+                        df,
+                        theme,
+                        body,
+                        snapshot,
+                        privacy_mode,
+                        &mut self.icon_cache,
+                        &mut self.ui,
+                        &mut self.hits,
+                    ),
+                    DashboardTab::Rhythm => rhythm::render(
+                        factories,
+                        rt,
+                        df,
+                        theme,
+                        body,
+                        snapshot,
+                        privacy_mode,
+                        &mut self.ui,
+                        &mut self.hits,
+                    ),
+                    DashboardTab::Projects => projects::render(
+                        factories,
+                        rt,
+                        df,
+                        theme,
+                        body,
+                        snapshot,
+                        privacy_mode,
+                        &mut self.ui,
+                        &mut self.hits,
+                    ),
+                    DashboardTab::Share => share::render(
+                        factories,
+                        rt,
+                        df,
+                        theme,
+                        body,
+                        snapshot,
+                        privacy_mode,
+                        self.theme_mode,
+                        &mut self.ui,
+                        &mut self.hits,
+                    ),
+                }
+
+                // 3. Export dropdown overlay (if open)
+                if self.ui.export_menu_open {
+                    self.draw_export_menu(rt, df, theme, width_dip);
+                }
+
+                // 3b. Header icon hover tooltip (rendered above body, below modal pickers)
+                if self.ui.cat_picker.is_none() && !self.ui.export_menu_open {
+                    if let Some((ax, ay, lbl)) = header_tip {
+                        let bounds = rect_f(8.0, 4.0, width_dip - 16.0, height_dip - 8.0);
+                        draw_tooltip_card(rt, df, theme, ax, ay, bounds, &[TooltipLine::title(lbl)]);
+                    }
+                }
             }
 
             // 4. Unified Floating Category Picker Popover (top Z-layer above all views & clips)
@@ -312,17 +381,18 @@ impl PanelView {
         theme: &Theme,
         w: f32,
         snapshot: &DashboardSnapshot,
-    ) {
+    ) -> Option<(f32, f32, &'static str)> {
         let h = HEADER_H_DIP;
+        let mut tip: Option<(f32, f32, &'static str)> = None;
 
         // Unmistakable 2.0 DIP Chronograph Amber hairline across window top when Privacy (P) ON
         if self.privacy_mode {
             fill_rect(rt, rect_f(0.0, 0.0, w, 2.0), theme.amber);
         }
 
-        draw_h_divider(rt, 0.0, w, h - 1.0, theme.border);
+        draw_h_divider(rt, PAD_X_DIP, w - PAD_X_DIP, h - 1.0, theme.border);
 
-        // --- Brand Zone (`x = 20..120`) ---
+        // --- Brand Zone (`x = 24..122`) ---
         let is_idle = snapshot
             .live
             .as_ref()
@@ -336,7 +406,7 @@ impl PanelView {
         draw_daydial_brand_mark(
             factories,
             rt,
-            27.0,
+            PAD_X_DIP + 7.0,
             h * 0.5,
             theme.is_dark,
             self.privacy_mode,
@@ -346,44 +416,31 @@ impl PanelView {
             rt,
             "DAYDIAL",
             &fonts.ui_brand,
-            rect_f(40.0, 0.0, 74.0, h),
+            rect_f(PAD_X_DIP + 20.0, 0.0, 74.0, h),
             theme.text,
         );
-        draw_v_divider(rt, 120.0, 15.0, 33.0, theme.border);
 
-        // --- 4 Clean Segmented View Tabs (`x = 130..414`, `y = 9..39`) ---
-        let rail = rect_f(130.0, 9.0, 284.0, 30.0);
-        fill_round_rect(rt, rail, 7.0, theme.surface_subtle);
-        stroke_round_rect(rt, rail, 7.0, theme.border, 1.0);
-
-        let tabs = [
-            (DashboardTab::Today, "今日", 54.0_f32),
-            (DashboardTab::Rhythm, "节律", 54.0),
-            (DashboardTab::Projects, "项目与规则", 82.0),
-            (DashboardTab::Share, "报告与分享", 82.0),
-        ];
-        let mut tx = 133.0;
-        for (tab, lbl, tw) in tabs {
-            let tr = rect_f(tx, 12.0, tw, 24.0);
+        // --- 2 Primary Borderless Text Tabs (`今日` · `节律`) ---
+        // Secondary surfaces (`报告与分享`, `规则与设置`) live quietly as icons on the right!
+        let mut tx = PAD_X_DIP + 108.0;
+        for (tab, lbl, tw) in [
+            (DashboardTab::Today, "今日", 44.0_f32),
+            (DashboardTab::Rhythm, "节律", 44.0),
+        ] {
+            let tr = rect_f(tx, 10.0, tw, 28.0);
             let act = self.active_tab == tab;
             let hov = self.ui.is_hovered(&tr);
-            if act {
-                fill_round_rect(rt, tr, 5.0, theme.surface);
-                stroke_round_rect(rt, tr, 5.0, theme.border, 0.9);
-                let ul_w = (tw - 22.0).max(16.0);
-                fill_round_rect(
-                    rt,
-                    rect_f(tx + (tw - ul_w) * 0.5, tr.bottom - 2.0, ul_w, 2.0),
-                    1.0,
-                    theme.accent,
-                );
-            } else if hov {
-                fill_round_rect(rt, tr, 5.0, theme.text.with_alpha(0.04));
+            if hov && !act {
+                fill_round_rect(rt, tr, 6.0, theme.text.with_alpha(0.04));
             }
             draw_text(
                 rt,
                 lbl,
-                if act { &fonts.ui_tab_active } else { &fonts.ui_tab },
+                if act {
+                    &fonts.ui_tab_active
+                } else {
+                    &fonts.ui_tab
+                },
                 tr,
                 if act {
                     theme.text
@@ -393,245 +450,278 @@ impl PanelView {
                     theme.muted
                 },
             );
+            if act {
+                fill_round_rect(
+                    rt,
+                    rect_f(tx + (tw - 20.0) * 0.5, h - 3.0, 20.0, 2.0),
+                    1.0,
+                    theme.accent,
+                );
+            }
             self.hits.push(tr, HitId::Tab(tab));
-            tx += tw + 2.0;
+            tx += tw + 8.0;
         }
 
-        // --- Right Utility Controls (anchored from `w - 20.0`, `y = 10..38`, `h = 28`) ---
+        // --- Right Whisper-Quiet Utility Controls (`y = 10..38`, `h = 28`) ---
         let btn_y = 10.0;
         let btn_h = 28.0;
+        let icon_sz = 28.0;
         let mut rx = w - PAD_X_DIP;
 
-        // 1. Export button (`w = 56`)
-        let exp_r = rect_f(rx - 56.0, btn_y, 56.0, btn_h);
-        let exp_hov = self.ui.is_hovered(&exp_r) || self.ui.export_menu_open;
-        if self.ui.export_menu_open {
+        // 1. Collapse to Tray Popover (`28×28`)
+        let col_r = rect_f(rx - icon_sz, btn_y, icon_sz, btn_h);
+        let col_hov = self.ui.is_hovered(&col_r);
+        if col_hov {
+            fill_round_rect(rt, col_r, 6.0, theme.hover);
+            tip = Some((col_r.left + icon_sz * 0.5, h + 4.0, "收起为托盘轻浮窗"));
+        }
+        draw_collapse_icon(
+            factories,
+            rt,
+            col_r.left + icon_sz * 0.5,
+            btn_y + btn_h * 0.5,
+            if col_hov { theme.text } else { theme.sub },
+        );
+        self.hits.push(col_r, HitId::CollapseToPopover);
+        rx -= icon_sz + 4.0;
+
+        // 2. Settings / Rules & Projects (`28×28`, click again to return to previous tab)
+        let set_r = rect_f(rx - icon_sz, btn_y, icon_sz, btn_h);
+        let set_act = self.active_tab == DashboardTab::Projects;
+        let set_hov = self.ui.is_hovered(&set_r);
+        if set_act {
+            fill_round_rect(rt, set_r, 6.0, theme.accent_soft);
+        } else if set_hov {
+            fill_round_rect(rt, set_r, 6.0, theme.hover);
+        }
+        if set_hov {
+            tip = Some((
+                set_r.left + icon_sz * 0.5,
+                h + 4.0,
+                if set_act { "返回上一页" } else { "偏好设置与规则" },
+            ));
+        }
+        let set_cutout = if set_act {
+            theme.accent_soft.over(theme.bg)
+        } else if set_hov {
+            theme.hover
+        } else {
+            theme.bg
+        };
+        draw_settings_icon(
+            factories,
+            rt,
+            set_r.left + icon_sz * 0.5,
+            btn_y + btn_h * 0.5,
+            if set_act {
+                theme.accent
+            } else if set_hov {
+                theme.text
+            } else {
+                theme.sub
+            },
+            set_cutout,
+        );
+        self.hits.push(set_r, HitId::Tab(DashboardTab::Projects));
+        rx -= icon_sz + 4.0;
+
+        // 3. Share & Reports (`28×28`, click again to return to previous tab)
+        let exp_r = rect_f(rx - icon_sz, btn_y, icon_sz, btn_h);
+        let exp_act = self.active_tab == DashboardTab::Share;
+        let exp_hov = self.ui.is_hovered(&exp_r);
+        if exp_act {
             fill_round_rect(rt, exp_r, 6.0, theme.accent_soft);
-            stroke_round_rect(rt, exp_r, 6.0, theme.accent.with_alpha(0.55), 0.9);
         } else if exp_hov {
             fill_round_rect(rt, exp_r, 6.0, theme.hover);
         }
-        let exp_fg = if self.ui.export_menu_open {
-            theme.accent
-        } else if exp_hov {
-            theme.text
-        } else {
-            theme.sub
-        };
-        draw_export_icon(factories, rt, exp_r.left + 12.0, btn_y + btn_h * 0.5, exp_fg);
-        draw_text(
+        if exp_hov {
+            tip = Some((
+                exp_r.left + icon_sz * 0.5,
+                h + 4.0,
+                if exp_act { "返回上一页" } else { "报告与分享" },
+            ));
+        }
+        draw_export_icon(
+            factories,
             rt,
-            "导出",
-            &fonts.ui_small_center,
-            rect_f(exp_r.left + 20.0, btn_y, 32.0, btn_h),
-            exp_fg,
+            exp_r.left + icon_sz * 0.5,
+            btn_y + btn_h * 0.5,
+            if exp_act {
+                theme.accent
+            } else if exp_hov {
+                theme.text
+            } else {
+                theme.sub
+            },
         );
         self.last_export_btn_rect = Some(exp_r);
-        self.hits.push(exp_r, HitId::ExportQuick);
-        rx -= 62.0;
+        self.hits.push(exp_r, HitId::Tab(DashboardTab::Share));
+        rx -= icon_sz + 4.0;
 
-        // 2. Theme Toggle (`w = 54`, hotkey D)
-        let th_r = rect_f(rx - 54.0, btn_y, 54.0, btn_h);
+        // 4. Theme Toggle (`28×28` icon only, hotkey D)
+        let th_r = rect_f(rx - icon_sz, btn_y, icon_sz, btn_h);
         let th_hov = self.ui.is_hovered(&th_r);
         if th_hov {
             fill_round_rect(rt, th_r, 6.0, theme.hover);
+            tip = Some((
+                th_r.left + icon_sz * 0.5,
+                h + 4.0,
+                if theme.is_dark { "切换浅色 (D)" } else { "切换深色 (D)" },
+            ));
         }
-        let th_fg = if th_hov { theme.text } else { theme.sub };
-        let cutout = if th_hov { theme.hover } else { theme.bg };
         draw_theme_icon(
             rt,
-            th_r.left + 12.0,
+            th_r.left + icon_sz * 0.5,
             btn_y + btn_h * 0.5,
             theme.is_dark,
-            th_fg,
-            cutout,
-        );
-        draw_text(
-            rt,
-            if theme.is_dark { "浅色" } else { "深色" },
-            &fonts.ui_small_center,
-            rect_f(th_r.left + 20.0, btn_y, 30.0, btn_h),
-            th_fg,
+            if th_hov { theme.text } else { theme.sub },
+            if th_hov { theme.hover } else { theme.bg },
         );
         self.hits.push(th_r, HitId::ToggleTheme);
-        rx -= 60.0;
+        rx -= icon_sz + 6.0;
 
-        // 3. Privacy Toggle Pill (`P` badge with unmistakable Chronograph Amber active state)
-        let priv_w = if self.privacy_mode { 102.0 } else { 82.0 };
+        // 5. Privacy Toggle (`P` subtle icon when off; unmistakable Amber pill when active)
+        let priv_w = if self.privacy_mode { 84.0 } else { icon_sz };
         let priv_r = rect_f(rx - priv_w, btn_y, priv_w, btn_h);
         let priv_hov = self.ui.is_hovered(&priv_r);
+        if priv_hov {
+            tip = Some((
+                priv_r.left + priv_w * 0.5,
+                h + 4.0,
+                if self.privacy_mode { "关闭脱敏 (P)" } else { "一键脱敏 (P)" },
+            ));
+        }
         if self.privacy_mode {
             fill_round_rect(rt, priv_r, 6.0, theme.amber_soft);
-            stroke_round_rect(rt, priv_r, 6.0, theme.amber, 1.2);
-            let cap = rect_f(priv_r.left + 7.0, btn_y + 6.0, 16.0, 16.0);
-            fill_round_rect(rt, cap, 3.5, theme.amber);
-            let cap_fg = if theme.is_dark {
-                ColorF::rgb(16, 17, 19)
-            } else {
-                ColorF::rgb(255, 255, 255)
-            };
-            draw_text(rt, "P", &fonts.mono_small_center, cap, cap_fg);
+            stroke_round_rect(rt, priv_r, 6.0, theme.amber, 1.1);
             draw_lock_icon(
                 factories,
                 rt,
-                priv_r.left + 32.0,
+                priv_r.left + 14.0,
                 btn_y + btn_h * 0.5 + 0.5,
-                0.88,
+                0.85,
                 theme.amber_text,
             );
             draw_text(
                 rt,
                 "已脱敏",
                 &fonts.ui_small_center,
-                rect_f(priv_r.left + 40.0, btn_y, 56.0, btn_h),
+                rect_f(priv_r.left + 22.0, btn_y, 56.0, btn_h),
                 theme.amber_text,
             );
         } else {
             if priv_hov {
                 fill_round_rect(rt, priv_r, 6.0, theme.hover);
-                stroke_round_rect(rt, priv_r, 6.0, theme.border, 0.9);
             }
-            let cap = rect_f(priv_r.left + 8.0, btn_y + 6.0, 16.0, 16.0);
-            fill_round_rect(rt, cap, 3.5, theme.surface_subtle);
-            stroke_round_rect(rt, cap, 3.5, theme.border, 0.8);
             draw_text(
                 rt,
                 "P",
                 &fonts.mono_small_center,
-                cap,
-                if priv_hov { theme.text } else { theme.sub },
-            );
-            draw_text(
-                rt,
-                "脱敏",
-                &fonts.ui_small_center,
-                rect_f(priv_r.left + 28.0, btn_y, 46.0, btn_h),
+                priv_r,
                 if priv_hov { theme.text } else { theme.sub },
             );
         }
         self.hits.push(priv_r, HitId::TogglePrivacy);
         let right_zone_left = priv_r.left;
 
-        // --- Period Scope (`日 | 周 | 月`, Today tab only) + Date Navigator ---
-        let mut nav_x = 424.0_f32;
-        if self.active_tab == DashboardTab::Today {
-            let scope_w = if w < 940.0 { 72.0 } else { 78.0 };
-            let scope_r = rect_f(nav_x, btn_y, scope_w, btn_h);
-            let active_idx = match self.ui.period_scope {
-                PeriodScope::Day => 0,
-                PeriodScope::Week => 1,
-                PeriodScope::Month => 2,
-            };
-            let segs = draw_segmented_control(
-                rt,
-                fonts,
-                theme,
-                scope_r,
-                &["日", "周", "月"],
-                active_idx,
-                self.ui.mouse_dip,
-            );
-            if segs.len() == 3 {
-                self.hits.push(segs[0], HitId::PeriodScope(PeriodScope::Day));
-                self.hits.push(segs[1], HitId::PeriodScope(PeriodScope::Week));
-                self.hits.push(segs[2], HitId::PeriodScope(PeriodScope::Month));
-            }
-            nav_x = scope_r.right + if w < 940.0 { 6.0 } else { 8.0 };
-        }
-
-        let max_nav_w = (right_zone_left - nav_x - 10.0).max(112.0);
-        if self.active_tab == DashboardTab::Rhythm {
-            let nav_w = 164.0_f32.min(max_nav_w);
-            let nav_r = rect_f(nav_x, btn_y, nav_w, btn_h);
-            fill_round_rect(rt, nav_r, 6.0, theme.surface_subtle);
-            stroke_round_rect(rt, nav_r, 6.0, theme.border, 0.9);
-            let anchor = if snapshot.rhythm.anchor_date.is_empty() {
-                snapshot.date.as_str()
-            } else {
-                snapshot.rhythm.anchor_date.as_str()
-            };
-            let lbl = if let Ok(d) = NaiveDate::parse_from_str(anchor, "%Y-%m-%d") {
-                format!("近 20 周 · 截至 {}月{}日", d.month(), d.day())
-            } else {
-                "近 20 周节律".to_string()
-            };
-            draw_text(rt, &lbl, &fonts.ui_small_center, nav_r, theme.sub);
-        } else {
-            let nav_w = 176.0_f32.min(max_nav_w);
-            let nav_r = rect_f(nav_x, btn_y, nav_w, btn_h);
-            fill_round_rect(rt, nav_r, 6.0, theme.surface_subtle);
-            stroke_round_rect(rt, nav_r, 6.0, theme.border, 0.9);
-
-            let eff_scope = if self.active_tab == DashboardTab::Today {
-                self.ui.period_scope
-            } else {
-                PeriodScope::Day
-            };
-            let today_str = Self::reference_today_str(snapshot);
-            let is_latest = Self::is_at_latest_period(eff_scope, &snapshot.date, &today_str);
-
-            let prev_r = rect_f(nav_r.left, btn_y, 24.0, btn_h);
-            let next_r = rect_f(nav_r.right - 24.0, btn_y, 24.0, btn_h);
-            let mid_r = rect_f(
-                prev_r.right,
-                btn_y,
-                (next_r.left - prev_r.right).max(40.0),
-                btn_h,
-            );
-
-            let prev_hov = self.ui.is_hovered(&prev_r);
-            if prev_hov {
-                fill_round_rect(rt, prev_r, 5.0, theme.hover);
-            }
-            draw_chevron(
-                factories,
-                rt,
-                prev_r.left + 12.0,
-                btn_y + btn_h * 0.5,
-                true,
-                if prev_hov { theme.text } else { theme.sub },
-            );
-            self.hits.push(prev_r, HitId::DatePrev);
-
-            let mid_hov = self.ui.is_hovered(&mid_r);
-            if !is_latest && mid_hov {
-                fill_round_rect(rt, mid_r, 4.0, theme.hover);
-            }
-            let date_lbl =
-                fmt_period_nav_zh(eff_scope, &snapshot.date, &today_str, nav_w < 156.0);
-            draw_text(
-                rt,
-                &date_lbl,
-                &fonts.ui_small_center,
-                mid_r,
-                if is_latest { theme.text } else { theme.accent },
-            );
-            if !is_latest {
-                self.hits.push(mid_r, HitId::DateJumpToday);
-            }
-
-            let next_hov = !is_latest && self.ui.is_hovered(&next_r);
-            if next_hov {
-                fill_round_rect(rt, next_r, 5.0, theme.hover);
-            }
-            draw_chevron(
-                factories,
-                rt,
-                next_r.left + 12.0,
-                btn_y + btn_h * 0.5,
-                false,
-                if is_latest {
-                    theme.muted.with_alpha(0.35)
-                } else if next_hov {
-                    theme.text
+        // --- Centered Borderless Date Navigator (zero grey box clutter!) ---
+        let avail_left = tx + 12.0;
+        let avail_right = right_zone_left - 12.0;
+        if avail_right > avail_left + 120.0 {
+            let center_x = (w * 0.5).clamp(avail_left + 96.0, avail_right - 96.0);
+            if self.active_tab == DashboardTab::Rhythm {
+                let anchor = if snapshot.rhythm.anchor_date.is_empty() {
+                    snapshot.date.as_str()
                 } else {
-                    theme.sub
-                },
-            );
-            if !is_latest {
-                self.hits.push(next_r, HitId::DateNext);
+                    snapshot.rhythm.anchor_date.as_str()
+                };
+                let lbl = if let Ok(d) = NaiveDate::parse_from_str(anchor, "%Y-%m-%d") {
+                    format!("近 20 周 · 截至 {}月{}日", d.month(), d.day())
+                } else {
+                    "近 20 周节律".to_string()
+                };
+                draw_text(
+                    rt,
+                    &lbl,
+                    &fonts.ui_small_center,
+                    rect_f(center_x - 90.0, btn_y, 180.0, btn_h),
+                    theme.muted,
+                );
+            } else {
+                let eff_scope = if self.active_tab == DashboardTab::Today {
+                    self.ui.period_scope
+                } else {
+                    PeriodScope::Day
+                };
+                let today_str = Self::reference_today_str(snapshot);
+                let is_latest = Self::is_at_latest_period(eff_scope, &snapshot.date, &today_str);
+                let nav_w = 176.0_f32.min(avail_right - avail_left);
+                let nav_r = rect_f(center_x - nav_w * 0.5, btn_y, nav_w, btn_h);
+
+                let prev_r = rect_f(nav_r.left, btn_y, 26.0, btn_h);
+                let next_r = rect_f(nav_r.right - 26.0, btn_y, 26.0, btn_h);
+                let mid_r = rect_f(
+                    prev_r.right,
+                    btn_y,
+                    (next_r.left - prev_r.right).max(40.0),
+                    btn_h,
+                );
+
+                let prev_hov = self.ui.is_hovered(&prev_r);
+                if prev_hov {
+                    fill_round_rect(rt, prev_r, 6.0, theme.hover);
+                }
+                draw_chevron(
+                    factories,
+                    rt,
+                    prev_r.left + 13.0,
+                    btn_y + btn_h * 0.5,
+                    true,
+                    if prev_hov { theme.text } else { theme.sub },
+                );
+                self.hits.push(prev_r, HitId::DatePrev);
+
+                let mid_hov = !is_latest && self.ui.is_hovered(&mid_r);
+                if mid_hov {
+                    fill_round_rect(rt, mid_r, 6.0, theme.hover);
+                }
+                let date_lbl =
+                    fmt_period_nav_zh(eff_scope, &snapshot.date, &today_str, nav_w < 156.0);
+                draw_text(
+                    rt,
+                    &date_lbl,
+                    &fonts.ui_reg_center,
+                    mid_r,
+                    if is_latest { theme.text } else { theme.accent },
+                );
+                if !is_latest {
+                    self.hits.push(mid_r, HitId::DateJumpToday);
+                }
+
+                let next_hov = !is_latest && self.ui.is_hovered(&next_r);
+                if next_hov {
+                    fill_round_rect(rt, next_r, 6.0, theme.hover);
+                }
+                draw_chevron(
+                    factories,
+                    rt,
+                    next_r.left + 13.0,
+                    btn_y + btn_h * 0.5,
+                    false,
+                    if is_latest {
+                        theme.muted.with_alpha(0.32)
+                    } else if next_hov {
+                        theme.text
+                    } else {
+                        theme.sub
+                    },
+                );
+                if !is_latest {
+                    self.hits.push(next_r, HitId::DateNext);
+                }
             }
         }
+        tip
     }
 
     fn draw_export_menu(
@@ -732,7 +822,8 @@ impl PanelView {
     /// Starts optional drag-to-measure tracking when pressing inside View 1's Timeline Ribbon.
     /// Returns `true` if captured for ribbon drag tracking (caller should invoke `on_mouse_up` on release).
     pub fn on_mouse_down(&mut self, x_dip: f32, y_dip: f32) -> bool {
-        if self.active_tab == DashboardTab::Today
+        if self.mode == PanelMode::Expanded
+            && self.active_tab == DashboardTab::Today
             && self.ui.period_scope == PeriodScope::Day
             && self.ui.cat_picker.is_none()
             && !self.ui.export_menu_open
@@ -940,7 +1031,11 @@ impl PanelView {
                     self.ui.rule_editor_open = false;
                     self.ui.rule_editor_edit_rect = None;
                     self.active_tab = DashboardTab::Projects;
+                    self.ui.settings_advanced_open = true;
                     self.ui.projects_right_mode = ProjectsRightMode::Categories;
+                    if self.mode == PanelMode::Popover {
+                        return PanelAction::ExpandToFull(DashboardTab::Projects);
+                    }
                     return PanelAction::Redraw;
                 }
                 Some(HitId::CatPickerIgnoreApp) => {
@@ -988,10 +1083,35 @@ impl PanelView {
             };
         };
 
-        // Top Chrome & Export menu actions
+        // Top Chrome & Window Mode Transitions
         match &hit {
             HitId::Tab(tab) => {
+                if self.active_tab == *tab
+                    && matches!(tab, DashboardTab::Share | DashboardTab::Projects)
+                {
+                    let back = self.last_primary_tab;
+                    self.set_tab(back);
+                } else {
+                    self.set_tab(*tab);
+                }
+                return PanelAction::Redraw;
+            }
+            HitId::ExpandToFull(tab) => {
                 self.set_tab(*tab);
+                return PanelAction::ExpandToFull(*tab);
+            }
+            HitId::CollapseToPopover => {
+                return PanelAction::CollapseToPopover;
+            }
+            HitId::EnableBrowserUiaPrompt => {
+                let mut cfg = snapshot.config.clone();
+                cfg.collector.enable_browser_uia = true;
+                self.ui.browser_uia_tip_dismissed = true;
+                self.set_toast("已开启浏览器站点域名识别（仅记录主机名）");
+                return PanelAction::SaveConfig(cfg);
+            }
+            HitId::DismissBrowserUiaPrompt => {
+                self.ui.browser_uia_tip_dismissed = true;
                 return PanelAction::Redraw;
             }
             HitId::PeriodScope(scope) => {
@@ -1075,17 +1195,21 @@ impl PanelView {
         }
 
         // Route to active view handler
-        let action = match self.active_tab {
-            DashboardTab::Today => today::handle_click(&hit, snapshot, &mut self.ui),
-            DashboardTab::Rhythm => rhythm::handle_click(&hit, snapshot, &mut self.ui),
-            DashboardTab::Projects => projects::handle_click(&hit, snapshot, &mut self.ui),
-            DashboardTab::Share => share::handle_click(
-                &hit,
-                snapshot,
-                self.privacy_mode,
-                self.theme_mode,
-                &mut self.ui,
-            ),
+        let action = if self.mode == PanelMode::Popover {
+            popover::handle_click(&hit, snapshot, &mut self.ui)
+        } else {
+            match self.active_tab {
+                DashboardTab::Today => today::handle_click(&hit, snapshot, &mut self.ui),
+                DashboardTab::Rhythm => rhythm::handle_click(&hit, snapshot, &mut self.ui),
+                DashboardTab::Projects => projects::handle_click(&hit, snapshot, &mut self.ui),
+                DashboardTab::Share => share::handle_click(
+                    &hit,
+                    snapshot,
+                    self.privacy_mode,
+                    self.theme_mode,
+                    &mut self.ui,
+                ),
+            }
         };
 
         match action {
@@ -1113,6 +1237,10 @@ impl PanelView {
             return false;
         }
         let step = -(delta as f32 / 120.0) * 38.0;
+        if self.mode == PanelMode::Popover {
+            self.ui.popover_scroll = (self.ui.popover_scroll + step).max(0.0);
+            return true;
+        }
         let mx = self.ui.mouse_dip.map(|(x, _)| x).unwrap_or(0.0);
         let mid_x = self.last_size_dip.0 * 0.5;
         match self.active_tab {
@@ -1153,19 +1281,35 @@ impl PanelView {
         match vk {
             VK_1 => {
                 self.set_tab(DashboardTab::Today);
-                PanelAction::Redraw
+                if self.mode == PanelMode::Popover {
+                    PanelAction::ExpandToFull(DashboardTab::Today)
+                } else {
+                    PanelAction::Redraw
+                }
             }
             VK_2 => {
                 self.set_tab(DashboardTab::Rhythm);
-                PanelAction::Redraw
+                if self.mode == PanelMode::Popover {
+                    PanelAction::ExpandToFull(DashboardTab::Rhythm)
+                } else {
+                    PanelAction::Redraw
+                }
             }
             VK_3 => {
                 self.set_tab(DashboardTab::Projects);
-                PanelAction::Redraw
+                if self.mode == PanelMode::Popover {
+                    PanelAction::ExpandToFull(DashboardTab::Projects)
+                } else {
+                    PanelAction::Redraw
+                }
             }
             VK_4 => {
                 self.set_tab(DashboardTab::Share);
-                PanelAction::Redraw
+                if self.mode == PanelMode::Popover {
+                    PanelAction::ExpandToFull(DashboardTab::Share)
+                } else {
+                    PanelAction::Redraw
+                }
             }
             VK_P => self.toggle_privacy_action(),
             VK_D => {
@@ -1178,12 +1322,18 @@ impl PanelView {
                 PanelAction::JumpToday
             }
             VK_R | 0x74 => PanelAction::RefreshData,
-            VK_LEFT if matches!(self.active_tab, DashboardTab::Today | DashboardTab::Share) => {
+            VK_LEFT
+                if self.mode == PanelMode::Popover
+                    || matches!(self.active_tab, DashboardTab::Today | DashboardTab::Share) =>
+            {
                 self.ui.close_cat_picker();
                 self.ui.clear_timeline_drag();
                 self.step_period_action(snapshot, false)
             }
-            VK_RIGHT if matches!(self.active_tab, DashboardTab::Today | DashboardTab::Share) => {
+            VK_RIGHT
+                if self.mode == PanelMode::Popover
+                    || matches!(self.active_tab, DashboardTab::Today | DashboardTab::Share) =>
+            {
                 self.ui.close_cat_picker();
                 self.ui.clear_timeline_drag();
                 self.step_period_action(snapshot, true)
@@ -1207,11 +1357,24 @@ impl PanelView {
                 }
                 if self.ui.timeline_cat_filter.is_some()
                     || self.ui.selected_project.is_some()
+                    || self.ui.selected_app.is_some()
                     || self.ui.pinned_timeline_idx.is_some()
                 {
                     self.ui.timeline_cat_filter = None;
                     self.ui.selected_project = None;
+                    self.ui.selected_app = None;
                     self.ui.pinned_timeline_idx = None;
+                    return PanelAction::Redraw;
+                }
+                if self.active_tab == DashboardTab::Projects && self.ui.settings_advanced_open {
+                    self.ui.settings_advanced_open = false;
+                    return PanelAction::Redraw;
+                }
+                if self.mode == PanelMode::Expanded
+                    && matches!(self.active_tab, DashboardTab::Share | DashboardTab::Projects)
+                {
+                    let back = self.last_primary_tab;
+                    self.set_tab(back);
                     return PanelAction::Redraw;
                 }
                 PanelAction::ClosePanel
