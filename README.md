@@ -5,14 +5,14 @@
 <h1>DayDial</h1>
 
 <p>
-  <strong>Windows 原生 Rust 自动时间与专注计时器（Local-First Automatic Time &amp; Focus Chronometer）</strong><br />
-  单个便携可执行文件（<strong>1.71 MiB</strong>），后台采集与悬浮胶囊常驻仅 <strong>2.4 MB</strong>，免装浏览器扩展，纯本地零联网。
+  <strong>Windows 原生 Rust 极轻屏幕时间与专注复盘工具（Local-First Automatic Time &amp; Focus Chronometer）</strong><br />
+  单个便携可执行文件（<strong>1.74 MiB</strong>），默认纯系统托盘无感后台记录仅 <strong>2.5 MB</strong>，按需浮现专注倒计时与节律提醒，免装浏览器扩展，纯本地零联网。
 </p>
 
 <p>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-18191C?style=flat-square" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Single%20Exe-1.71%20MiB-1B7A5E?style=flat-square" alt="1.71 MiB Single Exe" />
-  <img src="https://img.shields.io/badge/Daemon%20RAM-2.4%20MB-1B7A5E?style=flat-square" alt="2.4 MB Daemon RAM" />
+  <img src="https://img.shields.io/badge/Single%20Exe-1.74%20MiB-1B7A5E?style=flat-square" alt="1.74 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Daemon%20RAM-2.5%20MB-1B7A5E?style=flat-square" alt="2.5 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Rust%20%2B%20Direct2D-Zero%20Network-B87314?style=flat-square" alt="Rust + Direct2D Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
 </p>
@@ -53,7 +53,8 @@ DayDial 把重心放在**连续深度专注、跨应用项目归并与上下文�
 - **自动跨应用归并项目**：从 VS Code / Cursor / Zed / JetBrains / Visual Studio / Obsidian 窗口标题、Windows Terminal 路径和浏览器站点里提取项目名，把同一项目内的编辑器、终端与文档聚合成一条记录；同项目内切去跑测试或查文档不会打断正在计时的深度专注块。
 - **日 / 周 / 月三尺度汇总与时间轴测距**：在「今日」顶部一键切换 `日 | 周 | 月` 视图（按自然日/周/月对齐并展示堆叠柱图），在全天时间轴上支持悬停读数与**拖拽框选任意区间测距**，直接看到最长连续专注段（如 `09:42–11:09 · 87m`）、上下文切换次数与打断集中时段。
 - **原生应用图标、自定义分类与一键改类**：应用列表异步提取真实 16×16 Windows 程序图标（无路径时自动回退柔和字母徽标）；点击任意分类标签即可弹出浮层一键改类或忽略该应用，并支持新建/编辑自定义分类（8 组浅深双主题色板 + 深度专注 / 常规活跃 / 分心打断角色），修改后非破坏式实时重算历史统计。
-- **按 `P` 一键脱敏与全链路隐私控制**：按 `P` 把项目名、窗口标题、域名和本机路径稳定替换为匿名代号（`项目 A`、`site-01`），同步覆盖 4 个面板视图、桌面悬浮胶囊、3:2 专注分享卡（PNG / SVG）、Markdown 日报/周报与全部 CLI 导出；日常使用还支持右键**定时暂停（30 分钟 / 1 小时）**、无标题记录模式、忽略应用清单与原子清理命令 `purge`。
+- **默认无感托盘 + 按需浮现的专注浮条**：平时仅驻留系统托盘（不打扰桌面，左键随时开关复盘面板），只在你主动开启 **25 / 45 / 60 分钟专注倒计时**（到点轻柔提示并可一键接 5 分钟休息）、停留在分心应用超时（默认 15 分钟）、连续用屏超时（默认 60 分钟）或开启暂停/脱敏状态时按需露头；如需常驻，也可手动开启并默认以「今日深度目标进度」视角展示。
+- **按 `P` 一键脱敏与全链路隐私控制**：按 `P` 把项目名、窗口标题、域名和本机路径稳定替换为匿名代号（`项目 A`、`site-01`），同步覆盖 4 个面板视图、桌面悬浮浮条、3:2 专注分享卡（PNG / SVG）、Markdown 日报/周报与全部 CLI 导出；日常使用还支持右键**定时暂停（30 分钟 / 1 小时）**、无标题记录模式、忽略应用清单与原子清理命令 `purge`。
 
 ## 界面预览
 
@@ -94,7 +95,7 @@ DayDial 把重心放在**连续深度专注、跨应用项目归并与上下文�
   <img src="docs/screenshots/capsule-states.png" alt="桌面微型专注胶囊六种状态与悬停卡片（浅色与深色对比）" width="49%" />
   <img src="docs/screenshots/share-card.png" alt="导出的 3x 高清脱敏专注分享卡 PNG" width="49%" />
   <br />
-  <sub>左：纯 CPU-SDF 桌面悬浮胶囊的 6 种实时状态、定时暂停倒计时、顶边自动隐藏细条与悬停摘要卡 · 右：导出的 <code>1440×960</code>（3×）脱敏专注分享卡</sub>
+  <sub>左：纯 CPU-SDF 按需桌面浮条（专注/休息倒计时、每日深度目标进度、分心与久坐软提醒、脱敏/暂停自动露头与顶边细条） · 右：导出的 <code>1440×960</code>（3×）脱敏专注分享卡</sub>
 </p>
 
 ## 解决四个 Windows 实际难题
@@ -126,13 +127,13 @@ flowchart LR
 
 | 指标 | 实测结果 | 说明 |
 |---|---:|---|
-| 便携单文件体积 (`daydial.exe`) | **`1.71 MiB`** | `1,790,976` 字节，无额外运行时 DLL |
-| 后台常驻私用内存 (`daemon_priv_mb`) | **`2.4 MB`** | 纯 CPU-SDF + GDI，进程内不加载 D2D/DWrite/WARP/WIC |
-| 展开四视图面板内存 (`panel_priv_mb`) | **`31.7 MB`** | 覆盖全部 4 视图 × 双主题 × 脱敏共 17 次渲染后峰值 |
-| 关闭面板后常驻内存 (`after_close_priv_mb`) | **`2.4 MB`** | 子进程退出，系统即时回收 100% 图形栈内存 |
-| 面板冷启动 / 再次打开 (`open1` / `reopen`) | **`120.7 ms` / `118.2 ms`** | 后台线程读盘与前端 D2D/字体预热并行 |
+| 便携单文件体积 (`daydial.exe`) | **`1.74 MiB`** | `1,820,160` 字节，无额外运行时 DLL |
+| 后台常驻私用内存 (`daemon_priv_mb`) | **`2.5 MB`** | 纯托盘 + CPU-SDF 按需浮条，进程内不加载 D2D/DWrite/WARP/WIC |
+| 展开四视图面板内存 (`panel_priv_mb`) | **`33.7 MB`** | 覆盖全部 4 视图 × 双主题 × 脱敏共 17 次渲染后峰值 |
+| 关闭面板后常驻内存 (`after_close_priv_mb`) | **`2.6 MB`** | 子进程退出，系统即时回收 100% 图形栈内存 |
+| 面板冷启动 / 再次打开 (`open1` / `reopen`) | **`133.2 ms` / `110.2 ms`** | 后台线程读盘与前端 D2D/字体预热并行 |
 | 静态导入表隔离 (`objdump -p`) | **0 个图形/网络 DLL** | 无 `d2d1`、`dwrite`、`d3d10warp`、`windowscodecs`、`UIAutomationCore`、`ws2_32`、`winhttp` |
-| 自动化测试 (`cargo test --workspace`) | **`130 / 130` 通过** | `daydial-core` 49 · `daydial-collector` 41 · `daydial-ui` 25 · `daydial-app` 15，0 警告 |
+| 自动化测试 (`cargo test --workspace`) | **`136 / 136` 通过** | `daydial-core` 49 · `daydial-collector` 42 · `daydial-ui` 27 · `daydial-app` 18，0 警告 |
 
 ## 快速上手
 
@@ -146,10 +147,11 @@ flowchart LR
 
 ### 2. 日常使用
 
-双击 `daydial.exe`（或在终端运行 `.\daydial.exe`）启动后台采集守护、桌面悬浮胶囊和系统托盘：
+双击 `daydial.exe` 启动无感后台记录并直接打开主仪表盘，关掉窗口后自动静默留在系统托盘（开机自启默认附带 `--silent`，纯后台不弹窗）：
 
-- **左键悬浮胶囊 / 托盘图标**：打开或关闭四视图仪表盘。
-- **右键悬浮胶囊 / 托盘图标**：切换 5 个停靠锚点、顶边自动隐藏、极简胶囊、一键脱敏、浅色/深色主题、定时暂停（30 分钟 / 1 小时 / 手动恢复）、开机自启或打开本地数据目录。
+- **左键系统托盘图标**：随时打开或关闭四视图复盘仪表盘。
+- **右键系统托盘图标**：一键开启 **25 / 45 / 60 分钟专注倒计时** 或 **5 分钟休息**（浮条自动出现，结束后自动收起）、复制今日日报、切换一键脱敏、定时暂停（30 分钟 / 1 小时 / 手动恢复）、浅色/深色主题、开启常驻桌面浮条、开机静默自启或打开本地数据目录。
+- **自定义浮条与软提醒**：在仪表盘「项目与规则」左下角切换到「浮条与提醒」，可开关常驻桌面浮条、切换「目标进度 / 当前专注」视角，以及调整分心超时提醒（`关 | 15m | 25m`）、久坐用屏提醒（`关 | 60m | 90m`）和暂停/脱敏自动露头。
 - **便携模式**：在 `daydial.exe` 同目录新建空文件 `daydial.portable` 或 `data\` 文件夹（或加 `--portable` 启动），所有数据改存至同目录 `data\`；否则默认存于 `%LOCALAPPDATA%\DayDial\`（兼容旧版 `trace.portable` 标记）。
 
 ### 3. 从源码编译与自检

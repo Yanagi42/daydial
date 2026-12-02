@@ -5,14 +5,14 @@
 <h1>DayDial</h1>
 
 <p>
-  <strong>Ultra-lightweight native Windows Rust automatic time &amp; focus chronometer</strong><br />
-  Single portable executable (<strong>1.71 MiB</strong>), <strong>2.4 MB</strong> resident daemon RAM, zero browser plugins, 100% local, zero network.
+  <strong>Ultra-lightweight native Windows Rust screen-time &amp; focus chronometer</strong><br />
+  Single portable executable (<strong>1.74 MiB</strong>), <strong>2.5 MB</strong> silent tray-first daemon RAM with on-demand focus countdown &amp; gentle nudges, zero browser plugins, 100% local, zero network.
 </p>
 
 <p>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-18191C?style=flat-square" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Single%20Exe-1.71%20MiB-1B7A5E?style=flat-square" alt="1.71 MiB Single Exe" />
-  <img src="https://img.shields.io/badge/Daemon%20RAM-2.4%20MB-1B7A5E?style=flat-square" alt="2.4 MB Daemon RAM" />
+  <img src="https://img.shields.io/badge/Single%20Exe-1.74%20MiB-1B7A5E?style=flat-square" alt="1.74 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Daemon%20RAM-2.5%20MB-1B7A5E?style=flat-square" alt="2.5 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Rust%20%2B%20Direct2D-Zero%20Network-B87314?style=flat-square" alt="Rust + Direct2D Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
 </p>
@@ -42,7 +42,8 @@ DayDial is a local-first Windows time tracker and focus chronometer written in n
 - **Cross-App Project Aggregation**: Extracts workspaces from IDEs (VS Code, Cursor, Zed, JetBrains, Visual Studio, Obsidian), paths from terminals, and sites from browsers without installing browser extensions. Switching between an editor, terminal, and docs inside the same project keeps your active deep-focus block unbroken.
 - **Day / Week / Month Rollups & Timeline Drag-to-Measure**: Switch between `Day | Week | Month` views with stacked daily bars, drag across any span on the daily timeline to measure exact durations and top projects/apps, and inspect your longest continuous focus window (e.g. `09:42–11:09 · 87m`), context switches, 20-week heatmap, and 24-hour chronotype curve.
 - **Native App Icons, Custom Categories & One-Click Recategorize**: Lazily extracts real 16×16 Windows executable icons (`SHGetFileInfoW`) with clean monogram fallbacks; click any category pill in the app list or Projects & Rules view to reassign or ignore apps via a floating picker, or define custom categories (8 dual-theme swatches + `Deep` / `Neutral` / `Distraction` roles) with non-destructive historical recalculation.
-- **Zero-Leak Privacy Mode (`P`) & Local Data Hygiene**: Press `P` to deterministically mask project names, window titles, domains, and file paths across all 4 dashboard views, the floating capsule, 3:2 Focus Cards (`1440×960` PNG & `720×480` SVG), Markdown standup reports, and CLI output. Includes timed pause (`30m` / `1h`), title-less recording mode, app ignore lists, configurable daily deep-focus goals (`1h` / `2h` / `3h`), and atomic `search` / `purge` / `doctor` CLI commands.
+- **Tray-First Background Tracking + On-Demand Focus Pill**: Stays completely silent in the system tray by default (autostart passes `--silent`, manual launch opens the dashboard). The lightweight CPU-SDF floating pill surfaces only on demand for **25 / 45 / 60m focus countdowns & 5m breaks**, soft **distraction / continuous-screen nudges** (default `15m` / `60m`), or active **pause / privacy lock** indicators—and can optionally be pinned in **Daily Goal Quota** or **Current Activity** view.
+- **Zero-Leak Privacy Mode (`P`) & Local Data Hygiene**: Press `P` to deterministically mask project names, window titles, domains, and file paths across all 4 dashboard views, the floating pill, 3:2 Focus Cards (`1440×960` PNG & `720×480` SVG), Markdown standup reports, and CLI output. Includes timed pause (`30m` / `1h`), title-less recording mode, app ignore lists, configurable daily deep-focus goals (`1h` / `2h` / `3h`), and atomic `search` / `purge` / `doctor` CLI commands.
 - **Built for Windows Edge Cases**: Narrow `SetWinEventHook` pump on a dedicated 64 KiB thread (`< 2 µs` callback), `ApplicationFrameHost.exe` UWP child PID unwrapping with elevated-process Toolhelp32 fallback, 3-signal AFK (hard cutoff on lock/display-off/suspend, 49.7-day rollover-safe `GetLastInputInfo` with idle-tail backfill, and context-gated WASAPI audio/fullscreen guard for meetings and videos), plus an optional hostname-only UIA browser reader (**OFF by default**).
 
 ## Visual Tour
@@ -82,7 +83,7 @@ DayDial is a local-first Windows time tracker and focus chronometer written in n
   <img src="docs/screenshots/capsule-states.png" alt="Focus Capsule 6 States" width="49%" />
   <img src="docs/screenshots/share-card.png" alt="Exported 3x Privacy Focus Card PNG" width="49%" />
   <br />
-  <sub>Left: Zero-D2D CPU-SDF Floating Focus Capsule (6 states + timed pause countdown + top-edge peek) · Right: Exported <code>1440×960</code> (3×) Redacted Focus Card</sub>
+  <sub>Left: Zero-D2D CPU-SDF On-Demand Focus Pill (countdown &amp; break timer, daily goal quota view, distraction &amp; stretch nudges, privacy/pause auto-surface &amp; top-edge peek) · Right: Exported <code>1440×960</code> (3×) Redacted Focus Card</sub>
 </p>
 
 ## Dual-Process Architecture & Measured Footprint
@@ -96,13 +97,13 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 
 | Metric | Measured |
 |---|---:|
-| Portable binary (`daydial.exe`) | **`1.71 MiB`** (`1,790,976` bytes) |
-| Resident daemon Private Bytes | **`2.4 MB`** |
-| Panel open peak Private Bytes | **`31.7 MB`** (17 view/theme/privacy renders) |
-| Daemon Private Bytes after panel closes | **`2.4 MB`** (100% panel RAM reclaimed) |
-| Cold / warm panel open | **`120.7 ms` / `118.2 ms`** |
+| Portable binary (`daydial.exe`) | **`1.74 MiB`** (`1,820,160` bytes) |
+| Resident daemon Private Bytes | **`2.5 MB`** |
+| Panel open peak Private Bytes | **`33.7 MB`** (17 view/theme/privacy renders) |
+| Daemon Private Bytes after panel closes | **`2.6 MB`** (100% panel RAM reclaimed) |
+| Cold / warm panel open | **`133.2 ms` / `110.2 ms`** |
 | Static PE imports (`objdump -p`) | **0** D2D / DWrite / WARP / WIC / UIA / network DLLs |
-| Workspace test suite | **`130 / 130` passing**, 0 warnings |
+| Workspace test suite | **`136 / 136` passing**, 0 warnings |
 
 ## Quickstart & CLI
 
@@ -110,7 +111,7 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 # Instant 20-week interactive demo (zero writes to disk)
 .\daydial.exe --demo
 
-# Daily background daemon + floating Focus Capsule + system tray (left-click toggles panel)
+# Daily tray-first background daemon (opens dashboard on manual launch; pass --silent for autostart)
 .\daydial.exe
 
 # Fast synchronous CLI (works in interactive terminals and pipes)
