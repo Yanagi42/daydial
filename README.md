@@ -198,7 +198,7 @@ flowchart LR
 
 ### 1. Windows 安装程序（推荐）
 
-前往 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 `DayDial-Setup-0.2.0-x64.exe`（约 `2.6 MiB`）并运行：
+前往 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 `DayDial-Setup-0.2.1-x64.exe`（约 `2.6 MiB`）并运行：
 
 - **免管理员权限**：默认安装到 `%LOCALAPPDATA%\Programs\DayDial`，与用户数据目录 `%LOCALAPPDATA%\DayDial` 分离。
 - **开箱即用**：自动创建开始菜单快捷方式，安装向导中可勾选「开机静默自启（`--silent`）」与加入用户 `PATH`（随时在终端运行 `daydial` 命令）。
@@ -226,7 +226,7 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 
 ### 3. 绿色便携版（ZIP）
 
-在 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 `daydial-v0.2.0-windows-x64.zip`（约 `820 KB`），解压后直接运行 `daydial.exe`。如果希望配置与历史记录随身存于同目录，在 `daydial.exe` 旁新建空文件 `daydial.portable` 或 `data\` 文件夹（或加 `--portable` 启动）即可；否则默认存于 `%LOCALAPPDATA%\DayDial\`。
+在 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 `daydial-v0.2.1-windows-x64.zip`（约 `820 KB`），解压后直接运行 `daydial.exe`。如果希望配置与历史记录随身存于同目录，在 `daydial.exe` 旁新建空文件 `daydial.portable` 或 `data\` 文件夹（或加 `--portable` 启动）即可；否则默认存于 `%LOCALAPPDATA%\DayDial\`。
 
 ### 4. 首次体验与日常使用
 

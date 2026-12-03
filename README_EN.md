@@ -192,7 +192,7 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 
 ### 1. Windows Installer (Recommended)
 
-Download `DayDial-Setup-0.2.0-x64.exe` (`2.6 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest):
+Download `DayDial-Setup-0.2.1-x64.exe` (`2.6 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest):
 
 - **Zero admin required**: Installs per-user to `%LOCALAPPDATA%\Programs\DayDial`, keeping user history and rules separated in `%LOCALAPPDATA%\DayDial`.
 - **Clean integration**: Creates a Start Menu shortcut, with optional silent login autostart (`--silent`) and User `PATH` registration for the `daydial` CLI.
@@ -220,7 +220,7 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 
 ### 3. Portable ZIP
 
-Download `daydial-v0.2.0-windows-x64.zip` (about `820 KB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. To keep history and config alongside the executable, place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`).
+Download `daydial-v0.2.1-windows-x64.zip` (about `820 KB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. To keep history and config alongside the executable, place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`).
 
 <details>
 <summary><b>Build, verify &amp; package locally from source</b></summary>

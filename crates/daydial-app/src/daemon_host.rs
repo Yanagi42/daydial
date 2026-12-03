@@ -19,7 +19,8 @@ use daydial_core::report::generate_markdown_report;
 use daydial_core::storage::{DataDir, DataStore};
 use daydial_ui::capsule::{
     CapsuleAction, CapsuleDragTracker, CapsuleRenderer, ContextMenuState, DragReleaseOutcome,
-    PILL_H_MINI_DIP, PILL_H_STD_DIP, PILL_W_MIN_DIP, SHADOW_PAD_DIP, TOOLTIP_H_DIP, TOOLTIP_W_DIP,
+    PILL_H_MINI_DIP, PILL_H_STD_DIP, PILL_W_MAX_DIP, PILL_W_MIN_DIP, SHADOW_PAD_DIP,
+    TOOLTIP_H_DIP, TOOLTIP_W_DIP,
 };
 use daydial_ui::platform::{
     clamp_pos_to_monitor_work, compact_heap_and_trim_working_set, compute_dock_pos,
@@ -46,9 +47,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG,
     SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::cli::AppOptions;
@@ -291,7 +292,9 @@ fn compute_tooltip_pos_for_work(
 ///   so transparent pixels or overlapping windows can NEVER leave the capsule permanently stuck.
 /// - `WM_MOUSELEAVE` NEVER collapses the capsule; instead an 80 ms screen-coordinate poll checks
 ///   an inflated keep-open rect extending past `mon.top` and enforces a 320 ms leave grace.
-/// - Never collapses while dragging, displaying the hover tooltip, or showing a context menu.
+/// - Never collapses while dragging or showing a context menu (while the pointer genuinely hovers
+///   the pill to view the click-through tooltip, `keep_open_rect` already keeps it open; not freezing
+///   on `hovered && tooltip_visible` ensures a missed `WM_MOUSELEAVE` can never freeze auto-hide).
 #[derive(Debug, Default, Clone)]
 struct TopAutoHideState {
     expanded: bool,
@@ -619,6 +622,26 @@ fn resolve_surface_reason(
     None
 }
 
+/// Pure policy deciding whether top-edge auto-hide should be active.
+///
+/// - When the capsule is explicitly pinned (`cfg.visible == true`) with `top_auto_hide == true`,
+///   top-edge auto-hide ALWAYS remains respected — including when soft stretch/distraction nudges
+///   or focus timers are active (the 9px peek strip already color-codes every state, and hovering
+///   the top edge expands full details).
+/// - In tray-only mode (`cfg.visible == false`), transient auto-surfaces stay fully expanded for
+///   legibility even if `top_auto_hide` was previously left enabled in config.
+fn should_enable_top_auto_hide(
+    cfg: &CapsuleConfig,
+    reason: Option<AutoSurfaceReason>,
+    fullscreen_hidden: bool,
+) -> bool {
+    cfg.top_auto_hide
+        && cfg.visible
+        && !cfg.tray_hover_mode
+        && !fullscreen_hidden
+        && reason.is_some()
+}
+
 struct DaemonState {
     hwnd: HWND,
     tooltip_hwnd: HWND,
@@ -651,6 +674,7 @@ struct DaemonState {
     menu_open: bool,
     drag: CapsuleDragTracker,
     top_auto_hide: TopAutoHideState,
+    top_auto_hide_timer_ms: Option<u32>,
     last_rendered_peek: Option<bool>,
     last_panel_notify: Option<Instant>,
     fullscreen_hidden: bool,
@@ -842,12 +866,11 @@ impl DaemonState {
 
     fn is_top_auto_hide_active(&self) -> bool {
         let now = Instant::now();
-        // Only collapse to a 9px top peek strip when passively pinned;
-        // keep active countdowns and soft nudges fully legible!
-        if !self.config.capsule.top_auto_hide
-            || self.fullscreen_hidden
-            || self.active_surface_reason(now) != Some(AutoSurfaceReason::Pinned)
-        {
+        if !should_enable_top_auto_hide(
+            &self.config.capsule,
+            self.active_surface_reason(now),
+            self.fullscreen_hidden,
+        ) {
             return false;
         }
         let (_, mon) = self.resolve_live_monitor();
@@ -1032,6 +1055,7 @@ impl DaemonState {
     }
 
     fn stop_top_auto_hide_timer(&mut self) {
+        self.top_auto_hide_timer_ms = None;
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_TOP_AUTO_HIDE);
@@ -1043,17 +1067,26 @@ impl DaemonState {
         if self.hwnd.0.is_null() {
             return;
         }
-        if !self.is_top_auto_hide_active() {
-            self.stop_top_auto_hide_timer();
+        let desired_ms = if self.is_top_auto_hide_active() {
+            Some(if self.top_auto_hide.expanded {
+                TOP_AUTO_HIDE_EXPANDED_POLL_MS
+            } else {
+                TOP_AUTO_HIDE_COLLAPSED_POLL_MS
+            })
+        } else {
+            None
+        };
+        if desired_ms == self.top_auto_hide_timer_ms {
             return;
         }
-        let interval = if self.top_auto_hide.expanded {
-            TOP_AUTO_HIDE_EXPANDED_POLL_MS
-        } else {
-            TOP_AUTO_HIDE_COLLAPSED_POLL_MS
-        };
-        unsafe {
-            let _ = SetTimer(self.hwnd, TIMER_TOP_AUTO_HIDE, interval, None);
+        match desired_ms {
+            Some(interval) => {
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_TOP_AUTO_HIDE, interval, None);
+                }
+                self.top_auto_hide_timer_ms = Some(interval);
+            }
+            None => self.stop_top_auto_hide_timer(),
         }
     }
 
@@ -1077,7 +1110,7 @@ impl DaemonState {
         let w_dip = if self.config.capsule.compact {
             PILL_W_MIN_DIP
         } else {
-            244.0
+            PILL_W_MAX_DIP
         };
         let h_dip = if self.config.capsule.compact {
             PILL_H_MINI_DIP
@@ -1245,6 +1278,9 @@ impl DaemonState {
                 self.fullscreen_hidden = fs;
                 self.capsule_shown = true;
                 if fs {
+                    self.hovered = false;
+                    self.top_auto_hide.reset();
+                    self.stop_top_auto_hide_timer();
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                     self.release_hidden_capsule_resources();
                 } else {
@@ -1263,7 +1299,7 @@ impl DaemonState {
                 self.hovered = false;
                 self.hide_tooltip();
                 let _ = KillTimer(self.hwnd, TIMER_CAPSULE_TICK);
-                let _ = KillTimer(self.hwnd, TIMER_TOP_AUTO_HIDE);
+                self.stop_top_auto_hide_timer();
                 self.top_auto_hide.reset();
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 if was_shown {
@@ -1364,12 +1400,16 @@ impl DaemonState {
                         }
                     }
                 }
+                self.hovered = false;
+                self.hide_tooltip();
                 self.top_auto_hide.reset();
                 self.save_config_and_broadcast();
                 if self.should_show_capsule(Instant::now()) && !self.fullscreen_hidden {
                     self.redraw_capsule();
                     self.assert_capsule_zorder(true);
                     self.sync_top_auto_hide_timer();
+                } else {
+                    self.stop_top_auto_hide_timer();
                 }
             }
             CapsuleAction::ToggleCompact => {
@@ -1629,6 +1669,7 @@ unsafe extern "system" fn capsule_wndproc(
                     d.sync_visibility_and_topmost();
                 } else if want_show {
                     d.redraw_capsule();
+                    d.sync_top_auto_hide_timer();
                     if d.tooltip_visible {
                         d.show_tooltip_now();
                     }
@@ -1665,6 +1706,7 @@ unsafe extern "system" fn capsule_wndproc(
                 if let Some(c) = &d.collector {
                     c.reload_config(d.config.clone());
                 }
+                d.top_auto_hide.expanded_px_size = (0, 0);
                 if !d.is_top_auto_hide_active() {
                     d.top_auto_hide.reset();
                     d.stop_top_auto_hide_timer();
@@ -1770,7 +1812,7 @@ unsafe extern "system" fn capsule_wndproc(
                     }
                     return;
                 }
-                let frozen = d.drag.dragging || d.menu_open || (d.tooltip_visible && d.hovered);
+                let frozen = d.drag.dragging || d.menu_open;
                 if d.top_auto_hide.poll_should_collapse(
                     (pt.x, pt.y),
                     mon_top,
@@ -1864,6 +1906,7 @@ unsafe extern "system" fn capsule_wndproc(
                 // Self-heal Win+D / unlock / z-order burial while visible and not fullscreen-hidden
                 if !d.fullscreen_hidden {
                     d.redraw_capsule();
+                    d.sync_top_auto_hide_timer();
                     let vis = unsafe { IsWindowVisible(hwnd).as_bool() };
                     if !vis || d.config.capsule.topmost {
                         d.assert_capsule_zorder(!vis);
@@ -1981,6 +2024,7 @@ unsafe extern "system" fn capsule_wndproc(
                             d.top_auto_hide.reset();
                             d.stop_top_auto_hide_timer();
                         } else {
+                            d.top_auto_hide.expand();
                             d.sync_top_auto_hide_timer();
                         }
                         d.save_config_and_broadcast();
@@ -1994,6 +2038,16 @@ unsafe extern "system" fn capsule_wndproc(
             if let Some(args) = clicked {
                 let _ = toggle_panel(&args);
             }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with_daemon(|d| {
+                if d.drag.active {
+                    d.drag.cancel();
+                    d.redraw_capsule();
+                    d.sync_top_auto_hide_timer();
+                }
+            });
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -2044,6 +2098,7 @@ unsafe extern "system" fn capsule_wndproc(
                 d.dpi = new_dpi.max(96.0);
                 d.top_auto_hide.expanded_px_size = (0, 0);
                 d.redraw_capsule();
+                d.sync_top_auto_hide_timer();
             });
             LRESULT(0)
         }
@@ -2264,6 +2319,7 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             menu_open: false,
             drag: CapsuleDragTracker::default(),
             top_auto_hide: TopAutoHideState::default(),
+            top_auto_hide_timer_ms: None,
             last_rendered_peek: None,
             last_panel_notify: None,
             fullscreen_hidden: false,
@@ -2605,6 +2661,168 @@ mod tests {
             resolve_surface_reason(&cfg, &st, FocusTimerPhase::Idle, false, &snooze, false, now),
             Some(AutoSurfaceReason::TempState)
         );
+    }
+
+    #[test]
+    fn top_auto_hide_stays_active_during_nudges_and_timer_when_pinned_but_not_in_tray_only_mode() {
+        let now = Instant::now();
+        let snooze = NudgeSnoozeState::default();
+
+        // Pinned + top_auto_hide ON (reproduces single-monitor user session after >60m continuous work)
+        let mut pinned_cfg = CapsuleConfig::default();
+        pinned_cfg.visible = true;
+        pinned_cfg.top_auto_hide = true;
+        pinned_cfg.dock_anchor = DockAnchor::TopRight;
+
+        // 1) Passive pinned state -> top auto-hide active
+        let mut st = LiveCapsuleState::default();
+        let r_pinned = resolve_surface_reason(
+            &pinned_cfg,
+            &st,
+            FocusTimerPhase::Idle,
+            false,
+            &snooze,
+            false,
+            now,
+        );
+        assert_eq!(r_pinned, Some(AutoSurfaceReason::Pinned));
+        assert!(should_enable_top_auto_hide(&pinned_cfg, r_pinned, false));
+
+        // 2) Continuous screen crosses 60m (e.g. 83m) -> StretchAlert MUST NOT disable top auto-hide
+        st.continuous_screen_secs = 83 * 60;
+        let r_stretch = resolve_surface_reason(
+            &pinned_cfg,
+            &st,
+            FocusTimerPhase::Idle,
+            false,
+            &snooze,
+            false,
+            now,
+        );
+        assert_eq!(r_stretch, Some(AutoSurfaceReason::StretchAlert));
+        assert!(
+            should_enable_top_auto_hide(&pinned_cfg, r_stretch, false),
+            "pinned top_auto_hide must remain active during StretchAlert"
+        );
+
+        // 3) Distraction crosses 15m -> DistractionAlert MUST NOT disable top auto-hide
+        st.distraction_streak_secs = 18 * 60;
+        let r_distract = resolve_surface_reason(
+            &pinned_cfg,
+            &st,
+            FocusTimerPhase::Idle,
+            false,
+            &snooze,
+            false,
+            now,
+        );
+        assert_eq!(r_distract, Some(AutoSurfaceReason::DistractionAlert));
+        assert!(
+            should_enable_top_auto_hide(&pinned_cfg, r_distract, false),
+            "pinned top_auto_hide must remain active during DistractionAlert"
+        );
+
+        // 4) Active focus timer while pinned + top_auto_hide ON -> still respects top auto-hide
+        let r_timer = resolve_surface_reason(
+            &pinned_cfg,
+            &st,
+            FocusTimerPhase::Focusing,
+            false,
+            &snooze,
+            false,
+            now,
+        );
+        assert_eq!(r_timer, Some(AutoSurfaceReason::FocusTimer));
+        assert!(should_enable_top_auto_hide(&pinned_cfg, r_timer, false));
+
+        // 5) Fullscreen hidden or toggle OFF -> inactive
+        assert!(!should_enable_top_auto_hide(&pinned_cfg, r_stretch, true));
+        let mut off_cfg = pinned_cfg.clone();
+        off_cfg.top_auto_hide = false;
+        assert!(!should_enable_top_auto_hide(&off_cfg, r_pinned, false));
+
+        // 6) Tray-only mode (`visible = false`, even if `top_auto_hide` lingered `true`):
+        //    temporary auto-surfaces stay expanded for legibility.
+        let mut tray_cfg = pinned_cfg.clone();
+        tray_cfg.visible = false;
+        assert!(!should_enable_top_auto_hide(&tray_cfg, r_stretch, false));
+        assert!(!should_enable_top_auto_hide(&tray_cfg, r_distract, false));
+        assert!(!should_enable_top_auto_hide(&tray_cfg, r_timer, false));
+        assert!(!should_enable_top_auto_hide(
+            &tray_cfg,
+            Some(AutoSurfaceReason::TempState),
+            false
+        ));
+    }
+
+    #[test]
+    fn single_monitor_top_right_auto_hide_expand_and_collapse_cycle() {
+        // Single-monitor 150% DPI work area (2160x1278 with bottom taskbar)
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 2160,
+            bottom: 1278,
+        };
+        let scale = 1.5_f32;
+        let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
+        let exp_w = ((PILL_W_MAX_DIP + SHADOW_PAD_DIP * 2.0) * scale).round() as i32;
+        let exp_h = ((PILL_H_STD_DIP + SHADOW_PAD_DIP * 2.0) * scale).round() as i32;
+
+        assert!(is_pill_top_docked(
+            work,
+            DockAnchor::TopRight,
+            None,
+            shadow_px,
+            scale
+        ));
+
+        let exp_pos = compute_dock_pos(work, DockAnchor::TopRight, exp_w, exp_h, shadow_px, scale);
+        let exp_rect = RECT {
+            left: exp_pos.0 + shadow_px,
+            top: exp_pos.1 + shadow_px,
+            right: exp_pos.0 + exp_w - shadow_px,
+            bottom: exp_pos.1 + exp_h - shadow_px,
+        };
+        let peek_w = (daydial_ui::capsule::PEEK_W_DIP * scale).round() as i32;
+        let peek_pos = compute_top_peek_pos(work, exp_pos, exp_w, peek_w, shadow_px);
+        assert_eq!(peek_pos.1, work.top);
+        assert!(peek_pos.0 >= exp_rect.left && peek_pos.0 + peek_w <= exp_rect.right);
+
+        let mut st = TopAutoHideState {
+            expanded: false,
+            expanded_px_size: (exp_w, exp_h),
+            expanded_rect: Some(exp_rect),
+            leave_since: None,
+        };
+
+        // Cursor entering top-right trigger strip wakes collapsed capsule
+        let cx = (exp_rect.left + exp_rect.right) / 2;
+        assert!(st.poll_should_expand((cx, 0), work.top, scale));
+        assert!(st.expand());
+
+        // Resting on top edge keeps capsule open
+        let t0 = Instant::now();
+        assert!(!st.poll_should_collapse((cx, 0), work.top, scale, t0, false));
+        assert!(!st.poll_should_collapse(
+            (cx, 0),
+            work.top,
+            scale,
+            t0 + Duration::from_secs(1),
+            false
+        ));
+
+        // Moving away below keep-open zone collapses cleanly after 320 ms grace
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(!st.poll_should_collapse((cx, 240), work.top, scale, t1, false));
+        assert!(st.poll_should_collapse(
+            (cx, 240),
+            work.top,
+            scale,
+            t1 + TOP_AUTO_HIDE_COLLAPSE_GRACE,
+            false
+        ));
+        assert!(!st.expanded);
     }
 
     #[test]

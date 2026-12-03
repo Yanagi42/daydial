@@ -2,6 +2,26 @@
 
 All notable changes to DayDial are documented in this file.
 
+## [0.2.1] - 2026-12-03
+
+Focused bugfix release hardening floating capsule **top-edge auto-hide** on single-monitor setups and long uninterrupted work sessions.
+
+### Fixes
+
+- **Top-Edge Auto-Hide Persistence During Nudges & Timers**
+  - Fixed a regression where enabling a pinned floating capsule with **Top-Edge Auto-Hide** stopped hiding once continuous screen time crossed the 60-minute stretch nudge threshold (`StretchAlert`), distraction nudge threshold (`DistractionAlert`), or an active focus timer.
+  - Pinned capsules with top-edge auto-hide enabled now always collapse cleanly into the color-coded 9 px top peek strip (emerald / amber / crimson) and expand on top-edge hover, while tray-only auto-surfaces (`visible = false`) continue to appear fully expanded for legibility.
+- **Auto-Hide Timer & Hover Reliability**
+  - Made `TIMER_TOP_AUTO_HIDE` synchronization idempotent and self-healing across collector updates, periodic ticks, config reloads, and DPI changes so polling can never remain permanently stopped after state transitions.
+  - Prevented a missed `WM_MOUSELEAVE` on layered windows from freezing collapse when a hover tooltip was open, added `WM_CAPTURECHANGED` handling to recover cleanly from interrupted drags, and aligned initial collapsed peek sizing with `PILL_W_MAX_DIP`.
+
+### Downloads
+
+- **`DayDial-Setup-0.2.1-x64.exe`** (Recommended): Per-user Windows installer (`%LOCALAPPDATA%\Programs\DayDial`, zero admin required).
+- **PowerShell One-Liner**: `irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex`
+- **`daydial-v0.2.1-windows-x64.zip`**: Portable archive with `daydial.exe` (`1.56 MiB`) and docs.
+- **`SHA256SUMS.txt`**: SHA-256 checksums for all release files.
+
 ## [0.2.0] - 2026-12-02
 
 Major UX & visual redesign shifting DayDial to a **tray-popover-first** experience with a calm, borderless visual hierarchy across every view.
