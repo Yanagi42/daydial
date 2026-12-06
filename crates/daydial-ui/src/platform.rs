@@ -38,7 +38,7 @@ use windows::Win32::System::ProcessStatus::{
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::Controls::Dialogs::{
@@ -58,6 +58,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const STARTUP_APPROVED_RUN_SUBKEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const AUTOSTART_NAME: PCWSTR = w!("DayDial");
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -983,10 +985,54 @@ pub fn is_other_app_fullscreen() -> bool {
     }
 }
 
+/// Parses the Windows Task Manager `StartupApproved\Run` binary value.
+/// Windows stores an even first byte (`0x02`, `0x06`, ...) for enabled entries and an odd
+/// first byte (`0x03`, `0x07`, ...) for user-disabled entries. Empty buffers default to enabled.
+pub fn is_startup_approved_enabled(bytes: &[u8]) -> bool {
+    bytes.first().is_none_or(|&b| (b & 0x01) == 0)
+}
+
+fn clear_startup_approved_override() {
+    // SAFETY:
+    // Operation: `RegOpenKeyExW`, `RegDeleteValueW`, and `RegCloseKey` on
+    // `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`.
+    // Contract (Win32 Registry API): static NUL-terminated subkey/value literals, valid writable
+    // `&mut hkey` out-slot, and `RegCloseKey` called only on an opened handle.
+    // Premises: `STARTUP_APPROVED_RUN_SUBKEY` and `AUTOSTART_NAME` are `'static` `PCWSTR` literals;
+    // `hkey` is closed before returning whenever `RegOpenKeyExW` returns `Ok`.
+    // Still holds: `hkey` is local and not aliased or closed early.
+    // Postcondition: removes any stale Task Manager disable override for `DayDial` if present;
+    // closes `hkey` without leaking handles.
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            STARTUP_APPROVED_RUN_SUBKEY,
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, AUTOSTART_NAME);
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
 pub fn is_autostart_enabled() -> bool {
+    // SAFETY:
+    // Operation: `RegGetValueW` size query on `HKCU\...\Run\DayDial`, followed by bounded
+    // `RegGetValueW` read into a 16-byte stack buffer on `HKCU\...\Explorer\StartupApproved\Run\DayDial`.
+    // Contract (Win32 `RegGetValueW`): static NUL-terminated subkey/value names; when `pvData` is
+    // `Some(ptr)`, `pcbData` must hold the writable byte capacity of `ptr` (16 bytes).
+    // Premises: `RUN_SUBKEY`, `STARTUP_APPROVED_RUN_SUBKEY`, and `AUTOSTART_NAME` are `'static`
+    // UTF-16 literals; `buf` is a live initialized `[u8; 16]` with `approved_sz = 16`.
+    // Still holds: `buf` lives for the entire synchronous call and is read only up to `approved_sz.min(16)`.
+    // Postcondition: returns `true` iff `Run\DayDial` is non-empty and not disabled in `StartupApproved\Run`.
     unsafe {
         let mut sz: u32 = 0;
-        RegGetValueW(
+        let run_present = RegGetValueW(
             HKEY_CURRENT_USER,
             RUN_SUBKEY,
             AUTOSTART_NAME,
@@ -996,12 +1042,44 @@ pub fn is_autostart_enabled() -> bool {
             Some(&mut sz),
         )
         .is_ok()
-            && sz > 2
+            && sz > 2;
+        if !run_present {
+            return false;
+        }
+
+        let mut buf = [0u8; 16];
+        let mut approved_sz = buf.len() as u32;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            STARTUP_APPROVED_RUN_SUBKEY,
+            AUTOSTART_NAME,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut approved_sz),
+        )
+        .is_ok()
+            && approved_sz > 0
+        {
+            return is_startup_approved_enabled(&buf[..(approved_sz as usize).min(buf.len())]);
+        }
+        true
     }
 }
 
 pub fn set_autostart_enabled(enabled: bool) -> bool {
-    unsafe {
+    // SAFETY:
+    // Operation: `RegOpenKeyExW`, `RegSetValueExW` / `RegDeleteValueW`, `slice::from_raw_parts`,
+    // and `RegCloseKey` on `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+    // Contract (Win32 Registry API & `std::slice::from_raw_parts`): `wide` is an initialized
+    // NUL-terminated `Vec<u16>` whose byte length `wide.len() * 2` fits in `isize`, aligned for `u8`,
+    // and valid for reads across `RegSetValueExW`; `hkey` is closed exactly once before returning.
+    // Premises: `RUN_SUBKEY` and `AUTOSTART_NAME` are `'static` UTF-16 literals; `wide` stays live
+    // across `RegSetValueExW` with no mutation; `RegCloseKey` runs on all paths after `RegOpenKeyExW` succeeds.
+    // Still holds: no intervening mutation or aliasing of `wide` or `hkey`.
+    // Postcondition: updates `HKCU\...\Run\DayDial` (treating `ERROR_FILE_NOT_FOUND` on delete as
+    // idempotent success), clears any stale `StartupApproved\Run\DayDial` override, and closes `hkey`.
+    let ok = unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
@@ -1029,7 +1107,11 @@ pub fn set_autostart_enabled(enabled: bool) -> bool {
         };
         let _ = RegCloseKey(hkey);
         ok
+    };
+    if ok {
+        clear_startup_approved_override();
     }
+    ok
 }
 
 // ============================================================================
@@ -1314,5 +1396,18 @@ mod tests {
         let (fx, fy, _, _) = popover_rect_near_tray(Some((300, 300)), work, monitor, 96.0, 416.0, 544.0);
         assert_eq!(fx, 1920 - 416 - 12);
         assert_eq!(fy, 1032 - 544 - 12);
+    }
+
+    #[test]
+    fn startup_approved_binary_parser_matches_windows_task_manager_flags() {
+        // Windows Task Manager enabled states (even leading byte: 0x02 / 0x06)
+        assert!(is_startup_approved_enabled(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(is_startup_approved_enabled(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(is_startup_approved_enabled(&[0x00]));
+        assert!(is_startup_approved_enabled(&[]));
+        // Windows Task Manager user-disabled states (odd leading byte: 0x03 / 0x07 / 0x01)
+        assert!(!is_startup_approved_enabled(&[0x03, 0, 0, 0, 0x12, 0x34, 0, 0, 0, 0, 0, 0]));
+        assert!(!is_startup_approved_enabled(&[0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!is_startup_approved_enabled(&[0x01]));
     }
 }

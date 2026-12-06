@@ -911,17 +911,27 @@ impl PanelHostState {
                 open_folder_in_explorer(&self.store.dir().root);
             }
             PanelAction::ToggleAutostart => {
-                let next = !is_autostart_enabled();
-                if set_autostart_enabled(next) {
+                if self.is_demo || self.self_test {
+                    let next = !self.snapshot.config.autostart;
                     self.snapshot.config.autostart = next;
-                    self.persist_config_and_sync();
-                    if next {
-                        self.show_toast("已开启开机自启");
+                    self.show_toast(if next {
+                        "演示模式：已切换自启预览（未写入注册表）"
                     } else {
-                        self.show_toast("已关闭开机自启");
-                    }
+                        "演示模式：已关闭自启预览（未写入注册表）"
+                    });
                 } else {
-                    self.show_toast("无法更新开机自启设置");
+                    let next = !is_autostart_enabled();
+                    if set_autostart_enabled(next) {
+                        self.snapshot.config.autostart = next;
+                        self.persist_config_and_sync();
+                        if next {
+                            self.show_toast("已开启开机自启");
+                        } else {
+                            self.show_toast("已关闭开机自启");
+                        }
+                    } else {
+                        self.show_toast("无法更新开机自启设置");
+                    }
                 }
             }
             PanelAction::SwitchToDemo | PanelAction::OpenDemo => {
@@ -1336,8 +1346,9 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
     // - UI thread: immediately create Win32 HWND + `ID2D1Factory` + software `WindowSurface`
     //   (~40 ms WARP setup), hiding both snapshot loading and DirectWrite/font init behind it.
     let load_thread = std::thread::spawn(move || {
-        let autostart_now = if demo { false } else { is_autostart_enabled() };
-        let cfg = if demo {
+        let read_only = demo || self_test;
+        let autostart_now = if read_only { false } else { is_autostart_enabled() };
+        let cfg = if read_only {
             store_bg.load_config()
         } else {
             store_bg.load_config_synced(autostart_now)

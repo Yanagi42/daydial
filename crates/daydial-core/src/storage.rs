@@ -659,6 +659,17 @@ impl DataStore {
         date: NaiveDate,
         include_rhythm: bool,
     ) -> DashboardSnapshot {
+        self.load_dashboard_snapshot_anchored(date, Local::now().date_naive(), include_rhythm)
+    }
+
+    /// Deterministic variant of `load_dashboard_snapshot` accepting an explicit `cap_today`
+    /// upper bound for Week/Month period rollups (used directly by clock-independent tests).
+    pub fn load_dashboard_snapshot_anchored(
+        &self,
+        date: NaiveDate,
+        cap_today: NaiveDate,
+        include_rhythm: bool,
+    ) -> DashboardSnapshot {
         let config = self.load_config();
         let rules_cfg = self.load_rules();
         let engine = RuleEngine::from_config(rules_cfg.clone());
@@ -729,7 +740,6 @@ impl DataStore {
             }
         };
 
-        let cap_today = Local::now().date_naive();
         let (period_week, period_month) = if include_rhythm {
             let (ws, we) = period_date_range(PeriodScope::Week, date, cap_today);
             let (ms, me) = period_date_range(PeriodScope::Month, date, cap_today);
@@ -1883,24 +1893,23 @@ mod tests {
             let segs = store.read_day_segments(d).unwrap();
             raw_days.insert(d, analyze_day(d, &segs, &engine, &cfg));
         }
-        let cap_today = Local::now().date_naive();
         let expected_week = crate::analytics::compute_period_summary(
             PeriodScope::Week,
             anchor,
-            cap_today,
+            anchor,
             &raw_days,
             &engine,
         );
         let expected_month = crate::analytics::compute_period_summary(
             PeriodScope::Month,
             anchor,
-            cap_today,
+            anchor,
             &raw_days,
             &engine,
         );
 
         // 1. Cold open populates cache with `period_detail` and matches ground truth bit-for-bit
-        let snap_cold = store.load_dashboard_snapshot(anchor, true);
+        let snap_cold = store.load_dashboard_snapshot_anchored(anchor, anchor, true);
         assert_eq!(snap_cold.period_week.as_ref().unwrap(), &expected_week);
         assert_eq!(snap_cold.period_month.as_ref().unwrap(), &expected_month);
 
@@ -1909,7 +1918,7 @@ mod tests {
         assert!(cache1.days.get("2026-12-02").and_then(|e| e.period_detail.as_ref()).is_some());
 
         // 2. Warm open reads from `DailyPeriodCache` and matches ground truth bit-for-bit
-        let snap_warm = store.load_dashboard_snapshot(anchor, true);
+        let snap_warm = store.load_dashboard_snapshot_anchored(anchor, anchor, true);
         assert_eq!(snap_warm.period_week.as_ref().unwrap(), &expected_week);
         assert_eq!(snap_warm.period_month.as_ref().unwrap(), &expected_month);
 
@@ -1920,7 +1929,7 @@ mod tests {
         }
         store.save_daily_cache(&legacy_cache).unwrap();
 
-        let snap_legacy = store.load_dashboard_snapshot(anchor, true);
+        let snap_legacy = store.load_dashboard_snapshot_anchored(anchor, anchor, true);
         assert_eq!(snap_legacy.period_week.as_ref().unwrap(), &expected_week);
         assert_eq!(snap_legacy.period_month.as_ref().unwrap(), &expected_month);
 
@@ -1943,7 +1952,7 @@ mod tests {
                 SegmentState::Active,
             )])
             .unwrap();
-        let snap_after_edit = store.load_dashboard_snapshot(anchor, true);
+        let snap_after_edit = store.load_dashboard_snapshot_anchored(anchor, anchor, true);
         let month_after = snap_after_edit.period_month.as_ref().unwrap();
         assert_eq!(month_after.active_secs, expected_month.active_secs + 1800);
         assert!(month_after.projects.iter().any(|p| p.name == "beta" && p.total_secs == 1800));
