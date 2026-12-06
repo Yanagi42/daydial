@@ -2,9 +2,10 @@
 //! and WIC offscreen `IWICBitmap` PNG encoder.
 //!
 //! CRITICAL ISOLATION GUARANTEE:
-//! `D2D1CreateFactory` and `DWriteCreateFactory` are loaded dynamically via `LoadLibraryW` +
-//! `GetProcAddress` so `d2d1.dll`, `dwrite.dll`, `d3d10warp.dll`, and `windowscodecs.dll` NEVER
-//! appear in `daydial.exe`'s static IAT and are NEVER loaded inside the 4–5 MB resident daemon!
+//! `D2D1CreateFactory` and `DWriteCreateFactory` are loaded dynamically via `LoadLibraryExW`
+//! (`LOAD_LIBRARY_SEARCH_SYSTEM32`) + `GetProcAddress` so `d2d1.dll`, `dwrite.dll`,
+//! `d3d10warp.dll`, and `windowscodecs.dll` NEVER appear in `daydial.exe`'s static IAT,
+//! are NEVER loaded inside the 4–5 MB resident daemon, and cannot be hijacked via DLL search order!
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,7 +17,7 @@ use std::ptr;
 
 use windows::core::{s, w, Error, Interface, Result, GUID, HRESULT, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{BOOL, GENERIC_WRITE, HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{FreeLibrary, BOOL, GENERIC_WRITE, HANDLE, HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -60,7 +61,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
 
@@ -93,41 +96,187 @@ type DWriteCreateFactoryFn = unsafe extern "system" fn(
     factory: *mut *mut c_void,
 ) -> HRESULT;
 
-unsafe fn create_d2d_factory_dynamic() -> Result<ID2D1Factory> {
-    let module = LoadLibraryW(w!("d2d1.dll"))?;
-    let proc = GetProcAddress(module, s!("D2D1CreateFactory"))
-        .ok_or_else(Error::from_win32)?;
-    let func: D2D1CreateFactoryFn = transmute(proc);
+fn create_d2d_factory_dynamic() -> Result<ID2D1Factory> {
+    // SAFETY:
+    // Operation: `LoadLibraryExW(w!("d2d1.dll"), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+    // Contract (Win32 `LoadLibraryExW`): `lpLibFileName` must be a valid NUL-terminated UTF-16
+    // string; `hFile` must be reserved/null (`HANDLE::default()`); `LOAD_LIBRARY_SEARCH_SYSTEM32`
+    // restricts resolution strictly to `%SystemRoot%\System32` (preventing DLL search-order hijacking).
+    // Premises: `w!("d2d1.dll")` is a `'static` NUL-terminated UTF-16 literal (type-system fact);
+    // `HANDLE::default()` is null.
+    // Still holds: arguments are passed directly with no intervening mutation.
+    // Postcondition: on `Ok(module)`, the process holds an owned reference count (+1) on `d2d1.dll`
+    // that must either be released with `FreeLibrary` on error or kept pinned on success for the
+    // lifetime of the returned COM factory.
+    let module = unsafe {
+        LoadLibraryExW(w!("d2d1.dll"), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)?
+    };
+
+    // SAFETY:
+    // Operation: `GetProcAddress(module, s!("D2D1CreateFactory"))`.
+    // Contract (Win32 `GetProcAddress`): `hModule` must be a valid loaded module handle and
+    // `lpProcName` must be a valid NUL-terminated ANSI string.
+    // Premises: `module` was returned by `LoadLibraryExW` above and has not been freed;
+    // `s!("D2D1CreateFactory")` is a `'static` NUL-terminated ASCII literal.
+    // Still holds: no `FreeLibrary` or unload occurs between `LoadLibraryExW` and this call.
+    // Postcondition: on `Some(proc)`, `proc` is a non-null code address inside system `d2d1.dll`.
+    let Some(proc) = (unsafe { GetProcAddress(module, s!("D2D1CreateFactory")) }) else {
+        let err = Error::from_win32();
+        // SAFETY:
+        // Operation: `FreeLibrary(module)`.
+        // Contract (Win32 `FreeLibrary`): `hLibModule` must be a valid handle obtained from
+        // `LoadLibrary*` with a matching reference count owned by this call.
+        // Premises: `module` came from `LoadLibraryExW` above and has not been freed yet.
+        // Still holds: reached only on immediate lookup failure before any COM object is created.
+        // Postcondition: balances the +1 module refcount acquired above; `module` is not used again.
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+        return Err(err);
+    };
+
+    // SAFETY:
+    // Operation: `transmute` from `unsafe extern "system" fn() -> isize` to `D2D1CreateFactoryFn`.
+    // Contract (Rust Reference `mem::transmute`): source and destination types must have identical
+    // size/alignment and compatible ABI, and the target symbol must match the declared C signature.
+    // Premises: both are non-null `extern "system"` function pointers (Rust Reference ABI/size);
+    // `proc` was resolved from `%SystemRoot%\System32\d2d1.dll` export `"D2D1CreateFactory"`, whose
+    // documented Win32 SDK (`d2d1.h`) signature is `HRESULT WINAPI D2D1CreateFactory(
+    // D2D1_FACTORY_TYPE, REFIID, CONST D2D1_FACTORY_OPTIONS*, void**)`.
+    // Still holds: `module` remains loaded and `proc` is immutable.
+    // Postcondition: `func` is a valid callable function pointer for `D2D1CreateFactory`.
+    let func: D2D1CreateFactoryFn =
+        unsafe { transmute::<unsafe extern "system" fn() -> isize, D2D1CreateFactoryFn>(proc) };
+
     let mut raw: *mut c_void = ptr::null_mut();
-    let hr = func(
-        D2D1_FACTORY_TYPE_SINGLE_THREADED,
-        &ID2D1Factory::IID,
-        ptr::null(),
-        &mut raw,
-    );
-    hr.ok()?;
+    // SAFETY:
+    // Operation: indirect FFI call `func(...)` (`D2D1CreateFactory`).
+    // Contract (Win32 `D2D1CreateFactory`): `riid` must point to a valid `GUID`, `pFactoryOptions`
+    // may be null (using defaults), and `ppIFactory` must be a valid writable pointer to `*mut c_void`.
+    // Premises: `func` was verified above; `&ID2D1Factory::IID` is a valid static `GUID` reference;
+    // `&mut raw` is a valid aligned stack slot exclusively borrowed for this call; `module` is loaded.
+    // Still holds: no intervening state change before the call.
+    // Postcondition: if `hr.is_ok()` and `!raw.is_null()`, `raw` holds a newly AddRef'd (+1)
+    // `ID2D1Factory` COM interface pointer owned by the caller.
+    let hr = unsafe {
+        func(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            &ID2D1Factory::IID,
+            ptr::null(),
+            &mut raw,
+        )
+    };
+    if let Err(err) = hr.ok() {
+        // SAFETY: `module` owns the +1 refcount from `LoadLibraryExW` above and factory creation
+        // failed, so releasing `module` balances the refcount with no live COM object referencing it.
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+        return Err(err);
+    }
     if raw.is_null() {
+        // SAFETY: `module` owns the +1 refcount from `LoadLibraryExW` above and `raw` is null,
+        // so no COM object exists to reference `d2d1.dll`; freeing balances the refcount.
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
         return Err(Error::from_hresult(HRESULT(0x8000_4003u32 as i32))); // E_POINTER
     }
-    Ok(ID2D1Factory::from_raw(raw))
+
+    // SAFETY:
+    // Operation: `ID2D1Factory::from_raw(raw)`.
+    // Contract (`windows::core::Interface::from_raw`): `raw` must be a non-null, properly aligned
+    // COM interface pointer implementing `ID2D1Factory` with an owned +1 reference count.
+    // Premises: `D2D1CreateFactory` returned `SUCCEEDED(hr)` with `&ID2D1Factory::IID` (Win32 SDK
+    // contract); the `raw.is_null()` runtime check rejected null; `module` is intentionally kept
+    // loaded (not freed) so `d2d1.dll` vtables remain mapped for the entire lifetime of the factory.
+    // Still holds: `raw` has not been aliased or released since `func` wrote it.
+    // Postcondition: ownership of the +1 COM reference count transfers to the returned `ID2D1Factory`,
+    // which will call `IUnknown::Release` on `Drop`.
+    Ok(unsafe { ID2D1Factory::from_raw(raw) })
 }
 
-unsafe fn create_dwrite_factory_dynamic() -> Result<IDWriteFactory> {
-    let module = LoadLibraryW(w!("dwrite.dll"))?;
-    let proc = GetProcAddress(module, s!("DWriteCreateFactory"))
-        .ok_or_else(Error::from_win32)?;
-    let func: DWriteCreateFactoryFn = transmute(proc);
+fn create_dwrite_factory_dynamic() -> Result<IDWriteFactory> {
+    // SAFETY:
+    // Operation: `LoadLibraryExW(w!("dwrite.dll"), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+    // Contract (Win32 `LoadLibraryExW`): `lpLibFileName` must be a valid NUL-terminated UTF-16
+    // string; `hFile` must be null; `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts lookup strictly to
+    // `%SystemRoot%\System32` (preventing DLL search-order hijacking).
+    // Premises: `w!("dwrite.dll")` is a `'static` NUL-terminated UTF-16 literal; `HANDLE::default()` is null.
+    // Still holds: arguments are passed directly with no intervening mutation.
+    // Postcondition: on `Ok(module)`, this call owns a +1 reference count on `dwrite.dll`.
+    let module = unsafe {
+        LoadLibraryExW(w!("dwrite.dll"), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)?
+    };
+
+    // SAFETY:
+    // Operation: `GetProcAddress(module, s!("DWriteCreateFactory"))`.
+    // Contract (Win32 `GetProcAddress`): `hModule` must be a valid loaded module handle and
+    // `lpProcName` must be a valid NUL-terminated ANSI string.
+    // Premises: `module` was returned by `LoadLibraryExW` above and has not been freed;
+    // `s!("DWriteCreateFactory")` is a `'static` NUL-terminated ASCII literal.
+    // Still holds: no unload occurs between `LoadLibraryExW` and this call.
+    // Postcondition: on `Some(proc)`, `proc` is a non-null code address inside system `dwrite.dll`.
+    let Some(proc) = (unsafe { GetProcAddress(module, s!("DWriteCreateFactory")) }) else {
+        let err = Error::from_win32();
+        // SAFETY: `module` owns the +1 refcount from `LoadLibraryExW` above and no COM object was
+        // created, so `FreeLibrary` balances the refcount; `module` is not used again.
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+        return Err(err);
+    };
+
+    // SAFETY:
+    // Operation: `transmute` from `unsafe extern "system" fn() -> isize` to `DWriteCreateFactoryFn`.
+    // Contract (Rust Reference `mem::transmute`): identical pointer size/alignment/ABI and exact
+    // match with the target symbol's C signature.
+    // Premises: both are non-null `extern "system"` function pointers; `proc` was resolved from
+    // `%SystemRoot%\System32\dwrite.dll` export `"DWriteCreateFactory"`, whose documented Win32 SDK
+    // (`dwrite.h`) signature is `HRESULT WINAPI DWriteCreateFactory(DWRITE_FACTORY_TYPE, REFIID, IUnknown**)`.
+    // Still holds: `module` remains loaded and `proc` is immutable.
+    // Postcondition: `func` is a valid callable function pointer for `DWriteCreateFactory`.
+    let func: DWriteCreateFactoryFn =
+        unsafe { transmute::<unsafe extern "system" fn() -> isize, DWriteCreateFactoryFn>(proc) };
+
     let mut raw: *mut c_void = ptr::null_mut();
-    let hr = func(
-        DWRITE_FACTORY_TYPE_SHARED,
-        &IDWriteFactory::IID,
-        &mut raw,
-    );
-    hr.ok()?;
+    // SAFETY:
+    // Operation: indirect FFI call `func(...)` (`DWriteCreateFactory`).
+    // Contract (Win32 `DWriteCreateFactory`): `iid` must point to a valid `GUID` and `factory`
+    // must be a valid writable pointer to `*mut c_void`.
+    // Premises: `func` was verified above; `&IDWriteFactory::IID` is a valid static `GUID`;
+    // `&mut raw` is a valid aligned stack slot exclusively borrowed for this call; `module` is loaded.
+    // Still holds: no intervening state change before the call.
+    // Postcondition: if `hr.is_ok()` and `!raw.is_null()`, `raw` holds a newly AddRef'd (+1)
+    // `IDWriteFactory` COM interface pointer owned by the caller.
+    let hr = unsafe { func(DWRITE_FACTORY_TYPE_SHARED, &IDWriteFactory::IID, &mut raw) };
+    if let Err(err) = hr.ok() {
+        // SAFETY: `module` owns the +1 refcount from `LoadLibraryExW` above and factory creation
+        // failed, so `FreeLibrary` balances the refcount with no live COM object referencing it.
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+        return Err(err);
+    }
     if raw.is_null() {
+        // SAFETY: `module` owns the +1 refcount from `LoadLibraryExW` above and `raw` is null,
+        // so freeing balances the refcount with no live COM object referencing `dwrite.dll`.
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
         return Err(Error::from_hresult(HRESULT(0x8000_4003u32 as i32)));
     }
-    Ok(IDWriteFactory::from_raw(raw))
+
+    // SAFETY:
+    // Operation: `IDWriteFactory::from_raw(raw)`.
+    // Contract (`windows::core::Interface::from_raw`): `raw` must be a non-null, properly aligned
+    // COM interface pointer implementing `IDWriteFactory` with an owned +1 reference count.
+    // Premises: `DWriteCreateFactory` returned `SUCCEEDED(hr)` with `&IDWriteFactory::IID`;
+    // the `raw.is_null()` runtime check rejected null; `module` is intentionally kept loaded so
+    // `dwrite.dll` vtables stay mapped for the entire lifetime of the returned factory.
+    // Still holds: `raw` has not been aliased or released since `func` wrote it.
+    // Postcondition: ownership of the +1 COM reference count transfers to the returned `IDWriteFactory`.
+    Ok(unsafe { IDWriteFactory::from_raw(raw) })
 }
 
 // ============================================================================
@@ -394,11 +543,9 @@ pub struct D2DFactories {
     ring_arc_cache: RefCell<RingArcCache>,
 }
 
-/// Dynamically loads `d2d1.dll` and creates a single-threaded `ID2D1Factory` (zero static IAT).
+/// Dynamically loads `d2d1.dll` from `System32` and creates a single-threaded `ID2D1Factory` (zero static IAT).
 pub fn create_d2d_factory() -> Result<ID2D1Factory> {
-    // SAFETY: `create_d2d_factory_dynamic` loads `d2d1.dll` via `LoadLibraryW` + `GetProcAddress`
-    // and validates both the returned `HRESULT` and non-null COM output pointer before `from_raw`.
-    unsafe { create_d2d_factory_dynamic() }
+    create_d2d_factory_dynamic()
 }
 
 /// Thread-transferable DirectWrite factory + prewarmed typography palette built on a background
@@ -418,8 +565,7 @@ unsafe impl Send for SendDWriteInit {}
 /// DirectWrite's shared font-face/CJK-fallback shaping tables on a background thread,
 /// hiding font file & fallback resolution behind `WindowSurface` creation on the UI thread.
 pub fn init_dwrite_and_fonts_bg() -> Result<SendDWriteInit> {
-    // SAFETY: `create_dwrite_factory_dynamic` validates HRESULT and pointer before `from_raw`.
-    let dwrite = unsafe { create_dwrite_factory_dynamic()? };
+    let dwrite = create_dwrite_factory_dynamic()?;
     let fonts = Fonts::new_from_dwrite(&dwrite, true)?;
     fonts.prewarm_dwrite_shaping(&dwrite);
     Ok(SendDWriteInit { dwrite, fonts })
@@ -475,12 +621,9 @@ impl D2DFactories {
     }
 
     pub fn new() -> Result<Self> {
-        // SAFETY: Both dynamic loaders validate `HRESULT` and non-null COM output pointers.
-        unsafe {
-            let d2d = create_d2d_factory_dynamic()?;
-            let dwrite = create_dwrite_factory_dynamic()?;
-            Ok(Self::from_parts(d2d, dwrite))
-        }
+        let d2d = create_d2d_factory_dynamic()?;
+        let dwrite = create_dwrite_factory_dynamic()?;
+        Ok(Self::from_parts(d2d, dwrite))
     }
 
     pub fn clear_caches(&self) {

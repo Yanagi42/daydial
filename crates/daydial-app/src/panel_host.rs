@@ -596,6 +596,7 @@ impl PanelHostState {
             }
             snap.config.theme = theme;
             snap.config.privacy_mode = privacy;
+            snap.config.autostart = is_autostart_enabled();
             Self::reclassify_live_segment_in_memory(&mut snap);
             self.snapshot = snap;
         }
@@ -606,6 +607,7 @@ impl PanelHostState {
         self.snapshot.config.theme = self.view.theme_mode;
         self.snapshot.config.privacy_mode = self.view.privacy_mode;
         if !self.is_demo && !self.self_test {
+            self.snapshot.config.autostart = is_autostart_enabled();
             let _ = self.store.save_config(&self.snapshot.config);
             broadcast_config_sync(self.hwnd);
         }
@@ -1246,7 +1248,8 @@ unsafe extern "system" fn panel_wndproc(
         WM_APP_SYNC_CONFIG => {
             with_panel(|p| {
                 if !p.is_demo {
-                    let cfg = p.store.load_config();
+                    let mut cfg = p.store.load_config();
+                    cfg.autostart = is_autostart_enabled();
                     p.view.theme_mode = cfg.theme;
                     p.view.privacy_mode = cfg.privacy_mode;
                     p.snapshot.config = cfg;
@@ -1333,7 +1336,12 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
     // - UI thread: immediately create Win32 HWND + `ID2D1Factory` + software `WindowSurface`
     //   (~40 ms WARP setup), hiding both snapshot loading and DirectWrite/font init behind it.
     let load_thread = std::thread::spawn(move || {
-        let cfg = store_bg.load_config();
+        let autostart_now = if demo { false } else { is_autostart_enabled() };
+        let cfg = if demo {
+            store_bg.load_config()
+        } else {
+            store_bg.load_config_synced(autostart_now)
+        };
         let theme = opt_theme.unwrap_or(cfg.theme);
         let privacy = opt_privacy.unwrap_or(cfg.privacy_mode);
         let date = opt_date.unwrap_or_else(|| {
@@ -1349,7 +1357,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             let mut s = store_bg.load_dashboard_snapshot(date, true);
             s.config.theme = theme;
             s.config.privacy_mode = privacy;
-            s.config.autostart = is_autostart_enabled();
+            s.config.autostart = autostart_now;
             s
         };
         let dwrite_init = init_dwrite_and_fonts_bg();

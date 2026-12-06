@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 use daydial_core::model::DockAnchor;
 use windows::core::{s, w, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT,
-    RECT,
+    BOOL, CloseHandle, FreeLibrary, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS,
+    ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -27,7 +27,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Memory::{
     GetProcessHeap, GlobalAlloc, GlobalLock, GlobalUnlock, HeapCompact, GMEM_MOVEABLE, HEAP_FLAGS,
 };
@@ -176,17 +178,38 @@ static DWM_SET_ATTR_FN: OnceLock<Option<usize>> = OnceLock::new();
 
 fn resolve_dwm_set_window_attribute() -> Option<DwmSetWindowAttributeFn> {
     let addr = *DWM_SET_ATTR_FN.get_or_init(|| {
-        // SAFETY: `LoadLibraryW` loads system `dwmapi.dll` on demand (keeping it out of daemon/CLI
-        // static IAT); `GetProcAddress` looks up the documented `DwmSetWindowAttribute` export.
-        // The module remains loaded for process lifetime, so the cached function pointer stays valid.
+        // SAFETY:
+        // Operation: `LoadLibraryExW(w!("dwmapi.dll"), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)`,
+        // `GetProcAddress(module, s!("DwmSetWindowAttribute"))`, and `FreeLibrary(module)` on lookup miss.
+        // Contract (Win32 `LoadLibraryExW` / `GetProcAddress` / `FreeLibrary`): NUL-terminated static
+        // literals and null reserved `hFile`; `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts resolution strictly
+        // to `%SystemRoot%\System32` to prevent DLL search-order hijacking.
+        // Premises: `w!("dwmapi.dll")` and `s!("DwmSetWindowAttribute")` are `'static` literals;
+        // `module` is valid when `LoadLibraryExW` returns `Ok`.
+        // Still holds: no unload happens before `GetProcAddress`; `FreeLibrary` is called only if lookup fails.
+        // Postcondition: on `Some(addr)`, `addr != 0` and `dwmapi.dll` remains pinned for process lifetime
+        // so the cached function pointer stays valid.
         unsafe {
-            let module = LoadLibraryW(w!("dwmapi.dll")).ok()?;
-            let proc = GetProcAddress(module, s!("DwmSetWindowAttribute"))?;
+            let module = LoadLibraryExW(
+                w!("dwmapi.dll"),
+                HANDLE::default(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .ok()?;
+            let Some(proc) = GetProcAddress(module, s!("DwmSetWindowAttribute")) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
             Some(proc as usize)
         }
     });
-    // SAFETY: `addr` was returned by `GetProcAddress(dwmapi.dll, "DwmSetWindowAttribute")`, whose
-    // ABI matches `DwmSetWindowAttributeFn` (`HRESULT WINAPI (HWND, DWORD, LPCVOID, DWORD)`).
+    // SAFETY:
+    // Operation: `transmute::<usize, DwmSetWindowAttributeFn>(p)`.
+    // Contract: `p` must be a non-null code pointer matching `DwmSetWindowAttributeFn`'s ABI.
+    // Premises: `DWM_SET_ATTR_FN` stores only a non-null `FARPROC` from system `dwmapi.dll`'s
+    // `DwmSetWindowAttribute` (`HRESULT WINAPI (HWND, DWORD, LPCVOID, DWORD)`), and the module is never freed.
+    // Still holds: `OnceLock` value is immutable and `dwmapi.dll` remains loaded for process lifetime.
+    // Postcondition: returns a valid callable function pointer.
     addr.map(|p| unsafe { transmute::<usize, DwmSetWindowAttributeFn>(p) })
 }
 
@@ -849,16 +872,37 @@ static GET_SAVE_FILE_NAME_FN: OnceLock<Option<usize>> = OnceLock::new();
 
 fn resolve_get_save_file_name_w() -> Option<GetSaveFileNameWFn> {
     let addr = *GET_SAVE_FILE_NAME_FN.get_or_init(|| {
-        // SAFETY: `LoadLibraryW` loads `comdlg32.dll` only when the user actually opens a Save
-        // dialog, removing `comdlg32.dll` + transitive `comctl32.dll` from daemon/CLI/panel static IAT.
+        // SAFETY:
+        // Operation: `LoadLibraryExW(w!("comdlg32.dll"), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)`,
+        // `GetProcAddress(module, s!("GetSaveFileNameW"))`, and `FreeLibrary(module)` on lookup miss.
+        // Contract (Win32 `LoadLibraryExW` / `GetProcAddress` / `FreeLibrary`): NUL-terminated static
+        // literals and null reserved `hFile`; `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts lookup strictly
+        // to `%SystemRoot%\System32` (preventing DLL hijacking) while keeping `comdlg32.dll` out of static IAT.
+        // Premises: `w!("comdlg32.dll")` and `s!("GetSaveFileNameW")` are `'static` literals;
+        // `module` is valid when `LoadLibraryExW` returns `Ok`.
+        // Still holds: no unload occurs before `GetProcAddress`; `FreeLibrary` is called only on lookup miss.
+        // Postcondition: on `Some(addr)`, `addr != 0` and `comdlg32.dll` stays pinned for process lifetime.
         unsafe {
-            let module = LoadLibraryW(w!("comdlg32.dll")).ok()?;
-            let proc = GetProcAddress(module, s!("GetSaveFileNameW"))?;
+            let module = LoadLibraryExW(
+                w!("comdlg32.dll"),
+                HANDLE::default(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .ok()?;
+            let Some(proc) = GetProcAddress(module, s!("GetSaveFileNameW")) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
             Some(proc as usize)
         }
     });
-    // SAFETY: `addr` was returned by `GetProcAddress(comdlg32.dll, "GetSaveFileNameW")`, matching
-    // `BOOL WINAPI GetSaveFileNameW(LPOPENFILENAMEW)`.
+    // SAFETY:
+    // Operation: `transmute::<usize, GetSaveFileNameWFn>(p)`.
+    // Contract: `p` must be a non-null code pointer matching `BOOL WINAPI GetSaveFileNameW(LPOPENFILENAMEW)`.
+    // Premises: `GET_SAVE_FILE_NAME_FN` stores only a non-null `FARPROC` from system `comdlg32.dll`,
+    // and the module remains pinned for process lifetime.
+    // Still holds: `OnceLock` is immutable and `comdlg32.dll` is never unloaded.
+    // Postcondition: returns a valid callable function pointer.
     addr.map(|p| unsafe { transmute::<usize, GetSaveFileNameWFn>(p) })
 }
 
@@ -980,7 +1024,8 @@ pub fn set_autostart_enabled(enabled: bool) -> bool {
                 false
             }
         } else {
-            RegDeleteValueW(hkey, AUTOSTART_NAME).is_ok()
+            let err = RegDeleteValueW(hkey, AUTOSTART_NAME);
+            err.is_ok() || err == ERROR_FILE_NOT_FOUND
         };
         let _ = RegCloseKey(hkey);
         ok

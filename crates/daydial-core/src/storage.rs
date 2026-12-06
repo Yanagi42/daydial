@@ -161,6 +161,18 @@ impl DataStore {
         load_json_with_backup(&self.dir.config_path(), AppConfig::default)
     }
 
+    /// Load `config.json` and reconcile `autostart` against the authoritative OS startup state.
+    /// Persists the updated `config.json` only when `autostart` actually differed (preventing
+    /// installer-configured HKCU Run entries or Task Manager toggles from drifting out of sync
+    /// with `config.json`).
+    pub fn load_config_synced(&self, os_autostart_enabled: bool) -> AppConfig {
+        let mut cfg = self.load_config();
+        if cfg.reconcile_autostart(os_autostart_enabled) {
+            let _ = self.save_config(&cfg);
+        }
+        cfg
+    }
+
     pub fn save_config(&self, cfg: &AppConfig) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -1323,6 +1335,47 @@ mod tests {
     }
 
     #[test]
+    fn config_autostart_reconciles_with_authoritative_os_state() {
+        let tmp = TempDirGuard::new("cfg_autostart");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+
+        // 1. Fresh directory + OS autostart OFF -> does not spuriously create config.json
+        let cfg = store.load_config_synced(false);
+        assert!(!cfg.autostart);
+        assert!(!store.dir().config_path().exists());
+
+        // 2. Fresh directory + OS autostart ON (e.g. Inno Setup wrote HKCU Run) -> persists true
+        let cfg = store.load_config_synced(true);
+        assert!(cfg.autostart);
+        assert!(store.dir().config_path().exists());
+        assert!(store.load_config().autostart);
+
+        // 3. Existing config.json with autostart=false + OS autostart ON -> reconciles & preserves fields
+        let mut drifted = AppConfig::default();
+        drifted.theme = ThemeMode::Obsidian;
+        drifted.privacy_mode = true;
+        drifted.autostart = false;
+        store.save_config(&drifted).unwrap();
+
+        let synced_on = store.load_config_synced(true);
+        assert!(synced_on.autostart);
+        assert_eq!(synced_on.theme, ThemeMode::Obsidian);
+        assert!(synced_on.privacy_mode);
+        assert!(store.load_config().autostart);
+
+        // 4. Already in sync -> reconcile_autostart reports false (no redundant write)
+        let mut already = store.load_config();
+        assert!(!already.reconcile_autostart(true));
+
+        // 5. OS autostart disabled externally (e.g. Task Manager) -> reconciles back to false
+        let synced_off = store.load_config_synced(false);
+        assert!(!synced_off.autostart);
+        assert_eq!(synced_off.theme, ThemeMode::Obsidian);
+        assert!(synced_off.privacy_mode);
+        assert!(!store.load_config().autostart);
+    }
+
+    #[test]
     fn jsonl_skips_corrupt_and_partial_lines_and_supports_incremental_tail() {
         let tmp = TempDirGuard::new("jsonl");
         let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
@@ -1830,10 +1883,21 @@ mod tests {
             let segs = store.read_day_segments(d).unwrap();
             raw_days.insert(d, analyze_day(d, &segs, &engine, &cfg));
         }
-        let expected_week =
-            crate::analytics::compute_period_summary(PeriodScope::Week, anchor, anchor, &raw_days, &engine);
-        let expected_month =
-            crate::analytics::compute_period_summary(PeriodScope::Month, anchor, anchor, &raw_days, &engine);
+        let cap_today = Local::now().date_naive();
+        let expected_week = crate::analytics::compute_period_summary(
+            PeriodScope::Week,
+            anchor,
+            cap_today,
+            &raw_days,
+            &engine,
+        );
+        let expected_month = crate::analytics::compute_period_summary(
+            PeriodScope::Month,
+            anchor,
+            cap_today,
+            &raw_days,
+            &engine,
+        );
 
         // 1. Cold open populates cache with `period_detail` and matches ground truth bit-for-bit
         let snap_cold = store.load_dashboard_snapshot(anchor, true);

@@ -790,6 +790,20 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Reconciles the persisted `autostart` field with the authoritative OS startup
+    /// registration state (e.g. Windows `HKCU\...\Run`). Returns `true` if `self.autostart`
+    /// differed and was updated.
+    pub fn reconcile_autostart(&mut self, os_enabled: bool) -> bool {
+        if self.autostart != os_enabled {
+            self.autostart = os_enabled;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Zero-regex rule definition (`<data_dir>/rules.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatchRule {

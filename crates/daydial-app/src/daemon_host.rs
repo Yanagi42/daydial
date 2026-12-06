@@ -1309,7 +1309,8 @@ impl DaemonState {
         }
     }
 
-    fn save_config_and_broadcast(&self) {
+    fn save_config_and_broadcast(&mut self) {
+        self.config.autostart = is_autostart_enabled();
         let _ = self.store.save_config(&self.config);
         broadcast_config_sync(self.hwnd);
     }
@@ -1702,7 +1703,7 @@ unsafe extern "system" fn capsule_wndproc(
         }
         WM_APP_SYNC_CONFIG => {
             with_daemon(|d| {
-                d.config = d.store.load_config();
+                d.config = d.store.load_config_synced(is_autostart_enabled());
                 if let Some(c) = &d.collector {
                     c.reload_config(d.config.clone());
                 }
@@ -2158,7 +2159,11 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
         let _ = store.ensure_dirs();
     }
 
-    let mut config = store.load_config();
+    let mut config = if opts.demo {
+        store.load_config()
+    } else {
+        store.load_config_synced(is_autostart_enabled())
+    };
     if let Some(t) = opts.theme {
         config.theme = t;
     }
