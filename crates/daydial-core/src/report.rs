@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 
 use crate::analytics::{format_hhmm, format_time_window};
 use crate::model::{
-    ActivitySegment, Category, DaySummary, HeatmapDay, LanguageMode, ReportScope, ReportVerbosity,
-    RhythmSummary,
+    ActivitySegment, Category, DaySummary, HeatmapDay, LanguageMode, PeriodSummary, ReportScope,
+    ReportVerbosity, RhythmSummary,
 };
 use crate::privacy::Redactor;
 
@@ -678,9 +678,9 @@ fn pct(part: u32, total: u32) -> u8 {
 
 /// Export raw segments as RFC 4180 CSV, strictly respecting Privacy Mode (`redactor`).
 pub fn export_segments_csv(segments: &[ActivitySegment], redactor: &mut Redactor) -> String {
-    let mut out = String::with_capacity(segments.len() * 128 + 96);
+    let mut out = String::with_capacity(segments.len() * 128 + 112);
     out.push_str(
-        "start_unix,end_unix,duration_secs,app,name,category,project,domain,state,title\n",
+        "start_unix,end_unix,duration_secs,app,name,category,project,domain,state,title,note,manual\n",
     );
     let privacy = redactor.is_enabled();
     for seg in segments {
@@ -695,7 +695,7 @@ pub fn export_segments_csv(segments: &[ActivitySegment], redactor: &mut Redactor
         out.push(',');
         push_csv_escaped(&mut out, &eff.name);
         out.push(',');
-        push_csv_escaped(&mut out, cat.id());
+        push_csv_escaped(&mut out, eff.cat_id.as_deref().unwrap_or_else(|| cat.id()));
         out.push(',');
         push_csv_escaped(&mut out, eff.proj.as_deref().unwrap_or(""));
         out.push(',');
@@ -704,6 +704,10 @@ pub fn export_segments_csv(segments: &[ActivitySegment], redactor: &mut Redactor
         push_csv_escaped(&mut out, eff.state.as_snake_str());
         out.push(',');
         push_csv_escaped(&mut out, &eff.title);
+        out.push(',');
+        push_csv_escaped(&mut out, eff.note.as_deref().unwrap_or(""));
+        out.push(',');
+        out.push_str(if eff.manual { "true" } else { "false" });
         out.push('\n');
     }
     out
@@ -734,6 +738,250 @@ pub fn export_day_json(day: &DaySummary, redactor: &mut Redactor) -> String {
     } else {
         serde_json::to_string_pretty(day).unwrap_or_else(|_| "{}".into())
     }
+}
+
+/// Export `PeriodSummary` (Week / Month / Custom range) as formatted JSON, strictly respecting Privacy Mode.
+pub fn export_period_json(period: &PeriodSummary, redactor: &mut Redactor) -> String {
+    if redactor.is_enabled() {
+        let redacted = redactor.redact_period_summary(period);
+        serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| "{}".into())
+    } else {
+        serde_json::to_string_pretty(period).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+/// Generate a Markdown focus report for an arbitrary inclusive date range (`PeriodSummary`).
+/// Strictly respects `redactor` whenever Privacy Mode is enabled.
+pub fn generate_range_markdown_report(
+    period: &PeriodSummary,
+    style: ReportStyle,
+    redactor: &mut Redactor,
+    lang: LanguageMode,
+) -> String {
+    let eff: Cow<'_, PeriodSummary> = if redactor.is_enabled() {
+        Cow::Owned(redactor.redact_period_summary(period))
+    } else {
+        Cow::Borrowed(period)
+    };
+    let is_en = matches!(lang, LanguageMode::En);
+    let priv_tag = if redactor.is_enabled() {
+        if is_en {
+            " [Privacy Mode]"
+        } else {
+            " [隐私脱敏]"
+        }
+    } else {
+        ""
+    };
+
+    let mut out = String::with_capacity(1024);
+    let deep_pct = pct(eff.deep_focus_secs, eff.active_secs);
+    let avg_active = if eff.active_days > 0 {
+        eff.active_secs / eff.active_days
+    } else {
+        0
+    };
+    let avg_deep = if eff.active_days > 0 {
+        eff.deep_focus_secs / eff.active_days
+    } else {
+        0
+    };
+
+    if is_en {
+        let _ = writeln!(
+            out,
+            "# Focus Range Report · {} – {}{priv_tag}\n",
+            eff.start_date, eff.end_date
+        );
+        if eff.active_secs == 0 {
+            let _ = writeln!(out, "No tracked activity recorded in this date range.");
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "- **Span**: {} active / {} total days · **Active**: {} (avg {}/day) · **Deep Focus**: {} ({deep_pct}%, avg {}/day)",
+            eff.active_days,
+            eff.days_count,
+            format_duration(eff.active_secs),
+            format_duration(avg_active),
+            format_duration(eff.deep_focus_secs),
+            format_duration(avg_deep),
+        );
+        if let Some(ref best) = eff.longest_deep_block {
+            let date_lbl = eff.longest_deep_date.as_deref().unwrap_or(&eff.end_date);
+            let win = format_time_window(best.start_sod, best.end_sod);
+            let proj_part = best
+                .primary_project
+                .as_deref()
+                .map(|p| format!(" ({p})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "- **Longest Deep Block**: {} on {date_lbl} ({win}){proj_part} · **Switches**: {} ({} interruptions)",
+                format_duration_badge(best.focus_secs),
+                eff.context_switches,
+                eff.focus_interruptions
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "- **Context Switches**: {} ({} interruptions)",
+                eff.context_switches, eff.focus_interruptions
+            );
+        }
+        if !eff.projects.is_empty() {
+            let limit = match style {
+                ReportStyle::Compact => 4,
+                ReportStyle::Standard => 6,
+                ReportStyle::Detailed => 10,
+            };
+            let _ = writeln!(out, "\n## Projects\n");
+            for p in eff.projects.iter().take(limit) {
+                let srcs = if p.sources.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", p.sources.join(" / "))
+                };
+                let _ = writeln!(
+                    out,
+                    "- **{}** — {} ({}%, Deep {}){srcs}",
+                    p.name,
+                    format_duration(p.total_secs),
+                    p.share_pct,
+                    format_duration(p.deep_secs),
+                );
+            }
+        }
+        if style != ReportStyle::Compact && !eff.daily_bars.is_empty() {
+            let _ = writeln!(out, "\n## Daily Breakdown\n");
+            let _ = writeln!(out, "| Date | Active | Deep Focus | Distraction |");
+            let _ = writeln!(out, "|---|---:|---:|---:|");
+            for bar in &eff.daily_bars {
+                if bar.active_secs == 0 && eff.daily_bars.len() > 14 {
+                    continue;
+                }
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} |",
+                    bar.date,
+                    format_duration(bar.active_secs),
+                    format_duration(bar.deep_secs),
+                    format_duration(bar.distraction_secs),
+                );
+            }
+        }
+        if style == ReportStyle::Detailed && !eff.apps.is_empty() {
+            let _ = writeln!(out, "\n## Top Apps & Sites\n");
+            for a in eff.apps.iter().take(8) {
+                let _ = writeln!(
+                    out,
+                    "- **{}** — {} ({}, {} switches)",
+                    a.display_name,
+                    format_duration(a.total_secs),
+                    a.category.label_en(),
+                    a.switches
+                );
+            }
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "# 专注区间复盘 · {} – {}{priv_tag}\n",
+            eff.start_date, eff.end_date
+        );
+        if eff.active_secs == 0 {
+            let _ = writeln!(out, "该日期区间暂无活动记录。");
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "- **区间概览**：活跃 {} / {} 天 · **总活跃**：{}（日均 {}）· **深度专注**：{}（{deep_pct}%，日均 {}）",
+            eff.active_days,
+            eff.days_count,
+            format_duration(eff.active_secs),
+            format_duration(avg_active),
+            format_duration(eff.deep_focus_secs),
+            format_duration(avg_deep),
+        );
+        if let Some(ref best) = eff.longest_deep_block {
+            let date_lbl = eff.longest_deep_date.as_deref().unwrap_or(&eff.end_date);
+            let win = format_time_window(best.start_sod, best.end_sod);
+            let proj_part = best
+                .primary_project
+                .as_deref()
+                .map(|p| format!("（{p}）"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "- **最长连续深度块**：{}（{date_lbl} {win}）{proj_part} · **上下文切换**：{} 次（分心打断 {} 次）",
+                format_duration_badge(best.focus_secs),
+                eff.context_switches,
+                eff.focus_interruptions
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "- **上下文切换**：{} 次（分心打断 {} 次）",
+                eff.context_switches, eff.focus_interruptions
+            );
+        }
+        if !eff.projects.is_empty() {
+            let limit = match style {
+                ReportStyle::Compact => 4,
+                ReportStyle::Standard => 6,
+                ReportStyle::Detailed => 10,
+            };
+            let _ = writeln!(out, "\n## 项目投入\n");
+            for p in eff.projects.iter().take(limit) {
+                let srcs = if p.sources.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", p.sources.join(" / "))
+                };
+                let _ = writeln!(
+                    out,
+                    "- **{}** — {}（占 {}%，深度 {}）{srcs}",
+                    p.name,
+                    format_duration(p.total_secs),
+                    p.share_pct,
+                    format_duration(p.deep_secs),
+                );
+            }
+        }
+        if style != ReportStyle::Compact && !eff.daily_bars.is_empty() {
+            let _ = writeln!(out, "\n## 逐日明细\n");
+            let _ = writeln!(out, "| 日期 | 活跃时长 | 深度专注 | 分心时长 |");
+            let _ = writeln!(out, "|---|---:|---:|---:|");
+            for bar in &eff.daily_bars {
+                if bar.active_secs == 0 && eff.daily_bars.len() > 14 {
+                    continue;
+                }
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} |",
+                    bar.date,
+                    format_duration(bar.active_secs),
+                    format_duration(bar.deep_secs),
+                    format_duration(bar.distraction_secs),
+                );
+            }
+        }
+        if style == ReportStyle::Detailed && !eff.apps.is_empty() {
+            let _ = writeln!(out, "\n## 高频应用与站点\n");
+            for a in eff.apps.iter().take(8) {
+                let _ = writeln!(
+                    out,
+                    "- **{}** — {}（{}，切换 {} 次）",
+                    a.display_name,
+                    format_duration(a.total_secs),
+                    a.category.label_zh(),
+                    a.switches
+                );
+            }
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -872,6 +1120,9 @@ mod tests {
                 dom: Some("internal.secret.dev".into()),
                 src: None,
                 cat: Some(Category::ResearchWeb),
+                cat_id: None,
+                note: Some("secret-board-note".into()),
+                manual: false,
                 state: SegmentState::Active,
             }],
             &mut r_csv,
@@ -879,8 +1130,10 @@ mod tests {
         assert!(!csv_out.to_lowercase().contains("secret-atlas"));
         assert!(!csv_out.to_lowercase().contains("internal.secret.dev"));
         assert!(!csv_out.to_lowercase().contains("secret-payroll"));
+        assert!(!csv_out.to_lowercase().contains("secret-board-note"));
         assert!(csv_out.contains("Project Alpha"));
         assert!(csv_out.contains("site-01"));
+        assert!(csv_out.contains("[redacted note]"));
     }
 
     #[test]
@@ -1052,5 +1305,57 @@ mod tests {
             LanguageMode::En,
         );
         assert!(!empty_en.contains("Generated locally"));
+    }
+
+    #[test]
+    fn range_markdown_report_renders_zh_en_and_redacts_secrets() {
+        let day = sample_day();
+        let period = PeriodSummary {
+            scope: crate::model::PeriodScope::Custom,
+            start_date: "2026-11-28".into(),
+            end_date: "2026-12-01".into(),
+            days_count: 4,
+            active_days: 2,
+            active_secs: 40_000,
+            deep_focus_secs: 28_000,
+            away_secs: 3_600,
+            context_switches: 44,
+            focus_interruptions: 9,
+            longest_deep_block: day.longest_deep.clone(),
+            longest_deep_date: Some("2026-12-01".into()),
+            daily_bars: vec![crate::model::PeriodBar {
+                date: "2026-12-01".into(),
+                label: "12/01".into(),
+                active_secs: 24_120,
+                deep_secs: 15_480,
+                distraction_secs: 1_680,
+                is_today: true,
+            }],
+            projects: day.projects.clone(),
+            apps: day.apps.clone(),
+        };
+
+        let mut r_zh = Redactor::new(false, LanguageMode::Zh);
+        let md_zh = generate_range_markdown_report(
+            &period,
+            ReportStyle::Detailed,
+            &mut r_zh,
+            LanguageMode::Zh,
+        );
+        assert!(md_zh.contains("2026-11-28 – 2026-12-01"));
+        assert!(md_zh.contains("secret-atlas"));
+
+        let mut r_en_priv = Redactor::new(true, LanguageMode::En);
+        let md_en = generate_range_markdown_report(
+            &period,
+            ReportStyle::Detailed,
+            &mut r_en_priv,
+            LanguageMode::En,
+        );
+        assert!(md_en.contains("Focus Range Report · 2026-11-28 – 2026-12-01 [Privacy Mode]"));
+        assert!(md_en.contains("Project Alpha"));
+        for secret in ["secret-atlas", "confidential-roadmap", "internal.secret.dev"] {
+            assert!(!md_en.to_lowercase().contains(secret), "Leaked {secret}");
+        }
     }
 }

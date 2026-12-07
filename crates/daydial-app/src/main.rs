@@ -13,7 +13,102 @@ mod ipc;
 mod panel_host;
 mod self_test;
 
+use std::backtrace::Backtrace;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::panic::PanicHookInfo;
+use std::path::Path;
+
+use chrono::Local;
+use daydial_core::storage::DataDir;
+use daydial_ui::platform::to_wide_null;
+use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
 use cli::{parse_args, AppOptions, RunMode};
+
+const CRASH_LOG_MAX_BYTES: u64 = 64 * 1024;
+
+/// Appends a formatted crash entry to `<dir>/crash.log` with simple single-generation
+/// rotation (`crash.log` -> `crash.log.1` when exceeding 64 KiB).
+fn append_rolling_crash_log(dir: &Path, entry: &str) -> std::io::Result<std::path::PathBuf> {
+    fs::create_dir_all(dir)?;
+    let log_path = dir.join("crash.log");
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() >= CRASH_LOG_MAX_BYTES {
+            let rotated = dir.join("crash.log.1");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(&log_path, &rotated);
+        }
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(&log_path)?;
+    f.write_all(entry.as_bytes())?;
+    f.flush()?;
+    Ok(log_path)
+}
+
+fn format_panic_entry(info: &PanicHookInfo<'_>, backtrace: &Backtrace) -> String {
+    let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+    let pid = std::process::id();
+    let thread_name = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    };
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "unknown".to_string());
+    format!(
+        "=== DayDial v{} crash @ {} (pid={}, thread={}) ===\nlocation: {}\nmessage:  {}\nbacktrace:\n{}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        ts,
+        pid,
+        thread_name,
+        location,
+        payload,
+        backtrace
+    )
+}
+
+/// Installs a zero-steady-state-overhead panic hook writing rolling `<data_dir>/crash.log`
+/// and showing a `user32.dll` `MessageBoxW` only for interactive GUI modes (never in
+/// `--self-test`, `--capture`, or CLI invocations).
+fn install_panic_hook(opts: &AppOptions) {
+    let crash_dir = DataDir::resolve(opts.data_dir.clone(), opts.portable).root;
+    let show_dialog = matches!(opts.mode, RunMode::Daemon | RunMode::Panel);
+    std::panic::set_hook(Box::new(move |info| {
+        let bt = Backtrace::force_capture();
+        let entry = format_panic_entry(info, &bt);
+        let log_path = append_rolling_crash_log(&crash_dir, &entry)
+            .unwrap_or_else(|_| crash_dir.join("crash.log"));
+        if show_dialog {
+            let title = to_wide_null("DayDial 遇到意外错误");
+            let body = to_wide_null(&format!(
+                "DayDial 发生未预期的异常并即将退出。\n\n崩溃诊断已保存到：\n{}\n\n已记录的本地活动日志不会丢失，重新启动即可恢复。",
+                log_path.display()
+            ));
+            // SAFETY: Both `title` and `body` are valid NUL-terminated UTF-16 buffers that
+            // outlive the synchronous `MessageBoxW` call; `None` owner HWND is permitted by Win32.
+            unsafe {
+                let _ = MessageBoxW(
+                    None,
+                    PCWSTR(body.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        } else {
+            let _ = std::io::stderr().write_all(entry.as_bytes());
+        }
+    }));
+}
 
 #[inline(never)]
 fn dispatch_cli(opts: &AppOptions) -> i32 {
@@ -44,6 +139,7 @@ fn dispatch_daemon(opts: &AppOptions) -> i32 {
 
 fn main() {
     let opts = parse_args();
+    install_panic_hook(&opts);
     let code = match opts.mode {
         RunMode::Help | RunMode::Version | RunMode::Cli(_) => dispatch_cli(&opts),
         RunMode::Capture => dispatch_capture(&opts),
@@ -53,5 +149,30 @@ fn main() {
     };
     if code != 0 {
         std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_crash_log_writes_and_rotates_past_cap() {
+        let tmp = std::env::temp_dir().join(format!("daydial-crashlog-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let p1 = append_rolling_crash_log(&tmp, "first crash entry\n").expect("write #1");
+        assert!(p1.exists());
+        assert_eq!(fs::read_to_string(&p1).unwrap(), "first crash entry\n");
+
+        // Push past 64 KiB threshold, then verify next write rotates to crash.log.1
+        let big = "x".repeat(CRASH_LOG_MAX_BYTES as usize + 128);
+        append_rolling_crash_log(&tmp, &big).expect("write #2");
+        append_rolling_crash_log(&tmp, "after rotation\n").expect("write #3");
+
+        assert!(tmp.join("crash.log.1").exists());
+        assert_eq!(fs::read_to_string(&p1).unwrap(), "after rotation\n");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

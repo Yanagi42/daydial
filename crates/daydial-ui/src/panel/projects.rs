@@ -13,7 +13,7 @@ use daydial_core::privacy::Redactor;
 use daydial_core::rules::{
     create_custom_category, default_builtin_rules, default_categories, delete_custom_category,
     ensure_builtin_categories, remove_ignored_app, reset_builtin_category, resolve_category,
-    update_category,
+    strip_regex_prefix, update_category, validate_rule_pattern,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
@@ -133,7 +133,7 @@ fn rule_effective_distraction(rules: &daydial_core::model::RulesConfig, rule: &M
 }
 
 fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Redactor) -> String {
-    if !rule.match_domain.is_empty() {
+    let base = if !rule.match_domain.is_empty() {
         let first = &rule.match_domain[0];
         let shown = if privacy_mode && !rule.builtin {
             redactor.domain(first)
@@ -149,12 +149,16 @@ fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Reda
             format!("{shown} · {t}")
         } else if rule.match_domain.len() > 1 {
             format!("域名 {shown} +{}", rule.match_domain.len() - 1)
+        } else if strip_regex_prefix(first).is_some() && !(privacy_mode && !rule.builtin) {
+            format!("域名正则 {}", &shown[3..])
         } else {
             format!("域名 {shown}")
         }
     } else if !rule.match_title_contains.is_empty() {
         if privacy_mode && !rule.builtin {
             "标题 <已脱敏关键词>".to_string()
+        } else if let Some(re_body) = strip_regex_prefix(&rule.match_title_contains[0]) {
+            format!("正则 /{re_body}/")
         } else {
             format!("标题 \"{}\"", rule.match_title_contains[0])
         }
@@ -167,6 +171,26 @@ fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Reda
         }
     } else {
         rule.id.clone()
+    };
+
+    let has_ex = !rule.exclude_app.is_empty()
+        || !rule.exclude_domain.is_empty()
+        || !rule.exclude_title_contains.is_empty();
+    if has_ex {
+        if privacy_mode && !rule.builtin {
+            format!("{base} · 排除 <已脱敏>")
+        } else {
+            let ex = rule
+                .exclude_title_contains
+                .first()
+                .or_else(|| rule.exclude_domain.first())
+                .or_else(|| rule.exclude_app.first())
+                .map(String::as_str)
+                .unwrap_or("");
+            format!("{base} · 排除 {ex}")
+        }
+    } else {
+        base
     }
 }
 
@@ -180,6 +204,94 @@ fn rule_raw_pattern(rule: &MatchRule) -> String {
     } else {
         rule.id.clone()
     }
+}
+
+#[derive(Debug, Default)]
+struct ParsedRuleInput {
+    match_app: Vec<String>,
+    match_domain: Vec<String>,
+    match_title_contains: Vec<String>,
+    exclude_app: Vec<String>,
+    exclude_domain: Vec<String>,
+    exclude_title_contains: Vec<String>,
+}
+
+/// Parses inline rule editor syntax supporting:
+/// - Explicit targets: `app:<pat>`, `dom:<pat>`, `title:<pat>`
+/// - Regex patterns: `re:<regex>` (default title regex) or `app:re:...` / `dom:re:...`
+/// - Exclusions prefixed with `!` (e.g. `youtube.com !教程 !re:vlog|music`, `!app:msedge.exe`)
+/// - Backward-compatible bare `.exe` (app), `a.b` (domain), and title keyword rules
+fn parse_rule_editor_input(raw: &str) -> Result<ParsedRuleInput, String> {
+    let mut out = ParsedRuleInput::default();
+    let mut main_tokens: Vec<&str> = Vec::new();
+    let mut ex_tokens: Vec<&str> = Vec::new();
+
+    for tok in raw.split_whitespace() {
+        if let Some(ex) = tok.strip_prefix('!') {
+            if !ex.is_empty() {
+                ex_tokens.push(ex);
+            }
+        } else {
+            main_tokens.push(tok);
+        }
+    }
+
+    let main = main_tokens.join(" ");
+    if main.trim().is_empty() {
+        return Err("请先输入主匹配条件，再附加 !排除项".to_string());
+    }
+
+    let route_target = |tok: &str,
+                        apps: &mut Vec<String>,
+                        doms: &mut Vec<String>,
+                        titles: &mut Vec<String>|
+     -> Result<(), String> {
+        let lower = tok.to_ascii_lowercase();
+        let (bucket, val) = if lower.starts_with("app:") {
+            (0u8, tok[4..].trim())
+        } else if lower.starts_with("dom:") {
+            (1u8, tok[4..].trim())
+        } else if lower.starts_with("domain:") {
+            (1u8, tok[7..].trim())
+        } else if lower.starts_with("title:") {
+            (2u8, tok[6..].trim())
+        } else if strip_regex_prefix(tok).is_some() {
+            (2u8, tok)
+        } else if lower.ends_with(".exe") {
+            (0u8, tok)
+        } else if !tok.contains(' ') && tok.contains('.') {
+            (1u8, tok)
+        } else {
+            (2u8, tok)
+        };
+        if val.is_empty() {
+            return Err(format!("规则条件为空：{tok}"));
+        }
+        validate_rule_pattern(val).map_err(|e| format!("正则语法无效：{e}"))?;
+        match bucket {
+            0 => apps.push(val.to_string()),
+            1 => doms.push(val.to_string()),
+            _ => titles.push(val.to_string()),
+        }
+        Ok(())
+    };
+
+    route_target(
+        main.trim(),
+        &mut out.match_app,
+        &mut out.match_domain,
+        &mut out.match_title_contains,
+    )?;
+    for ex in ex_tokens {
+        route_target(
+            ex,
+            &mut out.exclude_app,
+            &mut out.exclude_domain,
+            &mut out.exclude_title_contains,
+        )?;
+    }
+
+    Ok(out)
 }
 
 /// Finds the latest verifiable Browser UIA hostname (preferring explicit `DomainSource::Uia`
@@ -240,6 +352,9 @@ fn is_builtin_rule_modified(rule: &MatchRule, defaults: &HashMap<String, MatchRu
         || rule.match_app != orig.match_app
         || rule.match_domain != orig.match_domain
         || rule.match_title_contains != orig.match_title_contains
+        || rule.exclude_app != orig.exclude_app
+        || rule.exclude_domain != orig.exclude_domain
+        || rule.exclude_title_contains != orig.exclude_title_contains
 }
 
 fn is_builtin_category_modified(
@@ -1826,10 +1941,10 @@ fn draw_rules_mode_body(
         if hint_w >= 80.0 {
             draw_text(
                 rt,
-                if hint_w >= 175.0 {
-                    "支持 .exe / 域名 / 标题关键词"
+                if hint_w >= 210.0 {
+                    "支持 .exe / 域名 / 标题 / re:正则 / !排除"
                 } else {
-                    ".exe / 域名 / 标题"
+                    ".exe / 域名 / re:正则 / !排除"
                 },
                 &fonts.ui_micro,
                 rect_f(hint_x, r2_y + 1.0, hint_w, 23.0),
@@ -3014,14 +3129,11 @@ pub fn handle_click(
                 ui.rule_editor_edit_rect = None;
                 return PanelAction::Redraw;
             }
-            let lower = pat.to_ascii_lowercase();
-            let (match_app, match_domain, match_title) = if lower.ends_with(".exe") {
-                (vec![pat.clone()], Vec::new(), Vec::new())
-            } else if !pat.contains(' ') && pat.contains('.') {
-                (Vec::new(), vec![pat.clone()], Vec::new())
-            } else {
-                (Vec::new(), Vec::new(), vec![pat.clone()])
+            let parsed = match parse_rule_editor_input(&pat) {
+                Ok(p) => p,
+                Err(msg) => return PanelAction::ShowToast(msg),
             };
+            let lower = pat.to_ascii_lowercase();
             let slug: String = lower
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -3039,9 +3151,12 @@ pub fn handle_click(
                 priority: 1000,
                 enabled: true,
                 builtin: false,
-                match_app,
-                match_domain,
-                match_title_contains: match_title,
+                match_app: parsed.match_app,
+                match_domain: parsed.match_domain,
+                match_title_contains: parsed.match_title_contains,
+                exclude_app: parsed.exclude_app,
+                exclude_domain: parsed.exclude_domain,
+                exclude_title_contains: parsed.exclude_title_contains,
                 assign_category: assign_cat,
                 category_id: Some(edef.id),
                 assign_project: if ui.rule_editor_project.trim().is_empty() {
@@ -3304,6 +3419,9 @@ mod tests {
                 dom: Some("rust-lang.org".into()),
                 src: Some(DomainSource::Uia),
                 cat: Some(Category::ResearchWeb),
+                cat_id: None,
+                note: None,
+                manual: false,
                 state: SegmentState::Active,
             }),
             ..LiveState::default()
@@ -3598,6 +3716,9 @@ mod tests {
                 dom: Some("rust-lang.org".into()),
                 src: Some(DomainSource::Uia),
                 cat: Some(Category::ResearchWeb),
+                cat_id: None,
+                note: None,
+                manual: false,
                 state: SegmentState::Active,
             }),
             ..LiveState::default()

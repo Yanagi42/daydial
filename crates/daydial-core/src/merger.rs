@@ -458,6 +458,9 @@ impl SessionMerger {
             dom: None,
             src: None,
             cat: Some(crate::model::Category::IdleAfk),
+            cat_id: None,
+            note: None,
+            manual: false,
             state: kind,
         };
         for part in self.split_midnight(seg) {
@@ -525,6 +528,9 @@ fn segment_from_sample(sample: &RawWindowSample, start_unix: i64) -> ActivitySeg
         dom: sample.domain.clone(),
         src: sample.domain_source,
         cat: sample.category_hint,
+        cat_id: None,
+        note: None,
+        manual: false,
         state: sample.state,
     }
 }

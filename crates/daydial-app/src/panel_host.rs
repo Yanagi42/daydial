@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 use chrono::{Days, Local, NaiveDate};
 use daydial_core::analytics::build_focus_card_data_with_rules;
 use daydial_core::card_svg::render_focus_card_svg;
-use daydial_core::demo::{build_demo_snapshot, build_demo_snapshot_with_rules, default_demo_date};
+use daydial_core::demo::{
+    build_demo_snapshot, build_demo_snapshot_with_rules, default_demo_date, search_demo_history,
+};
 use daydial_core::model::{
-    DashboardSnapshot, DashboardTab, ReportScope, ReportVerbosity, ThemeMode,
+    DashboardSnapshot, DashboardTab, DayAnnotation, ReportScope, ReportVerbosity, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::{export_day_json, generate_markdown_report};
@@ -24,7 +26,7 @@ use daydial_ui::d2d::{
 };
 use daydial_ui::panel::popover::{POPOVER_H_DIP, POPOVER_W_DIP};
 use daydial_ui::panel::{
-    projects as panel_projects, PanelAction, PanelMode, PanelView, DEFAULT_H_DIP, DEFAULT_W_DIP,
+    today as panel_today, PanelAction, PanelMode, PanelView, DEFAULT_H_DIP, DEFAULT_W_DIP,
     MIN_H_DIP, MIN_W_DIP,
 };
 use daydial_ui::platform::{
@@ -35,7 +37,7 @@ use daydial_ui::platform::{
     to_wide_null, window_dpi_scale,
 };
 use daydial_ui::theme::theme_for;
-use daydial_ui::widgets::HitId;
+use daydial_ui::widgets::InlineEditKind;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -71,7 +73,7 @@ use crate::ipc::{
     acquire_panel_guard, activate_existing_panel, broadcast_config_sync, load_res_icon,
     notify_daemon_panel_state, notify_daemon_rules_changed, request_daemon_flush_live,
     send_daemon_focus_timer, CLASS_PANEL, RES_ICON_ACTIVE, WM_APP_ACTIVATE_INSTANCE,
-    WM_APP_DATA_UPDATED, WM_APP_SYNC_CONFIG,
+    WM_APP_DATA_UPDATED, WM_APP_OPEN_OFFLINE_LOG, WM_APP_SYNC_CONFIG,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -90,8 +92,7 @@ struct RuleEditControl {
     bg_brush: HBRUSH,
     brush_light: bool,
     visible: bool,
-    is_category_mode: bool,
-    cue_initialized: bool,
+    edit_kind: Option<InlineEditKind>,
     suppress_change: bool,
     last_rect_px: (i32, i32, i32, i32),
 }
@@ -172,9 +173,9 @@ impl RuleEditControl {
         light: bool,
         rect_dip: Option<(f32, f32, f32, f32)>,
         current_text: &str,
-        is_category_mode: bool,
+        kind: Option<InlineEditKind>,
     ) {
-        let Some((l, t, r, b)) = rect_dip else {
+        let (Some((l, t, r, b)), Some(active_kind)) = (rect_dip, kind) else {
             if self.visible && !self.hwnd.0.is_null() {
                 unsafe {
                     if GetFocus() == self.hwnd {
@@ -183,6 +184,7 @@ impl RuleEditControl {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
                 self.visible = false;
+                self.edit_kind = None;
             }
             return;
         };
@@ -209,18 +211,21 @@ impl RuleEditControl {
                         let _ = SendMessageW(h, WM_SETFONT, WPARAM(self.font.0 as usize), LPARAM(0));
                     }
                     self.hwnd = h;
-                    self.cue_initialized = false;
+                    self.edit_kind = None;
                 }
             }
         }
         if self.hwnd.0.is_null() {
             return;
         }
-        if !self.cue_initialized || self.is_category_mode != is_category_mode {
-            let cue = if is_category_mode {
-                to_wide_null("输入分类名称，如：学习、论文、摸鱼")
-            } else {
-                to_wide_null("进程名 / 域名 / 标题关键词 (如 Code.exe)")
+        let kind_changed = self.edit_kind != Some(active_kind);
+        if kind_changed {
+            let cue = match active_kind {
+                InlineEditKind::Category => to_wide_null("输入分类名称，如：学习、论文、摸鱼"),
+                InlineEditKind::Rule => to_wide_null("进程 / 域名 / 标题 / re:正则 / !排除"),
+                InlineEditKind::Search => to_wide_null("搜索历史应用、标题、项目、域名或备注…"),
+                InlineEditKind::OfflineLog => to_wide_null("输入活动标题，如：客户评审会 / 读《DDIA》…"),
+                InlineEditKind::SegmentNote => to_wide_null("记录本段工作要点或说明（留空保存可清除）…"),
             };
             unsafe {
                 let _ = SendMessageW(
@@ -230,8 +235,7 @@ impl RuleEditControl {
                     LPARAM(cue.as_ptr() as isize),
                 );
             }
-            self.is_category_mode = is_category_mode;
-            self.cue_initialized = true;
+            self.edit_kind = Some(active_kind);
         }
         let scale = (dpi / 96.0).max(1.0);
         let px = (
@@ -246,7 +250,7 @@ impl RuleEditControl {
             }
             self.last_rect_px = px;
         }
-        let needs_text_sync = !self.visible || self.read_text() != current_text;
+        let needs_text_sync = !self.visible || kind_changed || self.read_text() != current_text;
         if needs_text_sync {
             self.suppress_change = true;
             let w = to_wide_null(current_text);
@@ -257,7 +261,7 @@ impl RuleEditControl {
             }
             self.suppress_change = false;
         }
-        if !self.visible {
+        if !self.visible || kind_changed {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
                 let _ = SetFocus(self.hwnd);
@@ -315,8 +319,8 @@ struct RuleEditSyncRequest {
     dpi: f32,
     light: bool,
     rect_dip: Option<(f32, f32, f32, f32)>,
-    pattern: String,
-    is_category_mode: bool,
+    text: String,
+    kind: Option<InlineEditKind>,
 }
 
 struct PanelHostState {
@@ -613,6 +617,31 @@ impl PanelHostState {
         }
     }
 
+    fn run_live_search(&mut self) {
+        let q = self.view.ui.search_query.trim().to_string();
+        if q.is_empty() {
+            self.view.ui.search_hits.clear();
+            self.view.ui.search_scroll = 0.0;
+            return;
+        }
+        let days = self.view.ui.search_days;
+        let privacy = self.view.privacy_mode;
+        let hits = if self.is_demo {
+            search_demo_history(
+                &q,
+                default_demo_date(),
+                days,
+                &self.snapshot.rules,
+                privacy,
+            )
+        } else {
+            self.store
+                .search_history(&q, days, &self.snapshot.rules, privacy)
+        };
+        self.view.ui.search_hits = hits;
+        self.view.ui.search_scroll = 0.0;
+    }
+
     fn paint_now(&mut self) -> Option<RuleEditSyncRequest> {
         let dpi = self.dpi();
 
@@ -639,23 +668,17 @@ impl PanelHostState {
         );
         self.surface = Some(surf);
         if !self.self_test {
-            let edit_rect = if self.view.active_tab == DashboardTab::Projects
-                && self.view.ui.active_text_editor_open()
-            {
-                self.view
-                    .ui
-                    .rule_editor_edit_rect
-                    .map(|r| (r.left, r.top, r.right, r.bottom))
-            } else {
-                None
+            let (kind, edit_rect) = match self.view.ui.active_inline_edit() {
+                Some((k, r)) => (Some(k), Some((r.left, r.top, r.right, r.bottom))),
+                None => (None, None),
             };
             return Some(RuleEditSyncRequest {
                 parent: self.hwnd,
                 dpi,
                 light: self.view.theme_mode.is_light(),
                 rect_dip: edit_rect,
-                pattern: self.view.ui.rule_editor_pattern.clone(),
-                is_category_mode: self.view.ui.cat_editor_open,
+                text: self.view.ui.active_inline_text().to_string(),
+                kind,
             });
         }
         None
@@ -707,6 +730,9 @@ impl PanelHostState {
             PanelAction::TogglePrivacy => {
                 // `PanelView::toggle_privacy_action()` already flipped `privacy_mode` & set styled toast.
                 self.persist_config_and_sync();
+                if self.view.ui.search_open && !self.view.ui.search_query.trim().is_empty() {
+                    self.run_live_search();
+                }
                 self.arm_toast_timer();
                 self.invalidate();
             }
@@ -860,6 +886,89 @@ impl PanelHostState {
                 } else {
                     self.show_toast("未检测到后台守护进程，请先运行 daydial.exe");
                 }
+            }
+            PanelAction::SearchQuery { query, days } => {
+                self.view.ui.search_query = query;
+                self.view.ui.search_days = days;
+                self.run_live_search();
+                self.invalidate();
+            }
+            PanelAction::AddOfflineActivity {
+                date,
+                start_unix,
+                end_unix,
+                title,
+                category,
+                category_id,
+                project,
+            } => {
+                if self.is_demo || self.self_test {
+                    self.show_toast("演示模式：已预览离线活动补录（未写入磁盘）");
+                } else if let Ok(d) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
+                    let now_ts = Local::now().timestamp();
+                    let ann = DayAnnotation::OfflineActivity {
+                        v: 1,
+                        id: format!("off-{now_ts}-{start_unix}"),
+                        s: start_unix,
+                        e: end_unix,
+                        title,
+                        category,
+                        category_id,
+                        project,
+                        note: None,
+                        created_at: now_ts,
+                    };
+                    if self.store.append_day_annotation(d, &ann).is_ok() {
+                        self.reload_date(self.current_date, true);
+                        self.show_toast("已补录离线活动（原采集日志保持只读）");
+                    } else {
+                        self.show_toast("保存离线补录失败，请检查数据目录权限");
+                    }
+                }
+            }
+            PanelAction::SaveSegmentOverride {
+                date,
+                start_unix,
+                end_unix,
+                category,
+                category_id,
+                note,
+            } => {
+                if self.is_demo || self.self_test {
+                    self.show_toast("演示模式：已预览单段覆写/备注（未写入磁盘）");
+                } else if let Ok(d) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
+                    let now_ts = Local::now().timestamp();
+                    let cleared_note = note.as_deref().is_some_and(|n| n.trim().is_empty());
+                    let has_note = note.is_some();
+                    let ann = DayAnnotation::SegmentOverride {
+                        v: 1,
+                        s: start_unix,
+                        e: end_unix,
+                        category,
+                        category_id,
+                        project: None,
+                        note,
+                        updated_at: now_ts,
+                    };
+                    if self.store.append_day_annotation(d, &ann).is_ok() {
+                        self.reload_date(self.current_date, true);
+                        if ui_set_toast && self.view.toast_text.is_some() {
+                            self.arm_toast_timer();
+                            self.invalidate();
+                        } else if cleared_note {
+                            self.show_toast("已清除该时段备注");
+                        } else if has_note {
+                            self.show_toast("已保存该时段备注");
+                        } else {
+                            self.show_toast("已更新该时段分类");
+                        }
+                    } else {
+                        self.show_toast("保存时段覆写失败，请检查数据目录权限");
+                    }
+                }
+            }
+            PanelAction::ShowToast(msg) => {
+                self.show_toast(msg);
             }
             PanelAction::SaveRules(rules) => {
                 let prev_cats = self.snapshot.rules.categories.clone();
@@ -1042,7 +1151,11 @@ unsafe extern "system" fn panel_wndproc(
                 .flatten();
                 if let Some(text) = updated {
                     with_panel(|p| {
-                        p.view.ui.rule_editor_pattern = text;
+                        p.view.ui.set_active_inline_text(text);
+                        if p.view.ui.search_open {
+                            p.run_live_search();
+                            p.invalidate();
+                        }
                     });
                 }
                 return LRESULT(0);
@@ -1061,8 +1174,8 @@ unsafe extern "system" fn panel_wndproc(
                         req.dpi,
                         req.light,
                         req.rect_dip,
-                        &req.pattern,
-                        req.is_category_mode,
+                        &req.text,
+                        req.kind,
                     );
                 });
             }
@@ -1290,6 +1403,23 @@ unsafe extern "system" fn panel_wndproc(
             });
             LRESULT(0)
         }
+        WM_APP_OPEN_OFFLINE_LOG => {
+            let span = if wparam.0 != 0 && lparam.0 > (wparam.0 as isize) {
+                Some((wparam.0 as i64, lparam.0 as i64))
+            } else {
+                None
+            };
+            with_panel(|p| {
+                if p.view.mode == PanelMode::Popover {
+                    p.transition_mode(PanelMode::Expanded, Some(DashboardTab::Today));
+                } else {
+                    p.view.set_tab(DashboardTab::Today);
+                }
+                panel_today::open_offline_log_sheet(&p.snapshot, &mut p.view.ui, span);
+                p.invalidate();
+            });
+            LRESULT(0)
+        }
         WM_CLOSE => {
             let is_self_test = with_panel(|p| p.self_test).unwrap_or(false);
             if !is_self_test {
@@ -1377,7 +1507,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
 
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
 
-    let initial_popover = opts.popover && !self_test;
+    let initial_popover = opts.popover && !self_test && !opts.offline_log;
     let cursor_pos = get_cursor_pos();
     let (used_cursor, target_monitor, target_work) = if let Some((cx, cy)) = cursor_pos {
         let (m, w) = monitor_and_work_for_point(cx, cy);
@@ -1555,11 +1685,15 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             }
         }
 
-        let init_view = if initial_popover {
+        let mut init_view = if initial_popover {
             PanelView::new_popover(init_theme, init_privacy)
         } else {
             PanelView::new(opts.tab, init_theme, init_privacy)
         };
+        if opts.offline_log && !self_test {
+            init_view.set_tab(DashboardTab::Today);
+            panel_today::open_offline_log_sheet(&snapshot, &mut init_view.ui, opts.offline_span);
+        }
 
         let state = PanelHostState {
             hwnd,
@@ -1644,6 +1778,14 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
                         .unwrap_or(false);
                 if is_rule_edit {
                     let vk = msg.wParam.0 as u16;
+                    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    if ctrl && vk == b'F' as u16 {
+                        with_panel(|p| {
+                            let act = p.view.on_key_down(vk, true, &p.snapshot);
+                            let _ = p.handle_action(act, false);
+                        });
+                        continue;
+                    }
                     if vk == VK_ESCAPE.0 {
                         with_panel(|p| {
                             p.view.ui.close_inline_editors();
@@ -1656,19 +1798,11 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
                         let latest_text = with_rule_edit(|ed| ed.read_text());
                         let pending = with_panel(|p| {
                             if let Some(text) = latest_text {
-                                p.view.ui.rule_editor_pattern = text;
+                                p.view.ui.set_active_inline_text(text);
                             }
-                            let hit = if p.view.ui.cat_editor_open {
-                                HitId::CategoryEditorSave
-                            } else if p.view.ui.rule_editor_open {
-                                HitId::RuleEditorSave
-                            } else {
-                                return None;
-                            };
                             let prev_toast = p.view.toast_text.clone();
                             let prev_until = p.view.ui.toast_until;
-                            let act =
-                                panel_projects::handle_click(&hit, &p.snapshot, &mut p.view.ui);
+                            let act = p.view.on_inline_edit_enter(&p.snapshot);
                             if !p.view.ui.active_text_editor_open() {
                                 let _ = SetFocus(p.hwnd);
                             }

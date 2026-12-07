@@ -55,7 +55,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::cli::AppOptions;
 use crate::ipc::{
     acquire_daemon_guard, activate_existing_daemon, broadcast_config_sync, load_res_icon,
-    notify_panel_data_updated, open_or_focus_panel, toggle_panel, PanelSpawnArgs, CLASS_CAPSULE,
+    notify_panel_data_updated, open_or_focus_panel, open_or_focus_panel_offline_log, toggle_panel,
+    PanelSpawnArgs, CLASS_CAPSULE,
     RES_ICON_ACTIVE, RES_ICON_IDLE, RES_ICON_PRIVACY, WM_APP_ACTIVATE_INSTANCE,
     WM_APP_COLLECTOR_EVENT, WM_APP_DATA_UPDATED, WM_APP_FLUSH_LIVE, WM_APP_FOCUS_TIMER,
     WM_APP_PANEL_STATE, WM_APP_SHUTDOWN, WM_APP_SYNC_CONFIG, WM_APP_SYNC_RULES,
@@ -738,6 +739,7 @@ fn show_context_menu_outside_borrow() {
                 timer_phase: d.focus_timer.phase,
                 timer_remaining_secs: d.focus_timer.remaining_secs(now),
                 active_nudge,
+                recent_away_span: d.capsule.recent_away_span,
             },
         )
     });
@@ -770,6 +772,8 @@ impl DaemonState {
             portable: self.portable,
             data_dir: Some(self.store.dir().root.clone()),
             allow_multiple: self.allow_multiple,
+            offline_log: false,
+            offline_span: None,
         }
     }
 
@@ -1320,6 +1324,12 @@ impl DaemonState {
             CapsuleAction::OpenDashboard => {
                 let args = self.spawn_args(DashboardTab::Today);
                 let _ = open_or_focus_panel(&args);
+            }
+            CapsuleAction::OpenOfflineLog(span) => {
+                let mut args = self.spawn_args(DashboardTab::Today);
+                args.offline_log = true;
+                args.offline_span = span;
+                let _ = open_or_focus_panel_offline_log(&args);
             }
             CapsuleAction::CopyDailyMarkdown => {
                 {

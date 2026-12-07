@@ -13,14 +13,15 @@ use chrono::{Duration, Local, NaiveDate};
 use memchr::memchr_iter;
 
 use crate::analytics::{
-    analyze_day, compute_period_summary_from_lookup, compute_rhythm_summary,
-    effective_browser_domain, format_ymd, friendly_app_with_site, period_date_range,
-    period_detail_from_day, summarize_for_cache_inner, DayPeriodView, YmdBuf,
+    analyze_day, compute_period_summary_from_lookup, compute_range_summary_from_lookup,
+    compute_rhythm_summary, effective_browser_domain, format_ymd, friendly_app_with_site,
+    period_date_range, period_detail_from_day, summarize_for_cache_inner, DayPeriodView, YmdBuf,
 };
 use crate::merger::{local_date_of_unix, next_local_midnight_unix, split_at_local_midnight};
 use crate::model::{
-    ActivitySegment, AppConfig, CollectorConfig, DailyCache, DashboardSnapshot, DaySummary,
-    LanguageMode, LiveState, PeriodScope, PeriodSummary, RulesConfig, SearchHit,
+    ActivitySegment, AppConfig, Category, CollectorConfig, DailyCache, DashboardSnapshot,
+    DayAnnotation, DaySummary, LanguageMode, LiveState, PeriodScope, PeriodSummary, RulesConfig,
+    SearchHit, SegmentState, OFFLINE_APP_EXE,
 };
 use crate::privacy::Redactor;
 use crate::rules::{
@@ -124,6 +125,16 @@ impl DataDir {
         let mut name = format_ymd(date);
         name.push_str(".jsonl");
         self.events_dir().join(name)
+    }
+
+    pub fn annotations_dir(&self) -> PathBuf {
+        self.root.join("annotations")
+    }
+
+    pub fn annotation_file_for(&self, date: NaiveDate) -> PathBuf {
+        let mut name = format_ymd(date);
+        name.push_str(".jsonl");
+        self.annotations_dir().join(name)
     }
 }
 
@@ -322,6 +333,111 @@ impl DataStore {
         Ok(parse_jsonl_complete_lines(&bytes).0)
     }
 
+    /// Append a non-destructive manual annotation (offline activity or per-segment
+    /// category override / note) to `annotations/YYYY-MM-DD.jsonl`.
+    /// Raw collector logs in `events/` are never modified.
+    pub fn append_day_annotation(&self, date: NaiveDate, ann: &DayAnnotation) -> io::Result<()> {
+        let (s, e) = ann.span();
+        if e <= s {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "annotation end timestamp must be strictly greater than start timestamp",
+            ));
+        }
+
+        // If an offline activity crosses local midnight, split across calendar days cleanly.
+        if let DayAnnotation::OfflineActivity {
+            v,
+            id,
+            s,
+            e,
+            title,
+            category,
+            category_id,
+            project,
+            note,
+            created_at,
+        } = ann
+        {
+            let first_mid = next_local_midnight_unix(*s);
+            if *e > first_mid {
+                let mut cur_s = *s;
+                let mut next_mid = first_mid;
+                let mut part_idx = 0u32;
+                while cur_s < *e {
+                    let piece_e = (*e).min(next_mid);
+                    let piece_date = local_date_of_unix(cur_s);
+                    let piece = DayAnnotation::OfflineActivity {
+                        v: *v,
+                        id: if part_idx == 0 {
+                            id.clone()
+                        } else {
+                            format!("{id}-p{part_idx}")
+                        },
+                        s: cur_s,
+                        e: piece_e,
+                        title: title.clone(),
+                        category: *category,
+                        category_id: category_id.clone(),
+                        project: project.clone(),
+                        note: note.clone(),
+                        created_at: *created_at,
+                    };
+                    self.append_single_annotation_line(piece_date, &piece)?;
+                    cur_s = piece_e;
+                    next_mid = next_local_midnight_unix(cur_s);
+                    part_idx += 1;
+                }
+                return Ok(());
+            }
+        }
+
+        self.append_single_annotation_line(date, ann)
+    }
+
+    fn append_single_annotation_line(
+        &self,
+        date: NaiveDate,
+        ann: &DayAnnotation,
+    ) -> io::Result<()> {
+        let mut buf = Vec::with_capacity(256);
+        serde_json::to_writer(&mut buf, ann)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        buf.push(b'\n');
+
+        let path = self.dir.annotation_file_for(date);
+        let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(self.dir.annotations_dir())?;
+                OpenOptions::new().create(true).append(true).open(&path)?
+            }
+            Err(e) => return Err(e),
+        };
+        file.write_all(&buf)?;
+        file.flush()?;
+        Ok(())
+    }
+
+    /// Read all valid `\n`-terminated `DayAnnotation` records from `annotations/YYYY-MM-DD.jsonl`.
+    pub fn read_day_annotations(&self, date: NaiveDate) -> io::Result<Vec<DayAnnotation>> {
+        let path = self.dir.annotation_file_for(date);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(parse_annotation_complete_lines(&bytes))
+    }
+
+    /// Read raw day segments and overlay any append-only `annotations/YYYY-MM-DD.jsonl`
+    /// records (offline activities + per-segment category overrides / notes).
+    pub fn read_day_segments_effective(&self, date: NaiveDate) -> io::Result<Vec<ActivitySegment>> {
+        let raw = self.read_day_segments(date)?;
+        let anns = self.read_day_annotations(date)?;
+        Ok(apply_day_annotations(raw, &anns))
+    }
+
     /// Incrementally read newly appended `\n`-terminated segments starting from `byte_offset`.
     /// Returns `(new_segments, next_byte_offset)` stopping at the final `\n` so partial writes
     /// in flight are safely deferred until completed.
@@ -366,32 +482,67 @@ impl DataStore {
         write_atomic(&self.dir.cache_path(), &bytes)
     }
 
-    /// Single `read_dir` scan over `events/` extracting `(file_len, mtime_secs)` directly from
-    /// directory entries (`WIN32_FIND_DATA` on Windows -> zero per-file `stat` syscalls).
+    /// Single `read_dir` scan over `events/` (plus optional `annotations/`) extracting
+    /// `(file_len, mtime_secs)` directly from directory entries (`WIN32_FIND_DATA` on Windows ->
+    /// zero per-file `stat` syscalls). When an annotation sidecar exists for a date, its size
+    /// and mtime are deterministically folded in so any offline log or note invalidates `DailyCache`.
     fn scan_event_files_meta(&self) -> HashMap<NaiveDate, (u64, i64)> {
         let mut map = HashMap::new();
-        let Ok(rd) = fs::read_dir(self.dir.events_dir()) else {
-            return map;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let Some(s) = name.to_str() else {
-                continue;
-            };
-            let Some(stem) = s.strip_suffix(".jsonl") else {
-                continue;
-            };
-            let Some(date) = parse_ymd_ascii(stem) else {
-                continue;
-            };
-            if let Ok(meta) = entry.metadata() {
-                let file_len = meta.len();
-                let mtime_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-                map.insert(date, (file_len, mtime_secs));
+        if let Ok(rd) = fs::read_dir(self.dir.events_dir()) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else {
+                    continue;
+                };
+                let Some(stem) = s.strip_suffix(".jsonl") else {
+                    continue;
+                };
+                let Some(date) = parse_ymd_ascii(stem) else {
+                    continue;
+                };
+                if let Ok(meta) = entry.metadata() {
+                    let file_len = meta.len();
+                    let mtime_secs = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs() as i64);
+                    map.insert(date, (file_len, mtime_secs));
+                }
+            }
+        }
+        if let Ok(rd) = fs::read_dir(self.dir.annotations_dir()) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else {
+                    continue;
+                };
+                let Some(stem) = s.strip_suffix(".jsonl") else {
+                    continue;
+                };
+                let Some(date) = parse_ymd_ascii(stem) else {
+                    continue;
+                };
+                if let Ok(meta) = entry.metadata() {
+                    let ann_len = meta.len();
+                    if ann_len == 0 {
+                        continue;
+                    }
+                    let ann_mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let entry_meta = map.entry(date).or_insert((0, 0));
+                    entry_meta.0 = entry_meta
+                        .0
+                        .wrapping_add(ann_len.wrapping_mul(1_000_003))
+                        .wrapping_add(1);
+                    entry_meta.1 = entry_meta
+                        .1
+                        .max(ann_mtime)
+                        .wrapping_add(ann_len.min(u32::MAX as u64) as i64);
+                }
             }
         }
         map
@@ -459,7 +610,7 @@ impl DataStore {
                 .is_some_and(|e| e.file_len == file_len && e.mtime_secs == mtime_secs);
 
             if !cache_hit {
-                let segs = self.read_day_segments(d).unwrap_or_default();
+                let segs = self.read_day_segments_effective(d).unwrap_or_default();
                 let summary = analyze_day(d, &segs, rules, cfg);
                 let keep_detail = d >= period_cutoff;
                 let entry = summarize_for_cache_inner(&summary, file_len, mtime_secs, keep_detail);
@@ -505,24 +656,28 @@ impl DataStore {
         (cache, computed_days, event_files)
     }
 
-    /// List all calendar dates that currently have an `events/YYYY-MM-DD.jsonl` file, sorted ascending.
+    /// List all calendar dates that currently have an `events/` or `annotations/` JSONL file,
+    /// sorted ascending and deduplicated.
     pub fn list_event_dates(&self) -> Vec<NaiveDate> {
-        let Ok(rd) = fs::read_dir(self.dir.events_dir()) else {
-            return Vec::new();
-        };
         let mut dates = Vec::new();
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let Some(s) = name.to_str() else {
+        for dir in [self.dir.events_dir(), self.dir.annotations_dir()] {
+            let Ok(rd) = fs::read_dir(dir) else {
                 continue;
             };
-            if let Some(stem) = s.strip_suffix(".jsonl") {
-                if let Some(d) = parse_ymd_ascii(stem) {
-                    dates.push(d);
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else {
+                    continue;
+                };
+                if let Some(stem) = s.strip_suffix(".jsonl") {
+                    if let Some(d) = parse_ymd_ascii(stem) {
+                        dates.push(d);
+                    }
                 }
             }
         }
         dates.sort_unstable();
+        dates.dedup();
         dates
     }
 
@@ -592,7 +747,7 @@ impl DataStore {
                             && e.period_detail.is_some()
                     });
             if !hit {
-                if let Ok(segs) = self.read_day_segments(cur) {
+                if let Ok(segs) = self.read_day_segments_effective(cur) {
                     if !segs.is_empty() {
                         fallback_days.insert(cur, analyze_day(cur, &segs, rules, cfg));
                     }
@@ -624,6 +779,108 @@ impl DataStore {
             }
             None
         })
+    }
+
+    /// Aggregate an arbitrary inclusive date range `[start_date, end_date]` (breaking
+    /// calendar Week/Month boundaries), reusing warm `DailyCache` entries where valid,
+    /// merging any in-flight `live_state.json` segment when its date falls inside the range,
+    /// and overlaying manual `annotations/`.
+    pub fn load_range_summary(
+        &self,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        rules: &RuleEngine,
+        cfg: &CollectorConfig,
+    ) -> PeriodSummary {
+        let (s, e) = if start_date <= end_date {
+            (start_date, end_date)
+        } else {
+            (end_date, start_date)
+        };
+        let cache = self.load_daily_cache();
+        let cache_valid = cache.v == 1 && cache.rules_hash == rules.rules_hash();
+        let event_files = self.scan_event_files_meta();
+        let live = self.load_live_state();
+        let live_date = live
+            .as_ref()
+            .and_then(|lv| parse_ymd_ascii(&lv.date));
+
+        let mut fallback_days: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
+        let mut cur = s;
+        while cur <= e {
+            let is_live_day = live_date == Some(cur);
+            if is_live_day {
+                let mut segs = self.read_day_segments(cur).unwrap_or_default();
+                if let Some(ref lv) = live {
+                    if let Some(ref cseg) = lv.current_segment {
+                        if cseg.e > cseg.s && !segs.iter().any(|x| x.s >= cseg.s) {
+                            segs.push(cseg.clone());
+                        }
+                    }
+                }
+                let anns = self.read_day_annotations(cur).unwrap_or_default();
+                if !anns.is_empty() {
+                    segs = apply_day_annotations(segs, &anns);
+                }
+                if !segs.is_empty() {
+                    fallback_days.insert(cur, analyze_day(cur, &segs, rules, cfg));
+                }
+                cur += Duration::days(1);
+                continue;
+            }
+
+            let Some(&(file_len, mtime_secs)) = event_files.get(&cur) else {
+                cur += Duration::days(1);
+                continue;
+            };
+            let hit = cache_valid
+                && YmdBuf::from_date(cur)
+                    .and_then(|b| cache.days.get(b.as_str()))
+                    .is_some_and(|entry| {
+                        entry.file_len == file_len
+                            && entry.mtime_secs == mtime_secs
+                            && entry.period_detail.is_some()
+                    });
+            if !hit {
+                if let Ok(segs) = self.read_day_segments_effective(cur) {
+                    if !segs.is_empty() {
+                        fallback_days.insert(cur, analyze_day(cur, &segs, rules, cfg));
+                    }
+                }
+            }
+            cur += Duration::days(1);
+        }
+
+        compute_range_summary_from_lookup(PeriodScope::Custom, s, e, s, e, e, rules, |d| {
+            if let Some(day) = fallback_days.get(&d) {
+                return Some(DayPeriodView::from_day(day));
+            }
+            if cache_valid {
+                if let Some(entry) = YmdBuf::from_date(d).and_then(|b| cache.days.get(b.as_str())) {
+                    if let Some(detail) = entry.period_detail.as_ref() {
+                        if event_files
+                            .get(&d)
+                            .is_some_and(|&(fl, mt)| entry.file_len == fl && entry.mtime_secs == mt)
+                        {
+                            return Some(DayPeriodView::from_cache(entry, detail));
+                        }
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    /// Convenience wrapper around `storage::search_history_in_range`.
+    pub fn search_history_in_range(
+        &self,
+        query: &str,
+        since: Option<NaiveDate>,
+        until: Option<NaiveDate>,
+        rules: &RulesConfig,
+        privacy: bool,
+    ) -> Vec<SearchHit> {
+        search_history_in_range(self, query, since, until, rules, privacy)
     }
 
     /// Convenience wrapper around `storage::purge_date`.
@@ -692,6 +949,11 @@ impl DataStore {
             }
         }
 
+        let annotations = self.read_day_annotations(date).unwrap_or_default();
+        if !annotations.is_empty() {
+            segments = apply_day_annotations(segments, &annotations);
+        }
+
         let mut day = analyze_day(date, &segments, &engine, &config.collector);
 
         let (mut cache, mut computed_days, event_files) = if include_rhythm {
@@ -718,7 +980,7 @@ impl DataStore {
                     return None;
                 }
             }
-            let prev_segs = self.read_day_segments(prev_date).ok()?;
+            let prev_segs = self.read_day_segments_effective(prev_date).ok()?;
             if prev_segs.is_empty() {
                 None
             } else {
@@ -771,7 +1033,7 @@ impl DataStore {
                             && e.period_detail.is_some()
                     });
                 if !cache_has_detail {
-                    if let Ok(segs) = self.read_day_segments(cur) {
+                    if let Ok(segs) = self.read_day_segments_effective(cur) {
                         if !segs.is_empty() {
                             let summary = analyze_day(cur, &segs, &engine, &config.collector);
                             // Lazily backfill legacy v1 cache entries inside retention window
@@ -872,6 +1134,12 @@ pub fn purge_date(store: &DataStore, date: NaiveDate) -> io::Result<usize> {
     };
 
     match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let ann_path = store.dir().annotation_file_for(date);
+    match fs::remove_file(&ann_path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -993,12 +1261,24 @@ pub fn purge_before_date(store: &DataStore, cutoff_exclusive: NaiveDate) -> io::
             continue;
         }
         let path = store.dir().event_file_for(d);
+        let mut removed_day = false;
         match fs::remove_file(&path) {
             Ok(()) => {
-                removed_files += 1;
+                removed_day = true;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
+        }
+        let ann_path = store.dir().annotation_file_for(d);
+        match fs::remove_file(&ann_path) {
+            Ok(()) => {
+                removed_day = true;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if removed_day {
+            removed_files += 1;
         }
         let ds = d.format("%Y-%m-%d").to_string();
         if cache.days.remove(&ds).is_some() {
@@ -1042,6 +1322,25 @@ pub fn search_history_anchored(
     rules: &RulesConfig,
     privacy: bool,
 ) -> Vec<SearchHit> {
+    let since = if days == 0 {
+        None
+    } else {
+        Some(anchor - Duration::days((days as i64).saturating_sub(1)))
+    };
+    search_history_in_range(store, query, since, Some(anchor), rules, privacy)
+}
+
+/// Fast case-insensitive history search across an arbitrary inclusive date range `[since, until]`
+/// (either bound may be `None` for open-ended history). Includes offline activities and manual
+/// segment notes, and strictly redacts projects, domains, titles, and notes when `privacy == true`.
+pub fn search_history_in_range(
+    store: &DataStore,
+    query: &str,
+    since: Option<NaiveDate>,
+    until: Option<NaiveDate>,
+    rules: &RulesConfig,
+    privacy: bool,
+) -> Vec<SearchHit> {
     let q_trim = query.trim();
     if q_trim.is_empty() {
         return Vec::new();
@@ -1064,22 +1363,21 @@ pub fn search_history_anchored(
         redactor.seed_projects(cfg_projects);
     }
 
-    let cutoff = if days == 0 {
-        None
-    } else {
-        Some(anchor - Duration::days((days as i64).saturating_sub(1)))
+    let (eff_since, eff_until) = match (since, until) {
+        (Some(a), Some(b)) if a > b => (Some(b), Some(a)),
+        other => other,
     };
 
     let mut dates: Vec<NaiveDate> = store
         .list_event_dates()
         .into_iter()
-        .filter(|d| cutoff.is_none_or(|c| *d >= c) && *d <= anchor)
+        .filter(|d| eff_since.is_none_or(|s| *d >= s) && eff_until.is_none_or(|u| *d <= u))
         .collect();
     dates.reverse(); // newest first
 
     let mut hits = Vec::new();
     for d in dates {
-        let Ok(segs) = store.read_day_segments(d) else {
+        let Ok(segs) = store.read_day_segments_effective(d) else {
             continue;
         };
         let ds = format_ymd(d);
@@ -1095,6 +1393,7 @@ pub fn search_history_anchored(
             let cheap_matched = matches_q(&seg.app)
                 || matches_q(&seg.name)
                 || matches_q(&seg.title)
+                || seg.note.as_deref().is_some_and(matches_q)
                 || cls.project.is_some_and(matches_q)
                 || matches_q(cls.category.label_zh())
                 || matches_q(cls.category.label_en());
@@ -1126,14 +1425,23 @@ pub fn search_history_anchored(
             let project_owned = cls.project.map(str::to_string);
 
             let duration_secs = seg.duration_secs();
-            let (out_display, out_domain, out_project, out_title) = if privacy {
+            let is_manual = seg.manual;
+            let (out_display, out_domain, out_project, out_title, out_note) = if privacy {
                 let d_name = redactor.app_display_name(&display_name, eff_domain.as_deref());
                 let dom = eff_domain.as_deref().map(|dom| redactor.domain(dom));
                 let proj = project_owned.as_deref().map(|p| redactor.project(p));
                 let title = redactor.title(&seg.title, cls.category);
-                (d_name, dom, proj, title)
+                let note = seg
+                    .note
+                    .as_deref()
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|n| redactor.note(n));
+                (d_name, dom, proj, title, note)
             } else {
-                (display_name, eff_domain, project_owned, seg.title)
+                let note = seg
+                    .note
+                    .filter(|n| !n.trim().is_empty());
+                (display_name, eff_domain, project_owned, seg.title, note)
             };
 
             hits.push(SearchHit {
@@ -1146,6 +1454,8 @@ pub fn search_history_anchored(
                 domain: out_domain,
                 project: out_project,
                 title: out_title,
+                note: out_note,
+                is_manual,
             });
         }
     }
@@ -1156,6 +1466,198 @@ pub fn search_history_anchored(
             .then_with(|| b.start_unix.cmp(&a.start_unix))
     });
     hits
+}
+
+/// Overlay append-only `DayAnnotation` records onto raw day segments without mutating raw logs:
+/// - `OfflineActivity` carves out any overlapped raw intervals (preventing double-counting over
+///   AFK/Idle or active spans) and inserts a `manual: true` segment (`app = "__offline__"`).
+/// - `SegmentOverride` applies last-write-wins per-segment category override and/or text note
+///   to any non-away segment overlapping `[s, e)` (splitting partially overlapped segments cleanly).
+pub fn apply_day_annotations(
+    raw: Vec<ActivitySegment>,
+    annotations: &[DayAnnotation],
+) -> Vec<ActivitySegment> {
+    if annotations.is_empty() {
+        return raw;
+    }
+
+    let mut segs = raw;
+
+    for ann in annotations {
+        match ann {
+            DayAnnotation::OfflineActivity {
+                s,
+                e,
+                title,
+                category,
+                category_id,
+                project,
+                note,
+                ..
+            } => {
+                if *e <= *s {
+                    continue;
+                }
+                let mut carved = Vec::with_capacity(segs.len() + 2);
+                for seg in segs {
+                    if seg.e <= *s || seg.s >= *e {
+                        carved.push(seg);
+                    } else {
+                        if seg.s < *s {
+                            let mut left = seg.clone();
+                            left.e = *s;
+                            if left.e > left.s {
+                                carved.push(left);
+                            }
+                        }
+                        if seg.e > *e {
+                            let mut right = seg;
+                            right.s = *e;
+                            if right.e > right.s {
+                                carved.push(right);
+                            }
+                        }
+                    }
+                }
+                let resolved_cat = Some(*category);
+                let resolved_cat_id = category_id
+                    .clone()
+                    .filter(|c| !c.trim().is_empty())
+                    .or_else(|| Some(category.builtin_id().to_string()));
+                let clean_title = title.trim();
+                carved.push(ActivitySegment {
+                    v: ActivitySegment::SCHEMA_VERSION,
+                    s: *s,
+                    e: *e,
+                    app: OFFLINE_APP_EXE.to_string(),
+                    name: "离线活动".to_string(),
+                    title: if clean_title.is_empty() {
+                        "离线活动".to_string()
+                    } else {
+                        clean_title.to_string()
+                    },
+                    proj: project
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string),
+                    dom: None,
+                    src: None,
+                    cat: resolved_cat,
+                    cat_id: resolved_cat_id,
+                    note: note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_string),
+                    manual: true,
+                    state: SegmentState::Active,
+                });
+                segs = carved;
+            }
+            DayAnnotation::SegmentOverride {
+                s,
+                e,
+                category,
+                category_id,
+                project,
+                note,
+                ..
+            } => {
+                if *e <= *s {
+                    continue;
+                }
+                let has_cat_override = category.is_some()
+                    || category_id
+                        .as_deref()
+                        .is_some_and(|c| !c.trim().is_empty());
+                let resolved_cat = category.or_else(|| {
+                    category_id
+                        .as_deref()
+                        .and_then(Category::from_builtin_id)
+                });
+                let resolved_cat_id = category_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| resolved_cat.map(|c| c.builtin_id().to_string()));
+
+                let mut updated = Vec::with_capacity(segs.len());
+                for mut seg in segs {
+                    if seg.state.is_away() || seg.e <= *s || seg.s >= *e {
+                        updated.push(seg);
+                        continue;
+                    }
+                    // Split off non-overlapping prefix / suffix so only `[s, e)` gets overridden
+                    if seg.s < *s {
+                        let mut left = seg.clone();
+                        left.e = *s;
+                        updated.push(left);
+                        seg.s = *s;
+                    }
+                    let tail = if seg.e > *e {
+                        let mut right = seg.clone();
+                        right.s = *e;
+                        seg.e = *e;
+                        Some(right)
+                    } else {
+                        None
+                    };
+
+                    if has_cat_override {
+                        seg.cat = resolved_cat;
+                        seg.cat_id = resolved_cat_id.clone();
+                    }
+                    if let Some(raw_proj) = project.as_deref() {
+                        let trimmed = raw_proj.trim();
+                        seg.proj = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        };
+                    }
+                    if let Some(raw_note) = note.as_deref() {
+                        let trimmed = raw_note.trim();
+                        seg.note = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        };
+                    }
+                    updated.push(seg);
+                    if let Some(right) = tail {
+                        updated.push(right);
+                    }
+                }
+                segs = updated;
+            }
+        }
+    }
+
+    segs.sort_by(|a, b| a.s.cmp(&b.s).then_with(|| a.e.cmp(&b.e)));
+    segs
+}
+
+fn parse_annotation_complete_lines(bytes: &[u8]) -> Vec<DayAnnotation> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for nl in memchr_iter(b'\n', bytes) {
+        let mut line = &bytes[start..nl];
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        if !line.is_empty() {
+            if let Ok(ann) = serde_json::from_slice::<DayAnnotation>(line) {
+                let (s, e) = ann.span();
+                if e > s {
+                    out.push(ann);
+                }
+            }
+        }
+        start = nl + 1;
+    }
+    out
 }
 
 /// Parse all complete `\n`-terminated JSONL lines using `memchr`.
@@ -1287,6 +1789,9 @@ mod tests {
             dom: None,
             src: None,
             cat: Some(Category::Engineering),
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         }
     }
@@ -1542,6 +2047,9 @@ mod tests {
             dom: Some("github.com".into()),
             src: None,
             cat: Some(Category::Engineering),
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         };
         let gh_yest = ActivitySegment {
@@ -1736,6 +2244,9 @@ mod tests {
             dom: None,
             src: None,
             cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         };
         let seg_d1 = ActivitySegment {
@@ -1749,6 +2260,9 @@ mod tests {
             dom: Some("internal.acme.dev".into()),
             src: None,
             cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         };
         let seg_d2 = ActivitySegment {
@@ -1762,6 +2276,9 @@ mod tests {
             dom: None,
             src: None,
             cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         };
         let seg_ignored = ActivitySegment {
@@ -1775,6 +2292,9 @@ mod tests {
             dom: None,
             src: None,
             cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         };
         store
@@ -1868,6 +2388,9 @@ mod tests {
                 dom: dom.map(Into::into),
                 src: dom.map(|_| crate::model::DomainSource::Title),
                 cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
                 state,
             }
         };
@@ -1956,5 +2479,121 @@ mod tests {
         let month_after = snap_after_edit.period_month.as_ref().unwrap();
         assert_eq!(month_after.active_secs, expected_month.active_secs + 1800);
         assert!(month_after.projects.iter().any(|p| p.name == "beta" && p.total_secs == 1800));
+    }
+
+    #[test]
+    fn append_only_annotations_carve_afk_override_segments_invalidate_cache_and_redact_search() {
+        let tmp = TempDirGuard::new("annotations");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let d1 = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let s1 = local_day_start_unix(d1);
+        let s2 = local_day_start_unix(d2);
+
+        // Raw collector logs: d1 has 30m Code + 60m Away + 30m WeChat; d2 has 30m Code
+        let raw_away = ActivitySegment {
+            v: 1,
+            s: s1 + 37_800,
+            e: s1 + 41_400,
+            app: "__system__".into(),
+            name: "System".into(),
+            title: String::new(),
+            proj: None,
+            dom: None,
+            src: None,
+            cat: Some(Category::IdleAfk),
+            cat_id: None,
+            note: None,
+            manual: false,
+            state: SegmentState::Idle,
+        };
+        store
+            .append_segments(&[
+                make_seg(s1 + 36_000, s1 + 37_800, "Code.exe", Some("daydial")),
+                raw_away,
+                make_seg(s1 + 41_400, s1 + 43_200, "WeChat.exe", None),
+                make_seg(s2 + 36_000, s2 + 37_800, "Code.exe", Some("daydial")),
+            ])
+            .unwrap();
+
+        // Warm cache before annotations
+        let snap0 = store.load_dashboard_snapshot_anchored(d2, d2, true);
+        assert_eq!(snap0.period_week.as_ref().unwrap().active_secs, 5400);
+
+        // 1. Append an OfflineActivity covering middle 30m of the 60m Away span on d1
+        store
+            .append_day_annotation(
+                d1,
+                &DayAnnotation::OfflineActivity {
+                    v: 1,
+                    id: "off-test-1".into(),
+                    s: s1 + 38_400,
+                    e: s1 + 40_200,
+                    title: "客户架构评审会".into(),
+                    category: Category::MediaMeeting,
+                    category_id: Some("media_meeting".into()),
+                    project: Some("daydial".into()),
+                    note: Some("秘密客户合同预算".into()),
+                    created_at: s1 + 40_500,
+                },
+            )
+            .unwrap();
+
+        // 2. Append a SegmentOverride turning the WeChat span into Engineering + adding a note
+        store
+            .append_day_annotation(
+                d1,
+                &DayAnnotation::SegmentOverride {
+                    v: 1,
+                    s: s1 + 41_400,
+                    e: s1 + 43_200,
+                    category: Some(Category::Engineering),
+                    category_id: Some("engineering".into()),
+                    project: None,
+                    note: Some("线上故障排查沟通".into()),
+                    updated_at: s1 + 43_500,
+                },
+            )
+            .unwrap();
+
+        // Raw event file MUST stay completely untouched (3 raw segments on d1)
+        assert_eq!(store.read_day_segments(d1).unwrap().len(), 3);
+
+        // Effective segments on d1: Code + 10m Away + 30m Offline + 20m Away + overridden WeChat
+        let eff = store.read_day_segments_effective(d1).unwrap();
+        assert_eq!(eff.len(), 5);
+        assert!(eff.iter().any(|x| x.manual && x.title == "客户架构评审会"));
+        let wc = eff.iter().find(|x| x.app == "WeChat.exe").unwrap();
+        assert_eq!(wc.cat_id.as_deref(), Some("engineering"));
+        assert_eq!(wc.note.as_deref(), Some("线上故障排查沟通"));
+
+        // Cache invalidation: snapshot & load_range_summary reflect +1800s immediately!
+        let snap1 = store.load_dashboard_snapshot_anchored(d2, d2, true);
+        assert_eq!(snap1.period_week.as_ref().unwrap().active_secs, 7200);
+
+        let rules_cfg = store.load_rules();
+        let engine = RuleEngine::from_config(rules_cfg.clone());
+        let range = store.load_range_summary(d1, d2, &engine, &CollectorConfig::default());
+        assert_eq!(range.scope, PeriodScope::Custom);
+        assert_eq!(range.active_secs, 7200);
+        assert_eq!(range.days_count, 2);
+
+        // Search finds offline activity by note AND strictly redacts in privacy mode
+        let hits = search_history_in_range(&store, "故障排查", Some(d1), Some(d2), &rules_cfg, false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].note.as_deref(), Some("线上故障排查沟通"));
+
+        let priv_hits =
+            search_history_in_range(&store, "合同预算", Some(d1), Some(d2), &rules_cfg, true);
+        assert_eq!(priv_hits.len(), 1);
+        assert!(priv_hits[0].is_manual);
+        let json = serde_json::to_string(&priv_hits).unwrap();
+        assert!(!json.contains("合同预算"));
+        assert!(!json.contains("客户架构评审会"));
+        assert_eq!(priv_hits[0].note.as_deref(), Some("已脱敏备注"));
+
+        // purge_date removes annotation sidecar too
+        store.purge_date(d1).unwrap();
+        assert!(!store.dir().annotation_file_for(d1).exists());
     }
 }

@@ -4,7 +4,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{Local, Timelike};
+use chrono::{Local, NaiveDate, Timelike};
+use daydial_core::merger::local_day_start_unix;
 use daydial_core::model::{
     AppBreakdown, Category, DashboardSnapshot, DaySummary, PeriodScope, PeriodSummary,
     ProjectBreakdown, RulesConfig, TimelineBlock,
@@ -26,9 +27,10 @@ use crate::panel::PanelAction;
 use crate::theme::{ColorF, Theme};
 use crate::widgets::{
     draw_card, draw_dual_bar, draw_h_divider, draw_hatched_round_rect, draw_inset_well,
-    draw_pill_badge, draw_play_icon, draw_scrollbar, draw_secondary_button, draw_toggle_switch,
-    draw_tooltip_card, fmt_duration, fmt_duration_badge, fmt_sod_range, fmt_weekday_zh,
-    CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry, PanelUiState, TooltipLine,
+    draw_pill_badge, draw_play_icon, draw_primary_button, draw_scrollbar, draw_secondary_button,
+    draw_toggle_switch, draw_tooltip_card, fmt_duration, fmt_duration_badge, fmt_sod_hhmm,
+    fmt_sod_range, fmt_weekday_zh, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry,
+    PanelUiState, TooltipLine,
 };
 
 const GUTTER: f32 = 14.0;
@@ -42,6 +44,10 @@ thread_local! {
     static TIMELINE_CUSTOM_CAT_FILTER: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Anchor rect of the clickable category pill inside a pinned timeline scrubber popover.
     static POPOVER_CAT_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
+    /// Anchor rect of the per-segment override button inside a pinned timeline scrubber popover.
+    static POPOVER_SEG_CAT_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
+    /// Last ribbon drag selection `[start_sod, end_sod]` so `+ 补录` auto-prefills the dragged span.
+    static LAST_DRAG_SPAN_SOD: RefCell<Option<(u32, u32)>> = const { RefCell::new(None) };
     /// Dates corresponding to `HIT_PERIOD_BAR` indices for 1-click drilldown from Week/Month bars to Day.
     static PERIOD_BAR_DATES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
@@ -71,10 +77,94 @@ struct RowTooltip {
 
 fn active_period(snapshot: &DashboardSnapshot, scope: PeriodScope) -> Option<&PeriodSummary> {
     match scope {
-        PeriodScope::Day => None,
+        PeriodScope::Day | PeriodScope::Custom => None,
         PeriodScope::Week => snapshot.period_week.as_ref(),
         PeriodScope::Month => snapshot.period_month.as_ref(),
     }
+}
+
+/// Returns `(start_unix, end_unix, start_sod, end_sod)` when an un-dismissed, un-backfilled
+/// AFK return span is available for Today's non-intrusive single-line prompt.
+fn active_afk_return_span(
+    snapshot: &DashboardSnapshot,
+    ui: &PanelUiState,
+) -> Option<(i64, i64, u32, u32)> {
+    if snapshot.is_demo || ui.period_scope != PeriodScope::Day {
+        return None;
+    }
+    let live = snapshot.live.as_ref()?;
+    if live.date != snapshot.date {
+        return None;
+    }
+    let (s, e) = live.recent_away_span?;
+    if e <= s || ui.afk_banner_dismissed_span == Some((s, e)) {
+        return None;
+    }
+    // Once a manual offline activity covers any part of this span, auto-hide the prompt!
+    let already_logged = snapshot
+        .day
+        .timeline
+        .iter()
+        .any(|b| b.is_manual && b.end_unix > s && b.start_unix < e);
+    if already_logged {
+        return None;
+    }
+    let d = NaiveDate::parse_from_str(&snapshot.date, "%Y-%m-%d").ok()?;
+    let d0 = local_day_start_unix(d);
+    let s_sod = s.saturating_sub(d0).clamp(0, 86_340) as u32;
+    let e_sod = e.saturating_sub(d0).clamp(i64::from(s_sod.saturating_add(60)), 86_400) as u32;
+    Some((s, e, s_sod, e_sod))
+}
+
+/// Opens the floating Offline Activity Sheet, prefilling time span from:
+/// 1) explicit `prefill_unix_span` (e.g. from AFK return prompt or tray context menu),
+/// 2) active timeline ribbon drag selection (`LAST_DRAG_SPAN_SOD`), or
+/// 3) the previous 30m (when viewing today) / `14:00–14:30` (past day).
+pub fn open_offline_log_sheet(
+    snapshot: &DashboardSnapshot,
+    ui: &mut PanelUiState,
+    prefill_unix_span: Option<(i64, i64)>,
+) {
+    ui.close_cat_picker();
+    ui.close_inline_editors();
+    ui.pinned_timeline_idx = None;
+
+    let (start_sod, end_sod) = if let Some((s, e)) = prefill_unix_span {
+        if let Ok(d) = NaiveDate::parse_from_str(&snapshot.date, "%Y-%m-%d") {
+            let d0 = local_day_start_unix(d);
+            let ss = (s.saturating_sub(d0).clamp(0, 86_100) as u32 / 300) * 300;
+            let ee = ((e.saturating_sub(d0).clamp((ss + 300) as i64, 86_400) as u32 + 299) / 300)
+                * 300;
+            (ss, ee.min(86_400).max(ss + 300))
+        } else {
+            (14 * 3600, 14 * 3600 + 1800)
+        }
+    } else if let Some((ds, de)) = LAST_DRAG_SPAN_SOD.with(|c| *c.borrow()) {
+        if de > ds {
+            (ds, de.min(86_400))
+        } else {
+            (14 * 3600, 14 * 3600 + 1800)
+        }
+    } else {
+        let today_str = Local::now().format("%Y-%m-%d").to_string();
+        if snapshot.date == today_str && !snapshot.is_demo {
+            let now = Local::now();
+            let now_sod = (now.hour() * 3600 + now.minute() * 60).min(86_400);
+            let snapped_e = ((now_sod / 300) * 300).max(1800);
+            let snapped_s = snapped_e.saturating_sub(1800);
+            (snapped_s, snapped_e)
+        } else {
+            (14 * 3600, 14 * 3600 + 1800)
+        }
+    };
+
+    ui.offline_log_start_sod = start_sod;
+    ui.offline_log_end_sod = end_sod;
+    ui.offline_log_title.clear();
+    ui.offline_log_cat = Category::MediaMeeting;
+    ui.offline_log_cat_id = Some("media_meeting".to_string());
+    ui.offline_log_project = ui.selected_project.clone().unwrap_or_default();
+    ui.offline_log_open = true;
 }
 
 fn make_seeded_redactor(
@@ -243,6 +333,18 @@ pub fn render(
 
     // --- Single-Day Precision View ---
     POPOVER_CAT_ANCHOR.with(|a| *a.borrow_mut() = None);
+    POPOVER_SEG_CAT_ANCHOR.with(|a| *a.borrow_mut() = None);
+
+    // Optional whisper-quiet single-line AFK return backfill prompt (0 px when absent)
+    let afk_span = active_afk_return_span(snapshot, ui);
+    let afk_bar_h = if afk_span.is_some() { 30.0 } else { 0.0 };
+    let ribbon_rect = if afk_span.is_some() {
+        rect_f(body.left, kpi_rect.bottom + 8.0 + afk_bar_h + 6.0, bw, ribbon_h)
+    } else {
+        ribbon_rect
+    };
+    let bottom_y = ribbon_rect.bottom + GUTTER;
+    let bottom_h = (body.bottom - bottom_y).max(140.0);
 
     // Band A: Open-Canvas Editorial Hero Strip (borderless typography + inline `日 · 周 · 月` & Focus CTA)
     draw_kpi_strip(
@@ -256,6 +358,22 @@ pub fn render(
         ui,
         hits,
     );
+
+    if let Some((s_unix, e_unix, s_sod, e_sod)) = afk_span {
+        let bar_r = rect_f(body.left, kpi_rect.bottom + 8.0, bw, afk_bar_h);
+        draw_afk_return_banner(
+            factories,
+            rt,
+            fonts,
+            theme,
+            bar_r,
+            e_unix.saturating_sub(s_unix).clamp(0, u32::MAX as i64) as u32,
+            s_sod,
+            e_sod,
+            ui,
+            hits,
+        );
+    }
 
     // Band B: Full-Day Precision Timeline Ribbon (+ drag-to-measure drafting calipers!)
     let (scrubber, drag_tip) = draw_timeline_ribbon(
@@ -325,8 +443,8 @@ pub fn render(
         );
     }
 
-    // Topmost Floating Popovers (suppressed while modal Category Picker Popover is open)
-    if ui.cat_picker.is_none() {
+    // Topmost Floating Popovers (suppressed while modal Category Picker or sheet is open)
+    if ui.cat_picker.is_none() && !ui.has_blocking_modal() {
         if let Some(tip) = drag_tip {
             draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
         } else if let Some(ov) = scrubber {
@@ -351,6 +469,70 @@ pub fn render(
             draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_afk_return_banner(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    dur_secs: u32,
+    start_sod: u32,
+    end_sod: u32,
+    ui: &PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    fill_round_rect(rt, r, 7.0, theme.amber_soft.with_alpha(if theme.is_dark { 0.48 } else { 0.55 }));
+    stroke_round_rect(rt, r, 7.0, theme.amber.with_alpha(0.45), 0.9);
+    fill_circle(rt, r.left + 14.0, r.top + (r.bottom - r.top) * 0.5, 3.0, theme.amber);
+
+    let msg = format!(
+        "刚才离开 {}（{}）· 要补录为离线活动吗？",
+        fmt_duration(dur_secs),
+        fmt_sod_range(start_sod, end_sod)
+    );
+    let close_r = rect_f(r.right - 28.0, r.top + 4.0, 22.0, 22.0);
+    let log_w = (factories.measure_text_width("+ 补录", &fonts.ui_micro) + 16.0).max(52.0);
+    let log_r = rect_f(close_r.left - 6.0 - log_w, r.top + 4.0, log_w, 22.0);
+
+    draw_text(
+        rt,
+        &msg,
+        &fonts.ui_small,
+        rect_f(r.left + 24.0, r.top, (log_r.left - 10.0 - (r.left + 24.0)).max(120.0), r.bottom - r.top),
+        theme.text,
+    );
+
+    let log_hov = ui.is_hovered(&log_r);
+    draw_pill_badge(
+        rt,
+        fonts,
+        log_r,
+        "+ 补录",
+        if log_hov { theme.accent } else { theme.accent_soft },
+        if log_hov {
+            if theme.is_dark { ColorF::rgb(12, 18, 16) } else { ColorF::rgb(255, 255, 255) }
+        } else {
+            theme.accent
+        },
+        Some(theme.accent.with_alpha(0.55)),
+    );
+    hits.push(log_r, HitId::AfkReturnLog);
+
+    let close_hov = ui.is_hovered(&close_r);
+    if close_hov {
+        fill_round_rect(rt, close_r, 5.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "×",
+        &fonts.ui_small_center,
+        close_r,
+        if close_hov { theme.text } else { theme.muted },
+    );
+    hits.push(close_r, HitId::AfkReturnDismiss);
 }
 
 /// Shared right-aligned quiet controls on the open hero strip: borderless `日 · 周 · 月`
@@ -454,7 +636,7 @@ fn draw_period_kpi_strip(
     let lbl1 = match period.scope {
         PeriodScope::Week => "本周活跃",
         PeriodScope::Month => "本月活跃",
-        PeriodScope::Day => "周期活跃",
+        PeriodScope::Day | PeriodScope::Custom => "周期活跃",
     };
     draw_text(rt, lbl1, &fonts.ui_small, rect_f(x0, lbl_y, col_step - 16.0, 16.0), theme.muted);
     draw_text(
@@ -550,7 +732,7 @@ fn draw_period_bars_card(
     let title = match period.scope {
         PeriodScope::Week => "本周每日专注分布",
         PeriodScope::Month => "本月每日专注分布",
-        PeriodScope::Day => "每日专注分布",
+        PeriodScope::Day | PeriodScope::Custom => "每日专注分布",
     };
     draw_text(rt, title, &fonts.ui_section, rect_f(r.left + 16.0, hy, 130.0, 22.0), theme.text);
 
@@ -598,7 +780,7 @@ fn draw_period_bars_card(
         let empty_msg = match period.scope {
             PeriodScope::Week => "本周暂无活动记录",
             PeriodScope::Month => "本月暂无活动记录",
-            PeriodScope::Day => "暂无活动记录",
+            PeriodScope::Day | PeriodScope::Custom => "暂无活动记录",
         };
         draw_text(rt, empty_msg, &fonts.ui_small_center, plot, theme.muted);
         return None;
@@ -1068,6 +1250,24 @@ fn draw_timeline_ribbon(
     );
     hits.push(range_r, HitId::TimelineRangeToggle);
 
+    // Whisper-quiet `+ 补录` button next to the time range toggle (append-only offline activity)
+    let log_btn_r = rect_f(range_r.right + 6.0, hy, 50.0, 20.0);
+    let log_hov = ui.is_hovered(&log_btn_r);
+    if log_hov {
+        fill_round_rect(rt, log_btn_r, 5.0, theme.accent_soft);
+        stroke_round_rect(rt, log_btn_r, 5.0, theme.accent.with_alpha(0.45), 0.8);
+    } else {
+        stroke_round_rect(rt, log_btn_r, 5.0, theme.border.with_alpha(0.7), 0.75);
+    }
+    draw_text(
+        rt,
+        "+ 补录",
+        &fonts.ui_micro_center,
+        log_btn_r,
+        if log_hov { theme.accent } else { theme.sub },
+    );
+    hits.push(log_btn_r, HitId::ToggleOfflineLog);
+
     // Interactive Category Filter Legend (right-aligned)
     let mut lx = r.right - 16.0;
 
@@ -1114,7 +1314,7 @@ fn draw_timeline_ribbon(
         }
     }
 
-    let min_legend_x = range_r.right + 12.0;
+    let min_legend_x = log_btn_r.right + 10.0;
     for (id, short_lbl, col, soft, hit_id) in legend_entries.into_iter().rev() {
         let text_w = factories.measure_text_width(&short_lbl, &fonts.ui_micro);
         let chip_w = (text_w + 22.0).clamp(44.0, 74.0);
@@ -1442,6 +1642,7 @@ fn draw_timeline_ribbon(
             };
             let sel_s = x_to_sod(sx0);
             let sel_e = x_to_sod(sx1).max(sel_s);
+            LAST_DRAG_SPAN_SOD.with(|c| *c.borrow_mut() = Some((sel_s, sel_e)));
             let span_secs = sel_e.saturating_sub(sel_s);
 
             let mut active_in_span = 0u32;
@@ -1500,6 +1701,8 @@ fn draw_timeline_ribbon(
                 lines,
             });
         }
+    } else {
+        LAST_DRAG_SPAN_SOD.with(|c| *c.borrow_mut() = None);
     }
 
     (overlay, drag_tip)
@@ -1532,8 +1735,18 @@ fn draw_scrubber_overlay(
         1.0,
     );
 
-    let box_w = 264.0_f32.min((body.right - body.left - 24.0).max(220.0));
-    let box_h = 70.0;
+    let note_disp: Option<String> = blk
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| redactor.note(n));
+    let has_note = note_disp.is_some();
+
+    let box_w = 276.0_f32.min((body.right - body.left - 24.0).max(220.0));
+    let box_h = 70.0
+        + if has_note { 17.0 } else { 0.0 }
+        + if is_pinned { 27.0 } else { 0.0 };
     let tx = if ov.anchor_x + 12.0 + box_w <= body.right - 8.0 {
         ov.anchor_x + 12.0
     } else {
@@ -1561,7 +1774,9 @@ fn draw_scrubber_overlay(
         fmt_sod_range(blk.start_sod, blk.end_sod),
         fmt_duration(blk.duration_secs)
     );
-    let badge: Option<(&str, ColorF, ColorF)> = if blk.is_deep_focus {
+    let badge: Option<(&str, ColorF, ColorF)> = if blk.is_manual {
+        Some(("离线补录", theme.amber_soft, theme.amber_text))
+    } else if blk.is_deep_focus {
         Some(("深度专注", theme.accent_soft, theme.accent))
     } else if blk.state.is_passive_or_meeting() {
         Some(("会议/影音", theme.surface_subtle, theme.sub))
@@ -1660,6 +1875,367 @@ fn draw_scrubber_overlay(
         rect_f(tr.left + 12.0, tr.top + 48.0, box_w - 24.0, 15.0),
         theme.sub,
     );
+
+    // Optional Line 4: Segment manual note (strictly redacted in Privacy Mode!)
+    let mut cur_y = tr.top + 66.0;
+    if let Some(ref note_txt) = note_disp {
+        draw_text(
+            rt,
+            &format!("备注：{note_txt}"),
+            &fonts.ui_micro,
+            rect_f(tr.left + 12.0, cur_y, box_w - 24.0, 15.0),
+            theme.accent,
+        );
+        cur_y += 17.0;
+    }
+
+    // Pinned Footer Actions: Per-Segment Category Override (`仅改此段 ▾`) + Text Note (`+ 备注` / `编辑备注`)
+    if is_pinned {
+        draw_h_divider(rt, tr.left + 10.0, tr.right - 10.0, cur_y + 1.0, theme.border.with_alpha(0.75));
+        let fy = cur_y + 5.0;
+        let seg_cat_r = rect_f(tr.left + 10.0, fy, 88.0, 19.0);
+        let seg_cat_hov = ui.is_hovered(&seg_cat_r);
+        if seg_cat_hov {
+            fill_round_rect(rt, seg_cat_r, 4.0, theme.hover);
+        }
+        draw_text(
+            rt,
+            "仅改此段分类 ▾",
+            &fonts.ui_micro_center,
+            seg_cat_r,
+            if seg_cat_hov { theme.text } else { theme.sub },
+        );
+        POPOVER_SEG_CAT_ANCHOR.with(|a| *a.borrow_mut() = Some(seg_cat_r));
+        hits.push(seg_cat_r, HitId::TodayPopoverSegmentCat);
+
+        let note_lbl = if has_note { "编辑备注" } else { "+ 添加备注" };
+        let note_r = rect_f(tr.right - 10.0 - 72.0, fy, 72.0, 19.0);
+        let note_hov = ui.is_hovered(&note_r);
+        if note_hov {
+            fill_round_rect(rt, note_r, 4.0, theme.accent_soft);
+        }
+        draw_text(
+            rt,
+            note_lbl,
+            &fonts.ui_micro_center,
+            note_r,
+            if note_hov { theme.accent } else { theme.sub },
+        );
+        hits.push(note_r, HitId::TodayPopoverSegmentNote);
+    }
+}
+
+const OFFLINE_PRESETS: [(&str, Category, &str); 4] = [
+    ("线下会议", Category::MediaMeeting, "media_meeting"),
+    ("电话沟通", Category::CommsChat, "comms_chat"),
+    ("纸质阅读", Category::ResearchWeb, "research_web"),
+    ("白板讨论", Category::DesignWriting, "design_writing"),
+];
+
+/// Floating modal sheet for append-only offline activity logging (`annotations/YYYY-MM-DD.jsonl`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_offline_log_modal(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    width_dip: f32,
+    height_dip: f32,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.50 } else { 0.22 });
+    fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
+
+    let card_w = (width_dip - 64.0).clamp(390.0, 464.0);
+    let card_h = 278.0;
+    let cx = ((width_dip - card_w) * 0.5).floor();
+    let cy = ((height_dip - card_h) * 0.40).max(40.0).floor();
+    let card = rect_f(cx, cy, card_w, card_h);
+    ui.offline_log_card_bounds = Some(card);
+
+    fill_round_rect(
+        rt,
+        rect_f(cx + 3.0, cy + 8.0, card_w, card_h),
+        12.0,
+        ColorF::rgba(0, 0, 0, 0.34 * theme.shadow_alpha),
+    );
+    fill_round_rect(rt, card, 12.0, theme.surface);
+    stroke_round_rect(rt, card, 12.0, theme.border, 1.0);
+
+    let pad = 18.0;
+    // Header
+    draw_text(
+        rt,
+        "补录离线活动",
+        &fonts.ui_section,
+        rect_f(card.left + pad, card.top + 14.0, 120.0, 22.0),
+        theme.text,
+    );
+    draw_text(
+        rt,
+        &snapshot.date,
+        &fonts.mono_small,
+        rect_f(card.left + pad + 104.0, card.top + 16.0, 96.0, 18.0),
+        theme.muted,
+    );
+    let close_r = rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0);
+    let close_hov = ui.is_hovered(&close_r);
+    if close_hov {
+        fill_round_rect(rt, close_r, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "×",
+        &fonts.ui_section,
+        rect_f(close_r.left + 6.0, close_r.top + 1.0, 14.0, 20.0),
+        if close_hov { theme.text } else { theme.sub },
+    );
+    hits.push(close_r, HitId::OfflineLogCancel);
+
+    // Row 1: 4 Quick Presets
+    let mut px = card.left + pad;
+    let py = card.top + 46.0;
+    for (idx, (lbl, _, _)) in OFFLINE_PRESETS.iter().enumerate() {
+        let pw = (factories.measure_text_width(lbl, &fonts.ui_micro) + 16.0).max(58.0);
+        let pr = rect_f(px, py, pw, 22.0);
+        let act = ui.offline_log_title.trim() == *lbl;
+        let hov = ui.is_hovered(&pr);
+        draw_pill_badge(
+            rt,
+            fonts,
+            pr,
+            lbl,
+            if act {
+                theme.accent_soft
+            } else if hov {
+                theme.hover
+            } else {
+                theme.surface_subtle
+            },
+            if act { theme.accent } else { theme.sub },
+            Some(if act {
+                theme.accent.with_alpha(0.55)
+            } else {
+                theme.border
+            }),
+        );
+        hits.push(pr, HitId::OfflineLogPreset(idx as u8));
+        px += pw + 6.0;
+    }
+
+    // Row 2: Title Input Well (`ui.offline_log_edit_rect`)
+    let input_r = rect_f(card.left + pad, card.top + 78.0, card_w - pad * 2.0, 32.0);
+    draw_inset_well(rt, input_r, 7.0, theme);
+    stroke_round_rect(rt, input_r, 7.0, theme.accent.with_alpha(0.55), 1.0);
+    let edit_r = rect_f(input_r.left + 10.0, input_r.top + 5.0, input_r.right - input_r.left - 20.0, 22.0);
+    ui.offline_log_edit_rect = Some(edit_r);
+    if ui.offline_log_title.is_empty() {
+        draw_text(
+            rt,
+            "输入活动标题，如：客户方案讨论 / 纸质书阅读…",
+            &fonts.ui_small,
+            edit_r,
+            theme.muted,
+        );
+    } else {
+        draw_text(rt, &ui.offline_log_title, &fonts.ui_reg, edit_r, theme.text);
+    }
+
+    // Row 3: Start / End Time Steppers (`-15` HH:MM `+15`  –  `-15` HH:MM `+15`) + Quick Durations
+    let ty = card.top + 122.0;
+    let step_btn = |rt: &ID2D1RenderTarget, r: D2D_RECT_F, txt: &str, hov: bool| {
+        fill_round_rect(rt, r, 5.0, if hov { theme.hover } else { theme.surface_subtle });
+        stroke_round_rect(rt, r, 5.0, theme.border, 0.8);
+        draw_text(rt, txt, &fonts.mono_small_center, r, if hov { theme.text } else { theme.sub });
+    };
+    let s_minus = rect_f(card.left + pad, ty, 24.0, 24.0);
+    let s_txt = rect_f(s_minus.right + 2.0, ty, 46.0, 24.0);
+    let s_plus = rect_f(s_txt.right + 2.0, ty, 24.0, 24.0);
+    let dash_r = rect_f(s_plus.right + 2.0, ty, 14.0, 24.0);
+    let e_minus = rect_f(dash_r.right + 2.0, ty, 24.0, 24.0);
+    let e_txt = rect_f(e_minus.right + 2.0, ty, 46.0, 24.0);
+    let e_plus = rect_f(e_txt.right + 2.0, ty, 24.0, 24.0);
+
+    step_btn(rt, s_minus, "-", ui.is_hovered(&s_minus));
+    draw_text(rt, &fmt_sod_hhmm(ui.offline_log_start_sod), &fonts.mono_small_center, s_txt, theme.text);
+    step_btn(rt, s_plus, "+", ui.is_hovered(&s_plus));
+    draw_text(rt, "–", &fonts.mono_small_center, dash_r, theme.muted);
+    step_btn(rt, e_minus, "-", ui.is_hovered(&e_minus));
+    draw_text(rt, &fmt_sod_hhmm(ui.offline_log_end_sod), &fonts.mono_small_center, e_txt, theme.text);
+    step_btn(rt, e_plus, "+", ui.is_hovered(&e_plus));
+
+    hits.push(s_minus, HitId::OfflineLogStartDelta(-15));
+    hits.push(s_plus, HitId::OfflineLogStartDelta(15));
+    hits.push(e_minus, HitId::OfflineLogEndDelta(-15));
+    hits.push(e_plus, HitId::OfflineLogEndDelta(15));
+
+    let cur_dur = ui.offline_log_end_sod.saturating_sub(ui.offline_log_start_sod);
+    let mut dx = e_plus.right + 12.0;
+    for mins in [15u32, 30, 60] {
+        let dr = rect_f(dx, ty + 1.0, 36.0, 22.0);
+        if dr.right > card.right - pad {
+            break;
+        }
+        let act = cur_dur == mins * 60;
+        let hov = ui.is_hovered(&dr);
+        draw_pill_badge(
+            rt,
+            fonts,
+            dr,
+            &format!("{mins}m"),
+            if act { theme.accent_soft } else if hov { theme.hover } else { theme.surface_subtle },
+            if act { theme.accent } else { theme.sub },
+            Some(if act { theme.accent.with_alpha(0.55) } else { theme.border }),
+        );
+        hits.push(dr, HitId::OfflineLogDur(mins));
+        dx += 40.0;
+    }
+
+    // Row 4: Category & Project Pills
+    let cy4 = card.top + 162.0;
+    draw_text(rt, "分类", &fonts.ui_micro, rect_f(card.left + pad, cy4 + 1.0, 30.0, 22.0), theme.muted);
+    let cdef = resolve_category(&snapshot.rules, ui.offline_log_cat, ui.offline_log_cat_id.as_deref());
+    let c_col = theme.palette_color(&cdef.color_key);
+    let c_soft = theme.palette_soft(&cdef.color_key);
+    let c_fg = theme.palette_text(&cdef.color_key);
+    let cat_r = rect_f(card.left + pad + 34.0, cy4, 112.0, 24.0);
+    draw_pill_badge(
+        rt,
+        fonts,
+        cat_r,
+        &format!("{} ▾", cdef.name),
+        c_soft,
+        c_fg,
+        Some(c_col.with_alpha(0.55)),
+    );
+    hits.push(cat_r, HitId::OfflineLogCycleCat);
+
+    let proj_lbl_x = cat_r.right + 16.0;
+    draw_text(rt, "项目", &fonts.ui_micro, rect_f(proj_lbl_x, cy4 + 1.0, 30.0, 22.0), theme.muted);
+    let mut redactor = make_seeded_redactor(snapshot, PeriodScope::Day, privacy_mode);
+    let has_proj = !ui.offline_log_project.trim().is_empty();
+    let proj_txt = if has_proj {
+        format!("{} ▾", redactor.project(ui.offline_log_project.trim()))
+    } else {
+        "未关联项目 ▾".to_string()
+    };
+    let proj_r = rect_f(proj_lbl_x + 34.0, cy4, (card.right - pad - (proj_lbl_x + 34.0)).max(96.0), 24.0);
+    let proj_hov = ui.is_hovered(&proj_r);
+    draw_pill_badge(
+        rt,
+        fonts,
+        proj_r,
+        &proj_txt,
+        if has_proj { theme.accent_soft } else if proj_hov { theme.hover } else { theme.surface_subtle },
+        if has_proj { theme.accent } else { theme.sub },
+        Some(if has_proj { theme.accent.with_alpha(0.50) } else { theme.border }),
+    );
+    hits.push(proj_r, HitId::OfflineLogCycleProject);
+
+    // Hint + Footer CTA
+    draw_text(
+        rt,
+        &format!("时长 {} · 追加写入 annotations/，原采集日志保持只读", fmt_duration(cur_dur)),
+        &fonts.ui_micro,
+        rect_f(card.left + pad, card.top + 198.0, card_w - pad * 2.0, 18.0),
+        theme.muted,
+    );
+    draw_h_divider(rt, card.left + 1.0, card.right - 1.0, card.bottom - 50.0, theme.border);
+
+    let save_r = rect_f(card.right - pad - 92.0, card.bottom - 38.0, 92.0, 28.0);
+    let cancel_r = rect_f(save_r.left - 8.0 - 60.0, card.bottom - 38.0, 60.0, 28.0);
+    draw_secondary_button(rt, fonts, theme, cancel_r, "取消", ui.is_hovered(&cancel_r));
+    draw_primary_button(rt, fonts, theme, save_r, "保存补录", ui.is_hovered(&save_r));
+    hits.push(cancel_r, HitId::OfflineLogCancel);
+    hits.push(save_r, HitId::OfflineLogSave);
+}
+
+/// Floating modal popover for adding/editing/clearing a per-segment text note.
+#[allow(clippy::too_many_arguments)]
+pub fn render_segment_note_modal(
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    width_dip: f32,
+    height_dip: f32,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.48 } else { 0.20 });
+    fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
+
+    let card_w = (width_dip - 64.0).clamp(360.0, 430.0);
+    let card_h = 160.0;
+    let cx = ((width_dip - card_w) * 0.5).floor();
+    let cy = ((height_dip - card_h) * 0.42).max(48.0).floor();
+    let card = rect_f(cx, cy, card_w, card_h);
+    ui.seg_note_card_bounds = Some(card);
+
+    fill_round_rect(
+        rt,
+        rect_f(cx + 3.0, cy + 8.0, card_w, card_h),
+        12.0,
+        ColorF::rgba(0, 0, 0, 0.32 * theme.shadow_alpha),
+    );
+    fill_round_rect(rt, card, 12.0, theme.surface);
+    stroke_round_rect(rt, card, 12.0, theme.border, 1.0);
+
+    let pad = 18.0;
+    draw_text(
+        rt,
+        "时段备注",
+        &fonts.ui_section,
+        rect_f(card.left + pad, card.top + 14.0, 76.0, 22.0),
+        theme.text,
+    );
+    draw_text(
+        rt,
+        &ui.seg_note_label,
+        &fonts.mono_small,
+        rect_f(card.left + pad + 76.0, card.top + 16.0, card_w - pad * 2.0 - 104.0, 18.0),
+        theme.muted,
+    );
+    let close_r = rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0);
+    let close_hov = ui.is_hovered(&close_r);
+    if close_hov {
+        fill_round_rect(rt, close_r, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "×",
+        &fonts.ui_section,
+        rect_f(close_r.left + 6.0, close_r.top + 1.0, 14.0, 20.0),
+        if close_hov { theme.text } else { theme.sub },
+    );
+    hits.push(close_r, HitId::SegmentNoteCancel);
+
+    let input_r = rect_f(card.left + pad, card.top + 48.0, card_w - pad * 2.0, 32.0);
+    draw_inset_well(rt, input_r, 7.0, theme);
+    stroke_round_rect(rt, input_r, 7.0, theme.accent.with_alpha(0.55), 1.0);
+    let edit_r = rect_f(input_r.left + 10.0, input_r.top + 5.0, input_r.right - input_r.left - 20.0, 22.0);
+    ui.seg_note_edit_rect = Some(edit_r);
+    if ui.seg_note_text.is_empty() {
+        draw_text(
+            rt,
+            "记录本段工作要点或说明（留空保存可清除）…",
+            &fonts.ui_small,
+            edit_r,
+            theme.muted,
+        );
+    } else {
+        draw_text(rt, &ui.seg_note_text, &fonts.ui_reg, edit_r, theme.text);
+    }
+
+    draw_h_divider(rt, card.left + 1.0, card.right - 1.0, card.bottom - 48.0, theme.border);
+    let save_r = rect_f(card.right - pad - 88.0, card.bottom - 37.0, 88.0, 27.0);
+    let cancel_r = rect_f(save_r.left - 8.0 - 58.0, card.bottom - 37.0, 58.0, 27.0);
+    draw_secondary_button(rt, fonts, theme, cancel_r, "取消", ui.is_hovered(&cancel_r));
+    draw_primary_button(rt, fonts, theme, save_r, "保存备注", ui.is_hovered(&save_r));
+    hits.push(cancel_r, HitId::SegmentNoteCancel);
+    hits.push(save_r, HitId::SegmentNoteSave);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2475,15 +3051,54 @@ pub fn handle_click(
                             let (mx, my) = ui.mouse_dip.unwrap_or((420.0, 290.0));
                             rect_f(mx - 30.0, my - 9.0, 64.0, 18.0)
                         });
-                    let display_name = match blk.domain.as_deref().filter(|s| !s.is_empty()) {
-                        Some(dom) => format!("{} · {}", blk.app_name, dom),
-                        None => blk.app_name.clone(),
-                    };
-                    ui.cat_picker = Some(CategoryPickerState {
-                        target: CategoryPickerTarget::TodayApp {
+                    let target = if blk.is_manual {
+                        CategoryPickerTarget::Segment {
+                            date: snapshot.date.clone(),
+                            start_unix: blk.start_unix,
+                            end_unix: blk.end_unix,
+                            label: fmt_sod_range(blk.start_sod, blk.end_sod),
+                        }
+                    } else {
+                        let display_name = match blk.domain.as_deref().filter(|s| !s.is_empty()) {
+                            Some(dom) => format!("{} · {}", blk.app_name, dom),
+                            None => blk.app_name.clone(),
+                        };
+                        CategoryPickerTarget::TodayApp {
                             app_exe: blk.app_exe.clone(),
                             domain: blk.domain.clone(),
                             display_name,
+                        }
+                    };
+                    ui.cat_picker = Some(CategoryPickerState {
+                        target,
+                        anchor,
+                        current_cat_id: def.id,
+                    });
+                    return PanelAction::Redraw;
+                }
+            }
+            PanelAction::None
+        }
+        HitId::TodayPopoverSegmentCat => {
+            if let Some(idx) = ui.pinned_timeline_idx {
+                if let Some(blk) = snapshot.day.timeline.get(idx) {
+                    let def = resolve_category(
+                        &snapshot.rules,
+                        blk.category,
+                        blk.category_id.as_deref(),
+                    );
+                    let anchor = POPOVER_SEG_CAT_ANCHOR
+                        .with(|a| *a.borrow())
+                        .unwrap_or_else(|| {
+                            let (mx, my) = ui.mouse_dip.unwrap_or((420.0, 320.0));
+                            rect_f(mx - 30.0, my - 9.0, 88.0, 19.0)
+                        });
+                    ui.cat_picker = Some(CategoryPickerState {
+                        target: CategoryPickerTarget::Segment {
+                            date: snapshot.date.clone(),
+                            start_unix: blk.start_unix,
+                            end_unix: blk.end_unix,
+                            label: fmt_sod_range(blk.start_sod, blk.end_sod),
                         },
                         anchor,
                         current_cat_id: def.id,
@@ -2492,6 +3107,200 @@ pub fn handle_click(
                 }
             }
             PanelAction::None
+        }
+        HitId::TodayPopoverSegmentNote => {
+            if let Some(idx) = ui.pinned_timeline_idx {
+                if let Some(blk) = snapshot.day.timeline.get(idx) {
+                    ui.close_cat_picker();
+                    ui.close_inline_editors();
+                    ui.seg_note_date = snapshot.date.clone();
+                    ui.seg_note_start_unix = blk.start_unix;
+                    ui.seg_note_end_unix = blk.end_unix;
+                    ui.seg_note_label = format!(
+                        "{} · {}",
+                        fmt_sod_range(blk.start_sod, blk.end_sod),
+                        blk.app_name
+                    );
+                    ui.seg_note_text = blk.note.clone().unwrap_or_default();
+                    ui.seg_note_open = true;
+                    return PanelAction::Redraw;
+                }
+            }
+            PanelAction::None
+        }
+        HitId::ToggleOfflineLog => {
+            open_offline_log_sheet(snapshot, ui, None);
+            PanelAction::Redraw
+        }
+        HitId::AfkReturnLog => {
+            let span = snapshot.live.as_ref().and_then(|l| l.recent_away_span);
+            open_offline_log_sheet(snapshot, ui, span);
+            PanelAction::Redraw
+        }
+        HitId::AfkReturnDismiss => {
+            ui.afk_banner_dismissed_span = snapshot.live.as_ref().and_then(|l| l.recent_away_span);
+            PanelAction::Redraw
+        }
+        HitId::OfflineLogPreset(idx) => {
+            if let Some((lbl, cat, cid)) = OFFLINE_PRESETS.get(*idx as usize) {
+                ui.offline_log_title = (*lbl).to_string();
+                ui.offline_log_cat = *cat;
+                ui.offline_log_cat_id = Some((*cid).to_string());
+            }
+            PanelAction::Redraw
+        }
+        HitId::OfflineLogStartDelta(delta_mins) => {
+            let next = (ui.offline_log_start_sod as i64 + (*delta_mins as i64) * 60)
+                .clamp(0, 86_100) as u32;
+            ui.offline_log_start_sod = next;
+            if ui.offline_log_end_sod <= ui.offline_log_start_sod + 300 {
+                ui.offline_log_end_sod = (ui.offline_log_start_sod + 900).min(86_400);
+            }
+            PanelAction::Redraw
+        }
+        HitId::OfflineLogEndDelta(delta_mins) => {
+            let min_e = (ui.offline_log_start_sod + 300).min(86_400);
+            let next = (ui.offline_log_end_sod as i64 + (*delta_mins as i64) * 60)
+                .clamp(min_e as i64, 86_400) as u32;
+            ui.offline_log_end_sod = next;
+            PanelAction::Redraw
+        }
+        HitId::OfflineLogDur(mins) => {
+            let dur = (*mins).saturating_mul(60);
+            let next_e = (ui.offline_log_start_sod + dur).min(86_400);
+            if next_e > ui.offline_log_start_sod {
+                ui.offline_log_end_sod = next_e;
+            } else {
+                ui.offline_log_start_sod = 86_400u32.saturating_sub(dur);
+                ui.offline_log_end_sod = 86_400;
+            }
+            PanelAction::Redraw
+        }
+        HitId::OfflineLogCycleCat => {
+            let cats = &snapshot.rules.categories;
+            if cats.is_empty() {
+                ui.offline_log_cat = ui.offline_log_cat.next_assignable();
+                ui.offline_log_cat_id = Some(ui.offline_log_cat.builtin_id().to_string());
+            } else {
+                let cur_id = ui
+                    .offline_log_cat_id
+                    .as_deref()
+                    .unwrap_or_else(|| ui.offline_log_cat.builtin_id());
+                let cur_idx = cats
+                    .iter()
+                    .position(|c| c.id.eq_ignore_ascii_case(cur_id))
+                    .unwrap_or(0);
+                let next = &cats[(cur_idx + 1) % cats.len()];
+                ui.offline_log_cat_id = Some(next.id.clone());
+                ui.offline_log_cat =
+                    Category::from_builtin_id(&next.id).unwrap_or(Category::Uncategorized);
+            }
+            PanelAction::Redraw
+        }
+        HitId::OfflineLogCycleProject => {
+            let mut projects: Vec<String> = Vec::new();
+            for p in &snapshot.day.projects {
+                if !projects.iter().any(|x| x.eq_ignore_ascii_case(&p.name)) {
+                    projects.push(p.name.clone());
+                }
+            }
+            for p in &snapshot.rules.projects {
+                if !projects.iter().any(|x| x.eq_ignore_ascii_case(&p.name)) {
+                    projects.push(p.name.clone());
+                }
+            }
+            if projects.is_empty() {
+                ui.offline_log_project.clear();
+            } else {
+                let cur = ui.offline_log_project.trim();
+                if cur.is_empty() {
+                    ui.offline_log_project = projects[0].clone();
+                } else if let Some(pos) = projects.iter().position(|p| p.eq_ignore_ascii_case(cur))
+                {
+                    if pos + 1 < projects.len() {
+                        ui.offline_log_project = projects[pos + 1].clone();
+                    } else {
+                        ui.offline_log_project.clear();
+                    }
+                } else {
+                    ui.offline_log_project = projects[0].clone();
+                }
+            }
+            PanelAction::Redraw
+        }
+        HitId::OfflineLogCancel => {
+            ui.offline_log_open = false;
+            ui.offline_log_edit_rect = None;
+            ui.offline_log_card_bounds = None;
+            PanelAction::Redraw
+        }
+        HitId::OfflineLogSave => {
+            let Ok(d) = NaiveDate::parse_from_str(&snapshot.date, "%Y-%m-%d") else {
+                ui.offline_log_open = false;
+                return PanelAction::Redraw;
+            };
+            let d0 = local_day_start_unix(d);
+            let start_unix = d0 + ui.offline_log_start_sod as i64;
+            let end_unix = d0 + ui.offline_log_end_sod as i64;
+            if end_unix <= start_unix {
+                return PanelAction::ShowToast("结束时间必须晚于开始时间".into());
+            }
+            let title = {
+                let t = ui.offline_log_title.trim();
+                if t.is_empty() {
+                    "离线活动".to_string()
+                } else {
+                    t.to_string()
+                }
+            };
+            let def = resolve_category(
+                &snapshot.rules,
+                ui.offline_log_cat,
+                ui.offline_log_cat_id.as_deref(),
+            );
+            let category = Category::from_builtin_id(&def.id).unwrap_or(ui.offline_log_cat);
+            let project = {
+                let p = ui.offline_log_project.trim();
+                if p.is_empty() { None } else { Some(p.to_string()) }
+            };
+            ui.offline_log_open = false;
+            ui.offline_log_edit_rect = None;
+            ui.offline_log_card_bounds = None;
+            PanelAction::AddOfflineActivity {
+                date: snapshot.date.clone(),
+                start_unix,
+                end_unix,
+                title,
+                category,
+                category_id: Some(def.id),
+                project,
+            }
+        }
+        HitId::SegmentNoteCancel => {
+            ui.seg_note_open = false;
+            ui.seg_note_edit_rect = None;
+            ui.seg_note_card_bounds = None;
+            PanelAction::Redraw
+        }
+        HitId::SegmentNoteSave => {
+            let date = ui.seg_note_date.clone();
+            let start_unix = ui.seg_note_start_unix;
+            let end_unix = ui.seg_note_end_unix;
+            let note = ui.seg_note_text.trim().to_string();
+            ui.seg_note_open = false;
+            ui.seg_note_edit_rect = None;
+            ui.seg_note_card_bounds = None;
+            if end_unix <= start_unix || date.is_empty() {
+                return PanelAction::Redraw;
+            }
+            PanelAction::SaveSegmentOverride {
+                date,
+                start_unix,
+                end_unix,
+                category: None,
+                category_id: None,
+                note: Some(note),
+            }
         }
         HitId::TodayAppQuickCat(orig_idx) => {
             if let Some(app) = active_apps(snapshot, ui.period_scope).get(*orig_idx) {
@@ -2953,6 +3762,9 @@ mod tests {
                     dom: None,
                     src: None,
                     cat: Some(Category::Engineering),
+                    cat_id: None,
+                    note: None,
+                    manual: false,
                     state: SegmentState::Active,
                 }),
                 ..LiveState::default()

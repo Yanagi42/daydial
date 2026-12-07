@@ -5,25 +5,32 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use chrono::{Local, NaiveDate, TimeZone};
+use chrono::{Duration, Local, NaiveDate, TimeZone, Timelike};
 use daydial_core::analytics::{build_focus_card_data_with_rules, deep_ratio_pct};
 use daydial_core::card_svg::render_focus_card_svg;
-use daydial_core::demo::{build_demo_snapshot, build_demo_today_segments, default_demo_date};
+use daydial_core::demo::{
+    build_demo_range_summary, build_demo_rules_config, build_demo_snapshot,
+    build_demo_today_segments, default_demo_date, search_demo_history,
+};
+use daydial_core::merger::local_day_start_unix;
 use daydial_core::model::{
-    ActivitySegment, DashboardSnapshot, DashboardTab, DockAnchor, DomainSource, LanguageMode,
-    LiveState, ReportScope, ReportVerbosity, ThemeMode,
+    ActivitySegment, Category, DashboardSnapshot, DashboardTab, DayAnnotation, DockAnchor,
+    DomainSource, LanguageMode, LiveState, PeriodSummary, ReportScope, ReportVerbosity,
+    RulesConfig, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::{
-    export_day_json, export_segments_csv, format_duration, generate_markdown_report,
+    export_day_json, export_period_json, export_segments_csv, format_duration,
+    generate_markdown_report, generate_range_markdown_report, ReportStyle,
 };
-use daydial_core::rules::resolve_category;
+use daydial_core::rules::{resolve_category, RuleEngine};
 use daydial_core::storage::{
-    purge_app, purge_before_days, purge_date, search_history, DataDir, DataStore,
+    purge_app, purge_before_days, purge_date, search_history, search_history_in_range, DataDir,
+    DataStore,
 };
 use daydial_ui::platform::{copy_text_to_clipboard, is_autostart_enabled};
 
-use crate::ipc::{is_daemon_running, is_panel_running};
+use crate::ipc::{is_daemon_running, is_panel_running, notify_panel_data_updated};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -72,6 +79,22 @@ pub enum CliCommand {
         date: Option<NaiveDate>,
         before_days: Option<u32>,
     },
+    Log {
+        title: String,
+        from_hhmm: Option<String>,
+        to_hhmm: Option<String>,
+        mins: Option<u32>,
+        category: Option<String>,
+        project: Option<String>,
+        note: Option<String>,
+    },
+    Annotate {
+        from_hhmm: Option<String>,
+        to_hhmm: Option<String>,
+        category: Option<String>,
+        project: Option<String>,
+        note: Option<String>,
+    },
     Doctor,
 }
 
@@ -93,6 +116,11 @@ pub struct AppOptions {
     pub popover: bool,
     pub tab: DashboardTab,
     pub date: Option<NaiveDate>,
+    pub since: Option<NaiveDate>,
+    pub until: Option<NaiveDate>,
+    pub lang: Option<LanguageMode>,
+    pub offline_log: bool,
+    pub offline_span: Option<(i64, i64)>,
     pub demo: bool,
     pub theme: Option<ThemeMode>,
     pub privacy: Option<bool>,
@@ -119,6 +147,11 @@ impl Default for AppOptions {
             popover: false,
             tab: DashboardTab::Today,
             date: None,
+            since: None,
+            until: None,
+            lang: None,
+            offline_log: false,
+            offline_span: None,
             demo: false,
             theme: None,
             privacy: None,
@@ -158,8 +191,17 @@ where
     let mut export_format: Option<ExportFormat> = None;
     let mut export_out: Option<PathBuf> = None;
     let mut search_terms: Vec<String> = Vec::new();
+    let mut log_title_terms: Vec<String> = Vec::new();
     let mut purge_app_arg: Option<String> = None;
     let mut purge_before_days: Option<u32> = None;
+    let mut from_hhmm: Option<String> = None;
+    let mut to_hhmm: Option<String> = None;
+    let mut log_mins: Option<u32> = None;
+    let mut cat_arg: Option<String> = None;
+    let mut project_arg: Option<String> = None;
+    let mut note_arg: Option<String> = None;
+    let mut offline_from: Option<i64> = None;
+    let mut offline_to: Option<i64> = None;
 
     let mut args = iter.into_iter().map(Into::into).peekable();
     while let Some(arg) = args.next() {
@@ -175,6 +217,54 @@ where
         }
         if let Some(v) = arg.strip_prefix("--date=") {
             opts.date = NaiveDate::parse_from_str(v, "%Y-%m-%d").ok();
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--since=") {
+            opts.since = NaiveDate::parse_from_str(v, "%Y-%m-%d").ok();
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--until=") {
+            opts.until = NaiveDate::parse_from_str(v, "%Y-%m-%d").ok();
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--lang=") {
+            opts.lang = parse_lang_mode(v);
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--from=") {
+            from_hhmm = Some(v.trim().to_string());
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--to=") {
+            to_hhmm = Some(v.trim().to_string());
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--mins=") {
+            if let Ok(m) = v.parse::<u32>() {
+                log_mins = Some(m.clamp(1, 1440));
+            }
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--cat=").or_else(|| arg.strip_prefix("--category=")) {
+            if !v.trim().is_empty() {
+                cat_arg = Some(v.trim().to_string());
+            }
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--project=") {
+            project_arg = Some(v.trim().to_string());
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--note=") {
+            note_arg = Some(v.to_string());
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--offline-from=") {
+            offline_from = v.parse::<i64>().ok();
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--offline-to=") {
+            offline_to = v.parse::<i64>().ok();
             continue;
         }
         if let Some(v) = arg.strip_prefix("--data-dir=") {
@@ -385,6 +475,66 @@ where
                     opts.date = NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok();
                 }
             }
+            "--since" => {
+                if let Some(d) = args.next() {
+                    opts.since = NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok();
+                }
+            }
+            "--until" => {
+                if let Some(d) = args.next() {
+                    opts.until = NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok();
+                }
+            }
+            "--lang" => {
+                if let Some(v) = args.next() {
+                    opts.lang = parse_lang_mode(&v);
+                }
+            }
+            "--from" => {
+                if let Some(v) = args.next() {
+                    from_hhmm = Some(v.trim().to_string());
+                }
+            }
+            "--to" => {
+                if let Some(v) = args.next() {
+                    to_hhmm = Some(v.trim().to_string());
+                }
+            }
+            "--mins" => {
+                if let Some(v) = args.next() {
+                    if let Ok(m) = v.parse::<u32>() {
+                        log_mins = Some(m.clamp(1, 1440));
+                    }
+                }
+            }
+            "--cat" | "--category" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        cat_arg = Some(v.trim().to_string());
+                    }
+                }
+            }
+            "--project" => {
+                if let Some(v) = args.next() {
+                    project_arg = Some(v.trim().to_string());
+                }
+            }
+            "--note" => {
+                if let Some(v) = args.next() {
+                    note_arg = Some(v);
+                }
+            }
+            "--offline-log" => opts.offline_log = true,
+            "--offline-from" => {
+                if let Some(v) = args.next() {
+                    offline_from = v.parse::<i64>().ok();
+                }
+            }
+            "--offline-to" => {
+                if let Some(v) = args.next() {
+                    offline_to = v.parse::<i64>().ok();
+                }
+            }
             "today" => {
                 opts.mode = RunMode::Cli(CliCommand::Today);
                 }
@@ -422,14 +572,36 @@ where
                     before_days: None,
                 });
                 }
+            "log" | "add" => {
+                opts.mode = RunMode::Cli(CliCommand::Log {
+                    title: String::new(),
+                    from_hhmm: None,
+                    to_hhmm: None,
+                    mins: None,
+                    category: None,
+                    project: None,
+                    note: None,
+                });
+            }
+            "annotate" | "note" => {
+                opts.mode = RunMode::Cli(CliCommand::Annotate {
+                    from_hhmm: None,
+                    to_hhmm: None,
+                    category: None,
+                    project: None,
+                    note: None,
+                });
+            }
             "doctor" => {
                 opts.mode = RunMode::Cli(CliCommand::Doctor);
                 }
             other => {
-                if !other.starts_with('-')
-                    && matches!(opts.mode, RunMode::Cli(CliCommand::Search { .. }))
-                {
-                    search_terms.push(other.to_string());
+                if !other.starts_with('-') {
+                    if matches!(opts.mode, RunMode::Cli(CliCommand::Search { .. })) {
+                        search_terms.push(other.to_string());
+                    } else if matches!(opts.mode, RunMode::Cli(CliCommand::Log { .. })) {
+                        log_title_terms.push(other.to_string());
+                    }
                 }
             }
         }
@@ -479,10 +651,124 @@ where
             *date = opts.date;
             *before_days = purge_before_days;
         }
+        RunMode::Cli(CliCommand::Log {
+            title,
+            from_hhmm: f,
+            to_hhmm: t,
+            mins,
+            category,
+            project,
+            note,
+        }) => {
+            *title = log_title_terms.join(" ");
+            *f = from_hhmm;
+            *t = to_hhmm;
+            *mins = log_mins;
+            *category = cat_arg;
+            *project = project_arg;
+            *note = note_arg;
+        }
+        RunMode::Cli(CliCommand::Annotate {
+            from_hhmm: f,
+            to_hhmm: t,
+            category,
+            project,
+            note,
+        }) => {
+            *f = from_hhmm;
+            *t = to_hhmm;
+            *category = cat_arg;
+            *project = project_arg;
+            *note = note_arg;
+        }
         _ => {}
+    }
+    if let (Some(s), Some(e)) = (offline_from, offline_to) {
+        if e > s {
+            opts.offline_span = Some((s, e));
+        }
     }
 
     opts
+}
+
+fn parse_lang_mode(s: &str) -> Option<LanguageMode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "zh" | "cn" | "zh-cn" => Some(LanguageMode::Zh),
+        "en" | "en-us" => Some(LanguageMode::En),
+        "auto" => Some(LanguageMode::Auto),
+        _ => None,
+    }
+}
+
+fn parse_hhmm_sod(s: &str) -> Option<u32> {
+    let t = s.trim();
+    let (hh, mm) = t.split_once(':')?;
+    let h: u32 = hh.parse().ok()?;
+    let m: u32 = mm.parse().ok()?;
+    if h == 24 && m == 0 {
+        return Some(86_400);
+    }
+    if h < 24 && m < 60 {
+        Some(h * 3600 + m * 60)
+    } else {
+        None
+    }
+}
+
+fn resolve_cli_range(opts: &AppOptions) -> Option<(NaiveDate, NaiveDate)> {
+    if opts.since.is_none() && opts.until.is_none() {
+        return None;
+    }
+    let default_end = opts.date.unwrap_or_else(|| {
+        if opts.demo {
+            default_demo_date()
+        } else {
+            Local::now().date_naive()
+        }
+    });
+    let until = opts.until.unwrap_or(default_end);
+    let since = opts.since.unwrap_or_else(|| until - Duration::days(6));
+    Some(if since <= until { (since, until) } else { (until, since) })
+}
+
+fn load_cli_range_summary(opts: &AppOptions, since: NaiveDate, until: NaiveDate) -> (PeriodSummary, bool, LanguageMode) {
+    let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+    let store = DataStore::new(dir);
+    let cfg = store.load_config();
+    let privacy = opts.privacy.unwrap_or(cfg.privacy_mode);
+    let lang = opts.lang.unwrap_or(cfg.language);
+    if opts.demo {
+        let rules = build_demo_rules_config();
+        let period = build_demo_range_summary(since, until, &rules);
+        return (period, privacy, lang);
+    }
+    let rules = store.load_rules();
+    let engine = RuleEngine::from_config(rules);
+    let period = store.load_range_summary(since, until, &engine, &cfg.collector);
+    (period, privacy, lang)
+}
+
+fn resolve_cli_category(rules: &RulesConfig, raw: &str) -> (Category, String) {
+    let needle = raw.trim().to_ascii_lowercase();
+    if let Some(def) = rules.categories.iter().find(|c| {
+        c.id.eq_ignore_ascii_case(&needle)
+            || c.name.eq_ignore_ascii_case(raw.trim())
+            || c.short_name.eq_ignore_ascii_case(raw.trim())
+    }) {
+        let cat = Category::from_builtin_id(&def.id).unwrap_or(Category::Uncategorized);
+        return (cat, def.id.clone());
+    }
+    let builtin = match needle.as_str() {
+        "eng" | "code" | "dev" | "engineering" => Category::Engineering,
+        "design" | "writing" | "docs" | "design_writing" => Category::DesignWriting,
+        "research" | "web" | "study" | "reading" | "research_web" => Category::ResearchWeb,
+        "chat" | "comms" | "call" | "comms_chat" => Category::CommsChat,
+        "media" | "meeting" | "offline" | "media_meeting" => Category::MediaMeeting,
+        "deep" | "focus" | "deep_focus" => Category::DeepFocus,
+        _ => Category::Uncategorized,
+    };
+    (builtin, builtin.builtin_id().to_string())
 }
 
 /// Attaches to the parent console ONLY when stdout is not already redirected to a pipe/file,
@@ -551,12 +837,14 @@ fn print_help() {
 \n\
 子命令:\n\
   today       查看今日活跃时长、深度专注占比、最长连续与项目/应用排行\n\
-  summary     查看近 N 天（默认 7 天，--days N / --week）专注节律汇总\n\
-  report      生成可直接粘贴的 Markdown 日报/周报（--weekly --compact|--detailed --copy）\n\
+  summary     查看近 N 天或任意日期区间汇总（--days N | --since YYYY-MM-DD --until YYYY-MM-DD）\n\
+  report      生成 Markdown 日报/周报/区间复盘（--weekly | --since/--until --lang zh|en --copy）\n\
   status      检查后台守护进程运行状态、当前连续专注与本地数据目录\n\
-  export      导出 JSON / CSV / Markdown / 矢量 SVG / 高清 PNG 专注分享卡\n\
+  export      导出 JSON / CSV / Markdown / 矢量 SVG / 高清 PNG 专注分享卡（支持 --since/--until）\n\
               例: daydial export --svg focus.svg --dark --privacy --demo\n\
-  search      本地全文检索近 N 天活动记录（search <关键词> [--days 30] [--privacy] [--json]）\n\
+  search      本地全文检索历史活动与备注（search <关键词> [--days 30 | --since/--until] [--privacy]）\n\
+  log         追加离线活动补录（log <标题> --from 14:00 --to 14:45 [--cat media_meeting] [--project P]）\n\
+  annotate    非破坏性覆写单段分类或添加备注（annotate --from 10:00 --to 10:30 --cat ... --note ...）\n\
   purge       原子清理敏感记录（purge --app <exe> | --date <YYYY-MM-DD> | --before <天>）\n\
   doctor      只读健康诊断（可执行体积、数据目录、守护状态、采集开关与零联网隔离）\n\
 \n\
@@ -568,6 +856,8 @@ fn print_help() {
   --light / --dark                     浅色纸感 (Paper) / 深色工作室 (Obsidian) 主题\n\
   --tab <today|rhythm|projects|share>  打开面板时直达指定视图\n\
   --date <YYYY-MM-DD>                  查看或导出指定日期\n\
+  --since / --until <YYYY-MM-DD>       任意起止日期区间汇总/报告/导出/检索\n\
+  --lang <zh|en|auto>                  指定报告输出语言（默认随配置）\n\
   --dock <top-center|top-right|top-left|bottom-right|bottom-left>\n\
   --top-auto-hide / --tray-hover / --mini\n\
   --portable / --data-dir <目录>       便携目录或自定义本地数据目录\n\
@@ -608,6 +898,38 @@ pub fn run_cli(opts: &AppOptions) -> i32 {
             date,
             before_days,
         }) => run_purge(opts, app.as_deref(), *date, *before_days),
+        RunMode::Cli(CliCommand::Log {
+            title,
+            from_hhmm,
+            to_hhmm,
+            mins,
+            category,
+            project,
+            note,
+        }) => run_log(
+            opts,
+            title,
+            from_hhmm.as_deref(),
+            to_hhmm.as_deref(),
+            *mins,
+            category.as_deref(),
+            project.as_deref(),
+            note.as_deref(),
+        ),
+        RunMode::Cli(CliCommand::Annotate {
+            from_hhmm,
+            to_hhmm,
+            category,
+            project,
+            note,
+        }) => run_annotate(
+            opts,
+            from_hhmm.as_deref(),
+            to_hhmm.as_deref(),
+            category.as_deref(),
+            project.as_deref(),
+            note.as_deref(),
+        ),
         RunMode::Cli(CliCommand::Doctor) => run_doctor(opts),
         _ => 0,
     };
@@ -780,6 +1102,63 @@ fn run_today(opts: &AppOptions) -> i32 {
 }
 
 fn run_summary(opts: &AppOptions, days: u32) -> i32 {
+    if let Some((since, until)) = resolve_cli_range(opts) {
+        let (period, privacy, lang) = load_cli_range_summary(opts, since, until);
+        let mut redactor = Redactor::new(privacy, lang);
+        if opts.json {
+            println!("{}", export_period_json(&period, &mut redactor));
+            return 0;
+        }
+        let eff = if privacy {
+            redactor.redact_period_summary(&period)
+        } else {
+            period
+        };
+        let deep_pct = deep_ratio_pct(eff.deep_focus_secs, eff.active_secs);
+        let avg_div = eff.active_days.max(1);
+        println!(
+            "DAYDIAL SUMMARY · {} – {} ({} active / {} days){}{}",
+            eff.start_date,
+            eff.end_date,
+            eff.active_days,
+            eff.days_count,
+            if opts.demo { " [DEMO]" } else { "" },
+            if privacy { " [PRIVACY]" } else { "" }
+        );
+        println!(
+            "  Active: {} (avg {}/day) | Deep: {} ({}%) | Switches: {} (interruptions: {})",
+            fmt_duration(eff.active_secs),
+            fmt_duration(eff.active_secs / avg_div),
+            fmt_duration(eff.deep_focus_secs),
+            deep_pct,
+            eff.context_switches,
+            eff.focus_interruptions
+        );
+        if let Some(best) = &eff.longest_deep_block {
+            let d_lbl = eff.longest_deep_date.as_deref().unwrap_or(&eff.end_date);
+            println!(
+                "  Longest Deep: {} on {} ({}–{})",
+                fmt_duration(best.focus_secs),
+                d_lbl,
+                fmt_sod_hhmm(best.start_sod),
+                fmt_sod_hhmm(best.end_sod)
+            );
+        }
+        if !eff.projects.is_empty() {
+            println!("\n  Top Projects:");
+            for p in eff.projects.iter().take(6) {
+                println!(
+                    "    - {:<20} {:>7} ({:>2}%)  deep {:>7}",
+                    p.name,
+                    fmt_duration(p.total_secs),
+                    p.share_pct,
+                    fmt_duration(p.deep_secs)
+                );
+            }
+        }
+        return 0;
+    }
+
     let (snap, _) = load_cli_snapshot(opts, true);
     let privacy = snap.config.privacy_mode;
     let mut redactor = Redactor::new(privacy, snap.config.language);
@@ -853,16 +1232,17 @@ fn run_report(
     copy: bool,
     out: Option<&PathBuf>,
 ) -> i32 {
-    let (snap, _) = load_cli_snapshot(opts, matches!(scope, ReportScope::Weekly));
-    let mut redactor = Redactor::new(snap.config.privacy_mode, snap.config.language);
-    let md = generate_markdown_report(
-        &snap.day,
-        &snap.rhythm,
-        scope,
-        verbosity,
-        &mut redactor,
-        snap.config.language,
-    );
+    let md = if let Some((since, until)) = resolve_cli_range(opts) {
+        let (period, privacy, lang) = load_cli_range_summary(opts, since, until);
+        let mut redactor = Redactor::new(privacy, lang);
+        let style = ReportStyle::from(verbosity);
+        generate_range_markdown_report(&period, style, &mut redactor, lang)
+    } else {
+        let (snap, _) = load_cli_snapshot(opts, matches!(scope, ReportScope::Weekly));
+        let lang = opts.lang.unwrap_or(snap.config.language);
+        let mut redactor = Redactor::new(snap.config.privacy_mode, lang);
+        generate_markdown_report(&snap.day, &snap.rhythm, scope, verbosity, &mut redactor, lang)
+    };
     if let Some(path) = out {
         if let Err(e) = std::fs::write(path, &md) {
             eprintln!("daydial: failed to write {}: {e}", path.display());
@@ -1007,10 +1387,48 @@ fn run_export(
     scope: ReportScope,
     out: Option<&PathBuf>,
 ) -> i32 {
+    if let Some((since, until)) = resolve_cli_range(opts) {
+        let (period, privacy, lang) = load_cli_range_summary(opts, since, until);
+        let mut redactor = Redactor::new(privacy, lang);
+        match format {
+            ExportFormat::Json => {
+                let content = export_period_json(&period, &mut redactor);
+                return write_or_print(out, content.as_bytes());
+            }
+            ExportFormat::Markdown => {
+                let content =
+                    generate_range_markdown_report(&period, ReportStyle::Detailed, &mut redactor, lang);
+                return write_or_print(out, content.as_bytes());
+            }
+            ExportFormat::Csv => {
+                let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+                let store = DataStore::new(dir);
+                let mut all_segs = Vec::new();
+                let mut cur = since;
+                while cur <= until {
+                    if opts.demo {
+                        if cur == default_demo_date() {
+                            all_segs.extend(build_demo_today_segments(cur));
+                        }
+                    } else if let Ok(segs) = store.read_day_segments_effective(cur) {
+                        all_segs.extend(segs);
+                    }
+                    cur += Duration::days(1);
+                }
+                let content = export_segments_csv(&all_segs, &mut redactor);
+                return write_or_print(out, content.as_bytes());
+            }
+            ExportFormat::Svg | ExportFormat::Png => {
+                // Fall through to single-day/weekly Share Card rendering below
+            }
+        }
+    }
+
     let (snap, store) = load_cli_snapshot(opts, matches!(scope, ReportScope::Weekly));
     let privacy = snap.config.privacy_mode;
     let theme = snap.config.theme;
-    let mut redactor = Redactor::new(privacy, snap.config.language);
+    let lang = opts.lang.unwrap_or(snap.config.language);
+    let mut redactor = Redactor::new(privacy, lang);
 
     match format {
         ExportFormat::Json => {
@@ -1028,7 +1446,7 @@ fn run_export(
             let segs = if opts.demo {
                 build_demo_today_segments(date)
             } else {
-                store.read_day_segments(date).unwrap_or_default()
+                store.read_day_segments_effective(date).unwrap_or_default()
             };
             let content = export_segments_csv(&segs, &mut redactor);
             write_or_print(out, content.as_bytes())
@@ -1040,7 +1458,7 @@ fn run_export(
                 scope,
                 ReportVerbosity::Detailed,
                 &mut redactor,
-                LanguageMode::Auto,
+                lang,
             );
             write_or_print(out, content.as_bytes())
         }
@@ -1128,9 +1546,19 @@ fn run_search(opts: &AppOptions, query: &str, days: u32) -> i32 {
     let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
     let store = DataStore::new(dir);
     let cfg = store.load_config();
-    let rules = store.load_rules();
+    let rules = if opts.demo {
+        build_demo_rules_config()
+    } else {
+        store.load_rules()
+    };
     let privacy = opts.privacy.unwrap_or(cfg.privacy_mode);
-    let hits = search_history(&store, trimmed, days, &rules, privacy);
+    let hits = if opts.demo {
+        search_demo_history(trimmed, default_demo_date(), days, &rules, privacy)
+    } else if opts.since.is_some() || opts.until.is_some() {
+        search_history_in_range(&store, trimmed, opts.since, opts.until, &rules, privacy)
+    } else {
+        search_history(&store, trimmed, days, &rules, privacy)
+    };
 
     if opts.json {
         let payload = serde_json::json!({
@@ -1174,17 +1602,26 @@ fn run_search(opts: &AppOptions, query: &str, days: u32) -> i32 {
             let clean: String = h.title.chars().take(60).collect();
             format!(" — {clean}")
         };
+        let manual_tag = if h.is_manual { " [离线]" } else { "" };
+        let note_part = h
+            .note
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| format!(" [备注: {n}]"))
+            .unwrap_or_default();
         let _ = writeln!(
             std::io::stdout(),
-            "  {} {}–{} {:>6}  {}{}{}{}",
+            "  {} {}–{} {:>6}  {}{}{}{}{}{}",
             h.date,
             fmt_unix_hhmm(h.start_unix),
             fmt_unix_hhmm(h.end_unix),
             fmt_duration(h.duration_secs),
             h.display_name,
+            manual_tag,
             dom,
             proj,
-            title_part
+            title_part,
+            note_part
         );
     }
     if hits.len() > 40 {
@@ -1192,6 +1629,233 @@ fn run_search(opts: &AppOptions, query: &str, days: u32) -> i32 {
             std::io::stdout(),
             "  ... and {} more hits (pass --json for full list)",
             hits.len() - 40
+        );
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_log(
+    opts: &AppOptions,
+    title: &str,
+    from_hhmm: Option<&str>,
+    to_hhmm: Option<&str>,
+    mins: Option<u32>,
+    category: Option<&str>,
+    project: Option<&str>,
+    note: Option<&str>,
+) -> i32 {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "daydial log: missing <title> (usage: daydial log \"线下评审会\" --from 14:00 --to 14:45 [--cat media_meeting] [--project P] [--note ...])"
+        );
+        return 2;
+    }
+
+    let date = opts.date.unwrap_or_else(|| Local::now().date_naive());
+    let d0 = local_day_start_unix(date);
+    let now = Local::now();
+    let now_sod = (now.hour() * 3600 + now.minute() * 60).min(86_400);
+
+    let (start_sod, end_sod) = match (from_hhmm, to_hhmm, mins) {
+        (Some(f), Some(t), _) => {
+            let (Some(fs), Some(ts)) = (parse_hhmm_sod(f), parse_hhmm_sod(t)) else {
+                let _ = writeln!(std::io::stderr(), "daydial log: invalid --from/--to HH:MM format");
+                return 2;
+            };
+            (fs, ts)
+        }
+        (Some(f), None, m) => {
+            let Some(fs) = parse_hhmm_sod(f) else {
+                let _ = writeln!(std::io::stderr(), "daydial log: invalid --from HH:MM format");
+                return 2;
+            };
+            let dur = m.unwrap_or(30).saturating_mul(60);
+            (fs, (fs + dur).min(86_400))
+        }
+        (None, Some(t), m) => {
+            let Some(ts) = parse_hhmm_sod(t) else {
+                let _ = writeln!(std::io::stderr(), "daydial log: invalid --to HH:MM format");
+                return 2;
+            };
+            let dur = m.unwrap_or(30).saturating_mul(60);
+            (ts.saturating_sub(dur), ts)
+        }
+        (None, None, m) => {
+            let dur = m.unwrap_or(30).saturating_mul(60);
+            let e = now_sod.max(dur);
+            (e.saturating_sub(dur), e)
+        }
+    };
+
+    if end_sod <= start_sod {
+        let _ = writeln!(std::io::stderr(), "daydial log: end time must be strictly after start time");
+        return 2;
+    }
+
+    let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+    let store = DataStore::new(dir);
+    let cfg = store.load_config();
+    let rules = store.load_rules();
+    let privacy = opts.privacy.unwrap_or(cfg.privacy_mode);
+    let lang = opts.lang.unwrap_or(cfg.language);
+    let (cat, cat_id) = category
+        .map(|c| resolve_cli_category(&rules, c))
+        .unwrap_or((Category::MediaMeeting, "media_meeting".to_string()));
+
+    let start_unix = d0 + start_sod as i64;
+    let end_unix = d0 + end_sod as i64;
+    let now_ts = now.timestamp();
+    let ann = DayAnnotation::OfflineActivity {
+        v: 1,
+        id: format!("off-{now_ts}-{start_unix}"),
+        s: start_unix,
+        e: end_unix,
+        title: clean_title.to_string(),
+        category: cat,
+        category_id: Some(cat_id.clone()),
+        project: project.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string),
+        note: note.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
+        created_at: now_ts,
+    };
+
+    if let Err(e) = store.append_day_annotation(date, &ann) {
+        let _ = writeln!(std::io::stderr(), "daydial log: failed to append annotation: {e}");
+        return 1;
+    }
+    let _ = notify_panel_data_updated();
+
+    let mut redactor = Redactor::new(privacy, lang);
+    let shown_title = redactor.title(clean_title, cat);
+    let shown_proj = project
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| redactor.project(p));
+
+    if opts.json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "kind": "offline_activity",
+            "date": date.format("%Y-%m-%d").to_string(),
+            "from": fmt_sod_hhmm(start_sod),
+            "to": fmt_sod_hhmm(end_sod),
+            "duration_secs": end_sod - start_sod,
+            "title": shown_title,
+            "category_id": cat_id,
+            "project": shown_proj,
+            "privacy_mode": privacy,
+        });
+        let _ = writeln!(
+            std::io::stdout(),
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stdout(),
+            "Logged offline activity: {} {}–{} ({}) [{}] {}",
+            date.format("%Y-%m-%d"),
+            fmt_sod_hhmm(start_sod),
+            fmt_sod_hhmm(end_sod),
+            fmt_duration(end_sod - start_sod),
+            cat_id,
+            shown_title
+        );
+    }
+    0
+}
+
+fn run_annotate(
+    opts: &AppOptions,
+    from_hhmm: Option<&str>,
+    to_hhmm: Option<&str>,
+    category: Option<&str>,
+    project: Option<&str>,
+    note: Option<&str>,
+) -> i32 {
+    let (Some(f), Some(t)) = (from_hhmm, to_hhmm) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "daydial annotate: requires --from HH:MM --to HH:MM and at least one of --cat / --project / --note"
+        );
+        return 2;
+    };
+    if category.is_none() && project.is_none() && note.is_none() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "daydial annotate: specify at least one of --cat <id>, --project <name>, or --note <text>"
+        );
+        return 2;
+    }
+    let (Some(start_sod), Some(end_sod)) = (parse_hhmm_sod(f), parse_hhmm_sod(t)) else {
+        let _ = writeln!(std::io::stderr(), "daydial annotate: invalid --from/--to HH:MM format");
+        return 2;
+    };
+    if end_sod <= start_sod {
+        let _ = writeln!(std::io::stderr(), "daydial annotate: --to must be strictly after --from");
+        return 2;
+    }
+
+    let date = opts.date.unwrap_or_else(|| Local::now().date_naive());
+    let d0 = local_day_start_unix(date);
+    let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+    let store = DataStore::new(dir);
+    let cfg = store.load_config();
+    let rules = store.load_rules();
+    let privacy = opts.privacy.unwrap_or(cfg.privacy_mode);
+    let lang = opts.lang.unwrap_or(cfg.language);
+
+    let (cat_opt, cat_id_opt) = match category {
+        Some(c) => {
+            let (cat, cid) = resolve_cli_category(&rules, c);
+            (Some(cat), Some(cid))
+        }
+        None => (None, None),
+    };
+
+    let ann = DayAnnotation::SegmentOverride {
+        v: 1,
+        s: d0 + start_sod as i64,
+        e: d0 + end_sod as i64,
+        category: cat_opt,
+        category_id: cat_id_opt.clone(),
+        project: project.map(str::to_string),
+        note: note.map(str::to_string),
+        updated_at: Local::now().timestamp(),
+    };
+    if let Err(e) = store.append_day_annotation(date, &ann) {
+        let _ = writeln!(std::io::stderr(), "daydial annotate: failed to append annotation: {e}");
+        return 1;
+    }
+    let _ = notify_panel_data_updated();
+
+    let redactor = Redactor::new(privacy, lang);
+    let shown_note = note.map(|n| redactor.note(n));
+    if opts.json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "kind": "segment_override",
+            "date": date.format("%Y-%m-%d").to_string(),
+            "from": fmt_sod_hhmm(start_sod),
+            "to": fmt_sod_hhmm(end_sod),
+            "category_id": cat_id_opt,
+            "note": shown_note,
+            "privacy_mode": privacy,
+        });
+        let _ = writeln!(
+            std::io::stdout(),
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stdout(),
+            "Annotated {} {}–{} (non-destructive overlay saved)",
+            date.format("%Y-%m-%d"),
+            fmt_sod_hhmm(start_sod),
+            fmt_sod_hhmm(end_sod)
         );
     }
     0
@@ -1548,6 +2212,9 @@ mod tests {
             dom: dom.map(Into::into),
             src,
             cat: Some(Category::ResearchWeb),
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         };
 
@@ -1651,6 +2318,9 @@ mod tests {
             dom: None,
             src: None,
             cat: Some(Category::Engineering),
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         };
         store.append_segments(&[seg]).expect("seed segment");
@@ -1664,6 +2334,166 @@ mod tests {
         assert_eq!(run_doctor(&opts), 0);
         assert_eq!(run_purge(&opts, Some("secretapp.exe"), None, None), 0);
         assert!(store.read_day_segments(today).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_since_until_range_log_and_annotate_work_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("daydial-app-range-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 1. Parse --since / --until / --lang / log / annotate
+        let r_opts = parse_args_from([
+            "report",
+            "--since",
+            "2026-11-28",
+            "--until",
+            "2026-12-01",
+            "--lang",
+            "en",
+            "--detailed",
+            "--demo",
+            "--privacy",
+        ]);
+        assert_eq!(r_opts.since, NaiveDate::from_ymd_opt(2026, 11, 28));
+        assert_eq!(r_opts.until, NaiveDate::from_ymd_opt(2026, 12, 1));
+        assert_eq!(r_opts.lang, Some(LanguageMode::En));
+
+        let md_path = tmp.join("range-report.md");
+        let mut r_out = r_opts.clone();
+        r_out.mode = RunMode::Cli(CliCommand::Report {
+            scope: ReportScope::Daily,
+            verbosity: ReportVerbosity::Detailed,
+            copy: false,
+            out: Some(md_path.clone()),
+        });
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert_eq!(
+            run_report(&r_out, ReportScope::Daily, ReportVerbosity::Detailed, false, Some(&md_path)),
+            0
+        );
+        let md = std::fs::read_to_string(&md_path).unwrap();
+        assert!(md.contains("Focus Range Report · 2026-11-28 – 2026-12-01 [Privacy Mode]"));
+        assert!(!md.to_lowercase().contains("daydial-rs"));
+
+        // 2. CLI `log` + `annotate` + `summary --since --until` on isolated temp dir
+        let log_opts = parse_args_from([
+            "log",
+            "Client",
+            "Architecture",
+            "Review",
+            "--date",
+            "2026-12-01",
+            "--from",
+            "14:00",
+            "--to",
+            "14:45",
+            "--cat",
+            "media_meeting",
+            "--project",
+            "secret-proj",
+            "--note",
+            "secret-contract-note",
+            "--data-dir",
+            tmp.to_str().unwrap(),
+            "--privacy",
+            "--json",
+        ]);
+        match &log_opts.mode {
+            RunMode::Cli(CliCommand::Log {
+                title,
+                from_hhmm,
+                to_hhmm,
+                mins,
+                category,
+                project,
+                note,
+            }) => {
+                assert_eq!(title, "Client Architecture Review");
+                assert_eq!(
+                    run_log(
+                        &log_opts,
+                        title,
+                        from_hhmm.as_deref(),
+                        to_hhmm.as_deref(),
+                        *mins,
+                        category.as_deref(),
+                        project.as_deref(),
+                        note.as_deref()
+                    ),
+                    0
+                );
+            }
+            other => panic!("expected Log, got {other:?}"),
+        }
+
+        let ann_opts = parse_args_from([
+            "annotate",
+            "--date",
+            "2026-12-01",
+            "--from",
+            "14:00",
+            "--to",
+            "14:45",
+            "--cat",
+            "engineering",
+            "--note",
+            "updated-note",
+            "--data-dir",
+            tmp.to_str().unwrap(),
+        ]);
+        match &ann_opts.mode {
+            RunMode::Cli(CliCommand::Annotate {
+                from_hhmm,
+                to_hhmm,
+                category,
+                project,
+                note,
+            }) => {
+                assert_eq!(
+                    run_annotate(
+                        &ann_opts,
+                        from_hhmm.as_deref(),
+                        to_hhmm.as_deref(),
+                        category.as_deref(),
+                        project.as_deref(),
+                        note.as_deref()
+                    ),
+                    0
+                );
+            }
+            other => panic!("expected Annotate, got {other:?}"),
+        }
+
+        let store = DataStore::new(DataDir::resolve(Some(tmp.clone()), false));
+        let d = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let eff = store.read_day_segments_effective(d).unwrap();
+        assert_eq!(eff.len(), 1);
+        assert!(eff[0].manual);
+        assert_eq!(eff[0].cat_id.as_deref(), Some("engineering"));
+        assert_eq!(eff[0].note.as_deref(), Some("updated-note"));
+
+        // Export custom range JSON to file and verify metrics
+        let json_path = tmp.join("range.json");
+        let exp_opts = parse_args_from([
+            "export",
+            "--json",
+            "--since",
+            "2026-11-30",
+            "--until",
+            "2026-12-01",
+            "--out",
+            json_path.to_str().unwrap(),
+            "--data-dir",
+            tmp.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            run_export(&exp_opts, ExportFormat::Json, ReportScope::Daily, Some(&json_path)),
+            0
+        );
+        let json_text = std::fs::read_to_string(&json_path).unwrap();
+        assert!(json_text.contains("\"active_secs\": 2700"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -116,6 +116,9 @@ pub struct CollectorEngine {
     /// Active away span `(start_unix, Idle | Locked | Sleep)` recorded on AFK/Lock/DisplayOff
     /// and committed as a midnight-split `__system__` segment upon resume or shutdown.
     away_span: Option<(i64, SegmentState)>,
+    /// Most recent substantial away span (`[5m, 8h]`) on `today_date` exposed for an optional,
+    /// non-intrusive offline-activity backfill prompt (auto-expires 30m after return).
+    recent_away_span: Option<(i64, i64)>,
     /// One-shot follow-up re-inspection timestamps (`+300ms`, `+1200ms`) for UWP splash
     /// attachment and Start Menu / shell handoff recovery (empty in steady state -> 0% CPU).
     followup_checks: Vec<Duration>,
@@ -149,6 +152,7 @@ impl CollectorEngine {
             continuous_screen_start_unix: None,
             last_live_push_mono: None,
             away_span: None,
+            recent_away_span: None,
             followup_checks: Vec::new(),
             last_polled_fg_hwnd: None,
             recorded_app_paths: HashSet::new(),
@@ -615,6 +619,7 @@ impl CollectorEngine {
             self.today_committed.clear();
             self.today_committed.shrink_to_fit();
             self.metrics_tracker.clear();
+            self.recent_away_span = None;
             // Ensure idle/background state refreshes `live_state.json` once after midnight rollover
             if self.active.is_none() {
                 self.last_live_push_mono = None;
@@ -1009,6 +1014,9 @@ impl CollectorEngine {
             dom: ctx.site.clone(),
             src: dom_src,
             cat: ctx.category_hint,
+            cat_id: None,
+            note: None,
+            manual: false,
             state: seg_state,
         };
 
@@ -1118,6 +1126,9 @@ impl CollectorEngine {
             dom: None,
             src: None,
             cat: Some(Category::IdleAfk),
+            cat_id: None,
+            note: None,
+            manual: false,
             state: away_state,
         };
         let pieces = split_segment_at_local_midnight(seg);
@@ -1127,6 +1138,10 @@ impl CollectorEngine {
             }
             if let Some(dt) = Local.timestamp_opt(piece.s, 0).earliest() {
                 if dt.date_naive() == self.today_date {
+                    let dur = piece.duration_secs();
+                    if (300..=8 * 3600).contains(&dur) {
+                        self.recent_away_span = Some((piece.s, piece.e));
+                    }
                     self.record_today_committed(piece.clone());
                 }
             }
@@ -1309,6 +1324,13 @@ impl CollectorEngine {
     fn push_live<S: SegmentSink>(&mut self, now_unix: i64, now_mono: Duration, sink: &mut S) {
         self.last_live_push_mono = Some(now_mono);
 
+        // Auto-expire the optional AFK-return backfill suggestion 30m after returning
+        if let Some((_, away_end)) = self.recent_away_span {
+            if now_unix.saturating_sub(away_end) > 30 * 60 {
+                self.recent_away_span = None;
+            }
+        }
+
         let current_seg = self.active.as_ref().map(|a| {
             let mut seg = a.segment.clone();
             seg.e = now_unix.max(a.start_unix);
@@ -1408,6 +1430,7 @@ impl CollectorEngine {
             today_longest_deep_secs: metrics.longest_deep_secs,
             today_switches: metrics.context_switches,
             today_focus_score: metrics.focus_score,
+            recent_away_span: self.recent_away_span,
         };
 
         let distraction_streak_secs = if self.paused
@@ -1451,6 +1474,7 @@ impl CollectorEngine {
             privacy_mode: self.config.privacy_mode,
             tracking_paused: self.paused,
             panel_open: false,
+            recent_away_span: self.recent_away_span,
         };
 
         sink.on_live_update(&live, &capsule);
@@ -1558,6 +1582,7 @@ fn live_state_materially_equal(a: &LiveState, b: &LiveState) -> bool {
         && a.today_switches == b.today_switches
         && a.today_focus_score == b.today_focus_score
         && a.current_segment == b.current_segment
+        && a.recent_away_span == b.recent_away_span
 }
 
 struct PersistentSink {
@@ -1830,7 +1855,7 @@ fn run_collector_worker(
     let today = clock.now_wall().date_naive();
 
     let mut engine = CollectorEngine::new(opts.config.clone(), opts.rules.clone(), today);
-    if let Ok(existing) = store.read_day_segments(today) {
+    if let Ok(existing) = store.read_day_segments_effective(today) {
         engine.seed_today_segments(existing);
     }
 
@@ -3221,6 +3246,9 @@ mod tests {
             dom: None,
             src: None,
             cat: Some(Category::Engineering),
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         };
         let mut live1 = LiveState {
@@ -3237,6 +3265,7 @@ mod tests {
             today_longest_deep_secs: 0,
             today_switches: 0,
             today_focus_score: 0,
+            recent_away_span: None,
         };
         let capsule1 = LiveCapsuleState {
             status: CapsuleStatus::Shallow,
@@ -3412,5 +3441,80 @@ mod tests {
             &clock, &mut inspector, &mut probe, &mut sink,
         );
         verify_live("after-rule-reload", &sink, &rule_engine2);
+    }
+
+    #[test]
+    fn recent_away_span_captures_substantial_afk_return_and_auto_expires() {
+        let mut cfg = AppConfig::default();
+        cfg.collector.debounce_ms = 500;
+        let rules = daydial_core::rules::default_rules_config();
+        let mut clock = TestClock::at_local(2026, 12, 1, 10, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(
+            1,
+            100,
+            "C:\\Apps\\Code.exe",
+            "main.rs - daydial - Visual Studio Code",
+            "Chrome_WidgetWin_1",
+        );
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let mut engine = CollectorEngine::new(cfg, rules, clock.now_wall().date_naive());
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged {
+                hwnd: 1,
+                at_mono: clock.now_mono(),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        clock.advance_secs(60);
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(sink.last_live.as_ref().unwrap().recent_away_span, None);
+
+        // Lock screen for 15 minutes (900s >= 300s) -> unlock -> captures recent_away_span
+        let lock_ts = clock.now_wall().timestamp();
+        engine.handle_event(
+            CollectorEvent::SessionLocked {
+                at_mono: clock.now_mono(),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        clock.advance_secs(900);
+        let unlock_ts = clock.now_wall().timestamp();
+        probe.last_input_tick = clock.tick_u32;
+        engine.handle_event(
+            CollectorEvent::SessionUnlocked {
+                at_mono: clock.now_mono(),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        assert_eq!(
+            sink.last_live.as_ref().unwrap().recent_away_span,
+            Some((lock_ts, unlock_ts))
+        );
+        assert_eq!(
+            sink.last_capsule.as_ref().unwrap().recent_away_span,
+            Some((lock_ts, unlock_ts))
+        );
+
+        // 31 minutes of continuous active work later -> auto-expires cleanly without nagging
+        for _ in 0..62 {
+            clock.advance_secs(30);
+            probe.last_input_tick = clock.tick_u32;
+            engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        }
+        assert_eq!(sink.last_live.as_ref().unwrap().recent_away_span, None);
     }
 }

@@ -9,7 +9,7 @@ use chrono::{Datelike, NaiveDate};
 use daydial_core::analytics::{build_focus_card_data_with_rules, period_date_range};
 use daydial_core::model::{
     CapsuleDisplayMode, Category, DashboardSnapshot, DashboardTab, FocusCardData, FocusRole,
-    PeriodScope, ReportScope, ReportVerbosity, ThemeMode,
+    PeriodScope, ReportScope, ReportVerbosity, SearchHit, ThemeMode,
 };
 use daydial_core::rules::default_categories;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -130,6 +130,7 @@ pub fn fmt_period_nav_zh(
             };
             format!("{}年{}月", anchor.year(), anchor.month())
         }
+        PeriodScope::Custom => date_str.to_string(),
     }
 }
 
@@ -191,8 +192,25 @@ pub enum CategoryPickerTarget {
         domain: Option<String>,
         display_name: String,
     },
+    /// Non-destructive per-segment override targeting `[start_unix, end_unix)` on `date`.
+    Segment {
+        date: String,
+        start_unix: i64,
+        end_unix: i64,
+        label: String,
+    },
     Project(String),
     Rule(String),
+}
+
+/// Which surface currently owns the panel's single native Win32 `EDIT` control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineEditKind {
+    Rule,
+    Category,
+    Search,
+    OfflineLog,
+    SegmentNote,
 }
 
 /// Active Floating Category Picker Popover state anchored to a clicked category pill.
@@ -221,6 +239,7 @@ pub enum HitId {
     DateJumpToday,
     TogglePrivacy,
     ToggleTheme,
+    ToggleSearch,
     ExportQuick,
     ExportMenuMarkdown,
     ExportMenuPng,
@@ -233,6 +252,24 @@ pub enum HitId {
     TimelineCategoryFilter(Category),
     TimelineBlock(usize),
     TodayPopoverQuickCat,
+    TodayPopoverSegmentCat,
+    TodayPopoverSegmentNote,
+    ToggleOfflineLog,
+    AfkReturnLog,
+    AfkReturnDismiss,
+    OfflineLogPreset(u8),
+    OfflineLogStartDelta(i32),
+    OfflineLogEndDelta(i32),
+    OfflineLogDur(u32),
+    OfflineLogCycleCat,
+    OfflineLogCycleProject,
+    OfflineLogSave,
+    OfflineLogCancel,
+    SegmentNoteSave,
+    SegmentNoteCancel,
+    SearchDays(u32),
+    SearchClose,
+    SearchResultClick(usize),
     ProjectSortToggle(bool),
     ProjectRow(usize),
     AppSortToggle(bool),
@@ -424,6 +461,37 @@ pub struct PanelUiState {
     pub report_scope: ReportScope,
     pub report_verbosity: ReportVerbosity,
     pub report_scroll: f32,
+
+    // Cross-Day History Search Overlay (`Ctrl+F`)
+    pub search_open: bool,
+    pub search_query: String,
+    pub search_days: u32, // 30, 90, or 0 (all)
+    pub search_hits: Vec<SearchHit>,
+    pub search_scroll: f32,
+    pub search_edit_rect: Option<D2D_RECT_F>,
+    pub search_card_bounds: Option<D2D_RECT_F>,
+
+    // Append-Only Offline Activity Log Sheet + Non-Intrusive AFK Return Banner
+    pub offline_log_open: bool,
+    pub offline_log_start_sod: u32,
+    pub offline_log_end_sod: u32,
+    pub offline_log_title: String,
+    pub offline_log_cat: Category,
+    pub offline_log_cat_id: Option<String>,
+    pub offline_log_project: String,
+    pub offline_log_edit_rect: Option<D2D_RECT_F>,
+    pub offline_log_card_bounds: Option<D2D_RECT_F>,
+    pub afk_banner_dismissed_span: Option<(i64, i64)>,
+
+    // Per-Segment Text Note Popover (opened from pinned timeline scrubber)
+    pub seg_note_open: bool,
+    pub seg_note_date: String,
+    pub seg_note_start_unix: i64,
+    pub seg_note_end_unix: i64,
+    pub seg_note_label: String,
+    pub seg_note_text: String,
+    pub seg_note_edit_rect: Option<D2D_RECT_F>,
+    pub seg_note_card_bounds: Option<D2D_RECT_F>,
 }
 
 impl Default for PanelUiState {
@@ -486,6 +554,31 @@ impl Default for PanelUiState {
             report_scope: ReportScope::Daily,
             report_verbosity: ReportVerbosity::Compact,
             report_scroll: 0.0,
+            search_open: false,
+            search_query: String::new(),
+            search_days: 30,
+            search_hits: Vec::new(),
+            search_scroll: 0.0,
+            search_edit_rect: None,
+            search_card_bounds: None,
+            offline_log_open: false,
+            offline_log_start_sod: 14 * 3600,
+            offline_log_end_sod: 14 * 3600 + 30 * 60,
+            offline_log_title: String::new(),
+            offline_log_cat: Category::MediaMeeting,
+            offline_log_cat_id: Some("media_meeting".to_string()),
+            offline_log_project: String::new(),
+            offline_log_edit_rect: None,
+            offline_log_card_bounds: None,
+            afk_banner_dismissed_span: None,
+            seg_note_open: false,
+            seg_note_date: String::new(),
+            seg_note_start_unix: 0,
+            seg_note_end_unix: 0,
+            seg_note_label: String::new(),
+            seg_note_text: String::new(),
+            seg_note_edit_rect: None,
+            seg_note_card_bounds: None,
         }
     }
 }
@@ -503,9 +596,73 @@ impl PanelUiState {
             .unwrap_or(false)
     }
 
-    /// True whenever either the inline Rule Editor or Category Editor wants the native Win32 `EDIT`.
+    /// Returns the topmost inline text editor and its target DIP rect (if open & laid out).
+    pub fn active_inline_edit(&self) -> Option<(InlineEditKind, D2D_RECT_F)> {
+        if self.search_open {
+            return self.search_edit_rect.map(|r| (InlineEditKind::Search, r));
+        }
+        if self.offline_log_open {
+            return self
+                .offline_log_edit_rect
+                .map(|r| (InlineEditKind::OfflineLog, r));
+        }
+        if self.seg_note_open {
+            return self
+                .seg_note_edit_rect
+                .map(|r| (InlineEditKind::SegmentNote, r));
+        }
+        if self.cat_editor_open {
+            return self
+                .rule_editor_edit_rect
+                .map(|r| (InlineEditKind::Category, r));
+        }
+        if self.rule_editor_open {
+            return self
+                .rule_editor_edit_rect
+                .map(|r| (InlineEditKind::Rule, r));
+        }
+        None
+    }
+
+    /// Reads the text buffer currently owned by the active native Win32 `EDIT` control.
+    pub fn active_inline_text(&self) -> &str {
+        if self.search_open {
+            &self.search_query
+        } else if self.offline_log_open {
+            &self.offline_log_title
+        } else if self.seg_note_open {
+            &self.seg_note_text
+        } else {
+            &self.rule_editor_pattern
+        }
+    }
+
+    /// Updates the text buffer currently owned by the active native Win32 `EDIT` control.
+    pub fn set_active_inline_text(&mut self, text: String) {
+        if self.search_open {
+            self.search_query = text;
+            self.search_scroll = 0.0;
+        } else if self.offline_log_open {
+            self.offline_log_title = text;
+        } else if self.seg_note_open {
+            self.seg_note_text = text;
+        } else {
+            self.rule_editor_pattern = text;
+        }
+    }
+
+    /// True whenever any modal floating sheet/overlay is active above the underlying view.
+    pub fn has_blocking_modal(&self) -> bool {
+        self.search_open || self.offline_log_open || self.seg_note_open
+    }
+
+    /// True whenever any inline/modal text editor wants the native Win32 `EDIT` control.
     pub fn active_text_editor_open(&self) -> bool {
-        self.rule_editor_open || self.cat_editor_open
+        self.rule_editor_open
+            || self.cat_editor_open
+            || self.search_open
+            || self.offline_log_open
+            || self.seg_note_open
     }
 
     pub fn close_cat_picker(&mut self) {
@@ -518,6 +675,15 @@ impl PanelUiState {
         self.cat_editor_open = false;
         self.cat_editor_id = None;
         self.rule_editor_edit_rect = None;
+        self.search_open = false;
+        self.search_edit_rect = None;
+        self.search_card_bounds = None;
+        self.offline_log_open = false;
+        self.offline_log_edit_rect = None;
+        self.offline_log_card_bounds = None;
+        self.seg_note_open = false;
+        self.seg_note_edit_rect = None;
+        self.seg_note_card_bounds = None;
     }
 
     pub fn clear_timeline_drag(&mut self) {
@@ -949,6 +1115,18 @@ pub fn draw_theme_icon(
         fill_circle(rt, cx, cy, 4.0, color);
         fill_circle(rt, cx + 1.8, cy - 1.2, 3.2, bg_cutout);
     }
+}
+
+/// Minimal geometric magnifying glass icon centered at `(cx, cy)`.
+pub fn draw_search_icon(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    color: ColorF,
+) {
+    stroke_circle(rt, cx - 1.2, cy - 1.2, 3.6, color, 1.25);
+    draw_round_line(factories, rt, cx + 1.5, cy + 1.5, cx + 4.4, cy + 4.4, color, 1.35);
 }
 
 /// Minimal export arrow-up-right icon centered at `(cx, cy)`.

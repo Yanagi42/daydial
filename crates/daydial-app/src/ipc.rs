@@ -40,6 +40,7 @@ pub const WM_APP_TOGGLE_PAUSE: u32 = WM_APP + 8;
 pub const WM_APP_COLLECTOR_EVENT: u32 = WM_APP + 9;
 pub const WM_APP_SHUTDOWN: u32 = WM_APP + 10;
 pub const WM_APP_FOCUS_TIMER: u32 = WM_APP + 11;
+pub const WM_APP_OPEN_OFFLINE_LOG: u32 = WM_APP + 12;
 
 /// Arguments forwarded from daemon when spawning the on-demand `--panel` subprocess.
 #[derive(Debug, Clone, Default)]
@@ -53,6 +54,8 @@ pub struct PanelSpawnArgs {
     pub portable: bool,
     pub data_dir: Option<PathBuf>,
     pub allow_multiple: bool,
+    pub offline_log: bool,
+    pub offline_span: Option<(i64, i64)>,
 }
 
 /// Acquires the daemon single-instance mutex.
@@ -214,7 +217,37 @@ pub fn spawn_panel_process(args: &PanelSpawnArgs) -> std::io::Result<Child> {
     if args.allow_multiple {
         cmd.arg("--allow-multiple");
     }
+    if args.offline_log {
+        cmd.arg("--offline-log");
+        if let Some((s, e)) = args.offline_span {
+            cmd.arg("--offline-from").arg(s.to_string());
+            cmd.arg("--offline-to").arg(e.to_string());
+        }
+    }
     cmd.spawn()
+}
+
+/// Opens `--panel` directly to the Offline Activity Sheet (or activates & opens it on an existing panel).
+pub fn open_or_focus_panel_offline_log(args: &PanelSpawnArgs) -> bool {
+    if !args.allow_multiple {
+        // SAFETY: `CLASS_PANEL` is a static NUL-terminated UTF-16 window class name; posting
+        // `WM_APP_OPEN_OFFLINE_LOG` to our own panel window carries optional Unix timestamps.
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(CLASS_PANEL, None) {
+                if !hwnd.0.is_null() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    let (w, l) = match args.offline_span {
+                        Some((s, e)) if e > s => (s as usize, e as isize),
+                        _ => (0usize, 0isize),
+                    };
+                    let _ = PostMessageW(hwnd, WM_APP_OPEN_OFFLINE_LOG, WPARAM(w), LPARAM(l));
+                    return true;
+                }
+            }
+        }
+    }
+    spawn_panel_process(args).is_ok()
 }
 
 /// Opens `--panel` or focuses it if already open.

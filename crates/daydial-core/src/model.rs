@@ -491,6 +491,13 @@ pub struct RawWindowSample {
     pub state: SegmentState,
 }
 
+/// Synthetic executable identifier for user-logged offline activities (`annotations/YYYY-MM-DD.jsonl`).
+pub const OFFLINE_APP_EXE: &str = "__offline__";
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Persisted append-only daily event log line (`events/YYYY-MM-DD.jsonl`, Schema v1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivitySegment {
@@ -508,7 +515,60 @@ pub struct ActivitySegment {
     pub src: Option<DomainSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cat: Option<Category>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manual: bool,
     pub state: SegmentState,
+}
+
+/// Append-only manual annotation journal entry stored in `<data_dir>/annotations/YYYY-MM-DD.jsonl`.
+/// Raw collector logs in `events/YYYY-MM-DD.jsonl` remain strictly immutable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DayAnnotation {
+    /// User-logged offline activity (offline meeting, phone call, paper reading, whiteboard).
+    OfflineActivity {
+        v: u8,
+        id: String,
+        s: i64,
+        e: i64,
+        title: String,
+        category: Category,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        created_at: i64,
+    },
+    /// Non-destructive per-segment category override and/or text note (last-write-wins for `[s, e)`).
+    SegmentOverride {
+        v: u8,
+        s: i64,
+        e: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<Category>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        updated_at: i64,
+    },
+}
+
+impl DayAnnotation {
+    #[inline]
+    pub fn span(&self) -> (i64, i64) {
+        match self {
+            Self::OfflineActivity { s, e, .. } | Self::SegmentOverride { s, e, .. } => (*s, *e),
+        }
+    }
 }
 
 impl ActivitySegment {
@@ -547,6 +607,10 @@ pub struct LiveState {
     pub today_longest_deep_secs: u32,
     pub today_switches: u32,
     pub today_focus_score: u8,
+    /// Optional recent AFK/lock span `(start_unix, end_unix)` returned from (>= 5 min)
+    /// for non-intrusive optional offline-activity backfill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_away_span: Option<(i64, i64)>,
 }
 
 impl Default for LiveState {
@@ -565,6 +629,7 @@ impl Default for LiveState {
             today_longest_deep_secs: 0,
             today_switches: 0,
             today_focus_score: 0,
+            recent_away_span: None,
         }
     }
 }
@@ -653,6 +718,7 @@ pub struct LiveCapsuleState {
     pub privacy_mode: bool,
     pub tracking_paused: bool,
     pub panel_open: bool,
+    pub recent_away_span: Option<(i64, i64)>,
 }
 
 fn default_distraction_alert_mins() -> u32 {
@@ -804,7 +870,8 @@ impl AppConfig {
     }
 }
 
-/// Zero-regex rule definition (`<data_dir>/rules.json`).
+/// Priority rule definition (`<data_dir>/rules.json`) supporting exact/glob matching,
+/// linear-time `re:...` regular expressions, and optional `exclude_*` negation clauses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatchRule {
     pub id: String,
@@ -819,6 +886,12 @@ pub struct MatchRule {
     pub match_domain: Vec<String>,
     #[serde(default)]
     pub match_title_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_app: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_domain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_title_contains: Vec<String>,
     pub assign_category: Category,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category_id: Option<String>,
@@ -902,6 +975,10 @@ pub struct DeepFocusBlock {
 pub struct TimelineBlock {
     pub start_sod: u32,
     pub end_sod: u32,
+    #[serde(default)]
+    pub start_unix: i64,
+    #[serde(default)]
+    pub end_unix: i64,
     pub duration_secs: u32,
     pub category: Category,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -912,6 +989,10 @@ pub struct TimelineBlock {
     pub project: Option<String>,
     pub domain: Option<String>,
     pub title_sample: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_manual: bool,
     pub is_deep_focus: bool,
     pub is_distraction: bool,
     pub switches_inside: u16,
@@ -1158,7 +1239,7 @@ pub struct FocusCardData {
     pub category_colors: BTreeMap<String, String>,
 }
 
-/// Aggregation window for View 1 (`日 | 周 | 月`) and multi-day rollups.
+/// Aggregation window for View 1 (`日 | 周 | 月`) and arbitrary custom multi-day rollups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeriodScope {
@@ -1166,6 +1247,7 @@ pub enum PeriodScope {
     Day,
     Week,
     Month,
+    Custom,
 }
 
 impl PeriodScope {
@@ -1176,6 +1258,7 @@ impl PeriodScope {
             Self::Day => "日",
             Self::Week => "周",
             Self::Month => "月",
+            Self::Custom => "区间",
         }
     }
 
@@ -1184,6 +1267,7 @@ impl PeriodScope {
             Self::Day => "Day",
             Self::Week => "Week",
             Self::Month => "Month",
+            Self::Custom => "Range",
         }
     }
 }
@@ -1233,6 +1317,10 @@ pub struct SearchHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_manual: bool,
 }
 
 /// Master snapshot passed into `daydial-ui::panel` and CLI renderers.

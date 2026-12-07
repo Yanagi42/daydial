@@ -10,16 +10,18 @@ use std::collections::BTreeMap;
 use chrono::{Datelike, Duration, NaiveDate};
 
 use crate::analytics::{
-    analyze_day, compute_rhythm_summary, deep_ratio_pct, format_ymd, period_date_range, YmdBuf,
+    analyze_day, compute_range_summary, compute_rhythm_summary, deep_ratio_pct,
+    effective_browser_domain, format_ymd, friendly_app_with_site, period_date_range, YmdBuf,
 };
 use crate::merger::local_day_start_unix;
 use crate::model::{
     ActivitySegment, AfkState, AppBreakdown, AppConfig, CapsuleStatus, Category, DailyCache,
-    DailyCacheEntry, DashboardSnapshot, DaySummary, DeepFocusBlock, DomainSource, LiveCapsuleState,
-    LiveState, MatchRule, PeriodScope, PeriodSummary, ProjectBreakdown, ProjectMeta, RulesConfig,
-    SegmentState, ThemeMode,
+    DailyCacheEntry, DashboardSnapshot, DaySummary, DeepFocusBlock, DomainSource, LanguageMode,
+    LiveCapsuleState, LiveState, MatchRule, PeriodScope, PeriodSummary, ProjectBreakdown,
+    ProjectMeta, RulesConfig, SearchHit, SegmentState, ThemeMode,
 };
-use crate::rules::{default_rules_config, RuleEngine};
+use crate::privacy::Redactor;
+use crate::rules::{contains_ascii_ci_prelowered, default_rules_config, RuleEngine};
 
 pub const DEFAULT_DEMO_DATE: (i32, u32, u32) = (2026, 12, 1);
 
@@ -125,6 +127,9 @@ pub fn build_demo_rules_config() -> RulesConfig {
         match_app: vec!["msedge.exe".into(), "chrome.exe".into()],
         match_domain: vec!["github.com".into()],
         match_title_contains: vec!["daydial-rs".into()],
+        exclude_app: vec![],
+        exclude_domain: vec![],
+        exclude_title_contains: vec![],
         assign_category: Category::Engineering,
         category_id: Some("engineering".into()),
         assign_project: Some("daydial-rs".into()),
@@ -138,6 +143,9 @@ pub fn build_demo_rules_config() -> RulesConfig {
         match_app: vec!["msedge.exe".into()],
         match_domain: vec!["bilibili.com".into()],
         match_title_contains: vec!["RustConf".into()],
+        exclude_app: vec![],
+        exclude_domain: vec![],
+        exclude_title_contains: vec![],
         assign_category: Category::MediaMeeting,
         category_id: Some("media_meeting".into()),
         assign_project: Some("daydial-rs".into()),
@@ -151,6 +159,9 @@ pub fn build_demo_rules_config() -> RulesConfig {
         match_app: vec![],
         match_domain: vec!["zhihu.com".into()],
         match_title_contains: vec![],
+        exclude_app: vec![],
+        exclude_domain: vec![],
+        exclude_title_contains: vec![],
         assign_category: Category::ResearchWeb,
         category_id: Some("research_web".into()),
         assign_project: None,
@@ -193,6 +204,9 @@ pub fn build_demo_today_segments(anchor: NaiveDate) -> Vec<ActivitySegment> {
             dom: dom.map(Into::into),
             src: dom.map(|_| DomainSource::Title),
             cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
             state,
         }
     };
@@ -1264,6 +1278,9 @@ fn synthesize_day_summary_from_cache(
             dom: dom.map(Into::into),
             src: dom.map(|_| DomainSource::Title),
             cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
             state: if is_passive {
                 SegmentState::Meeting
             } else {
@@ -1380,6 +1397,9 @@ pub fn build_demo_snapshot_with_rules(
             dom: None,
             src: None,
             cat: Some(Category::Engineering),
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         }),
         current_focus_streak_secs: 47 * 60,
@@ -1388,6 +1408,7 @@ pub fn build_demo_snapshot_with_rules(
         today_longest_deep_secs: day.longest_deep.as_ref().map_or(0, |b| b.focus_secs),
         today_switches: day.context_switches,
         today_focus_score: day.focus_score,
+        recent_away_span: None,
     };
 
     DashboardSnapshot {
@@ -1403,6 +1424,198 @@ pub fn build_demo_snapshot_with_rules(
         period_month,
         app_paths: BTreeMap::new(),
     }
+}
+
+/// Build an arbitrary inclusive date range `PeriodSummary` against the deterministic `--demo` dataset.
+pub fn build_demo_range_summary(
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    rules: &RulesConfig,
+) -> PeriodSummary {
+    let (s, e) = if start_date <= end_date {
+        (start_date, end_date)
+    } else {
+        (end_date, start_date)
+    };
+    let engine = RuleEngine::from_config(rules.clone());
+    let anchor = default_demo_date();
+    let cfg = AppConfig::default().collector;
+    let today_segs = build_demo_today_segments(anchor);
+    let today_day = analyze_day(anchor, &today_segs, &engine, &cfg);
+    let cache = build_demo_historical_cache(anchor, engine.rules_hash());
+
+    let mut days = BTreeMap::new();
+    let mut cur = s;
+    while cur <= e {
+        if cur == anchor {
+            days.insert(cur, today_day.clone());
+        } else if let Some(entry) = cache.days.get(&format_ymd(cur)) {
+            days.insert(cur, synthesize_day_summary_from_cache(cur, entry, &engine));
+        }
+        cur += Duration::days(1);
+    }
+    compute_range_summary(s, e, &days, &engine)
+}
+
+/// Search across the deterministic `--demo` dataset (today's full timeline + historical cache days)
+/// so GUI `Ctrl+F` search works seamlessly in `--demo` mode and respects Privacy Mode zero-leak.
+pub fn search_demo_history(
+    query: &str,
+    anchor: NaiveDate,
+    days: u32,
+    rules: &RulesConfig,
+    privacy: bool,
+) -> Vec<SearchHit> {
+    let q_trim = query.trim();
+    if q_trim.is_empty() {
+        return Vec::new();
+    }
+    let q_lower = q_trim.to_lowercase();
+    let q_is_ascii = q_lower.is_ascii();
+    let q_bytes = q_lower.as_bytes();
+    let matches_q = |hay: &str| -> bool {
+        if q_is_ascii {
+            contains_ascii_ci_prelowered(hay.as_bytes(), q_bytes)
+        } else {
+            hay.to_lowercase().contains(&q_lower)
+        }
+    };
+
+    let engine = RuleEngine::from_config(rules.clone());
+    let mut redactor = Redactor::new(privacy, LanguageMode::Auto);
+    if privacy {
+        let cfg_projects: Vec<&str> = rules.projects.iter().map(|p| p.name.as_str()).collect();
+        redactor.seed_projects(cfg_projects);
+    }
+
+    let cutoff = if days == 0 {
+        None
+    } else {
+        Some(anchor - Duration::days((days as i64).saturating_sub(1)))
+    };
+
+    let mut hits = Vec::new();
+    let today_ds = format_ymd(anchor);
+    for seg in build_demo_today_segments(anchor) {
+        if seg.e <= seg.s || seg.state.is_away() || engine.is_ignored_app(&seg.app) {
+            continue;
+        }
+        let cls = engine.classify_borrowed(&seg);
+        if cls.category.is_idle() {
+            continue;
+        }
+        let eff_dom = effective_browser_domain(&seg).map(str::to_string);
+        let disp = friendly_app_with_site(&seg);
+        let matched = matches_q(&seg.app)
+            || matches_q(&seg.name)
+            || matches_q(&seg.title)
+            || seg.note.as_deref().is_some_and(matches_q)
+            || cls.project.is_some_and(matches_q)
+            || eff_dom.as_deref().is_some_and(matches_q)
+            || matches_q(&disp)
+            || matches_q(cls.category.label_zh())
+            || matches_q(cls.category.label_en());
+        if !matched {
+            continue;
+        }
+        let duration_secs = seg.duration_secs();
+        let proj = cls.project.map(str::to_string);
+        let (out_display, out_domain, out_project, out_title, out_note) = if privacy {
+            (
+                redactor.app_display_name(&disp, eff_dom.as_deref()),
+                eff_dom.as_deref().map(|d| redactor.domain(d)),
+                proj.as_deref().map(|p| redactor.project(p)),
+                redactor.title(&seg.title, cls.category),
+                seg.note
+                    .as_deref()
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|n| redactor.note(n)),
+            )
+        } else {
+            (disp, eff_dom, proj, seg.title, seg.note)
+        };
+        hits.push(SearchHit {
+            date: today_ds.clone(),
+            start_unix: seg.s,
+            end_unix: seg.e,
+            duration_secs,
+            app: seg.app,
+            display_name: out_display,
+            domain: out_domain,
+            project: out_project,
+            title: out_title,
+            note: out_note,
+            is_manual: seg.manual,
+        });
+    }
+
+    let cache = build_demo_historical_cache(anchor, engine.rules_hash());
+    for (ds, entry) in cache.days.iter().rev() {
+        let Ok(d) = NaiveDate::parse_from_str(ds, "%Y-%m-%d") else {
+            continue;
+        };
+        if d >= anchor || cutoff.is_some_and(|c| d < c) {
+            continue;
+        }
+        let d0 = local_day_start_unix(d);
+        for (idx, (proj_name, secs)) in entry.top_projects.iter().enumerate() {
+            if *secs == 0 {
+                continue;
+            }
+            let app_exe = if proj_name.contains("架构") {
+                "Obsidian.exe"
+            } else {
+                "Code.exe"
+            };
+            let app_name = if proj_name.contains("架构") {
+                "Obsidian"
+            } else {
+                "VS Code"
+            };
+            let title = format!("{proj_name} · 专注时段");
+            let cat = rules
+                .projects
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(proj_name))
+                .map_or(Category::Engineering, |p| p.category);
+            if !(matches_q(proj_name)
+                || matches_q(app_name)
+                || matches_q(app_exe)
+                || matches_q(&title)
+                || matches_q(cat.label_zh())
+                || matches_q(cat.label_en()))
+            {
+                continue;
+            }
+            let s_unix = d0 + (9 * 3600 + (idx as i64) * 5400);
+            let e_unix = s_unix + (*secs as i64).min(5400);
+            let (out_proj, out_title) = if privacy {
+                (Some(redactor.project(proj_name)), redactor.title(&title, cat))
+            } else {
+                (Some(proj_name.clone()), title)
+            };
+            hits.push(SearchHit {
+                date: ds.clone(),
+                start_unix: s_unix,
+                end_unix: e_unix,
+                duration_secs: (e_unix - s_unix) as u32,
+                app: app_exe.into(),
+                display_name: app_name.into(),
+                domain: None,
+                project: out_proj,
+                title: out_title,
+                note: None,
+                is_manual: false,
+            });
+        }
+    }
+
+    hits.sort_unstable_by(|a, b| {
+        b.end_unix
+            .cmp(&a.end_unix)
+            .then_with(|| b.start_unix.cmp(&a.start_unix))
+    });
+    hits
 }
 
 /// Build all 6 realistic `LiveCapsuleState` showcases for Shot 09 (`09-capsule-states-sheet.png`

@@ -8,6 +8,7 @@
 pub mod popover;
 pub mod projects;
 pub mod rhythm;
+pub mod search;
 pub mod share;
 pub mod today;
 
@@ -39,10 +40,10 @@ use crate::d2d::{
 use crate::theme::{theme_for, ColorF, Theme};
 use crate::widgets::{
     build_focus_card_data, draw_category_picker_popover, draw_chevron, draw_collapse_icon,
-    draw_daydial_brand_mark, draw_export_icon, draw_h_divider, draw_lock_icon, draw_settings_icon,
-    draw_share_focus_card, draw_theme_icon, draw_toast_banner, draw_tooltip_card,
-    fmt_period_nav_zh, CategoryPickerTarget, HitId, HitRegistry, PanelUiState, ProjectsRightMode,
-    TooltipLine,
+    draw_daydial_brand_mark, draw_export_icon, draw_h_divider, draw_lock_icon, draw_search_icon,
+    draw_settings_icon, draw_share_focus_card, draw_theme_icon, draw_toast_banner,
+    draw_tooltip_card, fmt_period_nav_zh, CategoryPickerTarget, HitId, HitRegistry, PanelUiState,
+    ProjectsRightMode, TooltipLine,
 };
 
 // ============================================================================
@@ -99,6 +100,28 @@ pub enum PanelAction {
     ExportDayJson,
     SaveConfig(AppConfig),
     SaveRules(RulesConfig),
+    SearchQuery {
+        query: String,
+        days: u32,
+    },
+    AddOfflineActivity {
+        date: String,
+        start_unix: i64,
+        end_unix: i64,
+        title: String,
+        category: Category,
+        category_id: Option<String>,
+        project: Option<String>,
+    },
+    SaveSegmentOverride {
+        date: String,
+        start_unix: i64,
+        end_unix: i64,
+        category: Option<Category>,
+        category_id: Option<String>,
+        note: Option<String>,
+    },
+    ShowToast(String),
     StartFocusTimer(u32),
     OpenDataDir,
     SwitchToDemo,
@@ -335,11 +358,63 @@ impl PanelView {
                 }
 
                 // 3b. Header icon hover tooltip (rendered above body, below modal pickers)
-                if self.ui.cat_picker.is_none() && !self.ui.export_menu_open {
+                if self.ui.cat_picker.is_none()
+                    && !self.ui.export_menu_open
+                    && !self.ui.has_blocking_modal()
+                {
                     if let Some((ax, ay, lbl)) = header_tip {
                         let bounds = rect_f(8.0, 4.0, width_dip - 16.0, height_dip - 8.0);
                         draw_tooltip_card(rt, df, theme, ax, ay, bounds, &[TooltipLine::title(lbl)]);
                     }
+                }
+
+                // 3c. Floating modal sheets (Search Overlay / Offline Activity / Segment Note)
+                if self.ui.search_open {
+                    search::render(
+                        factories,
+                        rt,
+                        df,
+                        theme,
+                        width_dip,
+                        height_dip,
+                        privacy_mode,
+                        &mut self.ui,
+                        &mut self.hits,
+                    );
+                } else {
+                    self.ui.search_edit_rect = None;
+                    self.ui.search_card_bounds = None;
+                }
+                if self.ui.offline_log_open {
+                    today::render_offline_log_modal(
+                        factories,
+                        rt,
+                        df,
+                        theme,
+                        width_dip,
+                        height_dip,
+                        snapshot,
+                        privacy_mode,
+                        &mut self.ui,
+                        &mut self.hits,
+                    );
+                } else {
+                    self.ui.offline_log_edit_rect = None;
+                    self.ui.offline_log_card_bounds = None;
+                }
+                if self.ui.seg_note_open {
+                    today::render_segment_note_modal(
+                        rt,
+                        df,
+                        theme,
+                        width_dip,
+                        height_dip,
+                        &mut self.ui,
+                        &mut self.hits,
+                    );
+                } else {
+                    self.ui.seg_note_edit_rect = None;
+                    self.ui.seg_note_card_bounds = None;
                 }
             }
 
@@ -622,7 +697,35 @@ impl PanelView {
             );
         }
         self.hits.push(priv_r, HitId::TogglePrivacy);
-        let right_zone_left = priv_r.left;
+        rx = priv_r.left - 4.0;
+
+        // 6. Cross-Day History Search (`28×28` magnifying glass, hotkey Ctrl+F)
+        let srch_r = rect_f(rx - icon_sz, btn_y, icon_sz, btn_h);
+        let srch_act = self.ui.search_open;
+        let srch_hov = self.ui.is_hovered(&srch_r);
+        if srch_act {
+            fill_round_rect(rt, srch_r, 6.0, theme.accent_soft);
+        } else if srch_hov {
+            fill_round_rect(rt, srch_r, 6.0, theme.hover);
+        }
+        if srch_hov {
+            tip = Some((srch_r.left + icon_sz * 0.5, h + 4.0, "搜索历史活动 (Ctrl+F)"));
+        }
+        draw_search_icon(
+            factories,
+            rt,
+            srch_r.left + icon_sz * 0.5,
+            btn_y + btn_h * 0.5,
+            if srch_act {
+                theme.accent
+            } else if srch_hov {
+                theme.text
+            } else {
+                theme.sub
+            },
+        );
+        self.hits.push(srch_r, HitId::ToggleSearch);
+        let right_zone_left = srch_r.left;
 
         // --- Centered Borderless Date Navigator (zero grey box clutter!) ---
         let avail_left = tx + 12.0;
@@ -827,6 +930,7 @@ impl PanelView {
             && self.ui.period_scope == PeriodScope::Day
             && self.ui.cat_picker.is_none()
             && !self.ui.export_menu_open
+            && !self.ui.has_blocking_modal()
         {
             if let Some(rib) = self.ui.timeline_ribbon_rect {
                 if hit_rect(&rib, x_dip, y_dip) {
@@ -892,6 +996,29 @@ impl PanelView {
             };
             let changed = picker_hit != self.ui.hover_hit;
             self.ui.hover_hit = picker_hit;
+            return changed;
+        }
+
+        // While any modal overlay is open, suppress underlying chart/timeline hover jitter
+        if self.ui.has_blocking_modal() {
+            let modal_hit = match &next_hit {
+                Some(HitId::SearchDays(_))
+                | Some(HitId::SearchClose)
+                | Some(HitId::SearchResultClick(_))
+                | Some(HitId::OfflineLogPreset(_))
+                | Some(HitId::OfflineLogStartDelta(_))
+                | Some(HitId::OfflineLogEndDelta(_))
+                | Some(HitId::OfflineLogDur(_))
+                | Some(HitId::OfflineLogCycleCat)
+                | Some(HitId::OfflineLogCycleProject)
+                | Some(HitId::OfflineLogSave)
+                | Some(HitId::OfflineLogCancel)
+                | Some(HitId::SegmentNoteSave)
+                | Some(HitId::SegmentNoteCancel) => next_hit,
+                _ => None,
+            };
+            let changed = modal_hit != self.ui.hover_hit;
+            self.ui.hover_hit = modal_hit;
             return changed;
         }
 
@@ -1008,6 +1135,24 @@ impl PanelView {
                 }
                 self.set_toast(format!("已将规则分类更新为「{}」", resolved.name));
             }
+            CategoryPickerTarget::Segment {
+                date,
+                start_unix,
+                end_unix,
+                label: _,
+            } => {
+                self.ui.close_cat_picker();
+                self.ui.pinned_timeline_idx = None;
+                self.set_toast(format!("已仅将此段改类为「{}」", resolved.name));
+                return PanelAction::SaveSegmentOverride {
+                    date,
+                    start_unix,
+                    end_unix,
+                    category: Some(assign_cat),
+                    category_id: Some(resolved.id),
+                    note: None,
+                };
+            }
         }
 
         self.ui.close_cat_picker();
@@ -1060,6 +1205,84 @@ impl PanelView {
                 }
                 _ => {
                     self.ui.close_cat_picker();
+                    return PanelAction::Redraw;
+                }
+            }
+        }
+
+        // Modal intercepts for Search Overlay, Offline Activity Sheet, and Segment Note Popover
+        if self.ui.search_open {
+            match hit_opt {
+                Some(ref h @ (HitId::SearchClose | HitId::SearchDays(_) | HitId::SearchResultClick(_))) => {
+                    let act = search::handle_click(h, snapshot, &mut self.ui);
+                    if let PanelAction::JumpToDate(date) = act {
+                        self.set_tab(DashboardTab::Today);
+                        return PanelAction::JumpToDate(date);
+                    }
+                    return act;
+                }
+                _ => {
+                    let inside = self
+                        .ui
+                        .search_card_bounds
+                        .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
+                    if !inside {
+                        self.ui.search_open = false;
+                        self.ui.search_edit_rect = None;
+                        self.ui.search_card_bounds = None;
+                    }
+                    return PanelAction::Redraw;
+                }
+            }
+        }
+        if self.ui.offline_log_open {
+            match hit_opt {
+                Some(
+                    ref h @ (HitId::OfflineLogPreset(_)
+                    | HitId::OfflineLogStartDelta(_)
+                    | HitId::OfflineLogEndDelta(_)
+                    | HitId::OfflineLogDur(_)
+                    | HitId::OfflineLogCycleCat
+                    | HitId::OfflineLogCycleProject
+                    | HitId::OfflineLogSave
+                    | HitId::OfflineLogCancel),
+                ) => {
+                    let act = today::handle_click(h, snapshot, &mut self.ui);
+                    if let PanelAction::ShowToast(msg) = act {
+                        self.set_toast(msg);
+                        return PanelAction::Redraw;
+                    }
+                    return act;
+                }
+                _ => {
+                    let inside = self
+                        .ui
+                        .offline_log_card_bounds
+                        .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
+                    if !inside {
+                        self.ui.offline_log_open = false;
+                        self.ui.offline_log_edit_rect = None;
+                        self.ui.offline_log_card_bounds = None;
+                    }
+                    return PanelAction::Redraw;
+                }
+            }
+        }
+        if self.ui.seg_note_open {
+            match hit_opt {
+                Some(ref h @ (HitId::SegmentNoteSave | HitId::SegmentNoteCancel)) => {
+                    return today::handle_click(h, snapshot, &mut self.ui);
+                }
+                _ => {
+                    let inside = self
+                        .ui
+                        .seg_note_card_bounds
+                        .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
+                    if !inside {
+                        self.ui.seg_note_open = false;
+                        self.ui.seg_note_edit_rect = None;
+                        self.ui.seg_note_card_bounds = None;
+                    }
                     return PanelAction::Redraw;
                 }
             }
@@ -1161,6 +1384,26 @@ impl PanelView {
                 self.theme_mode = self.theme_mode.toggle();
                 return PanelAction::ToggleTheme;
             }
+            HitId::ToggleSearch => {
+                self.ui.export_menu_open = false;
+                self.ui.close_cat_picker();
+                if self.ui.search_open {
+                    self.ui.search_open = false;
+                    self.ui.search_edit_rect = None;
+                    self.ui.search_card_bounds = None;
+                    return PanelAction::Redraw;
+                }
+                self.ui.close_inline_editors();
+                self.ui.search_open = true;
+                self.ui.search_scroll = 0.0;
+                if !self.ui.search_query.trim().is_empty() {
+                    return PanelAction::SearchQuery {
+                        query: self.ui.search_query.clone(),
+                        days: self.ui.search_days,
+                    };
+                }
+                return PanelAction::Redraw;
+            }
             HitId::ExportQuick => {
                 self.ui.export_menu_open = !self.ui.export_menu_open;
                 return PanelAction::Redraw;
@@ -1228,6 +1471,10 @@ impl PanelView {
                 self.set_tab(DashboardTab::Today);
                 PanelAction::JumpToDate(date)
             }
+            PanelAction::ShowToast(msg) => {
+                self.set_toast(msg);
+                PanelAction::Redraw
+            }
             other => other,
         }
     }
@@ -1237,6 +1484,13 @@ impl PanelView {
             return false;
         }
         let step = -(delta as f32 / 120.0) * 38.0;
+        if self.ui.search_open {
+            self.ui.search_scroll = (self.ui.search_scroll + step).max(0.0);
+            return true;
+        }
+        if self.ui.offline_log_open || self.ui.seg_note_open {
+            return false;
+        }
         if self.mode == PanelMode::Popover {
             self.ui.popover_scroll = (self.ui.popover_scroll + step).max(0.0);
             return true;
@@ -1271,6 +1525,23 @@ impl PanelView {
     }
 
     pub fn on_key_down(&mut self, vk: u16, ctrl: bool, snapshot: &DashboardSnapshot) -> PanelAction {
+        if ctrl && vk == b'F' as u16 {
+            self.ui.export_menu_open = false;
+            self.ui.close_cat_picker();
+            self.ui.close_inline_editors();
+            self.ui.search_open = true;
+            self.ui.search_scroll = 0.0;
+            if self.mode == PanelMode::Popover {
+                return PanelAction::ExpandToFull(DashboardTab::Today);
+            }
+            if !self.ui.search_query.trim().is_empty() {
+                return PanelAction::SearchQuery {
+                    query: self.ui.search_query.clone(),
+                    days: self.ui.search_days,
+                };
+            }
+            return PanelAction::Redraw;
+        }
         if ctrl && vk == b'C' as u16 {
             return self.copy_markdown_action(snapshot);
         }
@@ -1399,7 +1670,7 @@ impl PanelView {
             return date_str == today_str;
         };
         match scope {
-            PeriodScope::Day => cur >= today,
+            PeriodScope::Day | PeriodScope::Custom => cur >= today,
             PeriodScope::Week => period_calendar_frame(PeriodScope::Week, cur).1 >= today,
             PeriodScope::Month => (cur.year(), cur.month()) >= (today.year(), today.month()),
         }
@@ -1447,7 +1718,7 @@ impl PanelView {
         let today_str = Self::reference_today_str(snapshot);
         let today = NaiveDate::parse_from_str(&today_str, "%Y-%m-%d").unwrap_or(cur);
         let target = match eff_scope {
-            PeriodScope::Day => cur,
+            PeriodScope::Day | PeriodScope::Custom => cur,
             PeriodScope::Week => {
                 if forward {
                     cur.checked_add_days(Days::new(7)).unwrap_or(today).min(today)
@@ -1496,6 +1767,49 @@ impl PanelView {
         };
         self.set_toast_styled(msg, self.privacy_mode);
         PanelAction::CopyMarkdown(md)
+    }
+
+    /// Commits the currently open inline/modal text editor when the user presses Enter
+    /// inside `panel_host`'s native Win32 `EDIT` control.
+    pub fn on_inline_edit_enter(&mut self, snapshot: &DashboardSnapshot) -> PanelAction {
+        if self.ui.search_open {
+            if let Some(first) = self.ui.search_hits.first().cloned() {
+                self.ui.search_open = false;
+                self.ui.search_edit_rect = None;
+                self.ui.search_card_bounds = None;
+                self.ui.period_scope = PeriodScope::Day;
+                self.ui.pinned_timeline_idx = None;
+                self.set_tab(DashboardTab::Today);
+                return PanelAction::JumpToDate(first.date);
+            }
+            return PanelAction::SearchQuery {
+                query: self.ui.search_query.clone(),
+                days: self.ui.search_days,
+            };
+        }
+        if self.ui.offline_log_open {
+            let act = today::handle_click(&HitId::OfflineLogSave, snapshot, &mut self.ui);
+            if let PanelAction::ShowToast(msg) = act {
+                self.set_toast(msg);
+                return PanelAction::Redraw;
+            }
+            return act;
+        }
+        if self.ui.seg_note_open {
+            return today::handle_click(&HitId::SegmentNoteSave, snapshot, &mut self.ui);
+        }
+        if self.ui.cat_editor_open {
+            return projects::handle_click(&HitId::CategoryEditorSave, snapshot, &mut self.ui);
+        }
+        if self.ui.rule_editor_open {
+            let act = projects::handle_click(&HitId::RuleEditorSave, snapshot, &mut self.ui);
+            if let PanelAction::ShowToast(msg) = act {
+                self.set_toast(msg);
+                return PanelAction::Redraw;
+            }
+            return act;
+        }
+        PanelAction::None
     }
 
     /// Exports the standalone 3× (`1440×960 px` @ `288 DPI`) PNG Shareable Focus Card via
@@ -1633,5 +1947,105 @@ mod tests {
         view.hits.push(rect_f(100.0, 10.0, 80.0, 24.0), HitId::EmptyOpenDemo);
         assert_eq!(view.on_click(20.0, 20.0, &snap), PanelAction::ToggleAutostart);
         assert_eq!(view.on_click(120.0, 20.0, &snap), PanelAction::OpenDemo);
+    }
+
+    #[test]
+    fn search_overlay_offline_log_segment_override_and_regex_rule_editor_flows() {
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        let factories = D2DFactories::new().expect("d2d init");
+        let fonts = Fonts::new(&factories).expect("fonts init");
+
+        // 1. Ctrl+F opens Search Overlay, renders cleanly, clicking a hit jumps to that date
+        let mut view = PanelView::new(DashboardTab::Rhythm, ThemeMode::Paper, false);
+        assert_eq!(view.on_key_down(b'F' as u16, true, &snap), PanelAction::Redraw);
+        assert!(view.ui.search_open);
+        view.ui.search_query = "daydial".into();
+        view.ui.search_hits = daydial_core::demo::search_demo_history(
+            "daydial",
+            anchor,
+            30,
+            &snap.rules,
+            false,
+        );
+        assert!(!view.ui.search_hits.is_empty());
+        let expected_date = view.ui.search_hits[0].date.clone();
+        let tmp = std::env::temp_dir().join(format!("daydial_search_test_{}.png", std::process::id()));
+        render_offscreen_png(&factories, 980, 640, 96.0, &tmp, |rt| {
+            view.render_to_target(&factories, rt, &fonts, 980.0, 640.0, &snap);
+        })
+        .expect("render search overlay");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(view.ui.search_edit_rect.is_some());
+        assert_eq!(
+            view.on_inline_edit_enter(&snap),
+            PanelAction::JumpToDate(expected_date)
+        );
+        assert!(!view.ui.search_open);
+        assert_eq!(view.active_tab, DashboardTab::Today);
+
+        // 2. Offline Activity Sheet renders & emits AddOfflineActivity cleanly
+        today::open_offline_log_sheet(&snap, &mut view.ui, None);
+        assert!(view.ui.offline_log_open);
+        let _ = today::handle_click(&HitId::OfflineLogPreset(0), &snap, &mut view.ui);
+        assert_eq!(view.ui.offline_log_title, "线下会议");
+        match view.on_inline_edit_enter(&snap) {
+            PanelAction::AddOfflineActivity { title, category, .. } => {
+                assert_eq!(title, "线下会议");
+                assert_eq!(category, Category::MediaMeeting);
+            }
+            other => panic!("expected AddOfflineActivity, got {other:?}"),
+        }
+        assert!(!view.ui.offline_log_open);
+
+        // 3. Per-segment category override & note emit SaveSegmentOverride
+        view.ui.pinned_timeline_idx = Some(0);
+        let _ = today::handle_click(&HitId::TodayPopoverSegmentCat, &snap, &mut view.ui);
+        assert!(matches!(
+            view.ui.cat_picker.as_ref().map(|p| &p.target),
+            Some(CategoryPickerTarget::Segment { .. })
+        ));
+        view.hits.clear();
+        view.hits.push(rect_f(10.0, 10.0, 100.0, 24.0), HitId::CatPickerSelect("design_writing".into()));
+        match view.on_click(30.0, 20.0, &snap) {
+            PanelAction::SaveSegmentOverride { category, category_id, note, .. } => {
+                assert_eq!(category, Some(Category::DesignWriting));
+                assert_eq!(category_id.as_deref(), Some("design_writing"));
+                assert_eq!(note, None);
+            }
+            other => panic!("expected SaveSegmentOverride, got {other:?}"),
+        }
+
+        view.ui.pinned_timeline_idx = Some(0);
+        let _ = today::handle_click(&HitId::TodayPopoverSegmentNote, &snap, &mut view.ui);
+        assert!(view.ui.seg_note_open);
+        view.ui.seg_note_text = "完成架构文档初稿".into();
+        match view.on_inline_edit_enter(&snap) {
+            PanelAction::SaveSegmentOverride { note, category, .. } => {
+                assert_eq!(note.as_deref(), Some("完成架构文档初稿"));
+                assert_eq!(category, None);
+            }
+            other => panic!("expected SaveSegmentOverride note, got {other:?}"),
+        }
+
+        // 4. Regex & Exclusion Rule Editor parses `re:` + `!` and rejects invalid regex gracefully
+        view.set_tab(DashboardTab::Projects);
+        view.ui.rule_editor_open = true;
+        view.ui.rule_editor_pattern = "youtube.com !re:vlog|音乐".into();
+        match view.on_inline_edit_enter(&snap) {
+            PanelAction::SaveRules(rules) => {
+                let added = rules
+                    .rules
+                    .iter()
+                    .find(|r| r.match_domain.iter().any(|d| d == "youtube.com") && !r.builtin)
+                    .expect("added regex exclusion rule");
+                assert_eq!(added.exclude_title_contains, vec!["re:vlog|音乐".to_string()]);
+            }
+            other => panic!("expected SaveRules, got {other:?}"),
+        }
+        view.ui.rule_editor_open = true;
+        view.ui.rule_editor_pattern = "re:[unclosed".into();
+        assert_eq!(view.on_inline_edit_enter(&snap), PanelAction::Redraw);
+        assert!(view.toast_text.as_deref().unwrap_or("").contains("正则语法无效"));
     }
 }

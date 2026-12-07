@@ -182,6 +182,9 @@ fn verify_core_storage_privacy_demo() -> Result<(), String> {
         dom: Some("internal.secret-corp.example".into()),
         src: None,
         cat: Some(Category::Engineering),
+        cat_id: None,
+        note: None,
+        manual: false,
         state: SegmentState::Active,
     };
     store

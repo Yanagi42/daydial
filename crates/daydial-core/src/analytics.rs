@@ -1455,11 +1455,14 @@ fn build_timeline_blocks(
                 && last.project.as_deref() == item.project
                 && last.app_exe.eq_ignore_ascii_case(&item.seg.app)
                 && last.is_deep_focus == is_deep
+                && last.is_manual == item.seg.manual
+                && last.note.as_deref() == item.seg.note.as_deref()
         });
 
         if can_merge {
             if let Some(last) = out.last_mut() {
                 last.end_sod = last.end_sod.max(item.end_sod);
+                last.end_unix = last.end_unix.max(item.end_ts);
                 last.duration_secs = last.end_sod.saturating_sub(last.start_sod);
                 if last.title_sample.is_empty() && !item.seg.title.is_empty() {
                     last.title_sample = item.seg.title.clone();
@@ -1470,6 +1473,8 @@ fn build_timeline_blocks(
             out.push(TimelineBlock {
                 start_sod: item.start_sod,
                 end_sod: item.end_sod,
+                start_unix: item.start_ts,
+                end_unix: item.end_ts,
                 duration_secs: item.dur,
                 category: item.category,
                 category_id: Some(item.category_id.to_string()),
@@ -1479,6 +1484,8 @@ fn build_timeline_blocks(
                 project: item.project.map(str::to_string),
                 domain: item.seg.dom.clone(),
                 title_sample: item.seg.title.clone(),
+                note: item.seg.note.clone(),
+                is_manual: item.seg.manual,
                 is_deep_focus: is_deep,
                 is_distraction: item.is_distraction,
                 switches_inside: 0,
@@ -1811,6 +1818,12 @@ pub(crate) fn friendly_app_with_site(seg: &ActivitySegment) -> String {
         "DayDial"
     } else if seg.app.eq_ignore_ascii_case("trace.exe") {
         "Trace"
+    } else if seg.app.eq_ignore_ascii_case(crate::model::OFFLINE_APP_EXE) {
+        if seg.name.trim().is_empty() {
+            "离线活动"
+        } else {
+            seg.name.as_str()
+        }
     } else if seg.name.trim().is_empty() {
         seg.app.as_str()
     } else {
@@ -1835,6 +1848,12 @@ fn friendly_source_label_cow(seg: &ActivitySegment) -> Cow<'_, str> {
     }
     if seg.app.eq_ignore_ascii_case("trace.exe") {
         return Cow::Borrowed("Trace");
+    }
+    if seg.app.eq_ignore_ascii_case(crate::model::OFFLINE_APP_EXE) {
+        if seg.name.trim().is_empty() {
+            return Cow::Borrowed("离线活动");
+        }
+        return Cow::Borrowed(seg.name.as_str());
     }
     if seg.app.eq_ignore_ascii_case("windowsterminal.exe")
         || seg.app.eq_ignore_ascii_case("pwsh.exe")
@@ -2321,7 +2340,7 @@ fn last_day_of_month(year: i32, month: u32) -> NaiveDate {
 /// - `Month`: calendar 1st..=last day of `anchor`'s month (28–31 days)
 pub fn period_calendar_frame(scope: PeriodScope, anchor: NaiveDate) -> (NaiveDate, NaiveDate) {
     match scope {
-        PeriodScope::Day => (anchor, anchor),
+        PeriodScope::Day | PeriodScope::Custom => (anchor, anchor),
         PeriodScope::Week => {
             let days_from_mon = anchor.weekday().num_days_from_monday() as i64;
             let mon = anchor - Duration::days(days_from_mon);
@@ -2410,10 +2429,48 @@ pub fn compute_period_summary(
     })
 }
 
+/// Aggregate analyzed daily summaries across an arbitrary inclusive date range `[start_date, end_date]`.
+pub fn compute_range_summary(
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    day_summaries: &BTreeMap<NaiveDate, DaySummary>,
+    rules: &RuleEngine,
+) -> PeriodSummary {
+    let (s, e) = if start_date <= end_date {
+        (start_date, end_date)
+    } else {
+        (end_date, start_date)
+    };
+    compute_range_summary_from_lookup(PeriodScope::Custom, s, e, s, e, e, rules, |d| {
+        day_summaries.get(&d).map(DayPeriodView::from_day)
+    })
+}
+
 pub(crate) fn compute_period_summary_from_lookup<'a, F>(
     scope: PeriodScope,
     anchor: NaiveDate,
     cap_today: NaiveDate,
+    rules: &RuleEngine,
+    lookup: F,
+) -> PeriodSummary
+where
+    F: FnMut(NaiveDate) -> Option<DayPeriodView<'a>>,
+{
+    let (cal_start, cal_end) = period_calendar_frame(scope, anchor);
+    let (start_date, end_date) = period_date_range(scope, anchor, cap_today);
+    compute_range_summary_from_lookup(
+        scope, start_date, end_date, cal_start, cal_end, anchor, rules, lookup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_range_summary_from_lookup<'a, F>(
+    scope: PeriodScope,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    cal_start: NaiveDate,
+    cal_end: NaiveDate,
+    anchor: NaiveDate,
     rules: &RuleEngine,
     mut lookup: F,
 ) -> PeriodSummary
@@ -2422,8 +2479,6 @@ where
 {
     const WEEKDAY_ZH: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
-    let (cal_start, cal_end) = period_calendar_frame(scope, anchor);
-    let (start_date, end_date) = period_date_range(scope, anchor, cap_today);
     let days_count = (end_date - start_date).num_days().max(0) as u32 + 1;
 
     let mut active_days: u32 = 0;
@@ -2472,7 +2527,7 @@ where
         let label = match scope {
             PeriodScope::Week => WEEKDAY_ZH[cur.weekday().num_days_from_monday() as usize].into(),
             PeriodScope::Month => cur.day().to_string(),
-            PeriodScope::Day => format!("{:02}/{:02}", cur.month(), cur.day()),
+            PeriodScope::Day | PeriodScope::Custom => format!("{:02}/{:02}", cur.month(), cur.day()),
         };
 
         let mut bar_active = 0u32;
@@ -2984,6 +3039,9 @@ mod tests {
             dom: dom.map(Into::into),
             src: None,
             cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
             state,
         }
     }
@@ -3133,6 +3191,9 @@ mod tests {
                 dom: None, // Browser UIA OFF, title-only GitHub segment
                 src: None,
                 cat: Some(Category::Engineering),
+                cat_id: None,
+                note: None,
+                manual: false,
                 state: SegmentState::Active,
             },
         ];
@@ -3294,6 +3355,9 @@ mod tests {
                 dom: None,
                 src: None,
                 cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
                 state: SegmentState::Active,
             },
             ActivitySegment {
@@ -3307,6 +3371,9 @@ mod tests {
                 dom: None,
                 src: None,
                 cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
                 state: SegmentState::Active,
             },
             ActivitySegment {
@@ -3320,6 +3387,9 @@ mod tests {
                 dom: None,
                 src: None,
                 cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
                 state: SegmentState::Active,
             },
         ];
@@ -3509,6 +3579,9 @@ mod tests {
             match_app: vec!["figma.exe".into()],
             match_domain: vec![],
             match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
             assign_category: Category::DesignWriting,
             category_id: Some(deep_cat.id.clone()),
             assign_project: Some("daydial-rs".into()),
@@ -3522,6 +3595,9 @@ mod tests {
             match_app: vec![],
             match_domain: vec!["news.ycombinator.com".into()],
             match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
             assign_category: Category::ResearchWeb,
             category_id: Some(dist_cat.id.clone()),
             assign_project: None,
@@ -3617,5 +3693,43 @@ mod tests {
         );
         assert_eq!(one_shot.context_switches, demo_expected.context_switches);
         assert_eq!(one_shot.focus_score, demo_expected.focus_score);
+    }
+
+    #[test]
+    fn compute_range_summary_aggregates_arbitrary_cross_month_span() {
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+        let d1 = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+
+        let mut days = BTreeMap::new();
+        for (idx, d) in [(1, d1), (2, d2), (3, d3)] {
+            let s0 = local_day_start_unix(d);
+            let segs = vec![mk_seg(
+                s0,
+                600,
+                600 + 30 * idx,
+                "Code.exe",
+                "VS Code",
+                Some("daydial"),
+                None,
+                SegmentState::Active,
+            )];
+            days.insert(d, analyze_day(d, &segs, &engine, &cfg));
+        }
+
+        let range = compute_range_summary(d1, d3, &days, &engine);
+        assert_eq!(range.scope, PeriodScope::Custom);
+        assert_eq!(range.start_date, "2026-11-29");
+        assert_eq!(range.end_date, "2026-12-02");
+        assert_eq!(range.days_count, 4);
+        assert_eq!(range.active_days, 3);
+        assert_eq!(range.daily_bars.len(), 4);
+        assert_eq!(range.daily_bars[0].label, "11/29");
+        assert_eq!(range.daily_bars[3].label, "12/02");
+        assert_eq!(range.active_secs, (30 + 60 + 90) * 60);
+        assert_eq!(range.projects.len(), 1);
+        assert_eq!(range.projects[0].name, "daydial");
     }
 }

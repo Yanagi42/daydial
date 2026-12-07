@@ -6,6 +6,7 @@ pub mod analytics;
 pub mod card_svg;
 pub mod demo;
 pub mod merger;
+pub mod mini_regex;
 pub mod model;
 pub mod privacy;
 pub mod report;

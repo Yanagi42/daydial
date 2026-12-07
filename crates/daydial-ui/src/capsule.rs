@@ -45,6 +45,7 @@ pub const TOOLTIP_H_DIP: f32 = 76.0;
 const CMD_OPEN_DASHBOARD: u32 = 2001;
 const CMD_COPY_DAILY_MD: u32 = 2002;
 const CMD_TOGGLE_PRIVACY: u32 = 2003;
+const CMD_OFFLINE_LOG: u32 = 2004;
 const CMD_DOCK_BASE: u32 = 2010; // 2010..2014
 const CMD_TOGGLE_TOP_AUTO_HIDE: u32 = 2020;
 const CMD_TOGGLE_COMPACT: u32 = 2021;
@@ -73,6 +74,7 @@ const CMD_QUIT: u32 = 2099;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapsuleAction {
     OpenDashboard,
+    OpenOfflineLog(Option<(i64, i64)>),
     CopyDailyMarkdown,
     TogglePrivacy,
     SetDock(DockAnchor),
@@ -107,6 +109,7 @@ pub struct ContextMenuState {
     pub timer_phase: FocusTimerPhase,
     pub timer_remaining_secs: u32,
     pub active_nudge: bool,
+    pub recent_away_span: Option<(i64, i64)>,
 }
 
 /// Lightweight drag-vs-click state machine for the floating Focus Capsule window.
@@ -2287,6 +2290,7 @@ impl CapsuleRenderer {
                 timer_phase: FocusTimerPhase::Idle,
                 timer_remaining_secs: 0,
                 active_nudge: false,
+                recent_away_span: None,
             },
         )
     }
@@ -2309,6 +2313,14 @@ impl CapsuleRenderer {
             };
 
             append_item(menu, MF_STRING, CMD_OPEN_DASHBOARD as usize, "打开 DayDial 仪表盘");
+            let offline_lbl = match ms.recent_away_span {
+                Some((s, e)) if e > s => format!(
+                    "补录刚才离开时段 ({})…",
+                    fmt_capsule_dur(e.saturating_sub(s).clamp(0, u32::MAX as i64) as u32)
+                ),
+                _ => "补录离线活动…".to_string(),
+            };
+            append_item(menu, MF_STRING, CMD_OFFLINE_LOG as usize, &offline_lbl);
             append_item(menu, MF_STRING, CMD_COPY_DAILY_MD as usize, "复制今日 Markdown 日报");
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -2517,6 +2529,7 @@ impl CapsuleRenderer {
 
             match cmd {
                 CMD_OPEN_DASHBOARD => Some(CapsuleAction::OpenDashboard),
+                CMD_OFFLINE_LOG => Some(CapsuleAction::OpenOfflineLog(ms.recent_away_span)),
                 CMD_COPY_DAILY_MD => Some(CapsuleAction::CopyDailyMarkdown),
                 CMD_TOGGLE_PRIVACY => Some(CapsuleAction::TogglePrivacy),
                 CMD_TOGGLE_TOP_AUTO_HIDE => Some(CapsuleAction::ToggleTopAutoHide),

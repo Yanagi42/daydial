@@ -6,10 +6,36 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
+use crate::mini_regex::MiniRegex;
 use crate::model::{
     ActivitySegment, Category, CategoryDef, ClassifiedSegment, FocusRole, MatchRule, ProjectMeta,
     RulesConfig, SegmentState, CATEGORY_COLOR_KEYS,
 };
+
+/// Returns the regex body if `pat` starts with `re:` (case-insensitive prefix).
+#[inline]
+pub fn strip_regex_prefix(pat: &str) -> Option<&str> {
+    let t = pat.trim();
+    if t.len() >= 3 && t.as_bytes()[..3].eq_ignore_ascii_case(b"re:") {
+        Some(&t[3..])
+    } else {
+        None
+    }
+}
+
+/// Validates a rule pattern (plain/glob always succeeds if non-empty; `re:...` validates
+/// syntax and ReDoS complexity limits via `MiniRegex::compile`).
+pub fn validate_rule_pattern(pat: &str) -> Result<(), String> {
+    let trimmed = pat.trim();
+    if trimmed.is_empty() {
+        return Err("规则匹配条件不能为空".to_string());
+    }
+    if let Some(body) = strip_regex_prefix(trimmed) {
+        MiniRegex::compile(body).map(|_| ()).map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
 
 /// Case-insensitive wildcard matcher supporting `*` (0+ chars) and `?` (1 char).
 /// Zero regex, zero heap allocation, O(N*M) worst-case, O(N) typical.
@@ -169,10 +195,15 @@ pub fn normalize_domain(raw: &str) -> String {
 }
 
 /// Match a single `match_app` pattern against `app_exe` and friendly `app_name`.
+/// Supports exact match, `*`/`?` wildcards, and linear-time `re:<regex>`.
 pub fn match_app_pattern(pattern: &str, app_exe: &str, app_name: &str) -> bool {
     let pat = pattern.trim();
     if pat.is_empty() {
         return false;
+    }
+    if let Some(re_body) = strip_regex_prefix(pat) {
+        return MiniRegex::compile(re_body)
+            .is_ok_and(|re| re.is_match(app_exe) || re.is_match(app_name));
     }
     if pat.contains('*') || pat.contains('?') {
         return wildcard_match_ci(pat, app_exe) || wildcard_match_ci(pat, app_name);
@@ -198,14 +229,23 @@ fn strip_exe_suffix(exe: &str) -> Option<&str> {
 }
 
 /// Match a single `match_domain` pattern against an extracted hostname.
+/// - `re:<regex>`: linear-time regex match against normalized or raw hostname.
 /// - Without wildcards: matches exact host or any subdomain (`github.com` matches `docs.github.com`).
 /// - With `*`/`?`: wildcard glob match (`*.github.com` matches `gist.github.com`).
 pub fn match_domain_pattern(pattern: &str, domain: &str) -> bool {
-    let pat = pattern.trim().trim_end_matches('.');
-    if pat.is_empty() || domain.is_empty() {
+    let pat_raw = pattern.trim();
+    if pat_raw.is_empty() || domain.is_empty() {
         return false;
     }
     let dom = normalize_domain_cow(domain);
+    if let Some(re_body) = strip_regex_prefix(pat_raw) {
+        return MiniRegex::compile(re_body)
+            .is_ok_and(|re| re.is_match(&dom) || re.is_match(domain.trim()));
+    }
+    let pat = pat_raw.trim_end_matches('.');
+    if pat.is_empty() {
+        return false;
+    }
     if pat.contains('*') || pat.contains('?') {
         return wildcard_match_ci(pat, &dom) || wildcard_match_ci(pat, domain.trim());
     }
@@ -226,10 +266,14 @@ fn domain_matches_exact_or_sub(dom_norm: &str, pat_norm: &str) -> bool {
 }
 
 /// Match a `match_title_contains` pattern against a window title.
+/// Supports substring, `*`/`?` wildcards, and linear-time `re:<regex>`.
 pub fn match_title_pattern(pattern: &str, title: &str) -> bool {
     let pat = pattern.trim();
     if pat.is_empty() {
         return false;
+    }
+    if let Some(re_body) = strip_regex_prefix(pat) {
+        return MiniRegex::compile(re_body).is_ok_and(|re| re.is_match(title));
     }
     if pat.contains('*') || pat.contains('?') {
         wildcard_match_ci(pat, title)
@@ -385,6 +429,7 @@ pub(crate) struct BorrowedClassification<'a> {
 enum CompiledAppPattern {
     Exact(String),
     Glob(String),
+    Regex(MiniRegex),
 }
 
 impl CompiledAppPattern {
@@ -392,6 +437,9 @@ impl CompiledAppPattern {
         let pat = raw.trim();
         if pat.is_empty() {
             return None;
+        }
+        if let Some(re_body) = strip_regex_prefix(pat) {
+            return MiniRegex::compile(re_body).ok().map(Self::Regex);
         }
         if pat.contains('*') || pat.contains('?') {
             Some(Self::Glob(pat.to_string()))
@@ -409,6 +457,7 @@ impl CompiledAppPattern {
                     || app_stem.is_some_and(|s| s.eq_ignore_ascii_case(pat))
             }
             Self::Glob(pat) => wildcard_match_ci(pat, app_exe) || wildcard_match_ci(pat, app_name),
+            Self::Regex(re) => re.is_match(app_exe) || re.is_match(app_name),
         }
     }
 }
@@ -423,11 +472,19 @@ enum CompiledDomainPattern {
         pat_lower: String,
         literal_lower: Option<String>,
     },
+    Regex(MiniRegex),
 }
 
 impl CompiledDomainPattern {
     fn compile(raw: &str) -> Option<Self> {
-        let pat = raw.trim().trim_end_matches('.');
+        let pat_raw = raw.trim();
+        if pat_raw.is_empty() {
+            return None;
+        }
+        if let Some(re_body) = strip_regex_prefix(pat_raw) {
+            return MiniRegex::compile(re_body).ok().map(Self::Regex);
+        }
+        let pat = pat_raw.trim_end_matches('.');
         if pat.is_empty() {
             return None;
         }
@@ -453,6 +510,7 @@ impl CompiledDomainPattern {
                 wildcard_match_ci(pat_lower, dom_norm)
                     || wildcard_match_ci(pat_lower, dom_raw_trimmed)
             }
+            Self::Regex(re) => re.is_match(dom_norm) || re.is_match(dom_raw_trimmed),
         }
     }
 
@@ -462,6 +520,7 @@ impl CompiledDomainPattern {
             Self::ExactOrSub { literal_lower, .. } | Self::Glob { literal_lower, .. } => {
                 literal_lower.as_deref()
             }
+            Self::Regex(_) => None,
         }
     }
 }
@@ -471,6 +530,7 @@ enum CompiledTitlePattern {
     AsciiSub(String),
     UnicodeSub(String),
     Glob(String),
+    Regex(MiniRegex),
 }
 
 impl CompiledTitlePattern {
@@ -478,6 +538,9 @@ impl CompiledTitlePattern {
         let pat = raw.trim();
         if pat.is_empty() {
             return None;
+        }
+        if let Some(re_body) = strip_regex_prefix(pat) {
+            return MiniRegex::compile(re_body).ok().map(Self::Regex);
         }
         if pat.contains('*') || pat.contains('?') {
             Some(Self::Glob(pat.to_string()))
@@ -503,6 +566,7 @@ impl CompiledTitlePattern {
                 }
             }
             Self::Glob(pat) => wildcard_match_ci(pat, hay),
+            Self::Regex(re) => re.is_match(hay),
         }
     }
 }
@@ -562,8 +626,45 @@ struct CompiledRule {
     app_patterns: Vec<CompiledAppPattern>,
     dom_patterns: Vec<CompiledDomainPattern>,
     title_patterns: Vec<CompiledTitlePattern>,
+    exclude_app_patterns: Vec<CompiledAppPattern>,
+    exclude_dom_patterns: Vec<CompiledDomainPattern>,
+    exclude_title_patterns: Vec<CompiledTitlePattern>,
     /// Precomputed `effective_rule_distraction` against the rule's own resolved category.
     matched_is_distraction: bool,
+}
+
+fn dom_patterns_match(patterns: &[CompiledDomainPattern], ctx: &mut ClassifyContext<'_>) -> bool {
+    if let Some((dom_norm, dom_raw)) = ctx.effective_domain() {
+        patterns.iter().any(|p| p.matches_domain(dom_norm, dom_raw))
+    } else if ctx.title_has_dot() {
+        let title_bytes = ctx.seg.title.as_bytes();
+        patterns.iter().any(|p| {
+            let Some(lit) = p.literal_lower() else {
+                return false;
+            };
+            if lit.is_ascii() {
+                title_contains_domain_literal_ascii(title_bytes, lit.as_bytes())
+            } else {
+                let hay = ctx
+                    .title_lower
+                    .get_or_insert_with(|| ctx.seg.title.to_lowercase());
+                let mut start = 0usize;
+                while let Some(rel) = hay[start..].find(lit) {
+                    let idx = start + rel;
+                    let end = idx + lit.len();
+                    let left_ok = idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphanumeric();
+                    let right_ok = end == hay.len() || !hay.as_bytes()[end].is_ascii_alphanumeric();
+                    if left_ok && right_ok {
+                        return true;
+                    }
+                    start = idx + 1;
+                }
+                false
+            }
+        })
+    } else {
+        false
+    }
 }
 
 impl CompiledRule {
@@ -590,45 +691,8 @@ impl CompiledRule {
         {
             return false;
         }
-        if self.has_dom {
-            let dom_ok = if let Some((dom_norm, dom_raw)) = ctx.effective_domain() {
-                self.dom_patterns
-                    .iter()
-                    .any(|p| p.matches_domain(dom_norm, dom_raw))
-            } else if ctx.title_has_dot() {
-                let title_bytes = ctx.seg.title.as_bytes();
-                self.dom_patterns.iter().any(|p| {
-                    let Some(lit) = p.literal_lower() else {
-                        return false;
-                    };
-                    if lit.is_ascii() {
-                        title_contains_domain_literal_ascii(title_bytes, lit.as_bytes())
-                    } else {
-                        let hay = ctx
-                            .title_lower
-                            .get_or_insert_with(|| ctx.seg.title.to_lowercase());
-                        let mut start = 0usize;
-                        while let Some(rel) = hay[start..].find(lit) {
-                            let idx = start + rel;
-                            let end = idx + lit.len();
-                            let left_ok =
-                                idx == 0 || !hay.as_bytes()[idx - 1].is_ascii_alphanumeric();
-                            let right_ok =
-                                end == hay.len() || !hay.as_bytes()[end].is_ascii_alphanumeric();
-                            if left_ok && right_ok {
-                                return true;
-                            }
-                            start = idx + 1;
-                        }
-                        false
-                    }
-                })
-            } else {
-                false
-            };
-            if !dom_ok {
-                return false;
-            }
+        if self.has_dom && !dom_patterns_match(&self.dom_patterns, ctx) {
+            return false;
         }
         if self.has_title {
             let title_ok = self.title_patterns.iter().any(|p| {
@@ -642,6 +706,32 @@ impl CompiledRule {
             if !title_ok {
                 return false;
             }
+        }
+        // Exclusion clauses: if ANY configured exclusion matches, disqualify this rule
+        if !self.exclude_app_patterns.is_empty()
+            && self
+                .exclude_app_patterns
+                .iter()
+                .any(|p| p.matches(&ctx.seg.app, ctx.app_stem, &ctx.seg.name))
+        {
+            return false;
+        }
+        if !self.exclude_dom_patterns.is_empty()
+            && dom_patterns_match(&self.exclude_dom_patterns, ctx)
+        {
+            return false;
+        }
+        if !self.exclude_title_patterns.is_empty()
+            && self.exclude_title_patterns.iter().any(|p| {
+                p.matches_str(&ctx.seg.title, &mut ctx.title_lower, true)
+                    || ctx
+                        .seg
+                        .dom
+                        .as_deref()
+                        .is_some_and(|d| p.matches_str(d, &mut ctx.title_lower, false))
+            })
+        {
+            return false;
         }
         true
     }
@@ -766,6 +856,31 @@ impl RuleEngine {
                 focus_role: FocusRole::Neutral,
                 project: None,
                 is_distraction: false,
+            };
+        }
+
+        // 0. Per-segment explicit override or manual offline activity (`cat_id` or `manual`)
+        //    takes top precedence over app/domain rules so single-segment edits never mutate rules.
+        let explicit_seg_cat_id = seg.cat_id.as_deref().filter(|s| !s.trim().is_empty());
+        if explicit_seg_cat_id.is_some() || seg.manual {
+            let mut title_lower = None;
+            let raw_project: Option<&'a str> = seg
+                .proj
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| self.infer_project_from_title_ref(&seg.title, &mut title_lower));
+            let project = raw_project.map(|p| self.resolve_project_alias_ref(p));
+            let base_cat = seg.cat.unwrap_or(Category::Uncategorized);
+            let (cat_def_id, cat_focus_role) =
+                self.resolve_category_meta(base_cat, explicit_seg_cat_id);
+            let category = Category::from_builtin_id(cat_def_id).unwrap_or(base_cat);
+            let is_distraction = cat_focus_role == FocusRole::Distraction;
+            return BorrowedClassification {
+                category,
+                category_id: cat_def_id,
+                focus_role: cat_focus_role,
+                project,
+                is_distraction,
             };
         }
 
@@ -1091,6 +1206,21 @@ impl RuleEngine {
                     .iter()
                     .filter_map(|p| CompiledTitlePattern::compile(p))
                     .collect();
+                let exclude_app_patterns: Vec<CompiledAppPattern> = rule
+                    .exclude_app
+                    .iter()
+                    .filter_map(|p| CompiledAppPattern::compile(p))
+                    .collect();
+                let exclude_dom_patterns: Vec<CompiledDomainPattern> = rule
+                    .exclude_domain
+                    .iter()
+                    .filter_map(|p| CompiledDomainPattern::compile(p))
+                    .collect();
+                let exclude_title_patterns: Vec<CompiledTitlePattern> = rule
+                    .exclude_title_contains
+                    .iter()
+                    .filter_map(|p| CompiledTitlePattern::compile(p))
+                    .collect();
                 let (_, role) = resolve_category_meta(
                     &self.config,
                     rule.assign_category,
@@ -1107,6 +1237,9 @@ impl RuleEngine {
                     app_patterns,
                     dom_patterns,
                     title_patterns,
+                    exclude_app_patterns,
+                    exclude_dom_patterns,
+                    exclude_title_patterns,
                     matched_is_distraction,
                 }
             })
@@ -1272,6 +1405,15 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
         feed_vec(&mut h, &r.match_app);
         feed_vec(&mut h, &r.match_domain);
         feed_vec(&mut h, &r.match_title_contains);
+        if !r.exclude_app.is_empty()
+            || !r.exclude_domain.is_empty()
+            || !r.exclude_title_contains.is_empty()
+        {
+            feed(&mut h, &[0x1d]);
+            feed_vec(&mut h, &r.exclude_app);
+            feed_vec(&mut h, &r.exclude_domain);
+            feed_vec(&mut h, &r.exclude_title_contains);
+        }
         feed_str(&mut h, r.assign_category.id());
         match &r.category_id {
             Some(cid) => {
@@ -1799,6 +1941,9 @@ pub fn quick_assign_app_category(
             match_app: Vec::new(),
             match_domain: vec![norm_dom.clone()],
             match_title_contains: Vec::new(),
+            exclude_app: Vec::new(),
+            exclude_domain: Vec::new(),
+            exclude_title_contains: Vec::new(),
             assign_category: assign_cat,
             category_id: Some(resolved.id),
             assign_project: None,
@@ -1837,6 +1982,9 @@ pub fn quick_assign_app_category(
         match_app: vec![exe.to_string()],
         match_domain: Vec::new(),
         match_title_contains: Vec::new(),
+        exclude_app: Vec::new(),
+        exclude_domain: Vec::new(),
+        exclude_title_contains: Vec::new(),
         assign_category: assign_cat,
         category_id: Some(resolved.id),
         assign_project: None,
@@ -1898,6 +2046,9 @@ fn builtin_rule(
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        exclude_app: Vec::new(),
+        exclude_domain: Vec::new(),
+        exclude_title_contains: Vec::new(),
         assign_category,
         category_id: Some(assign_category.builtin_id().to_string()),
         assign_project: None,
@@ -1924,6 +2075,9 @@ fn rules_semantically_equal(a: &MatchRule, b: &MatchRule) -> bool {
         && a.match_app == b.match_app
         && a.match_domain == b.match_domain
         && a.match_title_contains == b.match_title_contains
+        && a.exclude_app == b.exclude_app
+        && a.exclude_domain == b.exclude_domain
+        && a.exclude_title_contains == b.exclude_title_contains
 }
 
 fn legacy_title_builtin_rules() -> Vec<MatchRule> {
@@ -2423,6 +2577,9 @@ mod tests {
             dom: dom.map(Into::into),
             src: None,
             cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
             state: SegmentState::Active,
         }
     }
@@ -2500,6 +2657,9 @@ mod tests {
             match_app: vec!["msedge.exe".into()],
             match_domain: vec!["bilibili.com".into()],
             match_title_contains: vec!["RustConf".into()],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
             assign_category: Category::ResearchWeb,
             category_id: Some("research_web".into()),
             assign_project: Some("daydial-core".into()),
@@ -2550,6 +2710,9 @@ mod tests {
             match_app: vec!["CustomApp.exe".into()],
             match_domain: vec![],
             match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
             assign_category: Category::DesignWriting,
             category_id: Some("design_writing".into()),
             assign_project: Some("spec-proj".into()),
@@ -2889,6 +3052,9 @@ mod tests {
             match_app: vec!["msedge.exe".into()],
             match_domain: vec!["*.arxiv.org".into(), "arxiv.org".into()],
             match_title_contains: vec!["Paper".into()],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
             assign_category: Category::ResearchWeb,
             category_id: Some(custom_cat.id.clone()),
             assign_project: Some("thesis-2026".into()),
@@ -2902,6 +3068,9 @@ mod tests {
             match_app: vec!["Code.exe".into()],
             match_domain: vec![],
             match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
             assign_category: Category::MediaMeeting,
             category_id: None,
             assign_project: None,
@@ -2960,5 +3129,138 @@ mod tests {
             );
         }
         assert_eq!(Category::from_builtin_id("custom_xyz"), None);
+    }
+
+    #[test]
+    fn regex_rules_and_exclusions_match_and_guard_against_redos_or_bad_syntax() {
+        let mut cfg = default_rules_config();
+        let h0 = compute_rules_hash(&cfg);
+
+        // Regex title rule with exclusion: match YouTube tutorials/lectures, exclude music/vlog
+        cfg.rules.push(MatchRule {
+            id: "usr-yt-study-re".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["re:^(msedge|chrome)\\.exe$".into()],
+            match_domain: vec!["re:(^|\\.)youtu(be\\.com|\\.be)$".into()],
+            match_title_contains: vec!["re:(rust|csapp|算法|教程)\\b".into()],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec!["vlog".into(), "re:music|音乐".into()],
+            assign_category: Category::ResearchWeb,
+            category_id: Some("research_web".into()),
+            assign_project: Some("self-study".into()),
+            mark_distraction: Some(false),
+        });
+
+        // Invalid regex pattern must never panic and simply fails to match
+        cfg.rules.push(MatchRule {
+            id: "usr-bad-re".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec![],
+            match_domain: vec![],
+            match_title_contains: vec!["re:[unclosed(".into()],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::DeepFocus,
+            category_id: None,
+            assign_project: None,
+            mark_distraction: None,
+        });
+
+        let h1 = compute_rules_hash(&cfg);
+        assert_ne!(h0, h1);
+
+        // Mutating exclude_title_contains must invalidate rules hash
+        let mut cfg_alt = cfg.clone();
+        cfg_alt.rules.iter_mut().find(|r| r.id == "usr-yt-study-re").unwrap().exclude_title_contains.push("podcast".into());
+        assert_ne!(h1, compute_rules_hash(&cfg_alt));
+
+        let engine = RuleEngine::from_config(cfg);
+
+        // Matches regex app + regex domain + regex title
+        let study = seg(
+            "msedge.exe",
+            "Edge",
+            "Rust Async Deep Dive - YouTube",
+            None,
+            Some("www.youtube.com"),
+        );
+        let c1 = engine.classify(&study);
+        assert_eq!(c1.category, Category::ResearchWeb);
+        assert_eq!(c1.project.as_deref(), Some("self-study"));
+        assert!(!c1.is_distraction);
+
+        // Excluded by exclude_title_contains ("vlog") -> falls back to builtin YouTube distraction rule
+        let excluded = seg(
+            "msedge.exe",
+            "Edge",
+            "Rust conference vlog - YouTube",
+            None,
+            Some("www.youtube.com"),
+        );
+        let c2 = engine.classify(&excluded);
+        assert_eq!(c2.category, Category::MediaMeeting);
+        assert!(c2.is_distraction);
+
+        // Excluded by regex exclusion ("音乐")
+        let excluded_re = seg(
+            "chrome.exe",
+            "Chrome",
+            "Rust 编程背景音乐 - YouTube",
+            None,
+            Some("youtu.be"),
+        );
+        let c3 = engine.classify(&excluded_re);
+        assert_eq!(c3.category, Category::MediaMeeting);
+        assert!(c3.is_distraction);
+
+        // Pattern validation checks
+        assert!(validate_rule_pattern("re:^foo\\d+$").is_ok());
+        assert!(validate_rule_pattern("re:[broken").is_err());
+        assert!(validate_rule_pattern("plain-wildcard*").is_ok());
+
+        // ReDoS-prone regex executes in linear time without hanging
+        assert!(validate_rule_pattern("re:(a+)+b").is_ok());
+        assert!(!match_title_pattern("re:(a+)+b", &"a".repeat(200)));
+    }
+
+    #[test]
+    fn segment_level_category_override_wins_over_rules_and_supports_custom_categories() {
+        let mut cfg = default_rules_config();
+        let study = create_custom_category(&mut cfg, "线下学习", "teal", FocusRole::Deep);
+        let engine = RuleEngine::from_config(cfg);
+
+        let mut s = seg("WeChat.exe", "微信", "群聊", None, None);
+        assert_eq!(engine.classify(&s).category, Category::CommsChat);
+        assert!(engine.classify(&s).is_distraction);
+
+        // Explicit per-segment category override beats builtin WeChat rule
+        s.cat_id = Some(study.id.clone());
+        let c = engine.classify(&s);
+        assert_eq!(c.category_id.as_deref(), Some(study.id.as_str()));
+        assert_eq!(c.focus_role, FocusRole::Deep);
+        assert!(!c.is_distraction);
+
+        // Offline manual activity with built-in category
+        let mut offline = seg(
+            crate::model::OFFLINE_APP_EXE,
+            "离线活动",
+            "白板架构评审",
+            Some("daydial"),
+            None,
+        );
+        offline.manual = true;
+        offline.cat = Some(Category::DesignWriting);
+        offline.cat_id = Some("design_writing".into());
+        let co = engine.classify(&offline);
+        assert_eq!(co.category, Category::DesignWriting);
+        assert_eq!(co.category_id.as_deref(), Some("design_writing"));
+        assert_eq!(co.project.as_deref(), Some("daydial"));
+        assert!(!co.is_distraction);
     }
 }

@@ -171,6 +171,20 @@ impl Redactor {
         String::new()
     }
 
+    /// Mask any manual segment note so zero original characters survive in Privacy Mode.
+    pub fn note(&self, raw: &str) -> String {
+        if !self.enabled {
+            return raw.to_string();
+        }
+        if raw.trim().is_empty() {
+            return String::new();
+        }
+        match self.lang {
+            LanguageMode::En => "[redacted note]".to_string(),
+            LanguageMode::Auto | LanguageMode::Zh => "已脱敏备注".to_string(),
+        }
+    }
+
     /// Redact local filesystem paths / usernames.
     pub fn path(&self, raw: &str) -> String {
         if !self.enabled {
@@ -230,6 +244,11 @@ impl Redactor {
         out.title = self.title(&seg.title, category);
         out.proj = seg.proj.as_deref().map(|p| self.project(p));
         out.dom = orig_dom.as_deref().map(|d| self.domain(d));
+        out.note = seg
+            .note
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| self.note(n));
         out
     }
 
@@ -262,6 +281,11 @@ impl Redactor {
             tb.project = tb.project.as_deref().map(|p| self.project(p));
             tb.domain = orig_dom.as_deref().map(|d| self.domain(d));
             tb.title_sample = self.title(&tb.title_sample, tb.category);
+            tb.note = tb
+                .note
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+                .map(|n| self.note(n));
         }
 
         for proj in &mut out.projects {
@@ -385,6 +409,11 @@ impl Redactor {
             tb.project = tb.project.as_deref().map(|p| self.project(p));
             tb.domain = orig_dom.as_deref().map(|d| self.domain(d));
             tb.title_sample = self.title(&tb.title_sample, tb.category);
+            tb.note = tb
+                .note
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+                .map(|n| self.note(n));
         }
     }
 
@@ -491,6 +520,17 @@ impl Redactor {
                     .collect();
                 if !rule.match_title_contains.is_empty() {
                     rule.match_title_contains = vec![match self.lang {
+                        LanguageMode::En => "<redacted>".into(),
+                        LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>".into(),
+                    }];
+                }
+                rule.exclude_domain = rule
+                    .exclude_domain
+                    .iter()
+                    .map(|d| self.domain(d))
+                    .collect();
+                if !rule.exclude_title_contains.is_empty() {
+                    rule.exclude_title_contains = vec![match self.lang {
                         LanguageMode::En => "<redacted>".into(),
                         LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>".into(),
                     }];
@@ -632,6 +672,8 @@ mod tests {
             timeline: vec![TimelineBlock {
                 start_sod: 36000,
                 end_sod: 41400,
+                start_unix: 1000,
+                end_unix: 6400,
                 duration_secs: 5400,
                 category: Category::Engineering,
                 category_id: Some("engineering".into()),
@@ -641,6 +683,8 @@ mod tests {
                 project: Some(secrets[1].into()),
                 domain: Some(secrets[4].into()),
                 title_sample: format!("{} - {}", secrets[2], secrets[3]),
+                note: Some(format!("Note about {}", secrets[3])),
+                is_manual: false,
                 is_deep_focus: true,
                 is_distraction: false,
                 switches_inside: 1,
@@ -706,10 +750,29 @@ mod tests {
             ..RhythmSummary::default()
         };
 
+        let mut rules_cfg = crate::rules::default_rules_config();
+        rules_cfg.rules.push(crate::model::MatchRule {
+            id: "usr-priv-exclude".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["msedge.exe".into()],
+            match_domain: vec![secrets[4].into()],
+            match_title_contains: vec![secrets[2].into()],
+            exclude_app: vec![],
+            exclude_domain: vec![format!("excl.{}", secrets[4])],
+            exclude_title_contains: vec![secrets[3].into()],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some(secrets[0].into()),
+            mark_distraction: Some(false),
+        });
+
         let snap = DashboardSnapshot {
             date: "2026-12-01".into(),
             day: day.clone(),
             rhythm,
+            rules: rules_cfg,
             data_dir_display: secrets[5].into(),
             period_week: Some(PeriodSummary {
                 scope: crate::model::PeriodScope::Week,
@@ -748,9 +811,10 @@ mod tests {
 
         // Serialize everything to JSON and audit that ZERO secret strings survive!
         let serialized = format!(
-            "{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}",
             serde_json::to_string(&redacted.day).unwrap(),
             serde_json::to_string(&redacted.rhythm).unwrap(),
+            serde_json::to_string(&redacted.rules).unwrap(),
             serde_json::to_string(&redacted.period_week).unwrap(),
             serde_json::to_string(&redacted.app_paths).unwrap(),
             redacted.data_dir_display
