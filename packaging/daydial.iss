@@ -2,7 +2,7 @@
 ; Built locally via scripts\package-release.ps1 (zero admin privileges required).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.1"
 #endif
 #ifndef MyRepoRoot
   #define MyRepoRoot ".."
@@ -43,6 +43,7 @@ UninstallDisplayName={#MyAppName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+ShowLanguageDialog=auto
 ChangesEnvironment=yes
 CloseApplications=yes
 CloseApplicationsFilter={#MyAppExeName}
@@ -52,12 +53,29 @@ VersionInfoProductName={#MyAppName}
 VersionInfoDescription=DayDial Installer
 
 [Languages]
+Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl,{#MyRepoRoot}\packaging\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+chinesesimplified.TaskAutostart=开机时静默启动 {#MyAppName} 到系统托盘
+chinesesimplified.TaskAddPath=将 {#MyAppName} 添加到用户 PATH（可在终端直接运行 daydial 命令）
+chinesesimplified.TaskDesktopIcon=创建桌面快捷方式
+chinesesimplified.IconComment=Windows 原生屏幕时间与专注计时器
+chinesesimplified.LaunchApp=启动 {#MyAppName}
+chinesesimplified.UninstallKeepData=是否保留您的 {#MyAppName} 历史专注记录与规则配置？
+chinesesimplified.UninstallKeepDataHint=点击「是」保留历史数据；点击「否」将永久删除该目录。
+english.TaskAutostart=Start {#MyAppName} silently in the system tray at Windows login
+english.TaskAddPath=Add {#MyAppName} to User PATH (enables `daydial` CLI in terminal)
+english.TaskDesktopIcon=Create a desktop shortcut
+english.IconComment=Native Windows Screen-Time & Focus Chronometer
+english.LaunchApp=Launch {#MyAppName}
+english.UninstallKeepData=Do you want to keep your {#MyAppName} screen-time history and rules in:
+english.UninstallKeepDataHint=Click Yes to keep your data, or No to delete it permanently.
+
 [Tasks]
-Name: "autostart"; Description: "Start {#MyAppName} silently in the system tray at Windows login"
-Name: "addpath"; Description: "Add {#MyAppName} to User PATH (enables `daydial` CLI in terminal)"
-Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: "autostart"; Description: "{cm:TaskAutostart}"
+Name: "addpath"; Description: "{cm:TaskAddPath}"
+Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "{#MySourceExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -67,14 +85,14 @@ Source: "{#MyRepoRoot}\README_EN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyRepoRoot}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "Native Windows Screen-Time & Focus Chronometer"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "Native Windows Screen-Time & Focus Chronometer"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "{cm:IconComment}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "{cm:IconComment}"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DayDial"; ValueData: """{app}\{#MyAppExeName}"" --silent"; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const
@@ -202,7 +220,7 @@ begin
     DataDir := ExpandConstant('{localappdata}\DayDial');
     if DirExists(DataDir) and (not UninstallSilent) then
     begin
-      if MsgBox('Do you want to keep your DayDial screen-time history and rules in:' + #13#10 + DataDir + #13#10#13#10 + 'Click Yes to keep your data, or No to delete it permanently.', mbConfirmation, MB_YESNO) = IDNO then
+      if MsgBox(ExpandConstant('{cm:UninstallKeepData}') + #13#10 + DataDir + #13#10#13#10 + ExpandConstant('{cm:UninstallKeepDataHint}'), mbConfirmation, MB_YESNO) = IDNO then
         DelTree(DataDir, True, True, True);
     end;
   end;

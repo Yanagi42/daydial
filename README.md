@@ -74,7 +74,7 @@
 
 多数时间记录软件只列一张软件时长排行，看完仍难判断一天真正推进了什么。DayDial 会从 VS Code、Cursor、Zed、JetBrains、Visual Studio、Obsidian 窗口标题、Windows Terminal 路径和浏览器站点里自动识别项目，把同一项目的编辑器、终端与文档聚合成一条连续记录。在同一项目内切去跑测试或查文档，不会打断正在计时的深度专注段。
 
-在「今日」视图顶部可以切换 `日 | 周 | 月` 三种尺度，在全天时间轴上直接**拖拽框选任意区间测距**，查看最长连续专注段（如 `09:42–11:09 · 87m`）、上下文切换次数与打断集中时段。需要截图或录屏时，按 `P` 可一键将项目名、标题、域名与本机路径稳定替换为匿名代号（`项目 A`、`site-01`），同步覆盖全部面板、桌面浮条、分享卡和 CLI 输出。
+在「今日」视图顶部可以切换 `日 | 周 | 月` 三种尺度，按 `Ctrl+F` 跨天全文检索历史活动并一键跳转对应日期，点击 `+ 补录`（或离开回归后的轻量单行提示）非破坏式追加离线活动与单段分类覆写/文字备注，也可在全天时间轴上直接**拖拽框选任意区间测距**。需要截图或录屏时，按 `P` 可一键将项目名、标题、域名、备注与本机路径稳定替换为匿名代号（`项目 A`、`site-01`），同步覆盖全部面板、桌面浮条、分享卡和 CLI 输出。
 
 <table>
   <tr>
@@ -105,7 +105,7 @@
 
 ### 原生图标、自定义分类与 3:2 分享卡
 
-应用列表会异步提取真实的 16×16 Windows 程序图标，点击任意分类标签即可弹出浮层一键改类或忽略该应用。内置 8 组浅深双主题色板，支持新建和编辑自定义分类（指定深度专注、常规活跃或分心打断角色），修改规则后对全部历史记录实时重算，不破坏原始日志。
+应用列表会异步提取真实的 16×16 Windows 程序图标，点击任意分类标签即可弹出浮层一键改类或忽略该应用。规则引擎支持通配符、内置线性时间防 ReDoS 正则（`re:...`）与排除条件（`!关键词` / `!re:...`），并提供 8 组浅深双主题自定义分类色板；修改规则后对全部历史记录实时重算，不破坏原始日志。
 
 在「报告与分享」视图（快捷键 `4`）可以一键复制 Markdown 日报/周报，或直接导出 `720×480` 矢量 SVG 与 `1440×960`（3×）高清脱敏 PNG 分享卡。
 
@@ -275,14 +275,18 @@ copy target\release\daydial.exe .\daydial.exe
 daydial today --demo                                  # 今日摘要、分时专注条与项目/应用排行
 daydial today --privacy --json                        # 脱敏 JSON 输出
 daydial summary --days 14 --demo                      # 近 14 天节律与连续达标汇总
+daydial summary --since 2026-11-24 --until 2026-12-01 # 任意起止日期区间汇总（打破自然周/月限制）
+daydial report --since 2026-11-24 --until 2026-12-01 --lang en # 任意区间 Markdown 复盘（支持 zh/en）
 daydial report --demo --privacy --compact --copy      # 脱敏 Markdown 日报（可加 --weekly / --detailed）
 daydial status                                        # 检查后台守护状态、当前专注与数据目录
-daydial search rust-lang --days 30 --privacy          # 跨天全文检索活动记录（支持 --json）
+daydial search rust-lang --days 30 --privacy          # 跨天全文检索活动与备注（支持 --since/--until / --json）
+daydial log "客户架构评审" --from 14:00 --to 14:45 --cat media_meeting # 追加式离线活动补录
+daydial annotate --date 2026-12-01 --from 10:00 --to 10:30 --cat engineering --note "发版复盘" # 单段覆写/备注
 daydial purge --app WeChat.exe                        # 原子清理指定应用、日期（--date）或过期记录（--before）
 daydial doctor --privacy                              # 只读诊断：体积、数据目录、守护与隔离状态
 daydial export --demo --svg card.svg --dark --privacy # 导出 720×480 矢量 SVG 分享卡
 daydial export --demo --png card.png --dark --privacy # 导出 1440×960 (3×) 高清 PNG 分享卡
-daydial export --demo --csv today.csv --privacy       # 导出脱敏 CSV 明细
+daydial export --demo --csv today.csv --privacy       # 导出脱敏 CSV 明细（支持 --since/--until）
 ```
 
 ### 仪表盘快捷键
@@ -290,16 +294,16 @@ daydial export --demo --csv today.csv --privacy       # 导出脱敏 CSV 明细
 | 快捷键 | 操作 | 快捷键 | 操作 |
 | :--- | :--- | :--- | :--- |
 | `1` – `4` | 切换 今日 / 节律 / 项目与规则 / 报告与分享 | `P` | 一键开关脱敏模式（同步桌面浮条与导出） |
-| `←` / `→` | 切换前一日/周/月 或 后一日/周/月 | `D` | 切换 Warm Paper 浅色 / Obsidian 深色主题 |
-| `T` | 回到今日 / 本周期 | `Ctrl+C` | 复制当前 Markdown 日报/周报到剪贴板 |
-| `R` / `F5` | 立即刷新本地轨迹数据 | `Esc` | 关闭弹层/测距框选，再按一次关闭面板释放内存 |
+| `Ctrl+F` | 跨天全文搜索历史活动（点击结果直达当日） | `D` | 切换 Warm Paper 浅色 / Obsidian 深色主题 |
+| `←` / `→` | 切换前一日/周/月 或 后一日/周/月 | `Ctrl+C` | 复制当前 Markdown 日报/周报到剪贴板 |
+| `T` / `R` | 回到今日 / 立即刷新本地轨迹数据 | `Esc` | 关闭弹层/测距框选，再按一次关闭面板释放内存 |
 
 <br />
 
 ## 隐私边界与非目标
 
-- **纯本地，无网络依赖**：`Cargo.lock` 与 PE 导入表均不含任何网络库或 HTTP / Socket 依赖，由单元测试与 `--self-test` 持续校验。
-- **纯文本按天存储**：原始记录按天追加写入 `events/YYYY-MM-DD.jsonl`，规则调整时非破坏式重算历史统计；`cache/daily_summaries.json` 加速 20 周热力图与周/月汇总读取。关闭「记录窗口标题」后，标题只在内存里完成识别，落盘时自动置空。
+- **纯本地，无网络依赖**：`Cargo.lock` 与 PE 导入表均不含任何网络库或 HTTP / Socket 依赖，由单元测试、GitHub Actions CI 与 `--self-test` 持续校验（发布包校验与构建溯源见 [SECURITY.md](SECURITY.md)）。
+- **纯文本按天存储**：原始记录按天追加写入 `events/YYYY-MM-DD.jsonl` 且永不原地改写；离线补录与单段备注独立追加于 `annotations/YYYY-MM-DD.jsonl`，规则调整时非破坏式重算历史统计；异常退出时仅滚动写入本地 `crash.log`（≤64 KiB）。关闭「记录窗口标题」后，标题只在内存里完成识别，落盘时自动置空。
 - **明确不做的范围**：不做云同步与账号体系，不做后台屏幕截图，不做强制锁软件或团队监控。
 
 ## 开源协议

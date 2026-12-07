@@ -42,21 +42,66 @@ $PayloadFiles = @(
     'CHANGELOG.md'
 )
 
+function Get-RawUserPath {
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+    if (-not $envKey) { return '' }
+    try {
+        $val = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $val) { return '' }
+        return [string]$val
+    } finally {
+        $envKey.Dispose()
+    }
+}
+
+function Set-RawUserPath {
+    param([string]$NewPath)
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if (-not $envKey) {
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    }
+    try {
+        # Always preserve REG_EXPAND_SZ so %USERPROFILE% / %LOCALAPPDATA% entries are never corrupted to REG_SZ
+        $envKey.SetValue('Path', $NewPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    } finally {
+        $envKey.Dispose()
+    }
+    try {
+        if (-not ('DayDialWin32Env' -as [type])) {
+            Add-Type -Namespace '' -Name 'DayDialWin32Env' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeoutW(
+    System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam,
+    uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);
+'@ -ErrorAction SilentlyContinue | Out-Null
+        }
+        if ('DayDialWin32Env' -as [type]) {
+            $res = [System.UIntPtr]::Zero
+            $null = [DayDialWin32Env]::SendMessageTimeoutW(
+                [System.IntPtr]0xffff, 0x001A, [System.UIntPtr]::Zero, 'Environment',
+                0x0002, 2000, [ref]$res)
+        }
+    } catch {}
+}
+
 function Remove-FromUserPath {
     param([string]$TargetDir)
     $normTarget = $TargetDir.TrimEnd('\', '/').ToLowerInvariant()
-    $cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $cur = Get-RawUserPath
     if (-not $cur) { return }
-    $kept = @($cur -split ';' | Where-Object {
-        $_.Trim() -ne '' -and $_.Trim().TrimEnd('\', '/').ToLowerInvariant() -ne $normTarget
+    $parts = @($cur -split ';' | Where-Object { $_.Trim() -ne '' })
+    $kept = @($parts | Where-Object {
+        $_.Trim().TrimEnd('\', '/').ToLowerInvariant() -ne $normTarget
     })
-    [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+    if ($kept.Count -ne $parts.Count) {
+        Set-RawUserPath -NewPath ($kept -join ';')
+    }
 }
 
 function Add-ToUserPath {
     param([string]$TargetDir)
     $normTarget = $TargetDir.TrimEnd('\', '/').ToLowerInvariant()
-    $cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $cur = Get-RawUserPath
     $parts = @()
     if ($cur) {
         $parts = @($cur -split ';' | Where-Object { $_.Trim() -ne '' })
@@ -64,7 +109,7 @@ function Add-ToUserPath {
     $exists = @($parts | Where-Object { $_.Trim().TrimEnd('\', '/').ToLowerInvariant() -eq $normTarget }).Count -gt 0
     if (-not $exists) {
         $newPath = (@($parts) + $TargetDir) -join ';'
-        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+        Set-RawUserPath -NewPath $newPath
     }
     $inProc = @($env:Path -split ';' | Where-Object { $_.Trim().TrimEnd('\', '/').ToLowerInvariant() -eq $normTarget }).Count -gt 0
     if (-not $inProc) {
@@ -264,11 +309,18 @@ Get-Process -Name 'daydial' -ErrorAction SilentlyContinue | Where-Object {
 Start-Sleep -Milliseconds 300
 
 if (Test-Path `$shortcut) { Remove-Item `$shortcut -Force }
-`$cur = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (`$cur) {
-    `$norm = `$installDir.TrimEnd('\', '/').ToLowerInvariant()
-    `$kept = @(`$cur -split ';' | Where-Object { `$_.Trim() -ne '' -and `$_.Trim().TrimEnd('\', '/').ToLowerInvariant() -ne `$norm })
-    [Environment]::SetEnvironmentVariable('Path', (`$kept -join ';'), 'User')
+`$envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', `$true)
+if (`$envKey) {
+    try {
+        `$cur = [string]`$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if (`$cur) {
+            `$norm = `$installDir.TrimEnd('\', '/').ToLowerInvariant()
+            `$kept = @(`$cur -split ';' | Where-Object { `$_.Trim() -ne '' -and `$_.Trim().TrimEnd('\', '/').ToLowerInvariant() -ne `$norm })
+            `$envKey.SetValue('Path', (`$kept -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        }
+    } finally {
+        `$envKey.Dispose()
+    }
 }
 Remove-ItemProperty -Path `$runKey -Name 'DayDial' -ErrorAction SilentlyContinue
 Remove-Item -Path `$uninstKey -Recurse -Force -ErrorAction SilentlyContinue
@@ -279,7 +331,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList "/c ping 127.0.0.1 -n 2 >nul & r
 
     # Register in HKCU Uninstall so DayDial appears in Windows Settings -> Installed Apps
     $displayVer = $tagName.TrimStart('v')
-    if ($displayVer -notmatch '^\d+\.\d+') { $displayVer = '0.1.0' }
+    if ($displayVer -notmatch '^\d+\.\d+') { $displayVer = '0.2.1' }
     $sizeKb = [int][Math]::Ceiling(((Get-Item $exePath).Length) / 1024.0)
     New-Item -Path $UninstallRegPath -Force | Out-Null
     Set-ItemProperty -Path $UninstallRegPath -Name 'DisplayName' -Value $AppName

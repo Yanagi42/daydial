@@ -22,6 +22,9 @@
   <a href="README.md">简体中文</a> · <strong>English</strong>
 </p>
 
+> [!NOTE]
+> **UI Language**: The native Direct2D desktop dashboard and tray/pill menus are currently in **Simplified Chinese**. The CLI (`daydial today|summary|report|export|search|log|annotate`), Markdown standup/range reports (`--lang en`), Windows installer wizard, and documentation support English.
+
 <p>
   <a href="#download--install">Download &amp; Install</a> ·
   <a href="#features">Features</a> ·
@@ -74,7 +77,7 @@ Left-click the system tray icon to pop open a borderless `416×544` tray popover
 
 DayDial groups activity across editors (VS Code, Cursor, Zed, JetBrains, Visual Studio, Obsidian), Windows Terminal paths, and browser sites into a single project stream without browser plugins. Switching from your editor to a terminal or docs inside the same project keeps your active deep-focus block unbroken.
 
-Switch between `Day | Week | Month` views with stacked daily bars, or drag directly across the timeline to measure any arbitrary span, see your longest continuous focus block (e.g. `09:42–11:09 · 87m`), and inspect context switches. Press `P` at any time to mask project names, window titles, domains, and file paths (`Project A`, `site-01`) across all four views, the floating pill, share cards, Markdown reports, and CLI output.
+Switch between `Day | Week | Month` views with stacked daily bars, press `Ctrl+F` for instant cross-day history search (jumping directly to any matching day), log offline activities (`+ 补录` or the optional AFK-return banner) and per-segment category overrides/notes non-destructively in `annotations/`, or drag directly across the timeline to measure any arbitrary span. Press `P` at any time to mask project names, window titles, domains, manual notes, and file paths (`Project A`, `site-01`) across all four views, the floating pill, share cards, Markdown reports, and CLI output.
 
 <table>
   <tr>
@@ -105,7 +108,7 @@ Open the Rhythm tab (`2`) to review a 20-week focus heatmap, single-day spotligh
 
 ### Native App Icons, Custom Categories & 3:2 Share Cards
 
-App lists extract real 16×16 Windows executable icons (`SHGetFileInfoW`) with monogram fallbacks. Click any category pill to reassign or ignore an app, or create custom categories using 8 dual-theme swatches and `Deep` / `Neutral` / `Distraction` focus roles; rule updates recalculate history live without modifying raw logs.
+App lists extract real 16×16 Windows executable icons (`SHGetFileInfoW`) with monogram fallbacks. Click any category pill to reassign or ignore an app, author rules with wildcards, linear-time regex (`re:...`), and exclusions (`!keyword` / `!re:...`), or create custom categories using 8 dual-theme swatches and `Deep` / `Neutral` / `Distraction` focus roles; rule updates recalculate history live without modifying raw logs.
 
 From the Share tab (`4`), copy compact or detailed Markdown standup reports or export `720×480` SVG and `1440×960` (3×) redacted PNG focus cards.
 
@@ -255,12 +258,16 @@ daydial --demo
 # Start background tracking and open the dashboard (autostart passes --silent)
 daydial
 
-# Synchronous CLI queries and exports
+# Synchronous CLI queries, arbitrary date ranges, offline logging & exports
 daydial today --demo
 daydial summary --days 14 --demo
+daydial summary --since 2026-11-24 --until 2026-12-01 --demo
+daydial report --since 2026-11-24 --until 2026-12-01 --lang en --demo --privacy
 daydial report --demo --privacy --compact --copy
 daydial status
 daydial search rust-lang --days 30 --privacy
+daydial log "Architecture Review" --from 14:00 --to 14:45 --cat media_meeting --project daydial
+daydial annotate --date 2026-12-01 --from 10:00 --to 10:30 --cat engineering --note "Release triage"
 daydial purge --app WeChat.exe
 daydial doctor --privacy
 daydial export --demo --svg card.svg --dark --privacy
@@ -270,13 +277,13 @@ daydial export --demo --png card.png --dark --privacy
 | Shortcut | Action | Shortcut | Action |
 | :--- | :--- | :--- | :--- |
 | `1` – `4` | Switch Today / Rhythm / Projects & Rules / Share | `P` | Toggle Privacy Mode (synced across UI, pill & exports) |
-| `←` / `→` | Previous / next day, week, or month | `D` | Toggle Warm Paper (Light) / Obsidian (Dark) theme |
-| `T` | Jump back to today / current period | `Ctrl+C` | Copy current Markdown report to clipboard |
-| `R` / `F5` | Refresh local activity data | `Esc` | Dismiss popover/selection, press again to close panel |
+| `Ctrl+F` | Cross-day history search overlay (click hit to jump) | `D` | Toggle Warm Paper (Light) / Obsidian (Dark) theme |
+| `←` / `→` | Previous / next day, week, or month | `Ctrl+C` | Copy current Markdown report to clipboard |
+| `T` / `R` | Jump to today / refresh local activity data | `Esc` | Dismiss modal/selection, press again to close panel |
 
 ## Privacy & Non-Goals
 
-DayDial contains no network crates in `Cargo.lock` and imports no networking DLLs (`ws2_32.dll`, `winhttp.dll`, `wininet.dll`), verified by unit tests and `--self-test`. Raw logs are stored locally as daily append-only JSONL files in `%LOCALAPPDATA%\DayDial` (or `./data` in portable mode). Cloud sync, accounts, screen capture, and app blocking are intentionally out of scope.
+DayDial contains no network crates in `Cargo.lock` and imports no networking DLLs (`ws2_32.dll`, `winhttp.dll`, `wininet.dll`), verified by unit tests, CI, and `--self-test`. Raw logs are stored locally as daily append-only JSONL files in `%LOCALAPPDATA%\DayDial` (or `./data` in portable mode), with manual offline logs/notes layered non-destructively in `annotations/` and rolling local crash diagnostics in `crash.log`. See [SECURITY.md](SECURITY.md) for checksum and build-provenance verification (`gh attestation verify`). Cloud sync, accounts, screen capture, and app blocking are intentionally out of scope.
 
 ## License
 
