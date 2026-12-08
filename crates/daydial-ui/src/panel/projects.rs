@@ -149,8 +149,10 @@ fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Reda
             format!("{shown} · {t}")
         } else if rule.match_domain.len() > 1 {
             format!("域名 {shown} +{}", rule.match_domain.len() - 1)
-        } else if strip_regex_prefix(first).is_some() && !(privacy_mode && !rule.builtin) {
-            format!("域名正则 {}", &shown[3..])
+        } else if let Some(re_body) =
+            strip_regex_prefix(first).filter(|_| !(privacy_mode && !rule.builtin))
+        {
+            format!("域名正则 {re_body}")
         } else {
             format!("域名 {shown}")
         }
@@ -3877,5 +3879,36 @@ mod tests {
             false,
         );
         save_shot(&mut v2g, &snap, 1040.0, 680.0, 144.0, "v2-goal-3h.png");
+    }
+
+    #[test]
+    fn format_rule_pattern_handles_leading_unicode_whitespace_regex_without_panicking() {
+        let rule = MatchRule {
+            id: "custom_re_dom".into(),
+            enabled: true,
+            builtin: false,
+            match_app: vec![],
+            match_domain: vec![" \u{3000}re:foo\\.example\\.com".into()],
+            match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some("secret-proj".into()),
+            mark_distraction: None,
+            priority: 10,
+        };
+        let lang = daydial_core::model::AppConfig::default().language;
+        let mut r_plain = Redactor::new(false, lang);
+        assert_eq!(
+            format_rule_pattern(&rule, false, &mut r_plain),
+            "域名正则 foo\\.example\\.com"
+        );
+
+        let mut r_priv = Redactor::new(true, lang);
+        let redacted = format_rule_pattern(&rule, true, &mut r_priv);
+        assert!(!redacted.contains("example"));
+        assert!(!redacted.contains("foo"));
     }
 }

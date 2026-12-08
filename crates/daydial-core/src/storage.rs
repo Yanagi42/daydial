@@ -229,17 +229,38 @@ impl DataStore {
             return Ok(None);
         };
         if seg.e <= seg.s {
+            live.current_segment = None;
+            let _ = self.save_live_state(&live);
             return Ok(None);
         }
 
-        let seg_date = parse_ymd_ascii(&live.date)
-            .or_else(|| NaiveDate::parse_from_str(&live.date, "%Y-%m-%d").ok())
-            .unwrap_or_else(|| local_date_of_unix(seg.s));
-        let existing = self.read_day_segments(seg_date)?;
-        let last_persisted_s = existing.iter().map(|s| s.s).max();
-        let already_persisted = last_persisted_s.is_some_and(|last_s| seg.s <= last_s);
+        // `append_segments` writes `seg`'s first piece into `local_date_of_unix(seg.s)`.
+        // Check that day (and `live.date` if different after a midnight rollover) so an
+        // already-persisted cross-midnight segment is never duplicated on restart.
+        let primary_date = local_date_of_unix(seg.s);
+        let existing_primary = self.read_day_segments(primary_date)?;
+        let mut already_persisted = existing_primary
+            .iter()
+            .map(|s| s.s)
+            .max()
+            .is_some_and(|last_s| seg.s <= last_s);
+
+        if !already_persisted {
+            let live_date = parse_ymd_ascii(&live.date)
+                .or_else(|| NaiveDate::parse_from_str(&live.date, "%Y-%m-%d").ok());
+            if let Some(d) = live_date.filter(|&d| d != primary_date) {
+                let existing_live = self.read_day_segments(d)?;
+                already_persisted = existing_live
+                    .iter()
+                    .map(|s| s.s)
+                    .max()
+                    .is_some_and(|last_s| seg.s <= last_s);
+            }
+        }
 
         if already_persisted {
+            live.current_segment = None;
+            let _ = self.save_live_state(&live);
             return Ok(None);
         }
 
@@ -361,11 +382,14 @@ impl DataStore {
         {
             let first_mid = next_local_midnight_unix(*s);
             if *e > first_mid {
+                let max_parts = crate::merger::MAX_MIDNIGHT_SPLIT_PARTS as u32;
                 let mut cur_s = *s;
                 let mut next_mid = first_mid;
                 let mut part_idx = 0u32;
                 while cur_s < *e {
-                    let piece_e = (*e).min(next_mid);
+                    let is_last =
+                        *e <= next_mid || next_mid <= cur_s || part_idx + 1 >= max_parts;
+                    let piece_e = if is_last { *e } else { next_mid };
                     let piece_date = local_date_of_unix(cur_s);
                     let piece = DayAnnotation::OfflineActivity {
                         v: *v,
@@ -384,6 +408,9 @@ impl DataStore {
                         created_at: *created_at,
                     };
                     self.append_single_annotation_line(piece_date, &piece)?;
+                    if is_last {
+                        break;
+                    }
                     cur_s = piece_e;
                     next_mid = next_local_midnight_unix(cur_s);
                     part_idx += 1;
@@ -2595,5 +2622,37 @@ mod tests {
         // purge_date removes annotation sidecar too
         store.purge_date(d1).unwrap();
         assert!(!store.dir().annotation_file_for(d1).exists());
+    }
+
+    #[test]
+    fn salvage_live_state_dedupes_cross_midnight_segment_and_clears_stale_live() {
+        let dir = TempDirGuard::new("salvage_cross_midnight");
+        let store = DataStore::new(DataDir::resolve(Some(dir.path()), false));
+        store.ensure_dirs().unwrap();
+
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let d2_mid = local_day_start_unix(d2);
+
+        // Segment started 5 minutes before local midnight (on d1) and ran into d2
+        let cross_seg = make_seg(d2_mid - 300, d2_mid + 300, "Code.exe", Some("daydial"));
+
+        // Already persisted across d1 & d2 before shutdown, while live_state.json kept stale d2 date
+        store.append_segments(std::slice::from_ref(&cross_seg)).unwrap();
+        assert_eq!(store.read_day_segments(d1).unwrap().len(), 1);
+        assert_eq!(store.read_day_segments(d2).unwrap().len(), 1);
+
+        let live = LiveState {
+            date: "2026-12-11".into(),
+            current_segment: Some(cross_seg),
+            ..LiveState::default()
+        };
+        store.save_live_state(&live).unwrap();
+
+        // Must recognize d1 already contains `seg.s`, avoid duplicating, and clear stale `current_segment`
+        assert_eq!(store.salvage_live_state().unwrap(), None);
+        assert_eq!(store.read_day_segments(d1).unwrap().len(), 1);
+        assert_eq!(store.read_day_segments(d2).unwrap().len(), 1);
+        assert!(store.load_live_state().unwrap().current_segment.is_none());
     }
 }

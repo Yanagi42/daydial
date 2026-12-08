@@ -368,7 +368,7 @@ fn clean_domain_literal(pattern: &str) -> Option<String> {
     if clean.len() < 4 || !clean.contains('.') {
         return None;
     }
-    Some(clean.to_ascii_lowercase())
+    Some(clean.to_lowercase())
 }
 
 #[inline]
@@ -657,7 +657,7 @@ fn dom_patterns_match(patterns: &[CompiledDomainPattern], ctx: &mut ClassifyCont
                     if left_ok && right_ok {
                         return true;
                     }
-                    start = idx + 1;
+                    start = idx + hay[idx..].chars().next().map_or(1, char::len_utf8);
                 }
                 false
             }
@@ -3262,5 +3262,48 @@ mod tests {
         assert_eq!(co.category_id.as_deref(), Some("design_writing"));
         assert_eq!(co.project.as_deref(), Some("daydial"));
         assert!(!co.is_distraction);
+    }
+
+    #[test]
+    fn non_ascii_domain_literal_matching_respects_utf8_boundaries_and_unicode_case() {
+        let mut cfg = default_rules_config();
+        cfg.rules.push(MatchRule {
+            id: "custom_unicode_dom".into(),
+            enabled: true,
+            builtin: false,
+            match_app: vec![],
+            match_domain: vec!["测试.cn".into(), "Übung.de".into()],
+            match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::ResearchWeb,
+            category_id: Some("research_web".into()),
+            assign_project: Some("unicode-site".into()),
+            mark_distraction: Some(false),
+            priority: 99,
+        });
+        let engine = RuleEngine::from_config(cfg);
+
+        // Adjacent ASCII alphanumeric triggers left_ok == false and retries past a 3-byte UTF-8 char
+        let rejected = seg("chrome.exe", "Chrome", "a测试.cn - 搜索", None, None);
+        assert_ne!(
+            engine.classify(&rejected).project.as_deref(),
+            Some("unicode-site")
+        );
+
+        // Second occurrence after a rejected non-ASCII match must succeed without panicking
+        let matched = seg("chrome.exe", "Chrome", "a测试.cn 测试.cn - 文档", None, None);
+        assert_eq!(
+            engine.classify(&matched).project.as_deref(),
+            Some("unicode-site")
+        );
+
+        // Unicode case folding matches lowercase title against uppercase non-ASCII domain literal
+        let folded = seg("chrome.exe", "Chrome", "xübung.de übung.de - 练习", None, None);
+        assert_eq!(
+            engine.classify(&folded).project.as_deref(),
+            Some("unicode-site")
+        );
     }
 }
