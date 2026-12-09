@@ -68,7 +68,14 @@ jobs:
       - name: Audit PE static IAT (zero graphics / dialog / network DLLs)
         run: |
           $exe = 'target\release\daydial.exe'
-          $dllLines = objdump -p $exe | Select-String -Pattern 'DLL Name:'
+          $objdumpOut = & objdump -p $exe 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            throw "objdump -p failed with exit code $LASTEXITCODE"
+          }
+          $dllLines = @($objdumpOut | Select-String -Pattern 'DLL Name:')
+          if ($dllLines.Count -eq 0) {
+            throw 'objdump -p returned zero DLL Name entries; refusing to pass static IAT audit.'
+          }
           Write-Host ($dllLines -join "`n")
           $forbidden = @(
             'd2d1.dll', 'dwrite.dll', 'windowscodecs.dll', 'd3d10warp.dll',

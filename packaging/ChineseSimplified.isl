@@ -1,4 +1,4 @@
-﻿; DayDial Simplified Chinese language overlay for Inno Setup 6
+; DayDial Simplified Chinese language overlay for Inno Setup 6
 ; Layered on top of compiler:Default.isl so every system key always has a safe fallback.
 
 [LangOptions]

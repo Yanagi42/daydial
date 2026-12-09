@@ -294,14 +294,19 @@ try {
 
     # Write local offline uninstaller so Windows "Installed Apps" works without internet
     $uninstScriptPath = Join-Path $InstallDir 'uninstall.ps1'
+    $escInstallDir = $InstallDir.Replace("'", "''")
+    $escDataDir = $DataDir.Replace("'", "''")
+    $escShortcutPath = $ShortcutPath.Replace("'", "''")
+    $escUninstallRegPath = $UninstallRegPath.Replace("'", "''")
+    $escRunRegPath = $RunRegPath.Replace("'", "''")
     $uninstContent = @"
 param([switch]`$Purge)
 `$ErrorActionPreference = 'SilentlyContinue'
-`$installDir = '$InstallDir'
-`$dataDir = '$DataDir'
-`$shortcut = '$ShortcutPath'
-`$uninstKey = '$UninstallRegPath'
-`$runKey = '$RunRegPath'
+`$installDir = '$escInstallDir'
+`$dataDir = '$escDataDir'
+`$shortcut = '$escShortcutPath'
+`$uninstKey = '$escUninstallRegPath'
+`$runKey = '$escRunRegPath'
 
 Get-Process -Name 'daydial' -ErrorAction SilentlyContinue | Where-Object {
     try { (Split-Path `$_.Path -Parent).TrimEnd('\').ToLowerInvariant() -eq `$installDir.TrimEnd('\').ToLowerInvariant() } catch { `$true }
@@ -327,11 +332,22 @@ Remove-Item -Path `$uninstKey -Recurse -Force -ErrorAction SilentlyContinue
 if (`$Purge -and (Test-Path `$dataDir)) { Remove-Item `$dataDir -Recurse -Force }
 Start-Process -FilePath 'cmd.exe' -ArgumentList "/c ping 127.0.0.1 -n 2 >nul & rmdir /s /q `"`$installDir`"" -WindowStyle Hidden
 "@
-    Set-Content -Path $uninstScriptPath -Value $uninstContent -Encoding ASCII
+    # Write UTF-8 with BOM so Windows PowerShell 5.1 and PowerShell 7+ both handle non-ASCII user profile paths.
+    [System.IO.File]::WriteAllText($uninstScriptPath, $uninstContent, (New-Object System.Text.UTF8Encoding($true)))
 
     # Register in HKCU Uninstall so DayDial appears in Windows Settings -> Installed Apps
     $displayVer = $tagName.TrimStart('v')
-    if ($displayVer -notmatch '^\d+\.\d+') { $displayVer = '0.2.1' }
+    if ($displayVer -notmatch '^\d+\.\d+') {
+        $peVer = ''
+        try {
+            $peVer = [string](Get-Item $exePath).VersionInfo.ProductVersion
+        } catch {}
+        if ($peVer -match '(\d+\.\d+(?:\.\d+)?)') {
+            $displayVer = $Matches[1]
+        } else {
+            $displayVer = '0.3.0'
+        }
+    }
     $sizeKb = [int][Math]::Ceiling(((Get-Item $exePath).Length) / 1024.0)
     New-Item -Path $UninstallRegPath -Force | Out-Null
     Set-ItemProperty -Path $UninstallRegPath -Name 'DisplayName' -Value $AppName

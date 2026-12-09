@@ -6,7 +6,7 @@
     then outputs into dist/v<version>/:
       - DayDial-Setup-<version>-x64.exe   (Inno Setup 6 per-user installer)
       - daydial-v<version>-windows-x64.zip (portable bundle)
-      - SHA256SUMS.txt                     (SHA-256 for installer, zip, and raw exe)
+      - SHA256SUMS.txt                     (SHA-256 for installer and portable zip)
 #>
 [CmdletBinding()]
 param(
@@ -48,7 +48,14 @@ if (-not (Test-Path $ReleaseExe)) {
 }
 
 Write-Host '[3/5] Auditing PE static DLL imports & running --self-test...'
-$dllLines = objdump -p $ReleaseExe | Select-String -Pattern 'DLL Name:'
+$objdumpOut = & objdump -p $ReleaseExe 2>&1
+if ($LASTEXITCODE -ne 0) {
+    throw "objdump -p failed with exit code $LASTEXITCODE"
+}
+$dllLines = @($objdumpOut | Select-String -Pattern 'DLL Name:')
+if ($dllLines.Count -eq 0) {
+    throw 'objdump -p returned zero DLL Name entries; refusing to pass static IAT audit.'
+}
 $forbidden = @('d2d1.dll', 'dwrite.dll', 'windowscodecs.dll', 'd3d10warp.dll', 'uiautomationcore.dll', 'comdlg32.dll', 'propsys.dll', 'ws2_32.dll', 'winhttp.dll', 'wininet.dll')
 foreach ($line in $dllLines) {
     $lower = $line.Line.ToLowerInvariant()
@@ -130,8 +137,7 @@ Write-Host '[5/5] Writing SHA256SUMS.txt...'
 $SumLines = @()
 foreach ($item in @(
     @{ Name = $SetupName; Path = $SetupPath },
-    @{ Name = $ZipName;   Path = $ZipPath },
-    @{ Name = 'daydial.exe'; Path = $ReleaseExe }
+    @{ Name = $ZipName;   Path = $ZipPath }
 )) {
     $h = (Get-FileHash -Path $item.Path -Algorithm SHA256).Hash.ToLowerInvariant()
     $SumLines += "$h  $($item.Name)"

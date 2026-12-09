@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.2.1; defaults to Cargo.toml version)'
+        description: 'Release tag (e.g. v0.3.0; defaults to Cargo.toml version)'
         required: false
         default: ''
 
@@ -58,10 +58,12 @@ jobs:
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
           rustup default stable-x86_64-pc-windows-gnu
 
-      - name: Resolve release version
+      - name: Resolve and verify release version
         id: ver
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
         run: |
-          $tag = '${{ github.ref_type == ''tag'' && github.ref_name || inputs.tag }}'
+          $tag = $env:RELEASE_TAG
           if (-not $tag) {
             $cargoToml = Get-Content 'Cargo.toml' -Raw
             if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
@@ -71,16 +73,48 @@ jobs:
             }
           }
           $version = $tag.TrimStart('v')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Expected semantic version X.Y.Z, got '$version' (tag='$tag')"
+          }
+          $tag = "v$version"
+
+          # Verify Cargo.toml, app.rc, app.manifest, and packaging/daydial.iss match $version
+          $cargoToml = Get-Content 'Cargo.toml' -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"' -or $Matches[1] -ne $version) {
+            throw "Cargo.toml version mismatch: expected $version"
+          }
+
+          $appRc = Get-Content 'crates\daydial-app\app.rc' -Raw
+          $rcComma = ($version -replace '\.', ',') + ',0'
+          if ($appRc -notmatch "(?m)^\s*FILEVERSION\s+$([regex]::Escape($rcComma))\b" -or
+              $appRc -notmatch "(?m)^\s*PRODUCTVERSION\s+$([regex]::Escape($rcComma))\b" -or
+              $appRc -notmatch "(?m)VALUE\s+""FileVersion"",\s*""$([regex]::Escape($version))""" -or
+              $appRc -notmatch "(?m)VALUE\s+""ProductVersion"",\s*""$([regex]::Escape($version))""") {
+            throw "crates/daydial-app/app.rc version mismatch: expected $version ($rcComma)"
+          }
+
+          $manifest = Get-Content 'crates\daydial-app\app.manifest' -Raw
+          if ($manifest -notmatch "version=""$([regex]::Escape($version))\.0""") {
+            throw "crates/daydial-app/app.manifest version mismatch: expected $version.0"
+          }
+
+          $iss = Get-Content 'packaging\daydial.iss' -Raw
+          if ($iss -notmatch "(?m)^\s*#define\s+MyAppVersion\s+""$([regex]::Escape($version))""") {
+            throw "packaging/daydial.iss MyAppVersion mismatch: expected $version"
+          }
+
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "Releasing DayDial $tag (version=$version)"
+          Write-Host "Verified & releasing DayDial $tag (version=$version)"
 
       - name: Test, build, verify IAT & self-test, and package release
+        env:
+          RELEASE_VER: ${{ steps.ver.outputs.version }}
         run: |
-          .\scripts\package-release.ps1 -Version '${{ steps.ver.outputs.version }}'
+          .\scripts\package-release.ps1 -Version $env:RELEASE_VER
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             dist/${{ steps.ver.outputs.tag }}/DayDial-Setup-${{ steps.ver.outputs.version }}-x64.exe
@@ -100,13 +134,55 @@ jobs:
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          RELEASE_VER: ${{ steps.ver.outputs.version }}
         run: |
-          $tag = '${{ steps.ver.outputs.tag }}'
-          $ver = '${{ steps.ver.outputs.version }}'
+          $tag = $env:RELEASE_TAG
+          $ver = $env:RELEASE_VER
           $dir = "dist/$tag"
-          gh release create $tag `
-            "$dir/DayDial-Setup-$ver-x64.exe" `
-            "$dir/daydial-$tag-windows-x64.zip" `
-            "$dir/SHA256SUMS.txt" `
-            --title "DayDial $tag" `
-            --generate-notes
+          $assets = @(
+            "$dir/DayDial-Setup-$ver-x64.exe",
+            "$dir/daydial-$tag-windows-x64.zip",
+            "$dir/SHA256SUMS.txt"
+          )
+
+          $notesFile = Join-Path $env:RUNNER_TEMP "daydial-release-notes-$ver.md"
+          $hasNotes = $false
+          if (Test-Path 'CHANGELOG.md') {
+            $changelog = Get-Content 'CHANGELOG.md' -Raw
+            $escapedVer = [regex]::Escape($ver)
+            $sectionMatch = [regex]::Match(
+              $changelog,
+              "(?ms)^##\s+\[$escapedVer\][^\r\n]*\r?\n(.*?)(?=^##\s+\[|\z)"
+            )
+            if ($sectionMatch.Success -and $sectionMatch.Groups[1].Value.Trim().Length -gt 0) {
+              [System.IO.File]::WriteAllText(
+                $notesFile,
+                $sectionMatch.Groups[1].Value.Trim() + "`n",
+                (New-Object System.Text.UTF8Encoding($false))
+              )
+              $hasNotes = $true
+            }
+          }
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & gh release view $tag 2>&1 | Out-Null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
+            & gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+            if ($hasNotes) {
+              & gh release edit $tag --title "DayDial $tag" --notes-file $notesFile
+              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
+            }
+          } else {
+            if ($hasNotes) {
+              & gh release create $tag @assets --title "DayDial $tag" --notes-file $notesFile
+            } else {
+              & gh release create $tag @assets --title "DayDial $tag" --generate-notes
+            }
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
