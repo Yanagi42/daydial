@@ -14,7 +14,7 @@ use daydial_core::model::DockAnchor;
 use windows::core::{s, w, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, FreeLibrary, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS,
-    ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM, POINT, RECT,
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, HANDLE, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -1020,19 +1020,43 @@ fn clear_startup_approved_override() {
     }
 }
 
+const STARTUP_APPROVED_STACK_CAP: usize = 64;
+const STARTUP_APPROVED_MAX_BYTES: usize = 4096;
+
+/// Reads a bounded `StartupApproved\Run` binary value into a 64-byte stack buffer,
+/// retrying once with a heap buffer (capped at 4 KiB) when the underlying query reports
+/// `ERROR_MORE_DATA` with a required byte length.
+fn read_startup_approved_with<F>(mut read_into: F) -> bool
+where
+    F: FnMut(&mut [u8]) -> Result<usize, Option<usize>>,
+{
+    let mut stack_buf = [0u8; STARTUP_APPROVED_STACK_CAP];
+    match read_into(&mut stack_buf) {
+        Ok(n) if n > 0 => is_startup_approved_enabled(&stack_buf[..n.min(stack_buf.len())]),
+        Err(Some(needed)) if needed > 0 => {
+            let cap = needed.min(STARTUP_APPROVED_MAX_BYTES);
+            let mut heap_buf = vec![0u8; cap];
+            match read_into(&mut heap_buf) {
+                Ok(n) if n > 0 => is_startup_approved_enabled(&heap_buf[..n.min(heap_buf.len())]),
+                _ => true,
+            }
+        }
+        _ => true,
+    }
+}
+
 pub fn is_autostart_enabled() -> bool {
     // SAFETY:
-    // Operation: `RegGetValueW` size query on `HKCU\...\Run\DayDial`, followed by bounded
-    // `RegGetValueW` read into a 16-byte stack buffer on `HKCU\...\Explorer\StartupApproved\Run\DayDial`.
-    // Contract (Win32 `RegGetValueW`): static NUL-terminated subkey/value names; when `pvData` is
-    // `Some(ptr)`, `pcbData` must hold the writable byte capacity of `ptr` (16 bytes).
-    // Premises: `RUN_SUBKEY`, `STARTUP_APPROVED_RUN_SUBKEY`, and `AUTOSTART_NAME` are `'static`
-    // UTF-16 literals; `buf` is a live initialized `[u8; 16]` with `approved_sz = 16`.
-    // Still holds: `buf` lives for the entire synchronous call and is read only up to `approved_sz.min(16)`.
-    // Postcondition: returns `true` iff `Run\DayDial` is non-empty and not disabled in `StartupApproved\Run`.
-    unsafe {
+    // Operation: `RegGetValueW` size query on `HKCU\...\Run\DayDial`.
+    // Contract (Win32 `RegGetValueW`): static NUL-terminated subkey/value names; `pvData = None`
+    // queries byte length into valid writable `&mut sz`.
+    // Premises: `RUN_SUBKEY` and `AUTOSTART_NAME` are `'static` UTF-16 literals; `sz` is a live
+    // local `u32` exclusively borrowed for this synchronous call.
+    // Still holds: no intervening mutation before the call.
+    // Postcondition: `run_present` is true iff `Run\DayDial` holds a non-empty `REG_SZ`.
+    let run_present = unsafe {
         let mut sz: u32 = 0;
-        let run_present = RegGetValueW(
+        RegGetValueW(
             HKEY_CURRENT_USER,
             RUN_SUBKEY,
             AUTOSTART_NAME,
@@ -1042,29 +1066,43 @@ pub fn is_autostart_enabled() -> bool {
             Some(&mut sz),
         )
         .is_ok()
-            && sz > 2;
-        if !run_present {
-            return false;
-        }
-
-        let mut buf = [0u8; 16];
-        let mut approved_sz = buf.len() as u32;
-        if RegGetValueW(
-            HKEY_CURRENT_USER,
-            STARTUP_APPROVED_RUN_SUBKEY,
-            AUTOSTART_NAME,
-            RRF_RT_REG_BINARY,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut approved_sz),
-        )
-        .is_ok()
-            && approved_sz > 0
-        {
-            return is_startup_approved_enabled(&buf[..(approved_sz as usize).min(buf.len())]);
-        }
-        true
+            && sz > 2
+    };
+    if !run_present {
+        return false;
     }
+
+    read_startup_approved_with(|dst| {
+        let mut approved_sz = dst.len() as u32;
+        // SAFETY:
+        // Operation: `RegGetValueW` bounded read on `HKCU\...\Explorer\StartupApproved\Run\DayDial`.
+        // Contract (Win32 `RegGetValueW`): static NUL-terminated subkey/value names; when `pvData`
+        // is `Some(ptr)`, `pcbData` must specify the writable byte capacity of `ptr`.
+        // Premises: `STARTUP_APPROVED_RUN_SUBKEY` and `AUTOSTART_NAME` are `'static` UTF-16
+        // literals; `dst` is an exclusively borrowed initialized `&mut [u8]` whose length is
+        // bounded by `STARTUP_APPROVED_MAX_BYTES` (`4096 <= u32::MAX`) and passed in `approved_sz`.
+        // Still holds: `dst` remains live and unaliased across the synchronous Win32 call.
+        // Postcondition: on `Ok`, the caller reads only `..approved_sz.min(dst.len())`; on
+        // `ERROR_MORE_DATA`, `approved_sz` holds the required byte count for one bounded retry.
+        let res = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                STARTUP_APPROVED_RUN_SUBKEY,
+                AUTOSTART_NAME,
+                RRF_RT_REG_BINARY,
+                None,
+                Some(dst.as_mut_ptr().cast()),
+                Some(&mut approved_sz),
+            )
+        };
+        if res.is_ok() {
+            Ok((approved_sz as usize).min(dst.len()))
+        } else if res == ERROR_MORE_DATA {
+            Err(Some(approved_sz as usize))
+        } else {
+            Err(None)
+        }
+    })
 }
 
 pub fn set_autostart_enabled(enabled: bool) -> bool {
@@ -1409,5 +1447,49 @@ mod tests {
         assert!(!is_startup_approved_enabled(&[0x03, 0, 0, 0, 0x12, 0x34, 0, 0, 0, 0, 0, 0]));
         assert!(!is_startup_approved_enabled(&[0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(!is_startup_approved_enabled(&[0x01]));
+    }
+
+    #[test]
+    fn startup_approved_reader_handles_large_payloads_and_more_data_retry() {
+        // 1. Payload >16 bytes (e.g. 32 bytes) fits directly in the 64-byte stack buffer
+        let mut payload_32 = [0u8; 32];
+        payload_32[0] = 0x03; // disabled
+        let mut calls = 0usize;
+        let enabled_32 = read_startup_approved_with(|dst| {
+            calls += 1;
+            assert!(dst.len() >= payload_32.len());
+            dst[..payload_32.len()].copy_from_slice(&payload_32);
+            Ok(payload_32.len())
+        });
+        assert_eq!(calls, 1);
+        assert!(!enabled_32);
+
+        // 2. Payload >64 bytes (e.g. 96 bytes) triggers ERROR_MORE_DATA retry and still honors disabled flag
+        let mut payload_96 = [0u8; 96];
+        payload_96[0] = 0x03; // disabled
+        let mut retry_calls = 0usize;
+        let enabled_96 = read_startup_approved_with(|dst| {
+            retry_calls += 1;
+            if dst.len() < payload_96.len() {
+                Err(Some(payload_96.len()))
+            } else {
+                dst[..payload_96.len()].copy_from_slice(&payload_96);
+                Ok(payload_96.len())
+            }
+        });
+        assert_eq!(retry_calls, 2);
+        assert!(!enabled_96);
+
+        // 3. Oversized enabled payload (0x02) returns true after retry
+        payload_96[0] = 0x02;
+        let enabled_96_on = read_startup_approved_with(|dst| {
+            if dst.len() < payload_96.len() {
+                Err(Some(payload_96.len()))
+            } else {
+                dst[..payload_96.len()].copy_from_slice(&payload_96);
+                Ok(payload_96.len())
+            }
+        });
+        assert!(enabled_96_on);
     }
 }

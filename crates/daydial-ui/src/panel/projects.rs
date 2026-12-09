@@ -149,8 +149,10 @@ fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Reda
             format!("{shown} · {t}")
         } else if rule.match_domain.len() > 1 {
             format!("域名 {shown} +{}", rule.match_domain.len() - 1)
-        } else if strip_regex_prefix(first).is_some() && !(privacy_mode && !rule.builtin) {
-            format!("域名正则 {}", &shown[3..])
+        } else if let Some(re_body) =
+            strip_regex_prefix(first).filter(|_| !(privacy_mode && !rule.builtin))
+        {
+            format!("域名正则 {re_body}")
         } else {
             format!("域名 {shown}")
         }
@@ -164,7 +166,15 @@ fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Reda
         }
     } else if !rule.match_app.is_empty() {
         let first = &rule.match_app[0];
-        if rule.match_app.len() > 1 {
+        if privacy_mode && !rule.builtin {
+            if strip_regex_prefix(first).is_some() {
+                "应用正则 <已脱敏>".to_string()
+            } else {
+                "应用 <已脱敏>".to_string()
+            }
+        } else if let Some(re_body) = strip_regex_prefix(first) {
+            format!("应用正则 /{re_body}/")
+        } else if rule.match_app.len() > 1 {
             format!("{first} +{}", rule.match_app.len() - 1)
         } else {
             first.clone()
@@ -194,15 +204,113 @@ fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Reda
     }
 }
 
-fn rule_raw_pattern(rule: &MatchRule) -> String {
-    if let Some(d) = rule.match_domain.first() {
-        d.clone()
-    } else if let Some(t) = rule.match_title_contains.first() {
-        t.clone()
-    } else if let Some(a) = rule.match_app.first() {
-        a.clone()
+fn format_app_editor_token(a: &str, force_prefix: bool) -> String {
+    let t = a.trim();
+    if force_prefix
+        || strip_regex_prefix(t).is_some()
+        || !t.to_ascii_lowercase().ends_with(".exe")
+        || t.contains(' ')
+    {
+        format!("app:{t}")
     } else {
-        rule.id.clone()
+        t.to_string()
+    }
+}
+
+fn format_domain_editor_token(d: &str, force_prefix: bool) -> String {
+    let t = d.trim();
+    if force_prefix
+        || strip_regex_prefix(t).is_some()
+        || !t.contains('.')
+        || t.contains(' ')
+    {
+        format!("dom:{t}")
+    } else {
+        t.to_string()
+    }
+}
+
+fn format_title_editor_token(title: &str, force_prefix: bool) -> String {
+    let t = title.trim();
+    let lower = t.to_ascii_lowercase();
+    let looks_like_app_or_dom = strip_regex_prefix(t).is_none()
+        && (lower.ends_with(".exe") || (!t.contains(' ') && t.contains('.')));
+    if force_prefix || looks_like_app_or_dom {
+        format!("title:{t}")
+    } else {
+        t.to_string()
+    }
+}
+
+fn has_explicit_target_prefix(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    lower.starts_with("app:")
+        || lower.starts_with("dom:")
+        || lower.starts_with("domain:")
+        || lower.starts_with("title:")
+}
+
+fn rule_raw_pattern(rule: &MatchRule) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !rule.match_domain.is_empty() {
+        let multi = rule.match_domain.len() > 1;
+        for d in &rule.match_domain {
+            parts.push(format_domain_editor_token(d, multi));
+        }
+    } else if !rule.match_title_contains.is_empty() {
+        let multi = rule.match_title_contains.len() > 1;
+        for t in &rule.match_title_contains {
+            parts.push(format_title_editor_token(t, multi));
+        }
+    } else if !rule.match_app.is_empty() {
+        let multi = rule.match_app.len() > 1;
+        for a in &rule.match_app {
+            parts.push(format_app_editor_token(a, multi));
+        }
+    } else {
+        parts.push(rule.id.clone());
+    }
+
+    for a in &rule.exclude_app {
+        parts.push(format!("!{}", format_app_editor_token(a, true)));
+    }
+    for d in &rule.exclude_domain {
+        parts.push(format!("!{}", format_domain_editor_token(d, true)));
+    }
+    for t in &rule.exclude_title_contains {
+        parts.push(format!("!{}", format_title_editor_token(t, false)));
+    }
+
+    parts.join(" ")
+}
+
+fn build_user_rule_id(pat: &str) -> String {
+    let trimmed = pat.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let slug: String = lower
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(28)
+        .collect();
+    let simple_ascii = trimmed.is_ascii()
+        && trimmed.len() <= 28
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if simple_ascii {
+        format!("user-{slug}")
+    } else {
+        let mut h: u32 = 0x811c_9dc5;
+        for b in lower.as_bytes() {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        let clean_slug = slug.trim_matches('-');
+        if clean_slug.is_empty() {
+            format!("user-{h:08x}")
+        } else {
+            format!("user-{clean_slug}-{h:08x}")
+        }
     }
 }
 
@@ -217,7 +325,7 @@ struct ParsedRuleInput {
 }
 
 /// Parses inline rule editor syntax supporting:
-/// - Explicit targets: `app:<pat>`, `dom:<pat>`, `title:<pat>`
+/// - Explicit targets: `app:<pat>`, `dom:<pat>`, `title:<pat>` (including multiple prefixed clauses)
 /// - Regex patterns: `re:<regex>` (default title regex) or `app:re:...` / `dom:re:...`
 /// - Exclusions prefixed with `!` (e.g. `youtube.com !教程 !re:vlog|music`, `!app:msedge.exe`)
 /// - Backward-compatible bare `.exe` (app), `a.b` (domain), and title keyword rules
@@ -236,8 +344,7 @@ fn parse_rule_editor_input(raw: &str) -> Result<ParsedRuleInput, String> {
         }
     }
 
-    let main = main_tokens.join(" ");
-    if main.trim().is_empty() {
+    if main_tokens.is_empty() {
         return Err("请先输入主匹配条件，再附加 !排除项".to_string());
     }
 
@@ -276,12 +383,24 @@ fn parse_rule_editor_input(raw: &str) -> Result<ParsedRuleInput, String> {
         Ok(())
     };
 
-    route_target(
-        main.trim(),
-        &mut out.match_app,
-        &mut out.match_domain,
-        &mut out.match_title_contains,
-    )?;
+    if main_tokens.len() > 1 && main_tokens.iter().all(|t| has_explicit_target_prefix(t)) {
+        for tok in main_tokens {
+            route_target(
+                tok,
+                &mut out.match_app,
+                &mut out.match_domain,
+                &mut out.match_title_contains,
+            )?;
+        }
+    } else {
+        let main = main_tokens.join(" ");
+        route_target(
+            main.trim(),
+            &mut out.match_app,
+            &mut out.match_domain,
+            &mut out.match_title_contains,
+        )?;
+    }
     for ex in ex_tokens {
         route_target(
             ex,
@@ -2871,6 +2990,15 @@ pub fn handle_click(
     snapshot: &DashboardSnapshot,
     ui: &mut PanelUiState,
 ) -> PanelAction {
+    handle_click_with_privacy(hit, snapshot, snapshot.config.privacy_mode, ui)
+}
+
+pub fn handle_click_with_privacy(
+    hit: &HitId,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    ui: &mut PanelUiState,
+) -> PanelAction {
     match hit {
         HitId::SettingsAdvancedMode(open) => {
             if ui.settings_advanced_open != *open {
@@ -3033,6 +3161,7 @@ pub fn handle_click(
             ui.close_cat_picker();
             ui.cat_editor_open = false;
             ui.cat_editor_id = None;
+            ui.rule_editor_edit_id = None;
             ui.rule_editor_open = next;
             if next {
                 if ui.rule_editor_cat_id.is_none() {
@@ -3045,11 +3174,17 @@ pub fn handle_click(
         }
         HitId::Custom(HIT_RULE_ROW_EDIT, orig_idx) => {
             if let Some(rule) = snapshot.rules.rules.get(*orig_idx) {
+                if privacy_mode && !rule.builtin {
+                    return PanelAction::ShowToast(
+                        "隐私模式下不可编辑自定义规则，请先按 P 关闭脱敏".into(),
+                    );
+                }
                 ui.close_cat_picker();
                 ui.cat_editor_open = false;
                 ui.cat_editor_id = None;
                 ui.projects_right_mode = ProjectsRightMode::Rules;
                 ui.rule_editor_open = true;
+                ui.rule_editor_edit_id = Some(rule.id.clone());
                 ui.rule_editor_pattern = rule_raw_pattern(rule);
                 let rdef = resolve_category(
                     &snapshot.rules,
@@ -3117,6 +3252,7 @@ pub fn handle_click(
         }
         HitId::RuleEditorCancel => {
             ui.rule_editor_open = false;
+            ui.rule_editor_edit_id = None;
             ui.rule_editor_cat_id = None;
             ui.rule_editor_edit_rect = None;
             PanelAction::Redraw
@@ -3125,6 +3261,7 @@ pub fn handle_click(
             let pat = ui.rule_editor_pattern.trim().to_string();
             if pat.is_empty() {
                 ui.rule_editor_open = false;
+                ui.rule_editor_edit_id = None;
                 ui.rule_editor_cat_id = None;
                 ui.rule_editor_edit_rect = None;
                 return PanelAction::Redraw;
@@ -3133,13 +3270,18 @@ pub fn handle_click(
                 Ok(p) => p,
                 Err(msg) => return PanelAction::ShowToast(msg),
             };
-            let lower = pat.to_ascii_lowercase();
-            let slug: String = lower
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .take(28)
-                .collect();
-            let id = format!("user-{slug}");
+            let id = match ui.rule_editor_edit_id.take() {
+                Some(existing_id)
+                    if snapshot
+                        .rules
+                        .rules
+                        .iter()
+                        .any(|r| r.id == existing_id && !r.builtin) =>
+                {
+                    existing_id
+                }
+                _ => build_user_rule_id(&pat),
+            };
             let edef = resolve_category(
                 &snapshot.rules,
                 ui.rule_editor_cat,
@@ -3175,6 +3317,7 @@ pub fn handle_click(
             }
             ui.rule_editor_pattern.clear();
             ui.rule_editor_project.clear();
+            ui.rule_editor_edit_id = None;
             ui.rule_editor_cat_id = None;
             ui.rule_editor_open = false;
             ui.rule_editor_edit_rect = None;
@@ -3877,5 +4020,133 @@ mod tests {
             false,
         );
         save_shot(&mut v2g, &snap, 1040.0, 680.0, 144.0, "v2-goal-3h.png");
+    }
+
+    #[test]
+    fn format_rule_pattern_handles_leading_ascii_and_cjk_space_regex_without_panic() {
+        let mut r_plain = Redactor::new(false, daydial_core::model::LanguageMode::Zh);
+        let mut r_priv = Redactor::new(true, daydial_core::model::LanguageMode::Zh);
+
+        for raw in ["  re:docs\\.rust-lang\\.org", " \u{3000}re:中文域名\\.example", "\u{3000}RE:foo\\.bar"] {
+            let rule = MatchRule {
+                id: "usr-space-re".into(),
+                priority: 1000,
+                enabled: true,
+                builtin: false,
+                match_app: vec![],
+                match_domain: vec![raw.into()],
+                match_title_contains: vec![],
+                exclude_app: vec![],
+                exclude_domain: vec![],
+                exclude_title_contains: vec![],
+                assign_category: Category::ResearchWeb,
+                category_id: Some("research_web".into()),
+                assign_project: None,
+                mark_distraction: Some(false),
+            };
+            let shown = format_rule_pattern(&rule, false, &mut r_plain);
+            assert!(shown.starts_with("域名正则 "), "unexpected format: {shown}");
+            assert!(!shown.contains("re:") && !shown.contains("RE:"));
+
+            let redacted = format_rule_pattern(&rule, true, &mut r_priv);
+            assert!(!redacted.contains("rust-lang") && !redacted.contains("中文域名"));
+        }
+
+        // Custom app regex rule is redacted in Privacy Mode
+        let app_re_rule = MatchRule {
+            id: "usr-app-re".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["re:^SecretClient.*\\.exe$".into()],
+            match_domain: vec![],
+            match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: None,
+            mark_distraction: Some(false),
+        };
+        let app_priv = format_rule_pattern(&app_re_rule, true, &mut r_priv);
+        assert_eq!(app_priv, "应用正则 <已脱敏>");
+        assert!(!app_priv.contains("SecretClient"));
+    }
+
+    #[test]
+    fn rule_editor_cjk_ids_roundtrip_exclusions_and_privacy_edit_guard() {
+        let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        let mut ui = PanelUiState::default();
+
+        // 1. Equal-length CJK / CJK-regex rules get distinct deterministic IDs and do not overwrite each other
+        for pat in ["论文", "音乐", r"re:第\d+章", r"re:第\d+节"] {
+            ui.rule_editor_open = true;
+            ui.rule_editor_edit_id = None;
+            ui.rule_editor_pattern = pat.into();
+            match handle_click(&HitId::RuleEditorSave, &snap, &mut ui) {
+                PanelAction::SaveRules(next) => snap.rules = next,
+                other => panic!("expected SaveRules for `{pat}`, got {other:?}"),
+            }
+        }
+        assert!(snap.rules.rules.iter().any(|r| r.match_title_contains == vec!["论文"]));
+        assert!(snap.rules.rules.iter().any(|r| r.match_title_contains == vec!["音乐"]));
+        assert!(snap.rules.rules.iter().any(|r| r.match_title_contains == vec![r"re:第\d+章"]));
+        assert!(snap.rules.rules.iter().any(|r| r.match_title_contains == vec![r"re:第\d+节"]));
+
+        // 2. Round-trip edit preserves dom:/app: prefixes, multi-conditions, all exclude_* clauses, and original ID
+        let complex = MatchRule {
+            id: "usr-complex-custom".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec![],
+            match_domain: vec!["re:(^|\\.)youtu(be\\.com|\\.be)$".into(), "bilibili.com".into()],
+            match_title_contains: vec![],
+            exclude_app: vec!["re:^obs.*".into()],
+            exclude_domain: vec!["music.youtube.com".into()],
+            exclude_title_contains: vec!["vlog".into(), "re:music|音乐".into()],
+            assign_category: Category::ResearchWeb,
+            category_id: Some("research_web".into()),
+            assign_project: Some("self-study".into()),
+            mark_distraction: Some(false),
+        };
+        snap.rules.rules.push(complex.clone());
+        let idx = snap.rules.rules.len() - 1;
+
+        // 3. Privacy Mode blocks editing custom rule and never loads plaintext into editor
+        let blocked = handle_click_with_privacy(&HitId::Custom(HIT_RULE_ROW_EDIT, idx), &snap, true, &mut ui);
+        assert!(matches!(blocked, PanelAction::ShowToast(ref m) if m.contains("隐私模式")));
+        assert!(!ui.rule_editor_open);
+        assert!(ui.rule_editor_pattern.is_empty());
+
+        // 4. Normal mode loads complete pattern with prefixes & exclusions, and saving preserves original ID
+        assert_eq!(
+            handle_click_with_privacy(&HitId::Custom(HIT_RULE_ROW_EDIT, idx), &snap, false, &mut ui),
+            PanelAction::Redraw
+        );
+        assert!(ui.rule_editor_open);
+        assert_eq!(ui.rule_editor_edit_id.as_deref(), Some("usr-complex-custom"));
+        assert!(ui.rule_editor_pattern.contains("dom:re:(^|\\.)youtu(be\\.com|\\.be)$"));
+        assert!(ui.rule_editor_pattern.contains("dom:bilibili.com"));
+        assert!(ui.rule_editor_pattern.contains("!app:re:^obs.*"));
+        assert!(ui.rule_editor_pattern.contains("!dom:music.youtube.com"));
+        assert!(ui.rule_editor_pattern.contains("!vlog"));
+        assert!(ui.rule_editor_pattern.contains("!re:music|音乐"));
+
+        match handle_click_with_privacy(&HitId::RuleEditorSave, &snap, false, &mut ui) {
+            PanelAction::SaveRules(next) => {
+                let updated = next
+                    .rules
+                    .iter()
+                    .find(|r| r.id == "usr-complex-custom")
+                    .expect("original custom rule ID preserved on save");
+                assert_eq!(updated.match_domain, complex.match_domain);
+                assert_eq!(updated.exclude_app, complex.exclude_app);
+                assert_eq!(updated.exclude_domain, complex.exclude_domain);
+                assert_eq!(updated.exclude_title_contains, complex.exclude_title_contains);
+            }
+            other => panic!("expected SaveRules, got {other:?}"),
+        }
     }
 }

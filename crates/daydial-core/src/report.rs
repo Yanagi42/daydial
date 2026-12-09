@@ -71,6 +71,23 @@ pub fn focus_grade_zh(score: u8) -> &'static str {
     }
 }
 
+/// Localize built-in Chinese tool/source display labels for English Markdown reports
+/// without altering internal stored models or Chinese report output.
+fn localize_label_en(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "终端" => Cow::Borrowed("Terminal"),
+        "离线活动" => Cow::Borrowed("Offline Activity"),
+        _ => {
+            if let Some(rest) = trimmed.strip_prefix("终端 · ") {
+                Cow::Owned(format!("Terminal · {rest}"))
+            } else {
+                Cow::Borrowed(raw)
+            }
+        }
+    }
+}
+
 /// Human-readable English Focus Quality grade.
 pub fn focus_grade_en(score: u8) -> &'static str {
     match score {
@@ -377,7 +394,7 @@ fn render_daily_en(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
         for app in day.apps.iter().take(5) {
             out.push_str(&format!(
                 "- {}: {} ({})\n",
-                app.display_name,
+                localize_label_en(&app.display_name),
                 format_duration(app.total_secs),
                 app.category.label_en()
             ));
@@ -840,7 +857,9 @@ pub fn generate_range_markdown_report(
                 let srcs = if p.sources.is_empty() {
                     String::new()
                 } else {
-                    format!(" · {}", p.sources.join(" / "))
+                    let mapped: Vec<Cow<'_, str>> =
+                        p.sources.iter().map(|s| localize_label_en(s)).collect();
+                    format!(" · {}", mapped.join(" / "))
                 };
                 let _ = writeln!(
                     out,
@@ -876,7 +895,7 @@ pub fn generate_range_markdown_report(
                 let _ = writeln!(
                     out,
                     "- **{}** — {} ({}, {} switches)",
-                    a.display_name,
+                    localize_label_en(&a.display_name),
                     format_duration(a.total_secs),
                     a.category.label_en(),
                     a.switches
@@ -1357,5 +1376,76 @@ mod tests {
         for secret in ["secret-atlas", "confidential-roadmap", "internal.secret.dev"] {
             assert!(!md_en.to_lowercase().contains(secret), "Leaked {secret}");
         }
+    }
+
+    #[test]
+    fn english_reports_localize_terminal_label_without_affecting_zh() {
+        let mut day = sample_day();
+        day.projects[0].sources = vec!["VS Code".into(), "终端".into()];
+        day.apps.push(AppBreakdown {
+            app_exe: "WindowsTerminal.exe".into(),
+            display_name: "终端".into(),
+            domain: None,
+            category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            total_secs: 2_400,
+            avg_span_secs: 600,
+            switches: 3,
+            is_distraction: false,
+            is_passive_media: false,
+            top_hint: String::new(),
+            project: Some("secret-atlas".into()),
+        });
+
+        let period = PeriodSummary {
+            scope: crate::model::PeriodScope::Custom,
+            start_date: "2026-11-30".into(),
+            end_date: "2026-12-01".into(),
+            days_count: 2,
+            active_days: 1,
+            active_secs: day.active_secs,
+            deep_focus_secs: day.deep_focus_secs,
+            away_secs: 0,
+            context_switches: day.context_switches,
+            focus_interruptions: day.focus_interruptions,
+            longest_deep_block: day.longest_deep.clone(),
+            longest_deep_date: Some("2026-12-01".into()),
+            daily_bars: Vec::new(),
+            projects: day.projects.clone(),
+            apps: day.apps.clone(),
+        };
+
+        let mut r_en = Redactor::new(false, LanguageMode::En);
+        let daily_en = generate_markdown_report_styled(
+            &day,
+            &RhythmSummary::default(),
+            ReportScope::Daily,
+            ReportStyle::Detailed,
+            &mut r_en,
+            LanguageMode::En,
+        );
+        assert!(daily_en.contains("- Terminal:"));
+        assert!(!daily_en.contains("终端"));
+
+        let range_en = generate_range_markdown_report(
+            &period,
+            ReportStyle::Detailed,
+            &mut r_en,
+            LanguageMode::En,
+        );
+        assert!(range_en.contains("VS Code / Terminal"));
+        assert!(range_en.contains("- **Terminal** —"));
+        assert!(!range_en.contains("终端"));
+
+        // Chinese reports preserve "终端" untouched
+        let mut r_zh = Redactor::new(false, LanguageMode::Zh);
+        let range_zh = generate_range_markdown_report(
+            &period,
+            ReportStyle::Detailed,
+            &mut r_zh,
+            LanguageMode::Zh,
+        );
+        assert!(range_zh.contains("VS Code / 终端"));
+        assert!(range_zh.contains("- **终端** —"));
     }
 }

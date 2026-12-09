@@ -182,10 +182,14 @@ impl PanelView {
 
     pub fn set_mode(&mut self, mode: PanelMode) {
         if self.mode != mode {
+            let preserve_search = mode == PanelMode::Expanded && self.ui.search_open;
             self.mode = mode;
             self.ui.export_menu_open = false;
             self.ui.close_cat_picker();
             self.ui.close_inline_editors();
+            if preserve_search {
+                self.ui.search_open = true;
+            }
             self.ui.clear_timeline_drag();
             self.ui.pinned_timeline_idx = None;
             self.ui.hovered_timeline_idx = None;
@@ -409,6 +413,7 @@ impl PanelView {
                         theme,
                         width_dip,
                         height_dip,
+                        privacy_mode,
                         &mut self.ui,
                         &mut self.hits,
                     );
@@ -1247,7 +1252,8 @@ impl PanelView {
                     | HitId::OfflineLogSave
                     | HitId::OfflineLogCancel),
                 ) => {
-                    let act = today::handle_click(h, snapshot, &mut self.ui);
+                    let act =
+                        today::handle_click_with_privacy(h, snapshot, self.privacy_mode, &mut self.ui);
                     if let PanelAction::ShowToast(msg) = act {
                         self.set_toast(msg);
                         return PanelAction::Redraw;
@@ -1271,7 +1277,12 @@ impl PanelView {
         if self.ui.seg_note_open {
             match hit_opt {
                 Some(ref h @ (HitId::SegmentNoteSave | HitId::SegmentNoteCancel)) => {
-                    return today::handle_click(h, snapshot, &mut self.ui);
+                    return today::handle_click_with_privacy(
+                        h,
+                        snapshot,
+                        self.privacy_mode,
+                        &mut self.ui,
+                    );
                 }
                 _ => {
                     let inside = self
@@ -1442,9 +1453,16 @@ impl PanelView {
             popover::handle_click(&hit, snapshot, &mut self.ui)
         } else {
             match self.active_tab {
-                DashboardTab::Today => today::handle_click(&hit, snapshot, &mut self.ui),
+                DashboardTab::Today => {
+                    today::handle_click_with_privacy(&hit, snapshot, self.privacy_mode, &mut self.ui)
+                }
                 DashboardTab::Rhythm => rhythm::handle_click(&hit, snapshot, &mut self.ui),
-                DashboardTab::Projects => projects::handle_click(&hit, snapshot, &mut self.ui),
+                DashboardTab::Projects => projects::handle_click_with_privacy(
+                    &hit,
+                    snapshot,
+                    self.privacy_mode,
+                    &mut self.ui,
+                ),
                 DashboardTab::Share => share::handle_click(
                     &hit,
                     snapshot,
@@ -1532,6 +1550,7 @@ impl PanelView {
             self.ui.search_open = true;
             self.ui.search_scroll = 0.0;
             if self.mode == PanelMode::Popover {
+                self.active_tab = DashboardTab::Today;
                 return PanelAction::ExpandToFull(DashboardTab::Today);
             }
             if !self.ui.search_query.trim().is_empty() {
@@ -1742,6 +1761,7 @@ impl PanelView {
         self.privacy_mode = !self.privacy_mode;
         self.ui.close_cat_picker();
         if self.privacy_mode {
+            self.ui.close_sensitive_editors();
             self.set_toast_styled("已开启脱敏 · 面板与导出已匿名", true);
         } else {
             self.set_toast_styled("已关闭脱敏", false);
@@ -1788,7 +1808,12 @@ impl PanelView {
             };
         }
         if self.ui.offline_log_open {
-            let act = today::handle_click(&HitId::OfflineLogSave, snapshot, &mut self.ui);
+            let act = today::handle_click_with_privacy(
+                &HitId::OfflineLogSave,
+                snapshot,
+                self.privacy_mode,
+                &mut self.ui,
+            );
             if let PanelAction::ShowToast(msg) = act {
                 self.set_toast(msg);
                 return PanelAction::Redraw;
@@ -1796,13 +1821,28 @@ impl PanelView {
             return act;
         }
         if self.ui.seg_note_open {
-            return today::handle_click(&HitId::SegmentNoteSave, snapshot, &mut self.ui);
+            return today::handle_click_with_privacy(
+                &HitId::SegmentNoteSave,
+                snapshot,
+                self.privacy_mode,
+                &mut self.ui,
+            );
         }
         if self.ui.cat_editor_open {
-            return projects::handle_click(&HitId::CategoryEditorSave, snapshot, &mut self.ui);
+            return projects::handle_click_with_privacy(
+                &HitId::CategoryEditorSave,
+                snapshot,
+                self.privacy_mode,
+                &mut self.ui,
+            );
         }
         if self.ui.rule_editor_open {
-            let act = projects::handle_click(&HitId::RuleEditorSave, snapshot, &mut self.ui);
+            let act = projects::handle_click_with_privacy(
+                &HitId::RuleEditorSave,
+                snapshot,
+                self.privacy_mode,
+                &mut self.ui,
+            );
             if let PanelAction::ShowToast(msg) = act {
                 self.set_toast(msg);
                 return PanelAction::Redraw;
@@ -2047,5 +2087,93 @@ mod tests {
         view.ui.rule_editor_pattern = "re:[unclosed".into();
         assert_eq!(view.on_inline_edit_enter(&snap), PanelAction::Redraw);
         assert!(view.toast_text.as_deref().unwrap_or("").contains("正则语法无效"));
+    }
+
+    #[test]
+    fn popover_ctrl_f_preserves_search_open_on_expand_and_closes_on_collapse() {
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        let mut view = PanelView::new_popover(ThemeMode::Paper, false);
+        assert_eq!(view.mode, PanelMode::Popover);
+
+        // First Ctrl+F in Popover expands to Expanded and keeps search_open = true across set_tab + set_mode
+        assert_eq!(
+            view.on_key_down(b'F' as u16, true, &snap),
+            PanelAction::ExpandToFull(DashboardTab::Today)
+        );
+        assert!(view.ui.search_open);
+        view.set_tab(DashboardTab::Today);
+        view.set_mode(PanelMode::Expanded);
+        assert_eq!(view.mode, PanelMode::Expanded);
+        assert!(
+            view.ui.search_open,
+            "Ctrl+F from Popover must remain open after expanding to full window"
+        );
+
+        // Collapsing back to Popover closes search_open cleanly
+        view.set_mode(PanelMode::Popover);
+        assert!(!view.ui.search_open);
+    }
+
+    #[test]
+    fn privacy_mode_blocks_segment_note_modal_and_closes_sensitive_editors_on_toggle() {
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let mut snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        if let Some(first_blk) = snap.day.timeline.first_mut() {
+            first_blk.note = Some("绝密合同评审结论".into());
+        }
+        let factories = D2DFactories::new().expect("d2d init");
+        let fonts = Fonts::new(&factories).expect("fonts init");
+
+        // 1. Clicking SegmentNote while Privacy Mode is ON refuses to open and leaks nothing
+        let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, true);
+        view.ui.pinned_timeline_idx = Some(0);
+        let act = today::handle_click_with_privacy(
+            &HitId::TodayPopoverSegmentNote,
+            &snap,
+            view.privacy_mode,
+            &mut view.ui,
+        );
+        assert!(matches!(act, PanelAction::ShowToast(ref m) if m.contains("隐私模式")));
+        assert!(!view.ui.seg_note_open);
+        assert!(view.ui.seg_note_text.is_empty());
+        assert!(view.ui.seg_note_label.is_empty());
+
+        // 2. Even if seg_note_open were forced true under Privacy Mode, render_segment_note_modal
+        //    clears seg_note_edit_rect (no native EDIT) and skips Save button
+        view.ui.seg_note_open = true;
+        view.ui.seg_note_text = "绝密合同评审结论".into();
+        view.ui.seg_note_label = "09:00–10:00 · SecretApp".into();
+        let tmp = std::env::temp_dir().join(format!("daydial_priv_note_test_{}.png", std::process::id()));
+        render_offscreen_png(&factories, 980, 640, 96.0, &tmp, |rt| {
+            view.render_to_target(&factories, rt, &fonts, 980.0, 640.0, &snap);
+        })
+        .expect("render privacy-guarded segment note modal");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            view.ui.seg_note_edit_rect.is_none(),
+            "native EDIT rect must be suppressed under Privacy Mode"
+        );
+
+        // 3. Toggling Privacy Mode ON via `P` closes & clears open note + rule editors while preserving search_open
+        let mut live_view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+        live_view.ui.seg_note_open = true;
+        live_view.ui.seg_note_text = "绝密合同评审结论".into();
+        live_view.ui.seg_note_label = "09:00–10:00 · Code".into();
+        live_view.ui.rule_editor_open = true;
+        live_view.ui.rule_editor_pattern = "internal.secret.corp".into();
+        live_view.ui.search_open = true;
+
+        assert_eq!(live_view.on_key_down(b'P' as u16, false, &snap), PanelAction::TogglePrivacy);
+        assert!(live_view.privacy_mode);
+        assert!(!live_view.ui.seg_note_open);
+        assert!(live_view.ui.seg_note_text.is_empty());
+        assert!(live_view.ui.seg_note_label.is_empty());
+        assert!(!live_view.ui.rule_editor_open);
+        assert!(live_view.ui.rule_editor_pattern.is_empty());
+        assert!(
+            live_view.ui.search_open,
+            "search overlay stays open so panel_host can refresh redacted results"
+        );
     }
 }

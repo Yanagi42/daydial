@@ -513,16 +513,23 @@ impl Redactor {
                 rule.assign_project = Some(self.project(&p));
             }
             if !rule.builtin {
+                let redacted_token = match self.lang {
+                    LanguageMode::En => "<redacted>",
+                    LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>",
+                };
+                if !rule.match_app.is_empty() {
+                    rule.match_app = vec![redacted_token.into()];
+                }
                 rule.match_domain = rule
                     .match_domain
                     .iter()
                     .map(|d| self.domain(d))
                     .collect();
                 if !rule.match_title_contains.is_empty() {
-                    rule.match_title_contains = vec![match self.lang {
-                        LanguageMode::En => "<redacted>".into(),
-                        LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>".into(),
-                    }];
+                    rule.match_title_contains = vec![redacted_token.into()];
+                }
+                if !rule.exclude_app.is_empty() {
+                    rule.exclude_app = vec![redacted_token.into()];
                 }
                 rule.exclude_domain = rule
                     .exclude_domain
@@ -530,10 +537,7 @@ impl Redactor {
                     .map(|d| self.domain(d))
                     .collect();
                 if !rule.exclude_title_contains.is_empty() {
-                    rule.exclude_title_contains = vec![match self.lang {
-                        LanguageMode::En => "<redacted>".into(),
-                        LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>".into(),
-                    }];
+                    rule.exclude_title_contains = vec![redacted_token.into()];
                 }
             }
         }
@@ -827,5 +831,61 @@ mod tests {
                 "PRIVACY LEAK DETECTED: `{secret}` survived redaction!"
             );
         }
+    }
+
+    #[test]
+    fn redact_snapshot_masks_custom_rule_app_and_exclude_app_regex_patterns() {
+        let mut rules_cfg = crate::rules::default_rules_config();
+        rules_cfg.rules.push(crate::model::MatchRule {
+            id: "usr-app-re-priv".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["re:^SecretInternalCorp.*\\.exe$".into()],
+            match_domain: vec![],
+            match_title_contains: vec![],
+            exclude_app: vec!["ConfidentialHelper.exe".into(), "re:PrivateTool.*".into()],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some("secret-atlas".into()),
+            mark_distraction: Some(false),
+        });
+
+        let snap = DashboardSnapshot {
+            date: "2026-12-01".into(),
+            rules: rules_cfg,
+            ..DashboardSnapshot::default()
+        };
+
+        let mut red_en = Redactor::new(true, LanguageMode::En);
+        let out_en = red_en.redact_snapshot(&snap);
+        let r_en = out_en
+            .rules
+            .rules
+            .iter()
+            .find(|r| r.id == "usr-app-re-priv")
+            .expect("custom rule retained");
+        assert_eq!(r_en.match_app, vec!["<redacted>"]);
+        assert_eq!(r_en.exclude_app, vec!["<redacted>"]);
+
+        let serialized_en = serde_json::to_string(&out_en.rules).unwrap().to_lowercase();
+        for leak in ["secretinternalcorp", "confidentialhelper", "privatetool", "secret-atlas"] {
+            assert!(!serialized_en.contains(leak), "leaked `{leak}` in EN redacted rules");
+        }
+
+        let mut red_zh = Redactor::new(true, LanguageMode::Zh);
+        let out_zh = red_zh.redact_snapshot(&snap);
+        let r_zh = out_zh
+            .rules
+            .rules
+            .iter()
+            .find(|r| r.id == "usr-app-re-priv")
+            .expect("custom rule retained");
+        assert_eq!(r_zh.match_app, vec!["<已脱敏规则>"]);
+        assert_eq!(r_zh.exclude_app, vec!["<已脱敏规则>"]);
+        // Builtin rule app patterns remain untouched
+        assert!(out_zh.rules.rules.iter().any(|r| r.builtin && !r.match_app.is_empty()));
     }
 }

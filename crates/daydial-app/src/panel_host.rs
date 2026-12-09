@@ -14,8 +14,10 @@ use daydial_core::card_svg::render_focus_card_svg;
 use daydial_core::demo::{
     build_demo_snapshot, build_demo_snapshot_with_rules, default_demo_date, search_demo_history,
 };
+use daydial_core::merger::local_date_of_unix;
 use daydial_core::model::{
-    DashboardSnapshot, DashboardTab, DayAnnotation, ReportScope, ReportVerbosity, ThemeMode,
+    DashboardSnapshot, DashboardTab, DayAnnotation, PeriodScope, ReportScope, ReportVerbosity,
+    ThemeMode,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::{export_day_json, generate_markdown_report};
@@ -37,7 +39,7 @@ use daydial_ui::platform::{
     to_wide_null, window_dpi_scale,
 };
 use daydial_ui::theme::theme_for;
-use daydial_ui::widgets::InlineEditKind;
+use daydial_ui::widgets::{InlineEditKind, PanelUiState};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -177,12 +179,18 @@ impl RuleEditControl {
     ) {
         let (Some((l, t, r, b)), Some(active_kind)) = (rect_dip, kind) else {
             if self.visible && !self.hwnd.0.is_null() {
+                self.suppress_change = true;
+                // SAFETY: `self.hwnd` is a live child `EDIT` window owned by `parent` on this UI
+                // thread; clearing its text buffer while `suppress_change` is set ensures no stale
+                // plaintext remains in the Win32 control when Privacy Mode hides an editor.
                 unsafe {
+                    let _ = SetWindowTextW(self.hwnd, w!(""));
                     if GetFocus() == self.hwnd {
                         let _ = SetFocus(parent);
                     }
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
+                self.suppress_change = false;
                 self.visible = false;
                 self.edit_kind = None;
             }
@@ -381,6 +389,72 @@ fn with_rule_edit<R>(f: impl FnOnce(&mut RuleEditControl) -> R) -> Option<R> {
     })
 }
 
+/// Applies a deferred native Win32 child `EDIT` sync request strictly OUTSIDE `PANEL`'s `RefCell`
+/// borrow so synchronous `WM_COMMAND(EN_CHANGE)` / `WM_CTLCOLOREDIT` never re-enter `PANEL`.
+fn sync_native_edit_control(req: RuleEditSyncRequest) {
+    with_rule_edit(|ed| {
+        ed.sync(
+            req.parent,
+            req.dpi,
+            req.light,
+            req.rect_dip,
+            &req.text,
+            req.kind,
+        );
+    });
+}
+
+/// Hardens inline/modal UI state whenever Privacy Mode transitions (including external
+/// `WM_APP_SYNC_CONFIG` toggles from the tray or focus capsule).
+///
+/// Entering Privacy Mode closes and clears all plaintext-bearing editors (`seg_note`,
+/// `rule_editor`, `cat_editor`, `offline_log`) and category pickers so zero unredacted text
+/// lingers in D2D or the native Win32 `EDIT` control, while preserving `search_open` so the
+/// host can immediately re-run search under Privacy Mode.
+fn apply_privacy_transition_to_ui(ui: &mut PanelUiState, privacy_enabled: bool) {
+    if privacy_enabled {
+        ui.close_cat_picker();
+        ui.seg_note_open = false;
+        ui.seg_note_text.clear();
+        ui.seg_note_label.clear();
+        ui.seg_note_edit_rect = None;
+        ui.seg_note_card_bounds = None;
+        ui.rule_editor_open = false;
+        ui.rule_editor_pattern.clear();
+        ui.rule_editor_edit_rect = None;
+        ui.cat_editor_open = false;
+        ui.cat_editor_id = None;
+        ui.offline_log_open = false;
+        ui.offline_log_title.clear();
+        ui.offline_log_edit_rect = None;
+        ui.offline_log_card_bounds = None;
+    }
+    if !ui.search_open {
+        ui.search_hits.clear();
+    }
+}
+
+/// Resolves the calendar date to load before opening the Offline Activity Sheet from
+/// tray/IPC (`WM_APP_OPEN_OFFLINE_LOG` or `--offline-log`).
+///
+/// Uses `local_date_of_unix(start_unix)` when a valid away span is supplied (or `today` when
+/// no span is supplied), preventing today's away span from clamping to `23:55–24:00` on a stale
+/// historical date if the panel was previously browsing an earlier day.
+fn resolve_offline_log_target_date(
+    span: Option<(i64, i64)>,
+    is_demo: bool,
+    demo_today: NaiveDate,
+    today: NaiveDate,
+) -> NaiveDate {
+    if is_demo {
+        return demo_today;
+    }
+    match span {
+        Some((s, e)) if e > s => local_date_of_unix(s),
+        _ => today,
+    }
+}
+
 /// Executes any deferred modal Save File dialog strictly outside `PANEL`'s `RefCell` borrow.
 /// Canceling the dialog (`None`) returns cleanly without writing any file.
 fn run_pending_save_dialog(dialog: PendingSaveDialog) {
@@ -494,15 +568,23 @@ impl PanelHostState {
     }
 
     fn transition_mode(&mut self, next_mode: PanelMode, target_tab: Option<DashboardTab>) {
+        let preserve_search = next_mode == PanelMode::Expanded && self.view.ui.search_open;
         if let Some(tab) = target_tab {
             self.view.set_tab(tab);
         }
         if self.view.mode == next_mode {
+            if preserve_search {
+                self.view.ui.search_open = true;
+            }
             self.invalidate();
             return;
         }
         self.suppress_deactivate_dismiss = true;
         self.view.set_mode(next_mode);
+        if preserve_search {
+            self.view.ui.search_open = true;
+            self.view.ui.search_scroll = 0.0;
+        }
 
         let cursor = get_cursor_pos();
         let (monitor, work) = if let Some((cx, cy)) = cursor {
@@ -642,6 +724,31 @@ impl PanelHostState {
         self.view.ui.search_scroll = 0.0;
     }
 
+    fn handle_privacy_mode_changed(&mut self) {
+        apply_privacy_transition_to_ui(&mut self.view.ui, self.view.privacy_mode);
+        if self.view.ui.search_open && !self.view.ui.search_query.trim().is_empty() {
+            self.run_live_search();
+        }
+    }
+
+    fn build_rule_edit_sync_request(&self, dpi: f32) -> Option<RuleEditSyncRequest> {
+        if self.self_test {
+            return None;
+        }
+        let (kind, edit_rect) = match self.view.ui.active_inline_edit() {
+            Some((k, r)) => (Some(k), Some((r.left, r.top, r.right, r.bottom))),
+            None => (None, None),
+        };
+        Some(RuleEditSyncRequest {
+            parent: self.hwnd,
+            dpi,
+            light: self.view.theme_mode.is_light(),
+            rect_dip: edit_rect,
+            text: self.view.ui.active_inline_text().to_string(),
+            kind,
+        })
+    }
+
     fn paint_now(&mut self) -> Option<RuleEditSyncRequest> {
         let dpi = self.dpi();
 
@@ -667,21 +774,7 @@ impl PanelHostState {
             &self.snapshot,
         );
         self.surface = Some(surf);
-        if !self.self_test {
-            let (kind, edit_rect) = match self.view.ui.active_inline_edit() {
-                Some((k, r)) => (Some(k), Some((r.left, r.top, r.right, r.bottom))),
-                None => (None, None),
-            };
-            return Some(RuleEditSyncRequest {
-                parent: self.hwnd,
-                dpi,
-                light: self.view.theme_mode.is_light(),
-                rect_dip: edit_rect,
-                text: self.view.ui.active_inline_text().to_string(),
-                kind,
-            });
-        }
-        None
+        self.build_rule_edit_sync_request(dpi)
     }
 
     fn handle_action(
@@ -730,9 +823,7 @@ impl PanelHostState {
             PanelAction::TogglePrivacy => {
                 // `PanelView::toggle_privacy_action()` already flipped `privacy_mode` & set styled toast.
                 self.persist_config_and_sync();
-                if self.view.ui.search_open && !self.view.ui.search_query.trim().is_empty() {
-                    self.run_live_search();
-                }
+                self.handle_privacy_mode_changed();
                 self.arm_toast_timer();
                 self.invalidate();
             }
@@ -816,9 +907,13 @@ impl PanelHostState {
                 let prev_distract = self.snapshot.config.capsule.auto_surface_distraction_mins;
                 let prev_stretch = self.snapshot.config.capsule.auto_surface_stretch_mins;
                 let prev_temp = self.snapshot.config.capsule.auto_surface_temp_states;
+                let prev_privacy = self.view.privacy_mode;
                 self.snapshot.config = cfg;
                 self.view.theme_mode = self.snapshot.config.theme;
                 self.view.privacy_mode = self.snapshot.config.privacy_mode;
+                if prev_privacy != self.view.privacy_mode {
+                    self.handle_privacy_mode_changed();
+                }
                 self.sync_dwm_frame();
                 self.persist_config_and_sync();
                 if self.snapshot.config.collector.daily_deep_goal_secs != prev_goal {
@@ -1051,6 +1146,10 @@ impl PanelHostState {
             }
             PanelAction::ExpandToFull(tab) => {
                 self.transition_mode(PanelMode::Expanded, Some(tab));
+                if self.view.ui.search_open && !self.view.ui.search_query.trim().is_empty() {
+                    self.run_live_search();
+                    self.invalidate();
+                }
             }
             PanelAction::CollapseToPopover => {
                 self.transition_mode(PanelMode::Popover, Some(DashboardTab::Today));
@@ -1168,16 +1267,7 @@ unsafe extern "system" fn panel_wndproc(
             let sync_req = with_panel(|p| p.paint_now()).flatten();
             let _ = EndPaint(hwnd, &ps);
             if let Some(req) = sync_req {
-                with_rule_edit(|ed| {
-                    ed.sync(
-                        req.parent,
-                        req.dpi,
-                        req.light,
-                        req.rect_dip,
-                        &req.text,
-                        req.kind,
-                    );
-                });
+                sync_native_edit_control(req);
             }
             LRESULT(0)
         }
@@ -1304,15 +1394,24 @@ unsafe extern "system" fn panel_wndproc(
         WM_KEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            let pending = with_panel(|p| {
+            let (pending, needs_edit_sync) = with_panel(|p| {
+                let was_edit = p.view.ui.active_text_editor_open();
                 let prev_toast = p.view.toast_text.clone();
                 let prev_until = p.view.ui.toast_until;
                 let act = p.view.on_key_down(vk, ctrl, &p.snapshot);
                 let ui_set_toast = p.view.toast_text.is_some()
                     && (p.view.toast_text != prev_toast || p.view.ui.toast_until != prev_until);
-                p.handle_action(act, ui_set_toast)
+                let dialog = p.handle_action(act, ui_set_toast);
+                let now_edit = p.view.ui.active_text_editor_open();
+                (dialog, was_edit != now_edit || p.view.ui.search_open)
             })
-            .flatten();
+            .unwrap_or((None, false));
+            if needs_edit_sync {
+                // SAFETY: `hwnd` is the live panel window; invoked strictly outside `PANEL`
+                // borrow so synchronous `WM_PAINT` -> `sync_native_edit_control` immediately
+                // shows/focuses (e.g. Popover Ctrl+F -> Expanded) or hides the native `EDIT`.
+                let _ = UpdateWindow(hwnd);
+            }
             if let Some(dialog) = pending {
                 run_pending_save_dialog(dialog);
             }
@@ -1369,17 +1468,38 @@ unsafe extern "system" fn panel_wndproc(
             LRESULT(0)
         }
         WM_APP_SYNC_CONFIG => {
-            with_panel(|p| {
+            let (sync_req, privacy_changed) = with_panel(|p| {
                 if !p.is_demo {
+                    let prev_privacy = p.view.privacy_mode;
                     let mut cfg = p.store.load_config();
                     cfg.autostart = is_autostart_enabled();
                     p.view.theme_mode = cfg.theme;
                     p.view.privacy_mode = cfg.privacy_mode;
                     p.snapshot.config = cfg;
+                    let changed = prev_privacy != p.view.privacy_mode;
+                    if changed {
+                        p.handle_privacy_mode_changed();
+                    }
                     p.sync_dwm_frame();
                     p.invalidate();
+                    let req = if changed {
+                        p.build_rule_edit_sync_request(p.dpi())
+                    } else {
+                        None
+                    };
+                    return (req, changed);
                 }
-            });
+                (None, false)
+            })
+            .unwrap_or((None, false));
+            if let Some(req) = sync_req {
+                sync_native_edit_control(req);
+            }
+            if privacy_changed {
+                // SAFETY: `hwnd` is the live panel window; called strictly outside `PANEL` borrow
+                // so immediate `WM_PAINT` refreshes the redacted D2D frame and search hits.
+                let _ = UpdateWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_APP_DATA_UPDATED => {
@@ -1415,9 +1535,22 @@ unsafe extern "system" fn panel_wndproc(
                 } else {
                     p.view.set_tab(DashboardTab::Today);
                 }
+                p.view.ui.period_scope = PeriodScope::Day;
+                let target_date = resolve_offline_log_target_date(
+                    span,
+                    p.is_demo,
+                    default_demo_date(),
+                    Local::now().date_naive(),
+                );
+                if p.current_date != target_date {
+                    p.reload_date(target_date, false);
+                }
                 panel_today::open_offline_log_sheet(&p.snapshot, &mut p.view.ui, span);
                 p.invalidate();
             });
+            // SAFETY: `hwnd` is the live panel window; called strictly outside `PANEL` borrow
+            // so `WM_PAINT` computes `offline_log_edit_rect` and shows/focuses the native `EDIT`.
+            let _ = UpdateWindow(hwnd);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1469,6 +1602,8 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
     let opt_date = opts.date;
     let opt_theme = opts.theme;
     let opt_privacy = opts.privacy;
+    let opt_offline_log = opts.offline_log;
+    let opt_offline_span = opts.offline_span;
 
     // Overlapped cold start:
     // - Background thread: load snapshot (pure CPU/disk first to avoid loader-lock contention)
@@ -1486,10 +1621,13 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         let theme = opt_theme.unwrap_or(cfg.theme);
         let privacy = opt_privacy.unwrap_or(cfg.privacy_mode);
         let date = opt_date.unwrap_or_else(|| {
-            if demo {
+            let today = Local::now().date_naive();
+            if opt_offline_log {
+                resolve_offline_log_target_date(opt_offline_span, demo, default_demo_date(), today)
+            } else if demo {
                 default_demo_date()
             } else {
-                Local::now().date_naive()
+                today
             }
         });
         let snap = if demo {
@@ -1780,10 +1918,15 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
                     let vk = msg.wParam.0 as u16;
                     let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                     if ctrl && vk == b'F' as u16 {
-                        with_panel(|p| {
+                        let needs_paint = with_panel(|p| {
                             let act = p.view.on_key_down(vk, true, &p.snapshot);
                             let _ = p.handle_action(act, false);
-                        });
+                            p.view.ui.search_open
+                        })
+                        .unwrap_or(false);
+                        if needs_paint {
+                            let _ = UpdateWindow(hwnd);
+                        }
                         continue;
                     }
                     if vk == VK_ESCAPE.0 {
@@ -1831,4 +1974,113 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
     }
 
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daydial_core::merger::local_day_start_unix;
+    use daydial_core::model::SearchHit;
+    use daydial_ui::d2d::rect_f;
+    use daydial_ui::widgets::{CategoryPickerState, CategoryPickerTarget};
+
+    #[test]
+    fn offline_log_target_date_prefers_span_local_date_over_stale_panel_date() {
+        let demo_today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let yesterday = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+
+        // Valid today span -> resolves to today even if panel was viewing yesterday
+        let s_today = local_day_start_unix(today) + 14 * 3600;
+        let e_today = s_today + 1200;
+        assert_eq!(
+            resolve_offline_log_target_date(Some((s_today, e_today)), false, demo_today, today),
+            today
+        );
+
+        // Valid span from yesterday (e.g. just after midnight return) -> resolves to yesterday
+        let s_yest = local_day_start_unix(yesterday) + 23 * 3600 + 30 * 60;
+        let e_yest = s_yest + 1200;
+        assert_eq!(
+            resolve_offline_log_target_date(Some((s_yest, e_yest)), false, demo_today, today),
+            yesterday
+        );
+
+        // Missing or invalid (e <= s) span -> defaults to today
+        assert_eq!(
+            resolve_offline_log_target_date(None, false, demo_today, today),
+            today
+        );
+        assert_eq!(
+            resolve_offline_log_target_date(Some((s_today, s_today)), false, demo_today, today),
+            today
+        );
+
+        // Demo mode always anchors on demo_today
+        assert_eq!(
+            resolve_offline_log_target_date(Some((s_today, e_today)), true, demo_today, today),
+            demo_today
+        );
+    }
+
+    #[test]
+    fn privacy_transition_closes_and_wipes_sensitive_editors_while_keeping_search_open() {
+        let dummy_rect = rect_f(10.0, 10.0, 190.0, 22.0);
+        let mut ui = PanelUiState::default();
+        ui.seg_note_open = true;
+        ui.seg_note_label = "10:00–10:30 · Edge · secret.corp".into();
+        ui.seg_note_text = "Confidential salary review".into();
+        ui.seg_note_edit_rect = Some(dummy_rect);
+        ui.seg_note_card_bounds = Some(dummy_rect);
+        ui.rule_editor_open = true;
+        ui.rule_editor_pattern = "internal.corp.dev".into();
+        ui.rule_editor_edit_rect = Some(dummy_rect);
+        ui.cat_editor_open = true;
+        ui.cat_editor_id = Some("custom_1".into());
+        ui.offline_log_open = true;
+        ui.offline_log_title = "Board meeting".into();
+        ui.offline_log_edit_rect = Some(dummy_rect);
+        ui.offline_log_card_bounds = Some(dummy_rect);
+        ui.cat_picker = Some(CategoryPickerState {
+            target: CategoryPickerTarget::Project("secret-proj".into()),
+            anchor: dummy_rect,
+            current_cat_id: "engineering".into(),
+        });
+        ui.search_open = true;
+        ui.search_query = "rust".into();
+        ui.search_hits.push(SearchHit {
+            date: "2026-12-09".into(),
+            start_unix: 100,
+            end_unix: 400,
+            duration_secs: 300,
+            app: "Code.exe".into(),
+            display_name: "VS Code".into(),
+            domain: None,
+            project: Some("secret-proj".into()),
+            title: "secret.rs".into(),
+            note: Some("raw note".into()),
+            is_manual: false,
+        });
+
+        apply_privacy_transition_to_ui(&mut ui, true);
+
+        assert!(!ui.seg_note_open);
+        assert!(ui.seg_note_text.is_empty());
+        assert!(ui.seg_note_label.is_empty());
+        assert!(ui.seg_note_edit_rect.is_none());
+        assert!(!ui.rule_editor_open);
+        assert!(ui.rule_editor_pattern.is_empty());
+        assert!(ui.rule_editor_edit_rect.is_none());
+        assert!(!ui.cat_editor_open);
+        assert!(ui.cat_editor_id.is_none());
+        assert!(!ui.offline_log_open);
+        assert!(ui.offline_log_title.is_empty());
+        assert!(ui.cat_picker.is_none());
+        assert!(ui.search_open, "search overlay stays open so host re-runs redacted search");
+
+        // When search is closed on privacy change, stale hits must also be cleared
+        ui.search_open = false;
+        apply_privacy_transition_to_ui(&mut ui, true);
+        assert!(ui.search_hits.is_empty());
+    }
 }

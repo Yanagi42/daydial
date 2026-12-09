@@ -202,6 +202,7 @@ where
     let mut note_arg: Option<String> = None;
     let mut offline_from: Option<i64> = None;
     let mut offline_to: Option<i64> = None;
+    let mut explicit_subcommand = false;
 
     let mut args = iter.into_iter().map(Into::into).peekable();
     while let Some(arg) = args.next() {
@@ -535,44 +536,51 @@ where
                     offline_to = v.parse::<i64>().ok();
                 }
             }
-            "today" => {
+            "today" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Today);
-                }
-            "summary" => {
+                explicit_subcommand = true;
+            }
+            "summary" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Summary { days: summary_days });
-                }
-            "report" => {
+                explicit_subcommand = true;
+            }
+            "report" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Report {
                     scope: ReportScope::Daily,
                     verbosity: ReportVerbosity::Compact,
                     copy: false,
                     out: None,
                 });
-                }
-            "status" => {
+                explicit_subcommand = true;
+            }
+            "status" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Status);
-                }
-            "export" => {
+                explicit_subcommand = true;
+            }
+            "export" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Export {
                     format: ExportFormat::Json,
                     scope: ReportScope::Daily,
                     out: None,
                 });
-                }
-            "search" => {
+                explicit_subcommand = true;
+            }
+            "search" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Search {
                     query: String::new(),
                     days: 30,
                 });
-                }
-            "purge" => {
+                explicit_subcommand = true;
+            }
+            "purge" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Purge {
                     app: None,
                     date: None,
                     before_days: None,
                 });
-                }
-            "log" | "add" => {
+                explicit_subcommand = true;
+            }
+            "log" | "add" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Log {
                     title: String::new(),
                     from_hhmm: None,
@@ -582,8 +590,9 @@ where
                     project: None,
                     note: None,
                 });
+                explicit_subcommand = true;
             }
-            "annotate" | "note" => {
+            "annotate" | "note" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Annotate {
                     from_hhmm: None,
                     to_hhmm: None,
@@ -591,10 +600,12 @@ where
                     project: None,
                     note: None,
                 });
+                explicit_subcommand = true;
             }
-            "doctor" => {
+            "doctor" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Doctor);
-                }
+                explicit_subcommand = true;
+            }
             other => {
                 if !other.starts_with('-') {
                     if matches!(opts.mode, RunMode::Cli(CliCommand::Search { .. })) {
@@ -1645,6 +1656,13 @@ fn run_log(
     project: Option<&str>,
     note: Option<&str>,
 ) -> i32 {
+    if opts.demo {
+        let _ = writeln!(
+            std::io::stderr(),
+            "daydial log: cannot write offline activity in --demo mode (demo mode is read-only)"
+        );
+        return 2;
+    }
     let clean_title = title.trim();
     if clean_title.is_empty() {
         let _ = writeln!(
@@ -1775,6 +1793,13 @@ fn run_annotate(
     project: Option<&str>,
     note: Option<&str>,
 ) -> i32 {
+    if opts.demo {
+        let _ = writeln!(
+            std::io::stderr(),
+            "daydial annotate: cannot write segment annotations in --demo mode (demo mode is read-only)"
+        );
+        return 2;
+    }
     let (Some(f), Some(t)) = (from_hhmm, to_hhmm) else {
         let _ = writeln!(
             std::io::stderr(),
@@ -1867,6 +1892,13 @@ fn run_purge(
     date: Option<NaiveDate>,
     before_days: Option<u32>,
 ) -> i32 {
+    if opts.demo {
+        let _ = writeln!(
+            std::io::stderr(),
+            "daydial purge: cannot delete local data in --demo mode (demo mode is read-only)"
+        );
+        return 2;
+    }
     if app.is_none() && date.is_none() && before_days.is_none() {
         let _ = writeln!(
             std::io::stderr(),
@@ -2494,6 +2526,133 @@ mod tests {
         );
         let json_text = std::fs::read_to_string(&json_path).unwrap();
         assert!(json_text.contains("\"active_secs\": 2700"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_positional_args_do_not_collide_with_subcommand_keywords() {
+        let log_opts = parse_args_from([
+            "log",
+            "Meeting",
+            "note",
+            "report",
+            "status",
+            "today",
+            "--from",
+            "10:00",
+            "--to",
+            "10:30",
+        ]);
+        assert_eq!(
+            log_opts.mode,
+            RunMode::Cli(CliCommand::Log {
+                title: "Meeting note report status today".into(),
+                from_hhmm: Some("10:00".into()),
+                to_hhmm: Some("10:30".into()),
+                mins: None,
+                category: None,
+                project: None,
+                note: None,
+            })
+        );
+
+        let search_opts = parse_args_from([
+            "search",
+            "status",
+            "report",
+            "note",
+            "today",
+            "--days",
+            "14",
+        ]);
+        assert_eq!(
+            search_opts.mode,
+            RunMode::Cli(CliCommand::Search {
+                query: "status report note today".into(),
+                days: 14,
+            })
+        );
+
+        // Leading flags before the subcommand still parse the subcommand cleanly
+        let flagged_search = parse_args_from(["--demo", "search", "log", "doctor"]);
+        assert!(flagged_search.demo);
+        assert_eq!(
+            flagged_search.mode,
+            RunMode::Cli(CliCommand::Search {
+                query: "log doctor".into(),
+                days: 30,
+            })
+        );
+    }
+
+    #[test]
+    fn cli_demo_mode_rejects_log_annotate_and_purge_without_touching_disk() {
+        let tmp = std::env::temp_dir().join(format!("daydial-cli-demo-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = DataStore::new(DataDir::resolve(Some(tmp.clone()), false));
+        let d = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let d0 = local_day_start_unix(d);
+        store
+            .append_segments(&[ActivitySegment {
+                v: 1,
+                s: d0 + 36_000,
+                e: d0 + 37_200,
+                app: "Code.exe".into(),
+                name: "VS Code".into(),
+                title: "main.rs".into(),
+                proj: Some("daydial".into()),
+                dom: None,
+                src: None,
+                cat: Some(Category::Engineering),
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: daydial_core::model::SegmentState::Active,
+            }])
+            .expect("seed segment");
+
+        let mut opts = AppOptions::default();
+        opts.demo = true;
+        opts.date = Some(d);
+        opts.data_dir = Some(tmp.clone());
+
+        assert_ne!(
+            run_log(
+                &opts,
+                "Offline Demo Meeting",
+                Some("14:00"),
+                Some("14:30"),
+                None,
+                Some("media_meeting"),
+                None,
+                None
+            ),
+            0
+        );
+        assert_ne!(
+            run_annotate(
+                &opts,
+                Some("10:00"),
+                Some("10:20"),
+                Some("engineering"),
+                None,
+                Some("should not save")
+            ),
+            0
+        );
+        assert_ne!(run_purge(&opts, Some("Code.exe"), Some(d), Some(0)), 0);
+
+        // Disk state must remain completely untouched
+        assert!(
+            !store.dir().annotation_file_for(d).exists(),
+            "--demo must never create annotations file"
+        );
+        assert_eq!(
+            store.read_day_segments(d).expect("read segments").len(),
+            1,
+            "--demo purge must never delete real segments"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

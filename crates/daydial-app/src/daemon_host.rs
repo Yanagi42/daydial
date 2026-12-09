@@ -711,6 +711,60 @@ fn with_daemon<R>(f: impl FnOnce(&mut DaemonState) -> R) -> Option<R> {
     })
 }
 
+/// Finishes an active left-button press/drag on the floating capsule and releases Win32 mouse
+/// capture strictly AFTER `finish_drag` has cleared `drag.active`.
+///
+/// Win32 `ReleaseCapture()` synchronously dispatches `WM_CAPTURECHANGED` before returning; calling
+/// it before `finish_drag` would re-enter `WM_CAPTURECHANGED` and cancel the click/drag early.
+fn complete_capsule_left_button_up<T>(
+    finish_drag: impl FnOnce() -> (bool, Option<T>),
+    release_capture: impl FnOnce(),
+) -> Option<T> {
+    let (was_active, outcome) = finish_drag();
+    if was_active {
+        release_capture();
+    }
+    outcome
+}
+
+/// Persists `config` to disk ONLY when `demo == false` (reconciling `config.autostart`
+/// against OS startup state first). Returns `true` iff disk persistence ran.
+fn persist_daemon_config_if_allowed(
+    demo: bool,
+    store: &DataStore,
+    config: &mut AppConfig,
+    read_autostart: impl FnOnce() -> bool,
+) -> bool {
+    if demo {
+        return false;
+    }
+    config.autostart = read_autostart();
+    let _ = store.save_config(config);
+    true
+}
+
+/// Toggles autostart state: in `--demo` mode updates only in-memory preview state with zero
+/// HKCU registry or `config.json` writes; in normal mode writes the OS Run entry first.
+/// Returns `true` iff OS autostart was modified and config should be saved/broadcast.
+fn toggle_daemon_autostart_if_allowed(
+    demo: bool,
+    config: &mut AppConfig,
+    read_autostart: impl FnOnce() -> bool,
+    write_autostart: impl FnOnce(bool) -> bool,
+) -> bool {
+    if demo {
+        config.autostart = !config.autostart;
+        return false;
+    }
+    let next = !read_autostart();
+    if write_autostart(next) {
+        config.autostart = next;
+        true
+    } else {
+        false
+    }
+}
+
 /// Runs the native context menu strictly OUTSIDE the `DAEMON` `RefCell` borrow so
 /// re-entrant Win32 messages (`WM_TIMER`, `WM_APP_COLLECTOR_EVENT`, `WM_MOUSEMOVE`)
 /// arriving inside `TrackPopupMenu`'s modal loop can never panic across FFI.
@@ -733,7 +787,11 @@ fn show_context_menu_outside_borrow() {
             ContextMenuState {
                 theme_mode: d.config.theme,
                 privacy_mode: d.config.privacy_mode,
-                autostart: is_autostart_enabled(),
+                autostart: if d.demo {
+                    d.config.autostart
+                } else {
+                    is_autostart_enabled()
+                },
                 paused: d.capsule.tracking_paused,
                 pause_remaining_secs: pause_rem,
                 timer_phase: d.focus_timer.phase,
@@ -1314,9 +1372,14 @@ impl DaemonState {
     }
 
     fn save_config_and_broadcast(&mut self) {
-        self.config.autostart = is_autostart_enabled();
-        let _ = self.store.save_config(&self.config);
-        broadcast_config_sync(self.hwnd);
+        if persist_daemon_config_if_allowed(
+            self.demo,
+            &self.store,
+            &mut self.config,
+            is_autostart_enabled,
+        ) {
+            broadcast_config_sync(self.hwnd);
+        }
     }
 
     fn handle_menu_action(&mut self, action: CapsuleAction) {
@@ -1461,9 +1524,12 @@ impl DaemonState {
                 self.sync_visibility_and_topmost();
             }
             CapsuleAction::ToggleAutostart => {
-                let next = !is_autostart_enabled();
-                if set_autostart_enabled(next) {
-                    self.config.autostart = next;
+                if toggle_daemon_autostart_if_allowed(
+                    self.demo,
+                    &mut self.config,
+                    is_autostart_enabled,
+                    set_autostart_enabled,
+                ) {
                     self.save_config_and_broadcast();
                 }
             }
@@ -1534,7 +1600,9 @@ impl DaemonState {
                 }
             }
             CapsuleAction::OpenDataDir => {
-                let _ = self.store.ensure_dirs();
+                if !self.demo {
+                    let _ = self.store.ensure_dirs();
+                }
                 open_folder_in_explorer(&self.store.dir().root);
             }
             CapsuleAction::Quit => unsafe {
@@ -1713,6 +1781,9 @@ unsafe extern "system" fn capsule_wndproc(
         }
         WM_APP_SYNC_CONFIG => {
             with_daemon(|d| {
+                if d.demo {
+                    return;
+                }
                 d.config = d.store.load_config_synced(is_autostart_enabled());
                 if let Some(c) = &d.collector {
                     c.reload_config(d.config.clone());
@@ -1823,7 +1894,7 @@ unsafe extern "system" fn capsule_wndproc(
                     }
                     return;
                 }
-                let frozen = d.drag.dragging || d.menu_open;
+                let frozen = d.drag.active || d.menu_open;
                 if d.top_auto_hide.poll_should_collapse(
                     (pt.x, pt.y),
                     mon_top,
@@ -1996,56 +2067,84 @@ unsafe extern "system" fn capsule_wndproc(
         WM_LBUTTONDOWN => {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetCapture(hwnd);
-            with_daemon(|d| {
+            let began = with_daemon(|d| {
                 d.hide_tooltip();
                 d.monitors = get_monitors();
                 d.drag.begin((pt.x, pt.y), d.pos);
-            });
+                true
+            })
+            .unwrap_or(false);
+            if began {
+                // SAFETY: `hwnd` is the live window handle passed into `capsule_wndproc` by
+                // Win32; called outside any `DAEMON` `RefCell` borrow so any synchronous
+                // `WM_CAPTURECHANGED` sent to a prior capture owner cannot conflict with `DAEMON`.
+                let _ = SetCapture(hwnd);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
-            let clicked = with_daemon(|d| {
-                let (pw, ph) = d.renderer.last_px_size();
-                let cx = d.pos.0 + pw / 2;
-                let cy = d.pos.1 + ph / 2;
-                let (drop_idx, drop_mon) = monitor_index_and_desc_for_point(cx, cy);
-                let drop_dpi = dpi_for_point(cx, cy).max(96.0);
-                if (drop_dpi - d.dpi).abs() > 0.5 {
-                    d.dpi = drop_dpi;
-                    d.top_auto_hide.expanded_px_size = (0, 0);
-                }
-                let scale = (d.dpi / 96.0).max(1.0);
-                let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
-                match d.drag.finish(drop_mon.work, d.pos, pw, ph, shadow_px, scale) {
-                    DragReleaseOutcome::Clicked => Some(d.spawn_args(DashboardTab::Today)),
-                    DragReleaseOutcome::Moved {
-                        snapped_anchor,
-                        custom_pos,
-                    } => {
-                        d.config.capsule.monitor_index = drop_idx;
-                        if let Some(anchor) = snapped_anchor {
-                            d.config.capsule.dock_anchor = anchor;
-                            d.config.capsule.custom_pos = None;
-                        } else {
-                            d.config.capsule.custom_pos = custom_pos;
+            let clicked = complete_capsule_left_button_up(
+                || {
+                    with_daemon(|d| {
+                        if !d.drag.active {
+                            return (false, None);
                         }
-                        if !d.is_top_auto_hide_active() {
-                            d.top_auto_hide.reset();
-                            d.stop_top_auto_hide_timer();
-                        } else {
-                            d.top_auto_hide.expand();
-                            d.sync_top_auto_hide_timer();
+                        let (pw, ph) = d.renderer.last_px_size();
+                        let cx = d.pos.0 + pw / 2;
+                        let cy = d.pos.1 + ph / 2;
+                        let (drop_idx, drop_mon) = monitor_index_and_desc_for_point(cx, cy);
+                        let drop_dpi = dpi_for_point(cx, cy).max(96.0);
+                        if (drop_dpi - d.dpi).abs() > 0.5 {
+                            d.dpi = drop_dpi;
+                            d.top_auto_hide.expanded_px_size = (0, 0);
                         }
-                        d.save_config_and_broadcast();
-                        d.redraw_capsule();
-                        None
-                    }
-                    DragReleaseOutcome::None => None,
-                }
-            })
-            .flatten();
+                        let scale = (d.dpi / 96.0).max(1.0);
+                        let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
+                        let clicked = match d.drag.finish(
+                            drop_mon.work,
+                            d.pos,
+                            pw,
+                            ph,
+                            shadow_px,
+                            scale,
+                        ) {
+                            DragReleaseOutcome::Clicked => Some(d.spawn_args(DashboardTab::Today)),
+                            DragReleaseOutcome::Moved {
+                                snapped_anchor,
+                                custom_pos,
+                            } => {
+                                d.config.capsule.monitor_index = drop_idx;
+                                if let Some(anchor) = snapped_anchor {
+                                    d.config.capsule.dock_anchor = anchor;
+                                    d.config.capsule.custom_pos = None;
+                                } else {
+                                    d.config.capsule.custom_pos = custom_pos;
+                                }
+                                if !d.is_top_auto_hide_active() {
+                                    d.top_auto_hide.reset();
+                                    d.stop_top_auto_hide_timer();
+                                } else {
+                                    d.top_auto_hide.expand();
+                                    d.sync_top_auto_hide_timer();
+                                }
+                                d.save_config_and_broadcast();
+                                d.redraw_capsule();
+                                None
+                            }
+                            DragReleaseOutcome::None => None,
+                        };
+                        (true, clicked)
+                    })
+                    .unwrap_or((false, None))
+                },
+                || {
+                    // SAFETY: `ReleaseCapture` takes no pointer arguments and runs strictly after
+                    // `with_daemon` released its `RefCell` borrow and `d.drag.finish` cleared
+                    // `d.drag.active`, so synchronous `WM_CAPTURECHANGED` re-entry is safe and
+                    // observes `!d.drag.active`.
+                    let _ = ReleaseCapture();
+                },
+            );
             if let Some(args) = clicked {
                 let _ = toggle_panel(&args);
             }
@@ -2882,5 +2981,307 @@ mod tests {
         timer.start_focus(25, now);
         format_tray_tip_into(&mut buf, &cap, &timer, false, now);
         assert_eq!(buf, "DayDial · 专注剩余 25:00 · 今日 1h 54m (深度 1h 01m)");
+    }
+
+    #[test]
+    fn win32_lbuttonup_click_and_drag_survive_synchronous_wm_capturechanged() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, UnregisterClassW};
+
+        #[derive(Default)]
+        struct Harness {
+            drag: CapsuleDragTracker,
+            pos: (i32, i32),
+            last_outcome: Option<DragReleaseOutcome>,
+            capture_changed_count: u32,
+            canceled_count: u32,
+        }
+
+        thread_local! {
+            static HARNESS: RefCell<Harness> = RefCell::new(Harness::default());
+        }
+
+        const TEST_WORK: RECT = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+
+        // SAFETY: Registered solely on this test thread as a `WNDPROC` for our temporary test
+        // window; all mutable access goes through `HARNESS.try_borrow_mut()` and is released before
+        // invoking Win32 APIs (`SetCapture` / `ReleaseCapture`) that can synchronously re-enter.
+        unsafe extern "system" fn test_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_LBUTTONDOWN => {
+                    let began = HARNESS.with(|cell| {
+                        let Ok(mut h) = cell.try_borrow_mut() else {
+                            return false;
+                        };
+                        h.last_outcome = None;
+                        let pos = h.pos;
+                        h.drag.begin((500, 500), pos);
+                        true
+                    });
+                    if began {
+                        // SAFETY: `hwnd` is the live test window handle passed into `test_wndproc`
+                        // by Win32; `HARNESS`'s `RefCell` borrow has already been released so any
+                        // synchronous `WM_CAPTURECHANGED` cannot conflict.
+                        let _ = SetCapture(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let outcome = complete_capsule_left_button_up(
+                        || {
+                            HARNESS.with(|cell| {
+                                let Ok(mut h) = cell.try_borrow_mut() else {
+                                    return (false, None);
+                                };
+                                if !h.drag.active {
+                                    return (false, None);
+                                }
+                                let pos = h.pos;
+                                let out = h.drag.finish(TEST_WORK, pos, 260, 52, 10, 1.0);
+                                (true, Some(out))
+                            })
+                        },
+                        || {
+                            // SAFETY: `ReleaseCapture` takes no pointer arguments and runs strictly
+                            // after `HARNESS`'s `RefCell` borrow is released and `drag.finish`
+                            // cleared `drag.active`, so synchronous `WM_CAPTURECHANGED` re-entry is
+                            // safe and observes `!h.drag.active`.
+                            let _ = ReleaseCapture();
+                        },
+                    );
+                    HARNESS.with(|cell| {
+                        if let Ok(mut h) = cell.try_borrow_mut() {
+                            h.last_outcome = outcome;
+                        }
+                    });
+                    LRESULT(0)
+                }
+                WM_CAPTURECHANGED => {
+                    HARNESS.with(|cell| {
+                        if let Ok(mut h) = cell.try_borrow_mut() {
+                            h.capture_changed_count += 1;
+                            if h.drag.active {
+                                h.drag.cancel();
+                                h.canceled_count += 1;
+                            }
+                        }
+                    });
+                    LRESULT(0)
+                }
+                // SAFETY: Forwards unhandled messages verbatim with the live `hwnd`, `msg`,
+                // `wparam`, and `lparam` passed into `test_wndproc` by Win32.
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+
+        struct TestWindowGuard {
+            hwnd: HWND,
+            hinst: HINSTANCE,
+            cls_wide: Vec<u16>,
+        }
+        impl Drop for TestWindowGuard {
+            fn drop(&mut self) {
+                // SAFETY: `hwnd` and `cls_wide` were created/registered by this guard on the
+                // current thread; `cls_wide` stays NUL-terminated for the duration of the call.
+                unsafe {
+                    if !self.hwnd.0.is_null() {
+                        let _ = DestroyWindow(self.hwnd);
+                    }
+                    let _ = UnregisterClassW(PCWSTR(self.cls_wide.as_ptr()), self.hinst);
+                }
+            }
+        }
+
+        let cls_name = format!("DayDialCaptureOrderTest_{}", std::process::id());
+        let cls_wide: Vec<u16> = cls_name.encode_utf16().chain(Some(0)).collect();
+
+        // SAFETY: Registers a unique window class strictly on this test thread and immediately
+        // wraps it in `TestWindowGuard` (with `hwnd: HWND::default()`) so even if `CreateWindowExW`
+        // fails or panics below, `Drop` still calls `UnregisterClassW` cleanly.
+        let mut guard = unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module handle").into();
+            let cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(test_wndproc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(cls_wide.as_ptr()),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassExW(&cls), 0, "RegisterClassExW must succeed");
+            TestWindowGuard {
+                hwnd: HWND::default(),
+                hinst,
+                cls_wide,
+            }
+        };
+        // SAFETY: `guard.cls_wide` is registered on this thread and remains live and NUL-terminated
+        // inside `guard`; creates an off-screen 1×1 non-activating popup window destroyed on `Drop`.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(guard.cls_wide.as_ptr()),
+                w!(""),
+                WS_POPUP,
+                -32_000,
+                -32_000,
+                1,
+                1,
+                None,
+                None,
+                guard.hinst,
+                None,
+            )
+            .expect("CreateWindowExW must succeed");
+            guard.hwnd = hwnd;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        // 1) Pure click: WM_LBUTTONDOWN -> WM_LBUTTONUP must produce Clicked even though Win32
+        //    ReleaseCapture() synchronously fires WM_CAPTURECHANGED.
+        HARNESS.with(|cell| {
+            let mut h = cell.borrow_mut();
+            *h = Harness {
+                pos: (400, 400),
+                ..Default::default()
+            };
+        });
+        // SAFETY: `guard.hwnd` is a live window created on this thread.
+        unsafe {
+            let _ = SendMessageW(guard.hwnd, WM_LBUTTONDOWN, WPARAM(0), LPARAM(0));
+            assert_eq!(GetCapture(), guard.hwnd, "SetCapture must own capture on down");
+            let _ = SendMessageW(guard.hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+            assert_ne!(GetCapture(), guard.hwnd, "ReleaseCapture must release capture on up");
+        }
+        HARNESS.with(|cell| {
+            let h = cell.borrow();
+            assert_eq!(h.last_outcome, Some(DragReleaseOutcome::Clicked));
+            assert_eq!(
+                h.capture_changed_count, 1,
+                "ReleaseCapture must synchronously deliver WM_CAPTURECHANGED"
+            );
+            assert_eq!(h.canceled_count, 0, "normal click release must not be canceled");
+            assert!(!h.drag.active);
+        });
+
+        // 2) Drag release: moving beyond 4px then releasing must still produce Moved (snap to TopCenter).
+        HARNESS.with(|cell| {
+            let mut h = cell.borrow_mut();
+            h.pos = (400, 400);
+            h.last_outcome = None;
+        });
+        // SAFETY: `guard.hwnd` is a live window created on this thread.
+        unsafe {
+            let _ = SendMessageW(guard.hwnd, WM_LBUTTONDOWN, WPARAM(0), LPARAM(0));
+        }
+        HARNESS.with(|cell| {
+            let mut h = cell.borrow_mut();
+            assert!(h.drag.update((960, 10)).is_some());
+            h.pos = (830, -4);
+        });
+        // SAFETY: `guard.hwnd` is a live window created on this thread.
+        unsafe {
+            let _ = SendMessageW(guard.hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+            assert_ne!(GetCapture(), guard.hwnd);
+        }
+        HARNESS.with(|cell| {
+            let h = cell.borrow();
+            assert_eq!(
+                h.last_outcome,
+                Some(DragReleaseOutcome::Moved {
+                    snapped_anchor: Some(DockAnchor::TopCenter),
+                    custom_pos: None,
+                })
+            );
+            assert_eq!(h.capture_changed_count, 2);
+            assert_eq!(h.canceled_count, 0, "normal drag release must not be canceled");
+            assert!(!h.drag.active);
+        });
+
+        // 3) External capture interruption (e.g. Alt+Tab / modal dialog stealing capture before up):
+        //    WM_CAPTURECHANGED must cancel drag and any stray WM_LBUTTONUP afterwards is a no-op.
+        // SAFETY: `guard.hwnd` is a live window created on this thread.
+        unsafe {
+            let _ = SendMessageW(guard.hwnd, WM_LBUTTONDOWN, WPARAM(0), LPARAM(0));
+            assert_eq!(GetCapture(), guard.hwnd);
+            let _ = ReleaseCapture();
+        }
+        HARNESS.with(|cell| {
+            let h = cell.borrow();
+            assert_eq!(h.capture_changed_count, 3);
+            assert_eq!(h.canceled_count, 1, "external capture loss must cancel drag");
+            assert!(!h.drag.active);
+        });
+        // SAFETY: `guard.hwnd` is a live window created on this thread.
+        unsafe {
+            let _ = SendMessageW(guard.hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+        }
+        HARNESS.with(|cell| {
+            let h = cell.borrow();
+            assert_eq!(h.last_outcome, None, "stray WM_LBUTTONUP after cancel must be ignored");
+            assert_eq!(h.capture_changed_count, 3);
+        });
+
+        drop(guard);
+    }
+
+    #[test]
+    fn demo_mode_guards_daemon_config_and_autostart_writes() {
+        let tmp = std::env::temp_dir().join(format!("daydial-daemon-demo-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = DataStore::new(DataDir::resolve(Some(tmp.clone()), false));
+
+        // 1. Demo mode: never writes config.json and never writes OS autostart registry
+        let mut cfg = AppConfig::default();
+        cfg.privacy_mode = true;
+        assert!(!persist_daemon_config_if_allowed(true, &store, &mut cfg, || {
+            panic!("demo mode must not query OS autostart when saving")
+        }));
+        assert!(!store.dir().config_path().exists());
+
+        assert!(!cfg.autostart);
+        let toggled = toggle_daemon_autostart_if_allowed(
+            true,
+            &mut cfg,
+            || panic!("demo mode must not read OS autostart"),
+            |_| panic!("demo mode must not write OS autostart"),
+        );
+        assert!(!toggled);
+        assert!(cfg.autostart, "demo mode still toggles in-memory preview flag");
+        assert!(!store.dir().config_path().exists());
+
+        // 2. Non-demo mode: writes OS autostart and persists config.json
+        let mut reg_written: Option<bool> = None;
+        let toggled_live = toggle_daemon_autostart_if_allowed(
+            false,
+            &mut cfg,
+            || false,
+            |next| {
+                reg_written = Some(next);
+                true
+            },
+        );
+        assert!(toggled_live);
+        assert_eq!(reg_written, Some(true));
+        assert!(cfg.autostart);
+
+        assert!(persist_daemon_config_if_allowed(false, &store, &mut cfg, || true));
+        assert!(store.dir().config_path().exists());
+        let saved = store.load_config();
+        assert!(saved.privacy_mode);
+        assert!(saved.autostart);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

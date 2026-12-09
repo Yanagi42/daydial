@@ -18,6 +18,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::panic::PanicHookInfo;
 use std::path::Path;
+use std::sync::Mutex;
 
 use chrono::Local;
 use daydial_core::storage::DataDir;
@@ -28,10 +29,13 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 use cli::{parse_args, AppOptions, RunMode};
 
 const CRASH_LOG_MAX_BYTES: u64 = 64 * 1024;
+static CRASH_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Appends a formatted crash entry to `<dir>/crash.log` with simple single-generation
-/// rotation (`crash.log` -> `crash.log.1` when exceeding 64 KiB).
+/// rotation (`crash.log` -> `crash.log.1` when exceeding 64 KiB), serialized by
+/// `CRASH_LOG_LOCK` so concurrent panics across threads never interleave or corrupt rotation.
 fn append_rolling_crash_log(dir: &Path, entry: &str) -> std::io::Result<std::path::PathBuf> {
+    let _guard = CRASH_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all(dir)?;
     let log_path = dir.join("crash.log");
     if let Ok(meta) = fs::metadata(&log_path) {
@@ -77,12 +81,18 @@ fn format_panic_entry(info: &PanicHookInfo<'_>, backtrace: &Backtrace) -> String
     )
 }
 
+/// Returns `true` only for interactive GUI sessions that should surface a crash `MessageBoxW`.
+/// Headless `--no-ui`, `--self-test`, `--capture`, and CLI invocations stay strictly non-blocking.
+fn should_show_crash_dialog(opts: &AppOptions) -> bool {
+    matches!(opts.mode, RunMode::Daemon | RunMode::Panel) && !opts.no_ui
+}
+
 /// Installs a zero-steady-state-overhead panic hook writing rolling `<data_dir>/crash.log`
 /// and showing a `user32.dll` `MessageBoxW` only for interactive GUI modes (never in
-/// `--self-test`, `--capture`, or CLI invocations).
+/// `--no-ui`, `--self-test`, `--capture`, or CLI invocations).
 fn install_panic_hook(opts: &AppOptions) {
     let crash_dir = DataDir::resolve(opts.data_dir.clone(), opts.portable).root;
-    let show_dialog = matches!(opts.mode, RunMode::Daemon | RunMode::Panel);
+    let show_dialog = should_show_crash_dialog(opts);
     std::panic::set_hook(Box::new(move |info| {
         let bt = Backtrace::force_capture();
         let entry = format_panic_entry(info, &bt);
@@ -172,6 +182,64 @@ mod tests {
 
         assert!(tmp.join("crash.log.1").exists());
         assert_eq!(fs::read_to_string(&p1).unwrap(), "after rotation\n");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn crash_dialog_suppressed_for_no_ui_and_non_gui_modes() {
+        let mut opts = AppOptions::default();
+        opts.mode = RunMode::Daemon;
+        assert!(should_show_crash_dialog(&opts));
+
+        opts.no_ui = true;
+        assert!(!should_show_crash_dialog(&opts));
+
+        opts.mode = RunMode::Panel;
+        assert!(!should_show_crash_dialog(&opts));
+
+        opts.no_ui = false;
+        assert!(should_show_crash_dialog(&opts));
+
+        opts.mode = RunMode::SelfTest;
+        assert!(!should_show_crash_dialog(&opts));
+
+        opts.mode = RunMode::Capture;
+        assert!(!should_show_crash_dialog(&opts));
+
+        opts.mode = RunMode::Help;
+        assert!(!should_show_crash_dialog(&opts));
+    }
+
+    #[test]
+    fn rolling_crash_log_serializes_concurrent_writes_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("daydial-crashlog-mt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let dir = tmp.clone();
+                std::thread::spawn(move || {
+                    for j in 0..8 {
+                        let line = format!("thread-{i}-entry-{j}\n");
+                        append_rolling_crash_log(&dir, &line).expect("concurrent crash write");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join writer thread");
+        }
+
+        let content = fs::read_to_string(tmp.join("crash.log")).expect("read crash.log");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 32);
+        for i in 0..4 {
+            for j in 0..8 {
+                let expected = format!("thread-{i}-entry-{j}");
+                assert!(lines.contains(&expected.as_str()), "missing {expected}");
+            }
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

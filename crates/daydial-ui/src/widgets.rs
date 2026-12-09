@@ -442,6 +442,7 @@ pub struct PanelUiState {
     pub rule_cat_filter: Option<Category>,
     pub rule_distraction_only: bool,
     pub rule_editor_open: bool,
+    pub rule_editor_edit_id: Option<String>,
     pub rule_editor_pattern: String,
     pub rule_editor_cat: Category,
     pub rule_editor_cat_id: Option<String>,
@@ -539,6 +540,7 @@ impl Default for PanelUiState {
             rule_cat_filter: None,
             rule_distraction_only: false,
             rule_editor_open: false,
+            rule_editor_edit_id: None,
             rule_editor_pattern: String::new(),
             rule_editor_cat: Category::Engineering,
             rule_editor_cat_id: None,
@@ -670,8 +672,30 @@ impl PanelUiState {
         self.cat_picker_bounds = None;
     }
 
+    /// Closes and clears editors that may hold sensitive plaintext (segment notes, custom rule
+    /// patterns, category names, offline titles) while leaving the `Ctrl+F` search overlay intact
+    /// so it can be re-rendered in redacted Privacy Mode.
+    pub fn close_sensitive_editors(&mut self) {
+        self.rule_editor_open = false;
+        self.rule_editor_edit_id = None;
+        self.rule_editor_pattern.clear();
+        self.cat_editor_open = false;
+        self.cat_editor_id = None;
+        self.rule_editor_edit_rect = None;
+        self.offline_log_open = false;
+        self.offline_log_title.clear();
+        self.offline_log_edit_rect = None;
+        self.offline_log_card_bounds = None;
+        self.seg_note_open = false;
+        self.seg_note_label.clear();
+        self.seg_note_text.clear();
+        self.seg_note_edit_rect = None;
+        self.seg_note_card_bounds = None;
+    }
+
     pub fn close_inline_editors(&mut self) {
         self.rule_editor_open = false;
+        self.rule_editor_edit_id = None;
         self.cat_editor_open = false;
         self.cat_editor_id = None;
         self.rule_editor_edit_rect = None;

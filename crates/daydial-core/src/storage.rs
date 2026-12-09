@@ -1120,15 +1120,21 @@ impl DataStore {
     }
 }
 
-/// Permanently delete all recorded event segments for `date` (`events/YYYY-MM-DD.jsonl`)
-/// and invalidate its entry in `cache/daily_summaries.json` (plus any matching live segment).
-/// Returns the number of valid segments removed.
+/// Permanently delete all recorded event segments and manual annotations for `date`
+/// (`events/YYYY-MM-DD.jsonl` and `annotations/YYYY-MM-DD.jsonl`) and invalidate its entry in
+/// `cache/daily_summaries.json` (plus any matching live segment and recent away span).
+/// Returns the number of valid segments and annotations removed.
 pub fn purge_date(store: &DataStore, date: NaiveDate) -> io::Result<usize> {
     let path = store.dir().event_file_for(date);
     let date_str = date.format("%Y-%m-%d").to_string();
 
     let mut removed = match store.read_day_segments(date) {
         Ok(segs) => segs.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    removed += match store.read_day_annotations(date) {
+        Ok(anns) => anns.len(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e),
     };
@@ -1145,7 +1151,7 @@ pub fn purge_date(store: &DataStore, date: NaiveDate) -> io::Result<usize> {
         Err(e) => return Err(e),
     }
 
-    // Clear matching in-flight live segment so it doesn't resurrect the purged day
+    // Clear matching in-flight live segment and recent away prompt so they don't resurrect the purged day
     if let Some(mut live) = store.load_live_state() {
         if live.date == date_str {
             if live.current_segment.take().is_some() {
@@ -1156,6 +1162,7 @@ pub fn purge_date(store: &DataStore, date: NaiveDate) -> io::Result<usize> {
             live.today_longest_deep_secs = 0;
             live.today_switches = 0;
             live.today_focus_score = 0;
+            live.recent_away_span = None;
             let _ = store.save_live_state(&live);
         }
     }
@@ -1168,14 +1175,44 @@ pub fn purge_date(store: &DataStore, date: NaiveDate) -> io::Result<usize> {
     Ok(removed)
 }
 
+fn subtract_spans(span: (i64, i64), cuts: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut pieces = vec![span];
+    for &(cs, ce) in cuts {
+        if ce <= cs {
+            continue;
+        }
+        let mut next = Vec::with_capacity(pieces.len());
+        for (ps, pe) in pieces {
+            if pe <= cs || ps >= ce {
+                next.push((ps, pe));
+            } else {
+                if ps < cs {
+                    next.push((ps, cs));
+                }
+                if pe > ce {
+                    next.push((ce, pe));
+                }
+            }
+        }
+        pieces = next;
+        if pieces.is_empty() {
+            break;
+        }
+    }
+    pieces
+}
+
 /// Permanently remove all recorded segments belonging to `app_exe` (case-insensitive) across all
-/// daily JSONL files, rewriting modified files atomically and invalidating affected cache entries.
+/// daily JSONL files and linked manual annotations (`OfflineActivity` for `__offline__` and
+/// `SegmentOverride` spans overlapping purged segments), rewriting modified files atomically
+/// and invalidating affected cache entries.
 /// Returns `(files_modified, segments_removed)`.
 pub fn purge_app(store: &DataStore, app_exe: &str) -> io::Result<(usize, usize)> {
     let needle = app_exe.trim();
     if needle.is_empty() {
         return Ok((0, 0));
     }
+    let purging_offline = needle.eq_ignore_ascii_case(OFFLINE_APP_EXE);
 
     let dates = store.list_event_dates();
     let mut files_modified = 0usize;
@@ -1186,33 +1223,145 @@ pub fn purge_app(store: &DataStore, app_exe: &str) -> io::Result<(usize, usize)>
     for d in dates {
         let segs = store.read_day_segments(d)?;
         let before = segs.len();
-        let kept: Vec<ActivitySegment> = segs
-            .into_iter()
-            .filter(|s| !s.app.trim().eq_ignore_ascii_case(needle))
-            .collect();
-        let removed_here = before.saturating_sub(kept.len());
-        if removed_here == 0 {
+        let mut kept = Vec::with_capacity(before);
+        let mut removed_spans: Vec<(i64, i64)> = Vec::new();
+        for s in segs {
+            if s.app.trim().eq_ignore_ascii_case(needle) {
+                if s.e > s.s {
+                    removed_spans.push((s.s, s.e));
+                }
+            } else {
+                kept.push(s);
+            }
+        }
+        let removed_segs_here = before.saturating_sub(kept.len());
+
+        let anns = store.read_day_annotations(d)?;
+        if purging_offline {
+            for ann in &anns {
+                if let DayAnnotation::OfflineActivity { s, e, .. } = ann {
+                    if *e > *s {
+                        removed_spans.push((*s, *e));
+                    }
+                }
+            }
+        }
+
+        let mut kept_anns: Vec<DayAnnotation> = Vec::with_capacity(anns.len());
+        let mut removed_anns_here = 0usize;
+        let mut anns_modified = false;
+        if !anns.is_empty() {
+            for ann in anns {
+                match ann {
+                    DayAnnotation::OfflineActivity { .. } => {
+                        if purging_offline {
+                            removed_anns_here += 1;
+                            anns_modified = true;
+                        } else {
+                            kept_anns.push(ann);
+                        }
+                    }
+                    DayAnnotation::SegmentOverride {
+                        v,
+                        s,
+                        e,
+                        category,
+                        category_id,
+                        project,
+                        note,
+                        updated_at,
+                    } => {
+                        if removed_spans.is_empty() {
+                            kept_anns.push(DayAnnotation::SegmentOverride {
+                                v,
+                                s,
+                                e,
+                                category,
+                                category_id,
+                                project,
+                                note,
+                                updated_at,
+                            });
+                        } else {
+                            let pieces = subtract_spans((s, e), &removed_spans);
+                            if pieces.len() == 1 && pieces[0] == (s, e) {
+                                kept_anns.push(DayAnnotation::SegmentOverride {
+                                    v,
+                                    s,
+                                    e,
+                                    category,
+                                    category_id,
+                                    project,
+                                    note,
+                                    updated_at,
+                                });
+                            } else if pieces.is_empty() {
+                                removed_anns_here += 1;
+                                anns_modified = true;
+                            } else {
+                                anns_modified = true;
+                                for (ps, pe) in pieces {
+                                    kept_anns.push(DayAnnotation::SegmentOverride {
+                                        v,
+                                        s: ps,
+                                        e: pe,
+                                        category,
+                                        category_id: category_id.clone(),
+                                        project: project.clone(),
+                                        note: note.clone(),
+                                        updated_at,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if removed_segs_here == 0 && !anns_modified {
             continue;
         }
 
         files_modified += 1;
-        segments_removed += removed_here;
+        segments_removed += removed_segs_here + removed_anns_here;
 
-        let path = store.dir().event_file_for(d);
-        if kept.is_empty() {
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+        if removed_segs_here > 0 {
+            let path = store.dir().event_file_for(d);
+            if kept.is_empty() {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let mut buf = Vec::with_capacity(kept.len() * 128);
+                for seg in &kept {
+                    serde_json::to_writer(&mut buf, seg)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    buf.push(b'\n');
+                }
+                write_atomic(&path, &buf)?;
             }
-        } else {
-            let mut buf = Vec::with_capacity(kept.len() * 128);
-            for seg in &kept {
-                serde_json::to_writer(&mut buf, seg)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                buf.push(b'\n');
+        }
+
+        if anns_modified {
+            let ann_path = store.dir().annotation_file_for(d);
+            if kept_anns.is_empty() {
+                match fs::remove_file(&ann_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let mut buf = Vec::with_capacity(kept_anns.len() * 192);
+                for ann in &kept_anns {
+                    serde_json::to_writer(&mut buf, ann)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    buf.push(b'\n');
+                }
+                write_atomic(&ann_path, &buf)?;
             }
-            write_atomic(&path, &buf)?;
         }
 
         let ds = d.format("%Y-%m-%d").to_string();
@@ -2595,5 +2744,142 @@ mod tests {
         // purge_date removes annotation sidecar too
         store.purge_date(d1).unwrap();
         assert!(!store.dir().annotation_file_for(d1).exists());
+    }
+
+    #[test]
+    fn purge_date_and_purge_app_clean_annotations_and_recent_away_span() {
+        let tmp = TempDirGuard::new("purge_ann");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let d_only_ann = NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
+        let d_mix = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let s_only = local_day_start_unix(d_only_ann);
+        let s_mix = local_day_start_unix(d_mix);
+
+        // 1. Date with ONLY annotations (no events/ file) + live recent_away_span
+        store
+            .append_day_annotation(
+                d_only_ann,
+                &DayAnnotation::OfflineActivity {
+                    v: 1,
+                    id: "off-only-1".into(),
+                    s: s_only + 36_000,
+                    e: s_only + 37_800,
+                    title: "纯离线评审".into(),
+                    category: Category::MediaMeeting,
+                    category_id: Some("media_meeting".into()),
+                    project: None,
+                    note: None,
+                    created_at: s_only + 38_000,
+                },
+            )
+            .unwrap();
+        store
+            .save_live_state(&LiveState {
+                v: 1,
+                pid: 99,
+                updated_at: s_only + 39_000,
+                date: "2026-11-28".into(),
+                afk_state: AfkState::Active,
+                tracking_paused: false,
+                current_segment: None,
+                recent_away_span: Some((s_only + 36_000, s_only + 37_800)),
+                ..LiveState::default()
+            })
+            .unwrap();
+
+        let removed_only = purge_date(&store, d_only_ann).unwrap();
+        assert_eq!(removed_only, 1, "annotation-only day must report removed count");
+        assert!(!store.dir().annotation_file_for(d_only_ann).exists());
+        assert_eq!(store.load_live_state().unwrap().recent_away_span, None);
+
+        // 2. purge_app cleans linked SegmentOverride notes & OfflineActivity cleanly
+        store
+            .append_segments(&[
+                make_seg(s_mix + 36_000, s_mix + 39_600, "Code.exe", Some("daydial")),
+                make_seg(s_mix + 39_600, s_mix + 41_400, "WeChat.exe", None),
+            ])
+            .unwrap();
+        store
+            .append_day_annotation(
+                d_mix,
+                &DayAnnotation::SegmentOverride {
+                    v: 1,
+                    s: s_mix + 36_000,
+                    e: s_mix + 39_600,
+                    category: None,
+                    category_id: None,
+                    project: None,
+                    note: Some("keep-code-note".into()),
+                    updated_at: s_mix + 39_700,
+                },
+            )
+            .unwrap();
+        store
+            .append_day_annotation(
+                d_mix,
+                &DayAnnotation::SegmentOverride {
+                    v: 1,
+                    s: s_mix + 39_600,
+                    e: s_mix + 41_400,
+                    category: Some(Category::Engineering),
+                    category_id: Some("engineering".into()),
+                    project: None,
+                    note: Some("secret-wechat-note".into()),
+                    updated_at: s_mix + 41_500,
+                },
+            )
+            .unwrap();
+        store
+            .append_day_annotation(
+                d_mix,
+                &DayAnnotation::OfflineActivity {
+                    v: 1,
+                    id: "off-mix-1".into(),
+                    s: s_mix + 43_200,
+                    e: s_mix + 45_000,
+                    title: "线下白板".into(),
+                    category: Category::DesignWriting,
+                    category_id: Some("design_writing".into()),
+                    project: Some("daydial".into()),
+                    note: None,
+                    created_at: s_mix + 45_100,
+                },
+            )
+            .unwrap();
+        store
+            .append_day_annotation(
+                d_mix,
+                &DayAnnotation::SegmentOverride {
+                    v: 1,
+                    s: s_mix + 43_200,
+                    e: s_mix + 45_000,
+                    category: None,
+                    category_id: None,
+                    project: None,
+                    note: Some("offline-followup-note".into()),
+                    updated_at: s_mix + 45_200,
+                },
+            )
+            .unwrap();
+
+        // Purging WeChat.exe removes its raw segment AND its SegmentOverride note, preserving Code + offline
+        let (f_wc, n_wc) = purge_app(&store, "WeChat.exe").unwrap();
+        assert_eq!(f_wc, 1);
+        assert_eq!(n_wc, 2); // 1 raw segment + 1 SegmentOverride
+        let anns_after_wc = store.read_day_annotations(d_mix).unwrap();
+        let anns_json = serde_json::to_string(&anns_after_wc).unwrap();
+        assert!(!anns_json.contains("secret-wechat-note"));
+        assert!(anns_json.contains("keep-code-note"));
+        assert!(anns_json.contains("off-mix-1"));
+
+        // Purging __offline__ removes OfflineActivity AND its attached SegmentOverride note
+        let (f_off, n_off) = purge_app(&store, OFFLINE_APP_EXE).unwrap();
+        assert_eq!(f_off, 1);
+        assert_eq!(n_off, 2); // 1 OfflineActivity + 1 attached SegmentOverride
+        let anns_after_off = store.read_day_annotations(d_mix).unwrap();
+        assert_eq!(anns_after_off.len(), 1);
+        let anns_json2 = serde_json::to_string(&anns_after_off).unwrap();
+        assert!(anns_json2.contains("keep-code-note"));
+        assert!(!anns_json2.contains("offline-followup-note"));
     }
 }

@@ -2161,6 +2161,7 @@ pub fn render_segment_note_modal(
     theme: &Theme,
     width_dip: f32,
     height_dip: f32,
+    privacy_mode: bool,
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
@@ -2191,12 +2192,17 @@ pub fn render_segment_note_modal(
         rect_f(card.left + pad, card.top + 14.0, 76.0, 22.0),
         theme.text,
     );
+    let label_disp = if privacy_mode {
+        "隐私脱敏已开启"
+    } else {
+        ui.seg_note_label.as_str()
+    };
     draw_text(
         rt,
-        &ui.seg_note_label,
+        label_disp,
         &fonts.mono_small,
         rect_f(card.left + pad + 76.0, card.top + 16.0, card_w - pad * 2.0 - 104.0, 18.0),
-        theme.muted,
+        if privacy_mode { theme.amber_text } else { theme.muted },
     );
     let close_r = rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0);
     let close_hov = ui.is_hovered(&close_r);
@@ -2214,28 +2220,56 @@ pub fn render_segment_note_modal(
 
     let input_r = rect_f(card.left + pad, card.top + 48.0, card_w - pad * 2.0, 32.0);
     draw_inset_well(rt, input_r, 7.0, theme);
-    stroke_round_rect(rt, input_r, 7.0, theme.accent.with_alpha(0.55), 1.0);
+    stroke_round_rect(
+        rt,
+        input_r,
+        7.0,
+        if privacy_mode {
+            theme.amber.with_alpha(0.55)
+        } else {
+            theme.accent.with_alpha(0.55)
+        },
+        1.0,
+    );
     let edit_r = rect_f(input_r.left + 10.0, input_r.top + 5.0, input_r.right - input_r.left - 20.0, 22.0);
-    ui.seg_note_edit_rect = Some(edit_r);
-    if ui.seg_note_text.is_empty() {
+    if privacy_mode {
+        // Double guard: never expose plaintext note or mount native Win32 EDIT while Privacy Mode is ON.
+        ui.seg_note_edit_rect = None;
         draw_text(
             rt,
-            "记录本段工作要点或说明（留空保存可清除）…",
+            "隐私模式下已隐藏备注内容（请先按 P 关闭脱敏）",
             &fonts.ui_small,
             edit_r,
-            theme.muted,
+            theme.amber_text,
         );
     } else {
-        draw_text(rt, &ui.seg_note_text, &fonts.ui_reg, edit_r, theme.text);
+        ui.seg_note_edit_rect = Some(edit_r);
+        if ui.seg_note_text.is_empty() {
+            draw_text(
+                rt,
+                "记录本段工作要点或说明（留空保存可清除）…",
+                &fonts.ui_small,
+                edit_r,
+                theme.muted,
+            );
+        } else {
+            draw_text(rt, &ui.seg_note_text, &fonts.ui_reg, edit_r, theme.text);
+        }
     }
 
     draw_h_divider(rt, card.left + 1.0, card.right - 1.0, card.bottom - 48.0, theme.border);
-    let save_r = rect_f(card.right - pad - 88.0, card.bottom - 37.0, 88.0, 27.0);
-    let cancel_r = rect_f(save_r.left - 8.0 - 58.0, card.bottom - 37.0, 58.0, 27.0);
-    draw_secondary_button(rt, fonts, theme, cancel_r, "取消", ui.is_hovered(&cancel_r));
-    draw_primary_button(rt, fonts, theme, save_r, "保存备注", ui.is_hovered(&save_r));
-    hits.push(cancel_r, HitId::SegmentNoteCancel);
-    hits.push(save_r, HitId::SegmentNoteSave);
+    if privacy_mode {
+        let close_btn = rect_f(card.right - pad - 72.0, card.bottom - 37.0, 72.0, 27.0);
+        draw_secondary_button(rt, fonts, theme, close_btn, "关闭", ui.is_hovered(&close_btn));
+        hits.push(close_btn, HitId::SegmentNoteCancel);
+    } else {
+        let save_r = rect_f(card.right - pad - 88.0, card.bottom - 37.0, 88.0, 27.0);
+        let cancel_r = rect_f(save_r.left - 8.0 - 58.0, card.bottom - 37.0, 58.0, 27.0);
+        draw_secondary_button(rt, fonts, theme, cancel_r, "取消", ui.is_hovered(&cancel_r));
+        draw_primary_button(rt, fonts, theme, save_r, "保存备注", ui.is_hovered(&save_r));
+        hits.push(cancel_r, HitId::SegmentNoteCancel);
+        hits.push(save_r, HitId::SegmentNoteSave);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2990,6 +3024,15 @@ pub fn handle_click(
     snapshot: &DashboardSnapshot,
     ui: &mut PanelUiState,
 ) -> PanelAction {
+    handle_click_with_privacy(hit, snapshot, snapshot.config.privacy_mode, ui)
+}
+
+pub fn handle_click_with_privacy(
+    hit: &HitId,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    ui: &mut PanelUiState,
+) -> PanelAction {
     match hit {
         HitId::StartFocusTimer(mins) => PanelAction::StartFocusTimer(*mins),
         HitId::TimelineRangeToggle => {
@@ -3109,6 +3152,14 @@ pub fn handle_click(
             PanelAction::None
         }
         HitId::TodayPopoverSegmentNote => {
+            if privacy_mode {
+                ui.seg_note_open = false;
+                ui.seg_note_label.clear();
+                ui.seg_note_text.clear();
+                ui.seg_note_edit_rect = None;
+                ui.seg_note_card_bounds = None;
+                return PanelAction::ShowToast("隐私模式下不可编辑时段备注，请先按 P 关闭脱敏".into());
+            }
             if let Some(idx) = ui.pinned_timeline_idx {
                 if let Some(blk) = snapshot.day.timeline.get(idx) {
                     ui.close_cat_picker();
@@ -3283,6 +3334,14 @@ pub fn handle_click(
             PanelAction::Redraw
         }
         HitId::SegmentNoteSave => {
+            if privacy_mode {
+                ui.seg_note_open = false;
+                ui.seg_note_label.clear();
+                ui.seg_note_text.clear();
+                ui.seg_note_edit_rect = None;
+                ui.seg_note_card_bounds = None;
+                return PanelAction::Redraw;
+            }
             let date = ui.seg_note_date.clone();
             let start_unix = ui.seg_note_start_unix;
             let end_unix = ui.seg_note_end_unix;
