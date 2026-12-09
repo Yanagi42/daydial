@@ -4,20 +4,20 @@ Native Windows Rust screen-time tracker and focus chronometer built as a 4-crate
 
 ## Workspace Layout
 
-- `crates/daydial-core` — Pure Rust (**zero `windows` crate**, zero SQLite, zero `regex`, zero network). Domain model (`model.rs`), rolling daily JSONL, incremental 62-day period cache, search & atomic purge (`storage.rs`), 1.5s debounce & midnight splitter (`merger.rs`), zero-regex precompiled rules & custom categories (`rules.rs`), deep-focus, fragmentation, incremental `LiveMetricsTracker` & Day/Week/Month rollup analytics (`analytics.rs`), zero-leak `Redactor` (`privacy.rs`), Markdown/CSV/JSON exports (`report.rs`), 720×480 SVG card (`card_svg.rs`), and deterministic SplitMix64 `--demo` generator (`demo.rs`).
+- `crates/daydial-core` — Pure Rust (**zero `windows` crate**, zero SQLite, zero external `regex` crate, zero network). Domain model (`model.rs`), rolling daily JSONL, append-only `annotations/YYYY-MM-DD.jsonl` (`DayAnnotation`), incremental 62-day period cache, range/full-text search & atomic purge (`storage.rs`), 1.5s debounce & midnight splitter (`merger.rs`), built-in linear-time Thompson NFA regex (`mini_regex.rs`) with precompiled exclusion rules & custom categories (`rules.rs`), deep-focus, fragmentation, incremental `LiveMetricsTracker` & Day/Week/Month/custom-range rollup analytics (`analytics.rs`), zero-leak `Redactor` (`privacy.rs`), bilingual Markdown/CSV/JSON exports (`report.rs`), 720×480 SVG card (`card_svg.rs`), and deterministic SplitMix64 `--demo` generator (`demo.rs`).
 - `crates/daydial-collector` — Event-driven Win32 collector: 64 KiB `daydial-hook-pump` (`hook.rs`), UWP `ApplicationFrameHost.exe` unwrapping & elevated Toolhelp32 fallback with PID image cache (`uwp.rs`), 3-signal AFK with 49.7-day rollover safety & context-gated WASAPI (`afk.rs`), zero-plugin title parser (`title.rs`), opt-in hostname-only UIA reader (`uia.rs`, OFF by default, direct `VT_BSTR` read with zero `propsys.dll`), and 128 KiB worker (`engine.rs`) with timed pause, distraction/continuous-screen streak tracking, and lazy app-path recording.
-- `crates/daydial-ui` — Dual-theme RGBA tokens & 8 custom category swatches (`theme.rs`), zero-D2D Win32 helpers with dynamic `comdlg32.dll`/`dwmapi.dll` loading and `HeapCompact` trim (`platform.rs`), zero-D2D CPU-SDF + compact single-line 2× GDI layered Focus Pill (`capsule.rs`, default hidden tray-first with focus/break timers, soft nudges & daily goal view), panel-only dynamically loaded Direct2D/DirectWrite + WIC PNG encoder + `SHGetFileInfoW` 16×16 app icon cache (`d2d.rs`), shared widgets & Floating Category Picker (`widgets.rs`), and 4-view dashboard (`panel/{mod,today,rhythm,projects,share}.rs`).
-- `crates/daydial-app` — Single `daydial.exe` host (`main.rs`, `ipc.rs`, `cli.rs`, `daemon_host.rs`, `panel_host.rs`, `self_test.rs`, `capture.rs`), `build.rs` (MinGW `windres`), `app.rc`, `app.manifest`, and 32-bit BGRA DIB `.ico` assets (zero PNG icon frames in 16–48px so `LoadImageW` never loads WIC in the daemon).
+- `crates/daydial-ui` — Dual-theme RGBA tokens & 8 custom category swatches (`theme.rs`), zero-D2D Win32 helpers with System32-locked dynamic `comdlg32.dll`/`dwmapi.dll` loading, `StartupApproved\Run` reconciliation, and `HeapCompact` trim (`platform.rs`), zero-D2D CPU-SDF + compact single-line 2× GDI layered Focus Pill (`capsule.rs`, default hidden tray-first with focus/break timers, soft nudges & daily goal view), panel-only dynamically loaded Direct2D/DirectWrite + WIC PNG encoder + `SHGetFileInfoW` 16×16 app icon cache (`d2d.rs`), shared widgets & Floating Category Picker (`widgets.rs`), and Tray Popover + 4-view dashboard + `Ctrl+F` search overlay (`panel/{mod,popover,today,rhythm,projects,share,search}.rs`).
+- `crates/daydial-app` — Single `daydial.exe` host (`main.rs` with rolling 64 KiB `crash.log` panic hook, `ipc.rs`, `cli.rs`, `daemon_host.rs`, `panel_host.rs`, `self_test.rs`, `capture.rs`), `build.rs` (MinGW `windres`), `app.rc`, `app.manifest`, and 32-bit BGRA DIB `.ico` assets (zero PNG icon frames in 16–48px so `LoadImageW` never loads WIC in the daemon).
 
 ## Build, Test & Verification Commands
 
 Toolchain: `x86_64-pc-windows-gnu` with MinGW `windres`.
 
 ```powershell
-# Run full workspace unit test suite (146 tests, must stay 0 warnings)
+# Run full workspace unit test suite (181 tests, must stay 0 warnings)
 cargo test --workspace --all-targets
 
-# Build optimized stripped LTO single binary (~1.51 MiB)
+# Build optimized stripped LTO single binary (~1.72 MiB)
 cargo build --release --workspace
 
 # Verify PE static IAT contains zero D2D / DWrite / WIC / WARP / UIA / comdlg32 / propsys / network DLLs

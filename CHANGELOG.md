@@ -2,6 +2,50 @@
 
 All notable changes to DayDial are documented in this file.
 
+## [0.3.0] - 2026-12-09
+
+Feature, security, and release-hardening update introducing cross-day history search, arbitrary date-range rollups, append-only offline logging & segment annotations, zero-dependency linear-time regex rules, local crash diagnostics, Simplified Chinese installer support, and Privacy Mode / capture fixes.
+
+### Highlights
+
+- **Cross-Day History Search (`Ctrl+F`)**
+  - Added a floating `Ctrl+F` full-text search overlay across activity titles, projects, domains, and manual notes with instant click-to-jump navigation to the matching date, plus `--since` / `--until` range support in `daydial search`.
+- **Arbitrary Date-Range Rollups & Bilingual Reports**
+  - Added `--since YYYY-MM-DD --until YYYY-MM-DD` range rollups across `summary`, `report`, `export` (JSON / CSV / Markdown), and `search`, breaking free of fixed calendar week/month boundaries.
+  - Added `--lang zh|en|auto` report localization (including English display mapping such as `Terminal`).
+- **Append-Only Offline Logging & Segment Annotations (`annotations/`)**
+  - Introduced non-destructive `annotations/YYYY-MM-DD.jsonl` overlays for offline activities (`daydial log`, `+ 补录` button, and optional AFK-return banner) and per-segment category overrides / text notes (`daydial annotate`, inline segment note modal) without modifying raw `events/` logs.
+  - Aligned `purge_date` / `purge_app` with `annotations/` and `recent_away_span` cleanup.
+- **Zero-Dependency Linear-Time Regex & Exclusion Rules (`mini_regex`)**
+  - Built an in-tree Thompson NFA regex engine (`re:...`, `app:re:...`, `dom:re:...`) immune to ReDoS with zero external `regex` crate dependency, alongside `!` exclusion clauses (`!keyword`, `!re:...`) and live non-destructive history recalculation.
+- **Local Rolling Crash Diagnostics (`crash.log`)**
+  - Installed a zero-steady-state-overhead panic hook writing rolling diagnostics (`crash.log` / `crash.log.1`, capped at 64 KiB) with concurrency locking and automatic suppression of interactive error dialogs in CLI, `--no-ui`, `--self-test`, and `--capture` modes.
+
+### Security, Packaging & CI
+
+- **System32 DLL Load Locking & Caching**: Locked dynamic `LoadLibraryExW` calls for `d2d1.dll`, `dwrite.dll`, `dwmapi.dll`, and `comdlg32.dll` to `LOAD_LIBRARY_SEARCH_SYSTEM32` with `OnceLock` handle caching.
+- **Autostart & `StartupApproved` Reconciliation**: Honored Windows Task Manager's `StartupApproved\Run` disabled state when reading or re-enabling login autostart, with enlarged registry read buffer handling.
+- **Installer, PowerShell & Release Pipeline**:
+  - Added a Simplified Chinese Inno Setup 6 language overlay (`packaging/ChineseSimplified.isl`, UTF-8 without BOM), preserved `REG_EXPAND_SZ` when editing User `PATH` in both `packaging/daydial.iss` and `install.ps1`, and fixed `install.ps1` generating `uninstall.ps1` with UTF-8 BOM + single-quote escaping so non-ASCII Windows usernames uninstall cleanly.
+  - Added `SECURITY.md` and GitHub Actions CI (`ci.yml`) & Release (`release.yml`) workflows with strict `objdump` IAT audit gating, cross-file version consistency verification, `CHANGELOG.md`-sourced release notes, and SLSA build provenance attestations (`actions/attest-build-provenance@v2`).
+
+### Fixes
+
+- **Floating Capsule Click & Drag Capture Order**: Fixed `WM_LBUTTONUP` calling `ReleaseCapture()` before `drag.finish()`, which caused synchronous `WM_CAPTURECHANGED` re-entry to cancel capsule clicks and drags, backed by a Win32 regression test.
+- **Privacy Mode (`P`) Zero-Leak Hardening**: Guarded segment-note and custom-rule edit modals against plaintext exposure under Privacy Mode, re-ran live search redaction and closed sensitive inline editors on external `WM_APP_SYNC_CONFIG` privacy toggles, and redacted `match_app` / `exclude_app` patterns in snapshots.
+- **Dashboard, Rules & CLI Reliability**:
+  - Kept the `Ctrl+F` search overlay open when expanding from the Tray Popover into the full window.
+  - Switched `WM_APP_OPEN_OFFLINE_LOG` to the target event date instead of clamping to a previously viewed historical date.
+  - Closed `--demo` write gaps across daemon config/autostart actions and CLI `log` / `annotate` / `purge`.
+  - Fixed a potential UTF-8 slicing panic in `format_rule_pattern`, prevented non-ASCII rule ID collisions, preserved prefixes and exclusion clauses when editing rules, and prevented subcommand keywords from hijacking positional `log` / `search` arguments.
+
+### Downloads
+
+- **`DayDial-Setup-0.3.0-x64.exe`** (Recommended, about `2.65 MiB`): Per-user Windows installer (`%LOCALAPPDATA%\Programs\DayDial`, zero admin required, Simplified Chinese & English wizard).
+- **PowerShell One-Liner**: `irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex`
+- **`daydial-v0.3.0-windows-x64.zip`** (about `911 KB`): Portable archive with `daydial.exe` (`1.72 MiB`) and docs.
+- **`SHA256SUMS.txt`**: SHA-256 checksums for the installer and portable archive.
+
 ## [0.2.1] - 2026-12-03
 
 Focused bugfix release hardening floating capsule **top-edge auto-hide** on single-monitor setups and long uninterrupted work sessions.

@@ -5,15 +5,15 @@
 <h1>DayDial</h1>
 
 <p>
-  <strong>Native Windows screen-time tracker and focus chronometer in Rust</strong><br />
-  A single <strong>1.56 MiB</strong> executable that stays quietly in the system tray at <strong>2.2 MB</strong> RAM and opens a crisp 416px tray popover on click.
+  <strong>A native Windows screen-time tracker and focus chronometer in Rust and Direct2D.</strong><br />
+  One <strong>1.72 MiB</strong> executable that sits in the system tray at <strong>2.3 MB</strong> RAM instead of running a 200 MB Electron app or local web server. Strictly offline, with plugin-free cross-app project grouping.
 </p>
 
 <p>
-  <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial for Windows 10/11 x64" /></a>
+  <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download_v0.3.0-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial v0.3.0 for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
-  <img src="https://img.shields.io/badge/Single%20Exe-1.56%20MiB-2F343D?style=flat-square" alt="1.56 MiB Single Exe" />
-  <img src="https://img.shields.io/badge/Daemon%20RAM-2.2%20MB-2F343D?style=flat-square" alt="2.2 MB Daemon RAM" />
+  <img src="https://img.shields.io/badge/Single%20Exe-1.72%20MiB-2F343D?style=flat-square" alt="1.72 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
 </p>
@@ -22,19 +22,31 @@
   <a href="README.md">简体中文</a> · <strong>English</strong>
 </p>
 
-> [!NOTE]
-> **UI Language**: The native Direct2D desktop dashboard and tray/pill menus are currently in **Simplified Chinese**. The CLI (`daydial today|summary|report|export|search|log|annotate`), Markdown standup/range reports (`--lang en`), Windows installer wizard, and documentation support English.
-
 <p>
   <a href="#download--install">Download &amp; Install</a> ·
   <a href="#features">Features</a> ·
-  <a href="#on-demand-focus-pill">On-Demand Pill</a> ·
+  <a href="#scope--privacy">Scope &amp; Privacy</a> ·
   <a href="#windows-edge-cases">Windows Edge Cases</a> ·
   <a href="#architecture--benchmarks">Architecture &amp; Benchmarks</a> ·
   <a href="#cli--shortcuts">CLI &amp; Shortcuts</a>
 </p>
 
-<br />
+</div>
+
+> [!NOTE]
+> **UI Language**: The native Direct2D desktop dashboard and tray/pill menus are currently in **Simplified Chinese**. The CLI (`daydial today|summary|report|export|search|log|annotate|status|purge|doctor`), Markdown standup/range reports (`--lang en`), Windows installer wizard, and documentation support English.
+
+```powershell
+# Install or upgrade in one line (zero admin required, verifies SHA-256)
+irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
+
+# Preview 20 weeks of built-in demo data in a standalone window (zero disk writes)
+daydial --panel --demo --allow-multiple
+```
+
+> Prefer a GUI installer? Download **`DayDial-Setup-0.3.0-x64.exe`** (about `2.65 MiB`, English and Simplified Chinese wizard, per-user install) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest).
+
+<div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/today-dark.png" />
@@ -43,41 +55,53 @@
 </picture>
 
 <p>
-  <sub>Warm Paper (Light) and Obsidian (Dark) themes synced with the Win11 titlebar and on-demand floating pill.</sub>
+  <sub>Warm Paper (Light) and Obsidian (Dark) themes synced with the Windows 11 titlebar.</sub>
 </p>
 
 </div>
 
-| Single Binary | Resident Daemon RAM | Panel Open / Close Reclaim | Static PE Imports |
+| Single Binary | Resident Daemon RAM | Panel Close Reclaim | Static PE Imports |
 | :---: | :---: | :---: | :---: |
-| **`1.56 MiB`** | **`2.2 MB`** | **`90 ms` · 100% reclaimed** | **0 Graphics / 0 Network DLLs** |
+| **`1.72 MiB`** | **`2.3 MB`** | **100% graphics RAM freed** | **0 Graphics / 0 Network DLLs** |
 
 <br />
 
 ## Features
 
-### Tray Popover First & Calm Full Review
+### Quiet Tray Resident, 416px Popover on Click
 
-Left-click the system tray icon to pop open a borderless `416×544` tray popover right above the taskbar—click outside or press `Esc` to dismiss and reclaim 100% of graphics memory. Inspect your active/deep totals, hover-scrub the timeline, click any app row to drill down into its time spans, start a `25m / 45m` focus sprint, or expand (`⤢`) into the full review window.
+Checking how your day is going should not mean keeping a browser tab or full dashboard open. Left-clicking the tray icon opens a borderless `416×544` popover docked above the taskbar. Clicking outside or pressing `Esc` closes the panel process and returns 100% of its graphics memory to Windows. Inside the popover you can check Active vs. Deep Focus totals, scrub the timeline, click any app row to inspect its exact spans, start a `25m / 45m` sprint, or expand into the full review window.
 
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
       <img src="docs/screenshots/popover-light.png" alt="416px Tray Popover (Warm Paper Light)" width="76%" />
-      <br /><sub><b>Tray Popover · Light</b> · Click outside to dismiss; click rows to drill down</sub>
+      <br /><sub><b>Tray Popover · Light</b> · Dismisses on blur; click rows to drill down</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <img src="docs/screenshots/popover-dark.png" alt="416px Tray Popover (Obsidian Dark)" width="76%" />
-      <br /><sub><b>Tray Popover · Dark</b> · Native Win11 rounded corners &amp; shadow with quick sprint</sub>
+      <br /><sub><b>Tray Popover · Dark</b> · Native Win11 corners &amp; shadow with quick sprint</sub>
     </td>
   </tr>
 </table>
 
-### Timeline Diagnostics, Cross-App Projects & One-Key Redaction
+### Cross-App Project Grouping, History Search & Offline Logs
 
-DayDial groups activity across editors (VS Code, Cursor, Zed, JetBrains, Visual Studio, Obsidian), Windows Terminal paths, and browser sites into a single project stream without browser plugins. Switching from your editor to a terminal or docs inside the same project keeps your active deep-focus block unbroken.
+A flat list of app durations rarely tells you what actually moved forward. DayDial reads workspace and site cues from VS Code, Cursor, Zed, JetBrains, Visual Studio, Obsidian, Windows Terminal paths, and common browser titles to merge your editor, terminal, and docs into one project stream. Jumping from code to a terminal or reference page inside the same project keeps your deep-focus block intact.
 
-Switch between `Day | Week | Month` views with stacked daily bars, press `Ctrl+F` for instant cross-day history search (jumping directly to any matching day), log offline activities (`+ 补录` or the optional AFK-return banner) and per-segment category overrides/notes non-destructively in `annotations/`, or drag directly across the timeline to measure any arbitrary span. Press `P` at any time to mask project names, window titles, domains, manual notes, and file paths (`Project A`, `site-01`) across all four views, the floating pill, share cards, Markdown reports, and CLI output.
+In the Today view you can toggle `Day | Week | Month` rollups or drag directly across the timeline to measure any span. Press `Ctrl+F` (even from the compact tray popover) to search historical titles, projects, domains, and notes across days and jump straight to the matching date. For offline work like whiteboard reviews or meetings, use `+ 补录` (Log Offline), the optional AFK-return prompt, or `daydial log` / `daydial annotate`. Manual entries and per-segment overrides are appended to `annotations/` so raw `events/` logs stay untouched.
+
+Custom rules support wildcards, a built-in linear-time Thompson NFA regex engine (`re:...`, immune to ReDoS), and `!` exclusions (`!keyword` / `!re:...`), alongside 8 dual-theme custom category swatches. Updating rules recalculates history immediately. The Rhythm tab (`2`) adds a 20-week focus heatmap, a 24-hour chronotype curve, and an 8-week trend.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/rhythm-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/rhythm-light.png" />
+    <img src="docs/screenshots/rhythm-dark.png" alt="20-Week Focus Heatmap and 24-Hour Chronotype Curve" width="96%" />
+  </picture>
+  <br />
+  <sub>20-week focus heatmap, 24-hour chronotype distribution, and 8-week trend (click any day to open its timeline).</sub>
+</p>
 
 <table>
   <tr>
@@ -86,108 +110,100 @@ Switch between `Day | Week | Month` views with stacked daily bars, press `Ctrl+F
       <br /><sub><b>Day / Week / Month Rollups</b> · Stacked daily bars and cross-day project rankings</sub>
     </td>
     <td width="50%" align="center" valign="top">
-      <img src="docs/screenshots/today-privacy.png" alt="Zero-Leak Privacy Mode" width="100%" />
-      <br /><sub><b>Zero-Leak Privacy Mode (<code>P</code>)</b> · Amber indicator with deterministic project and title masking</sub>
+      <img src="docs/screenshots/projects-light.png" alt="Preferences and Rules Sheet" width="100%" />
+      <br /><sub><b>Preferences &amp; Rules (<code>3</code>)</b> · Opt-in domain reader, title-less mode, pill thresholds &amp; regex rules</sub>
     </td>
   </tr>
 </table>
 
-### 20-Week Rhythm Heatmap & Chronotype Curve
+### One-Key Privacy Mode (`P`), 3:2 Share Cards & Bilingual Reports
 
-Open the Rhythm tab (`2`) to review a 20-week focus heatmap, single-day spotlight, 24-hour chronotype curve, and 8-week trend. Click any cell in the heatmap to jump straight to that day's timeline.
+When sharing your pace in a standup, blog post, or screen recording, press `P` to anonymize project names, window titles, domains, notes, and local file paths into stable labels (`Project Alpha` / `项目 A`, `site-01`). Redaction applies simultaneously to the dashboard, floating pill, share cards, and CLI output, and automatically closes sensitive text editors so plaintext never lingers on screen.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/rhythm-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/rhythm-light.png" />
-    <img src="docs/screenshots/rhythm-dark.png" alt="20-Week Focus Heatmap and Chronotype Curve" width="96%" />
-  </picture>
-  <br />
-  <sub>20-week focus heatmap, 24-hour chronotype distribution, and 8-week trend.</sub>
-</p>
-
-### Native App Icons, Custom Categories & 3:2 Share Cards
-
-App lists extract real 16×16 Windows executable icons (`SHGetFileInfoW`) with monogram fallbacks. Click any category pill to reassign or ignore an app, author rules with wildcards, linear-time regex (`re:...`), and exclusions (`!keyword` / `!re:...`), or create custom categories using 8 dual-theme swatches and `Deep` / `Neutral` / `Distraction` focus roles; rule updates recalculate history live without modifying raw logs.
-
-From the Share tab (`4`), copy compact or detailed Markdown standup reports or export `720×480` SVG and `1440×960` (3×) redacted PNG focus cards.
+From the Share tab (`4`), copy compact or detailed Markdown standups (the CLI also supports arbitrary `--since` / `--until` date ranges and `--lang zh|en`), or export `720×480` vector SVG and `1440×960` (3×) redacted PNG focus cards.
 
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
-      <img src="docs/screenshots/projects-light.png" alt="Projects, Rules, and Collector Settings" width="100%" />
-      <br /><sub><b>Projects, Rules &amp; Hygiene (<code>3</code>)</b> · Custom categories, daily deep goals, and title-less mode</sub>
+      <img src="docs/screenshots/today-privacy.png" alt="Zero-Leak Privacy Mode" width="100%" />
+      <br /><sub><b>Privacy Mode (<code>P</code>)</b> · Amber status pill with deterministic project and domain masking</sub>
     </td>
-    <td width="50%" align="center" valign="top">
-      <img src="docs/screenshots/projects-capsule-light.png" alt="On-Demand Pill and Nudge Settings" width="100%" />
-      <br /><sub><b>Pill &amp; Nudge Settings</b> · Pinned pill toggle, display mode, soft nudge thresholds, and quick timers</sub>
-    </td>
-  </tr>
-  <tr>
     <td width="50%" align="center" valign="top">
       <img src="docs/screenshots/share-dark.png" alt="Share and Standup Reports View" width="100%" />
-      <br /><sub><b>Reports &amp; Share (<code>4</code>)</b> · Live 3:2 card preview and one-click Markdown copy</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <img src="docs/screenshots/share-card.png" alt="Exported 3x Redacted Focus Card PNG" width="100%" />
-      <br /><sub><b>Exported 3× Redacted Card</b> · <code>1440×960</code> PNG and vector SVG output</sub>
+      <br /><sub><b>Reports &amp; Share (<code>4</code>)</b> · Live 3:2 card preview and one-click Markdown standup copy</sub>
     </td>
   </tr>
 </table>
 
-<br />
+<p align="center">
+  <img src="docs/screenshots/share-card.png" alt="Exported 3x Redacted Focus Card PNG" width="66%" />
+  <br />
+  <sub>Exported <code>1440×960</code> (3×) redacted focus card PNG; also exports as <code>720×480</code> vector SVG.</sub>
+</p>
 
-## On-Demand Focus Pill
+### On-Demand Floating Pill
 
-By default, DayDial stays hidden in the system tray so your desktop remains uncluttered; left-click the tray icon whenever you want to inspect your day. The zero-D2D CPU-SDF floating pill surfaces only when timing or pacing feedback is actually useful:
+By default the floating pill stays hidden in the tray so your desktop stays clear. Drawn with pure CPU-SDF (no Direct2D in the daemon), it surfaces only when timing or state feedback helps:
 
-- **Focus & Break Countdowns**: Start a `25 / 45 / 60m` focus sprint from the tray menu or dashboard. The pill counts down per second, tracks distraction switches during the sprint, chimes softly on completion (`user32!MessageBeep`), and lets you extend by 10 minutes or start a `5m` break before tucking back into the tray.
-- **Soft Distraction & Stretch Nudges**: Surfaces quietly if you remain in distraction apps past your threshold (default `15m`) or spend over `60m` continuously on screen without a break. Returning to work or stepping away resets and hides the pill automatically, or snooze for 20 minutes from the context menu.
-- **Temporary State Indicators**: Surfaces during timed pause (`30m / 1h`) or active Privacy Mode (`P`) so you never forget tracking is paused or redacted.
-- **Optional Pinned Mode**: If you prefer keeping the pill visible, it defaults to a quota-style **Daily Deep Goal** progress view (`1h 42m/2h`), with an option to switch to live activity streak or top-edge auto-hide.
+- `25 / 45 / 60m` focus sprints and `5m` breaks, counting down per second and logging mid-sprint distractions before tucking back into the tray.
+- Soft nudges when you linger in distraction apps past your threshold (default `15m`) or sit on screen continuously past `60m`; returning to work, stepping away, or snoozing 20 minutes clears it.
+- Explicit indicators while tracking is paused (`30m / 1h`) or Privacy Mode (`P`) is active.
+- Optional pinned mode showing Daily Deep Goal quota (`1h 42m/2h`), with top-edge auto-hide to a thin peek strip.
 
 <p align="center">
   <img src="docs/screenshots/capsule-states.png" alt="On-Demand Focus Pill States in Warm Paper Light and Obsidian Dark" width="94%" />
   <br />
-  <sub>CPU-SDF pill states across Warm Paper Light and Obsidian Dark: focus/break timers, daily goal quota view, distraction and stretch nudges, privacy/pause indicators, minimal mode, and hover summary card.</sub>
+  <sub>CPU-SDF pill states in Warm Paper Light and Obsidian Dark: timers, daily goal view, distraction and stretch nudges, pause/privacy indicators, and hover summary card.</sub>
 </p>
+
+<br />
+
+## Scope & Privacy
+
+DayDial is built for Windows developers, writers, and solo builders who want quiet background tracking, quick daily or weekly review, and plain local files without handing hundreds of megabytes of RAM to a tracker. To stay small and predictable, several things are explicitly out of scope: no cloud sync or accounts, no background screenshots, no forced app blocking or team monitoring, and Windows-only focus for now.
+
+The offline boundary is enforced in code and CI: `Cargo.lock` contains no HTTP, socket, TLS, or telemetry crates, and `daydial.exe` has zero static imports of `ws2_32.dll`, `winhttp.dll`, or `wininet.dll` (checked in unit tests, GitHub Actions CI, and `--self-test`). Data is stored under `%LOCALAPPDATA%\DayDial` (or `./data` in portable mode) as daily append-only `events/YYYY-MM-DD.jsonl`, non-destructive `annotations/YYYY-MM-DD.jsonl`, and rolling local crash diagnostics (`crash.log`, capped at `64 KiB`). Turning off window-title recording keeps title parsing in memory only and writes empty titles to disk.
+
+Official releases ship with `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify`). Verification commands and vulnerability reporting instructions are in [SECURITY.md](SECURITY.md).
 
 <br />
 
 ## Windows Edge Cases
 
-1. **Narrow Event-Driven Hooks**: A dedicated 64 KiB `daydial-hook-pump` thread registers only `EVENT_SYSTEM_FOREGROUND` and `EVENT_OBJECT_NAMECHANGE` (`< 2 µs` callback), feeding 1.5s debouncing, 5s anti-starvation commits, and local midnight splitting.
-2. **UWP & Elevated Window Resolution**: Unwraps `ApplicationFrameHost.exe` child windows (`CoreWindow` / `DesktopWindowContentBridge`) with splash-screen follow-up checks and falls back to rate-limited Toolhelp32 snapshots when elevated processes return `ERROR_ACCESS_DENIED`.
-3. **3-Signal AFK Detection**: Cuts segments immediately on lock, display-off, or suspend with infinite kernel waits; handles 49.7-day `GetTickCount` wraparound with idle-tail backfilling; lazily checks WASAPI audio peaks and fullscreen state only after 60s idle and only for media/meeting foreground windows.
-4. **Plugin-Free Context + Opt-In UIA Hostname**: Extracts IDE workspaces, terminal paths, and common sites directly from window titles. An optional UIA browser reader (**OFF by default**) reads only the address bar hostname after 2s dwell on a low-priority thread, stripping paths and query strings in place.
+Four Windows-specific edge cases handled directly in the collector:
+
+1. **Narrow Event Hooks**: A dedicated 64 KiB `daydial-hook-pump` thread subscribes only to `EVENT_SYSTEM_FOREGROUND` and `EVENT_OBJECT_NAMECHANGE` (`< 2 µs` enqueue), feeding 1.5s debouncing, 5s anti-starvation commits, and local midnight splitting.
+2. **UWP & Elevated Windows**: Unwraps `ApplicationFrameHost.exe` child windows (`CoreWindow` / `DesktopWindowContentBridge`) with splash-screen follow-up checks, and falls back to rate-limited Toolhelp32 snapshots when elevated processes return `ERROR_ACCESS_DENIED`.
+3. **3-Signal AFK Detection**: Cuts segments immediately on lock, display-off, or suspend with zero-wakeup waits; uses unsigned diffs for 49.7-day `GetTickCount` wraparound with idle-tail backfilling; lazily checks WASAPI audio levels and fullscreen state only after 60s idle and only for media/meeting foreground windows, so background music never keeps a code editor alive.
+4. **Plugin-Free Context + Opt-In UIA Hostname**: Extracts IDE workspaces, terminal directories, and common sites from window titles (cleaning Win11 Edge zero-width characters). An optional UIA address-bar reader (**OFF by default**) runs on a low-priority thread after 2s dwell, skips page DOM, and strips paths and query strings in place to keep only the hostname.
 
 <br />
 
 ## Architecture & Benchmarks
 
-A single `daydial.exe` runs in two isolated processes with `D2D1CreateFactory` and `DWriteCreateFactory` loaded dynamically only in `--panel`:
+A single `daydial.exe` runs as two isolated processes. `D2D1CreateFactory`, `DWriteCreateFactory`, `GetSaveFileNameW`, and `DwmSetWindowAttribute` are loaded dynamically via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` only when needed, keeping the resident daemon free of graphics, dialog, UIA, and network static imports:
 
 ```mermaid
 flowchart LR
   Hooks["Win32 Hook + WTS/Power<br/>(64 KiB Pump Thread)"] --> Worker["Collector Worker<br/>UWP · 3-Signal AFK · Title Parser"]
-  Worker --> Store["Local Store (%LOCALAPPDATA%\\DayDial)<br/>events/YYYY-MM-DD.jsonl · live_state.json · daily_summaries.json"]
+  Worker --> Store["Local Store (%LOCALAPPDATA%\\DayDial)<br/>events/ · annotations/ · live_state.json · daily_summaries.json · crash.log"]
   Worker --> Daemon["Resident Daemon daydial.exe (2.3 MB)<br/>System Tray + On-Demand CPU-SDF Pill"]
-  Daemon <-->|"WM_APP_* IPC"| Panel["On-Demand Panel daydial.exe --panel (33.8 MB)<br/>Direct2D + DirectWrite · 100% RAM Reclaimed on Close"]
+  Daemon <-->|"WM_APP_* IPC"| Panel["On-Demand Panel daydial.exe --panel (28.3–33.0 MB)<br/>Direct2D + DirectWrite · 100% RAM Freed on Close"]
   Store --> Panel
-  Store --> CLI["Sync CLI (today / summary / report / export / search / purge / doctor)"]
+  Store --> CLI["Sync CLI (today / summary / report / export / search / log / annotate / status / purge / doctor)"]
 ```
 
-Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + stripped):
+Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + stripped, via `cargo test --workspace --all-targets`, `objdump -p`, and `daydial.exe --self-test --allow-multiple`):
 
-| Metric | Measured |
-| :--- | ---: |
-| Portable binary (`daydial.exe`) | **`1.56 MiB`** |
-| Resident daemon Private Bytes | **`2.2 MB`** (`2.02 MiB` live silent tray, zero WIC) |
-| Panel open peak Private Bytes | **`32.5–33.8 MB`** (17 view/theme/privacy renders) |
-| Daemon Private Bytes after panel closes | **`2.2 MB`** (100% panel RAM reclaimed) |
-| Cold / warm panel open | **`97.3 ms` / `89.5 ms`** |
-| Static PE imports (`objdump -p`) | **15** system DLLs · **0** D2D / DWrite / WARP / WIC / UIA / network DLLs |
-| Workspace test suite | **`148 / 148` passing** (`core` 52 · `collector` 46 · `ui` 30 · `app` 20), 0 warnings |
+| Metric | Measured | Notes |
+| :--- | ---: | :--- |
+| Portable binary (`daydial.exe`) | **`1.72 MiB`** | `1,806,336 B`, zero extra runtime DLLs |
+| Resident daemon Private Bytes | **`2.3 MB`** | Live silent tray about `2.0–2.3 MB`; zero D2D / DWrite / WARP / WIC loaded |
+| Panel peak Private Bytes | **`28.3–33.0 MB`** | Peak across all 4 views × 2 themes × Privacy Mode (17 renders) |
+| Daemon RAM after panel closes | **`2.3 MB`** | Child process exits; Windows reclaims 100% of graphics stack memory |
+| Panel open latency (cold / warm) | **about `90–115 ms`** | Interactive desktop reference (`250–312 ms` under automated hidden-desktop self-test load) |
+| Static PE imports (`objdump -p`) | **15 system DLLs · 0 forbidden** | Zero graphics (`d2d1`/`dwrite`/`windowscodecs`/`d3d10warp`), dialog, UIA, or network DLLs |
+| Workspace test suite | **`181 / 181` passing** | `core` 64 · `collector` 47 · `ui` 38 · `app` 32, 0 warnings |
 
 <br />
 
@@ -195,17 +211,13 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 
 ### 1. Windows Installer (Recommended)
 
-Download `DayDial-Setup-0.2.1-x64.exe` (`2.6 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest):
+Download **`DayDial-Setup-0.3.0-x64.exe`** (about `2.65 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest). The installer supports English and Simplified Chinese, installs per-user to `%LOCALAPPDATA%\Programs\DayDial` (no admin required) while keeping history in `%LOCALAPPDATA%\DayDial`, and offers optional silent login autostart (`--silent`) and User `PATH` setup. Upgrades preserve history automatically, and interactive uninstall from Windows Settings asks before removing `%LOCALAPPDATA%\DayDial`.
 
-- **Zero admin required**: Installs per-user to `%LOCALAPPDATA%\Programs\DayDial`, keeping user history and rules separated in `%LOCALAPPDATA%\DayDial`.
-- **Clean integration**: Creates a Start Menu shortcut, with optional silent login autostart (`--silent`) and User `PATH` registration for the `daydial` CLI.
-- **Standard uninstall**: Removable from Windows **Settings → Apps → Installed apps**; upgrades preserve data automatically and interactive uninstall prompts before deleting `%LOCALAPPDATA%\DayDial`.
-
-> **SmartScreen note**: Because this personal open-source release is not signed with a commercial Authenticode certificate, Windows SmartScreen may show a warning on first run. Choose **More info → Run anyway**, and verify checksums against `SHA256SUMS.txt` if desired.
+> **SmartScreen note**: Personal open-source builds are not signed with a commercial Authenticode certificate. On first run, choose **More info → Run anyway** if prompted, and verify the release with `SHA256SUMS.txt` or `gh attestation verify` (see [SECURITY.md](SECURITY.md)).
 
 ### 2. PowerShell One-Liner (Install / Upgrade / Uninstall)
 
-Downloads the latest Windows x64 archive, verifies `SHA256SUMS.txt`, installs to `%LOCALAPPDATA%\Programs\DayDial`, adds Start Menu & User `PATH`, and registers DayDial in Windows Installed Apps:
+Downloads the latest x64 archive, checks `SHA256SUMS.txt`, adds Start Menu & User `PATH` (preserving `REG_EXPAND_SZ`), and registers DayDial in Windows Installed Apps:
 
 ```powershell
 # Install or upgrade to the latest release
@@ -223,7 +235,9 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 
 ### 3. Portable ZIP
 
-Download `daydial-v0.2.1-windows-x64.zip` (about `820 KB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. To keep history and config alongside the executable, place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`).
+Download **`daydial-v0.3.0-windows-x64.zip`** (about `911 KB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. Place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`) to store everything alongside the binary; otherwise data defaults to `%LOCALAPPDATA%\DayDial\`.
+
+Launching `daydial` starts background tracking and opens the interface; closing the window leaves it running silently in the system tray (login autostart passes `--silent`). Left-click the tray icon to open or close the popover, and right-click for focus/break timers, copying today's standup, toggling Privacy Mode or themes, timed pause, or opening the data folder.
 
 <details>
 <summary><b>Build, verify &amp; package locally from source</b></summary>
@@ -249,42 +263,46 @@ copy target\release\daydial.exe .\daydial.exe
 
 ## CLI & Shortcuts
 
-Use `daydial` directly after installing (or `.\daydial.exe` in portable mode):
+### CLI Subcommands (synchronous, pipe-friendly, supports `--json` & `--privacy`; use `.\daydial.exe` in portable mode)
 
 ```powershell
-# Explore 20 weeks of deterministic demo data (writes nothing to disk)
-daydial --demo
-
-# Start background tracking and open the dashboard (autostart passes --silent)
-daydial
-
-# Synchronous CLI queries, arbitrary date ranges, offline logging & exports
+# 1. Daily summary & standup reports
 daydial today --demo
+daydial today --privacy --json
+daydial report --demo --privacy --compact --copy
+
+# 2. Arbitrary date ranges & cross-day search
 daydial summary --days 14 --demo
 daydial summary --since 2026-11-24 --until 2026-12-01 --demo
 daydial report --since 2026-11-24 --until 2026-12-01 --lang en --demo --privacy
-daydial report --demo --privacy --compact --copy
-daydial status
 daydial search rust-lang --days 30 --privacy
+
+# 3. Append-only offline logs & per-segment annotations
 daydial log "Architecture Review" --from 14:00 --to 14:45 --cat media_meeting --project daydial
 daydial annotate --date 2026-12-01 --from 10:00 --to 10:30 --cat engineering --note "Release triage"
-daydial purge --app WeChat.exe
-daydial doctor --privacy
+
+# 4. Share cards & CSV export
 daydial export --demo --svg card.svg --dark --privacy
 daydial export --demo --png card.png --dark --privacy
+daydial export --demo --csv today.csv --privacy
+
+# 5. Daemon status, atomic purge & diagnostics
+daydial status
+daydial purge --app WeChat.exe
+daydial doctor --privacy
 ```
+
+### Dashboard Shortcuts
 
 | Shortcut | Action | Shortcut | Action |
 | :--- | :--- | :--- | :--- |
-| `1` – `4` | Switch Today / Rhythm / Projects & Rules / Share | `P` | Toggle Privacy Mode (synced across UI, pill & exports) |
-| `Ctrl+F` | Cross-day history search overlay (click hit to jump) | `D` | Toggle Warm Paper (Light) / Obsidian (Dark) theme |
+| `1` – `4` | Switch Today / Rhythm / Preferences / Share | `P` | Toggle Privacy Mode (syncs pill & exports, closes editors) |
+| `Ctrl+F` | Cross-day history search (expands from popover) | `D` | Toggle Warm Paper (Light) / Obsidian (Dark) theme |
 | `←` / `→` | Previous / next day, week, or month | `Ctrl+C` | Copy current Markdown report to clipboard |
-| `T` / `R` | Jump to today / refresh local activity data | `Esc` | Dismiss modal/selection, press again to close panel |
+| `T` / `R` | Jump to today / refresh local data | `Esc` | Dismiss modal or selection, press again to close panel |
 
-## Privacy & Non-Goals
-
-DayDial contains no network crates in `Cargo.lock` and imports no networking DLLs (`ws2_32.dll`, `winhttp.dll`, `wininet.dll`), verified by unit tests, CI, and `--self-test`. Raw logs are stored locally as daily append-only JSONL files in `%LOCALAPPDATA%\DayDial` (or `./data` in portable mode), with manual offline logs/notes layered non-destructively in `annotations/` and rolling local crash diagnostics in `crash.log`. See [SECURITY.md](SECURITY.md) for checksum and build-provenance verification (`gh attestation verify`). Cloud sync, accounts, screen capture, and app blocking are intentionally out of scope.
+<br />
 
 ## License
 
-[MIT](LICENSE)
+Released under the [MIT License](LICENSE).
