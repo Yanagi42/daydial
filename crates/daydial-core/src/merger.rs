@@ -535,6 +535,9 @@ fn segment_from_sample(sample: &RawWindowSample, start_unix: i64) -> ActivitySeg
     }
 }
 
+/// Hard upper bound on midnight-split parts to protect against corrupt extreme timestamps.
+pub(crate) const MAX_MIDNIGHT_SPLIT_PARTS: usize = 366;
+
 /// Split an `ActivitySegment` at every local midnight (`00:00:00` local time)
 /// so each emitted piece belongs strictly to a single local calendar day `[0, 86400)`.
 pub fn split_at_local_midnight(seg: ActivitySegment) -> Vec<ActivitySegment> {
@@ -551,7 +554,10 @@ pub fn split_at_local_midnight(seg: ActivitySegment) -> Vec<ActivitySegment> {
     let mut next_mid = first_mid;
 
     while cur_s < end {
-        if end <= next_mid {
+        if end <= next_mid
+            || next_mid <= cur_s
+            || parts.len() + 1 >= MAX_MIDNIGHT_SPLIT_PARTS
+        {
             let mut piece = seg;
             piece.s = cur_s;
             piece.e = end;
@@ -586,7 +592,10 @@ pub fn split_at_midnight_with_offset(seg: ActivitySegment, tz_offset_secs: i32) 
     let mut next_mid = first_mid;
 
     while cur_s < end {
-        if end <= next_mid {
+        if end <= next_mid
+            || next_mid <= cur_s
+            || parts.len() + 1 >= MAX_MIDNIGHT_SPLIT_PARTS
+        {
             let mut piece = seg;
             piece.s = cur_s;
             piece.e = end;
@@ -638,19 +647,19 @@ pub(crate) fn next_local_midnight_unix(ts: i64) -> i64 {
             }
         }
         let rem = 86_400i64 - dt.num_seconds_from_midnight() as i64;
-        return ts + rem.max(1);
+        return ts.saturating_add(rem.max(1));
     }
     let rem = 86_400i64 - ts.rem_euclid(86_400);
-    ts + rem.max(1)
+    ts.saturating_add(rem.max(1))
 }
 
 fn next_fixed_midnight_unix(ts: i64, offset: FixedOffset) -> i64 {
     if let Some(dt) = offset.timestamp_opt(ts, 0).single() {
         let rem = 86_400i64 - dt.num_seconds_from_midnight() as i64;
-        return ts + rem.max(1);
+        return ts.saturating_add(rem.max(1));
     }
     let rem = 86_400i64 - ts.rem_euclid(86_400);
-    ts + rem.max(1)
+    ts.saturating_add(rem.max(1))
 }
 
 #[cfg(test)]
@@ -813,5 +822,46 @@ mod tests {
         // 1-second blip -> dropped!
         let emitted = merger.push_sample(sample(1001, 1000, "WeChat.exe", "hi", None));
         assert!(emitted.is_empty());
+    }
+
+    #[test]
+    fn midnight_splitters_handle_extreme_timestamps_without_overflow_or_unbounded_loops() {
+        let near_max = ActivitySegment {
+            v: 1,
+            s: i64::MAX - 10,
+            e: i64::MAX,
+            app: "Code.exe".into(),
+            name: "VS Code".into(),
+            title: "main.rs".into(),
+            proj: None,
+            dom: None,
+            src: None,
+            cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
+            state: SegmentState::Active,
+        };
+        let parts_local = split_at_local_midnight(near_max.clone());
+        assert_eq!(parts_local.len(), 1);
+        assert_eq!(parts_local[0].s, i64::MAX - 10);
+        assert_eq!(parts_local[0].e, i64::MAX);
+
+        let parts_fixed = split_at_midnight_with_offset(near_max.clone(), 8 * 3600);
+        assert_eq!(parts_fixed.len(), 1);
+
+        let multi_year = ActivitySegment {
+            s: 1_700_000_000,
+            e: 1_700_000_000 + 86_400 * 1000,
+            ..near_max
+        };
+        let capped_local = split_at_local_midnight(multi_year.clone());
+        assert_eq!(capped_local.len(), MAX_MIDNIGHT_SPLIT_PARTS);
+        assert_eq!(capped_local.first().unwrap().s, multi_year.s);
+        assert_eq!(capped_local.last().unwrap().e, multi_year.e);
+
+        let capped_fixed = split_at_midnight_with_offset(multi_year.clone(), 0);
+        assert_eq!(capped_fixed.len(), MAX_MIDNIGHT_SPLIT_PARTS);
+        assert_eq!(capped_fixed.last().unwrap().e, multi_year.e);
     }
 }

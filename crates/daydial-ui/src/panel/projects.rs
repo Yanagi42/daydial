@@ -4149,4 +4149,35 @@ mod tests {
             other => panic!("expected SaveRules, got {other:?}"),
         }
     }
+
+    #[test]
+    fn format_rule_pattern_handles_leading_unicode_whitespace_regex_without_panicking() {
+        let rule = MatchRule {
+            id: "custom_re_dom".into(),
+            enabled: true,
+            builtin: false,
+            match_app: vec![],
+            match_domain: vec![" \u{3000}re:foo\\.example\\.com".into()],
+            match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some("secret-proj".into()),
+            mark_distraction: None,
+            priority: 10,
+        };
+        let lang = daydial_core::model::AppConfig::default().language;
+        let mut r_plain = Redactor::new(false, lang);
+        assert_eq!(
+            format_rule_pattern(&rule, false, &mut r_plain),
+            "域名正则 foo\\.example\\.com"
+        );
+
+        let mut r_priv = Redactor::new(true, lang);
+        let redacted = format_rule_pattern(&rule, true, &mut r_priv);
+        assert!(!redacted.contains("example"));
+        assert!(!redacted.contains("foo"));
+    }
 }

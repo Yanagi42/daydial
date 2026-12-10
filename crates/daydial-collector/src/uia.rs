@@ -161,8 +161,10 @@ pub fn extract_domain_only(raw: &str) -> Option<String> {
 }
 
 fn strip_scheme_icase<'a>(s: &'a str, scheme: &str) -> Option<&'a str> {
-    if s.len() >= scheme.len() && s[..scheme.len()].eq_ignore_ascii_case(scheme) {
-        Some(&s[scheme.len()..])
+    let prefix = s.as_bytes().get(..scheme.len())?;
+    if prefix.eq_ignore_ascii_case(scheme.as_bytes()) {
+        debug_assert!(s.is_char_boundary(scheme.len()));
+        s.get(scheme.len()..)
     } else {
         None
     }
@@ -651,6 +653,10 @@ mod tests {
         assert_eq!(extract_domain_only("how to fix rust borrow checker"), None);
         assert_eq!(extract_domain_only(""), None);
         assert_eq!(extract_domain_only("not-a-domain"), None);
+        // Non-ASCII omnibox inputs >= 8 bytes without spaces must never panic on UTF-8 boundaries
+        assert_eq!(extract_domain_only("中文搜索测试"), None);
+        assert_eq!(extract_domain_only("🎉🚀测试abc"), None);
+        assert_eq!(extract_domain_only("https://中文"), None);
     }
 
     #[test]

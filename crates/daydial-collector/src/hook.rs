@@ -561,7 +561,8 @@ fn run_pump_thread(
     let _ = ready_tx.send(Ok((hwnd.0 as isize, tid)));
 
     let mut msg: MSG = unsafe { zeroed() };
-    while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
+    // `GetMessageW` returns > 0 for normal messages, 0 for WM_QUIT, and -1 on error.
+    while unsafe { GetMessageW(&mut msg, None, 0, 0).0 > 0 } {
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);

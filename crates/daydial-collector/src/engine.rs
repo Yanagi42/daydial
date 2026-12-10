@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -803,10 +804,11 @@ impl CollectorEngine {
         // Lazy app exe path recording (at most once per unique exe -> 0 steady-state I/O)
         if !info.exe_basename.is_empty() {
             if let ProcessResolution::FullPath(ref full_path) = info.resolution {
-                if !self.recorded_app_paths.contains(&info.exe_basename) {
-                    if self.recorded_app_paths.len() < RECORDED_APP_PATHS_CAP {
-                        self.recorded_app_paths.insert(info.exe_basename.clone());
-                    }
+                let exe_key = info.exe_basename.trim().to_ascii_lowercase();
+                if !exe_key.is_empty()
+                    && self.recorded_app_paths.len() < RECORDED_APP_PATHS_CAP
+                    && self.recorded_app_paths.insert(exe_key)
+                {
                     if let Some(recorder) = self.app_path_recorder.as_mut() {
                         let path_str = full_path.to_string_lossy();
                         recorder(&info.exe_basename, &path_str);
@@ -1658,14 +1660,137 @@ enum PauseCommand {
     Resume,
 }
 
+#[derive(Default)]
+struct PendingControls {
+    dirty: AtomicBool,
+    config: Mutex<Option<AppConfig>>,
+    rules: Mutex<Option<RulesConfig>>,
+    uia_toggle: Mutex<Option<bool>>,
+    pause_cmd: Mutex<Option<PauseCommand>>,
+    flush_requested: AtomicBool,
+}
+
+struct TakenControls {
+    config: Option<AppConfig>,
+    rules: Option<RulesConfig>,
+    uia_toggle: Option<bool>,
+    pause_cmd: Option<PauseCommand>,
+    flush: bool,
+}
+
+impl PendingControls {
+    fn set_config(&self, cfg: AppConfig) {
+        if let Ok(mut slot) = self.config.lock() {
+            *slot = Some(cfg);
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn set_uia_toggle(&self, enabled: bool) {
+        if let Ok(mut slot) = self.uia_toggle.lock() {
+            *slot = Some(enabled);
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn set_rules(&self, rules: RulesConfig) {
+        if let Ok(mut slot) = self.rules.lock() {
+            *slot = Some(rules);
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn set_pause_cmd(&self, cmd: PauseCommand) {
+        if let Ok(mut slot) = self.pause_cmd.lock() {
+            *slot = Some(cmd);
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn request_flush(&self) {
+        self.flush_requested.store(true, Ordering::Release);
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn take_all(&self) -> Option<TakenControls> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return None;
+        }
+        self.dirty.swap(false, Ordering::AcqRel);
+        let config = self.config.lock().ok().and_then(|mut s| s.take());
+        let rules = self.rules.lock().ok().and_then(|mut s| s.take());
+        let uia_toggle = self.uia_toggle.lock().ok().and_then(|mut s| s.take());
+        let pause_cmd = self.pause_cmd.lock().ok().and_then(|mut s| s.take());
+        let flush = self.flush_requested.swap(false, Ordering::AcqRel);
+        Some(TakenControls {
+            config,
+            rules,
+            uia_toggle,
+            pause_cmd,
+            flush,
+        })
+    }
+}
+
+fn apply_taken_controls<C, W, I, S>(
+    taken: TakenControls,
+    engine: &mut CollectorEngine,
+    clock: &C,
+    inspector: &mut W,
+    probe: &mut I,
+    sink: &mut S,
+) -> Option<bool>
+where
+    C: Clock,
+    W: WindowInspector,
+    I: IdleProbe,
+    S: SegmentSink,
+{
+    let mut uia_changed: Option<bool> = None;
+    let mut need_live_push = false;
+
+    if let Some(new_cfg) = taken.config {
+        uia_changed = Some(new_cfg.collector.enable_browser_uia);
+        engine.update_config(new_cfg);
+        need_live_push = true;
+    }
+    if let Some(enabled) = taken.uia_toggle {
+        engine.set_browser_uia_enabled(enabled);
+        uia_changed = Some(enabled);
+        need_live_push = true;
+    }
+    if let Some(new_rules) = taken.rules {
+        engine.update_rules(new_rules);
+        need_live_push = true;
+    }
+    if let Some(cmd) = taken.pause_cmd {
+        let now_mono = clock.now_mono();
+        let now_unix = clock.now_wall().timestamp();
+        match cmd {
+            PauseCommand::Pause(dur) => {
+                engine.pause_for(dur, now_mono, now_unix, sink);
+            }
+            PauseCommand::Resume => {
+                engine.resume_tracking(now_mono, now_unix, inspector, sink);
+            }
+        }
+        need_live_push = false;
+    }
+    if taken.flush {
+        let _ = engine.handle_event(CollectorEvent::FlushNow, clock, inspector, probe, sink);
+    }
+    if need_live_push {
+        let _ = engine.handle_event(CollectorEvent::ReloadConfig, clock, inspector, probe, sink);
+    }
+
+    uia_changed
+}
+
 /// Live handle owned by `daydial-app::daemon_host` to control the running collector cleanly.
 pub struct CollectorHandle {
     tx: SyncSender<CollectorEvent>,
     latest_capsule: Arc<Mutex<LiveCapsuleState>>,
-    pending_config: Arc<Mutex<Option<AppConfig>>>,
-    pending_rules: Arc<Mutex<Option<RulesConfig>>>,
-    pending_uia_toggle: Arc<Mutex<Option<bool>>>,
-    pending_pause_cmd: Arc<Mutex<Option<PauseCommand>>>,
+    controls: Arc<PendingControls>,
     paused_until: Arc<Mutex<Option<Instant>>>,
     hook_pump: Option<HookPumpHandle>,
     worker_join: Option<JoinHandle<()>>,
@@ -1683,17 +1808,11 @@ impl CollectorHandle {
         let hook_pump = HookPumpHandle::start_with_epoch(tx.clone(), epoch, Arc::clone(&overflow))?;
 
         let latest_capsule = Arc::new(Mutex::new(LiveCapsuleState::default()));
-        let pending_config = Arc::new(Mutex::new(None::<AppConfig>));
-        let pending_rules = Arc::new(Mutex::new(None::<RulesConfig>));
-        let pending_uia_toggle = Arc::new(Mutex::new(None::<bool>));
-        let pending_pause_cmd = Arc::new(Mutex::new(None::<PauseCommand>));
+        let controls = Arc::new(PendingControls::default());
         let paused_until = Arc::new(Mutex::new(None::<Instant>));
 
         let latest_bg = Arc::clone(&latest_capsule);
-        let cfg_bg = Arc::clone(&pending_config);
-        let rules_bg = Arc::clone(&pending_rules);
-        let uia_bg = Arc::clone(&pending_uia_toggle);
-        let pause_cmd_bg = Arc::clone(&pending_pause_cmd);
+        let controls_bg = Arc::clone(&controls);
         let paused_until_bg = Arc::clone(&paused_until);
         let tx_bg = tx.clone();
 
@@ -1709,10 +1828,7 @@ impl CollectorHandle {
                     tx_bg,
                     overflow,
                     latest_bg,
-                    cfg_bg,
-                    rules_bg,
-                    uia_bg,
-                    pause_cmd_bg,
+                    controls_bg,
                     paused_until_bg,
                 );
             })
@@ -1721,10 +1837,7 @@ impl CollectorHandle {
         Ok(Self {
             tx,
             latest_capsule,
-            pending_config,
-            pending_rules,
-            pending_uia_toggle,
-            pending_pause_cmd,
+            controls,
             paused_until,
             hook_pump: Some(hook_pump),
             worker_join: Some(worker_join),
@@ -1739,25 +1852,19 @@ impl CollectorHandle {
     }
 
     pub fn reload_config(&self, cfg: AppConfig) {
-        if let Ok(mut slot) = self.pending_config.lock() {
-            *slot = Some(cfg);
-        }
+        self.controls.set_config(cfg);
         let _ = self.tx.try_send(CollectorEvent::ReloadConfig);
     }
 
     /// Live-toggles the opt-in Browser UIA domain reader thread (`daydial-uia`) on the running
     /// daemon without restarting: spawns `daydial-uia` when `true` and stops/joins it when `false`.
     pub fn set_browser_uia_enabled(&self, enabled: bool) {
-        if let Ok(mut slot) = self.pending_uia_toggle.lock() {
-            *slot = Some(enabled);
-        }
+        self.controls.set_uia_toggle(enabled);
         let _ = self.tx.try_send(CollectorEvent::ReloadConfig);
     }
 
     pub fn reload_rules(&self, rules: RulesConfig) {
-        if let Ok(mut slot) = self.pending_rules.lock() {
-            *slot = Some(rules);
-        }
+        self.controls.set_rules(rules);
         let _ = self.tx.try_send(CollectorEvent::ReloadRules);
     }
 
@@ -1768,9 +1875,7 @@ impl CollectorHandle {
         if let Ok(mut until) = self.paused_until.lock() {
             *until = valid_dur.map(|d| Instant::now() + d);
         }
-        if let Ok(mut slot) = self.pending_pause_cmd.lock() {
-            *slot = Some(PauseCommand::Pause(valid_dur));
-        }
+        self.controls.set_pause_cmd(PauseCommand::Pause(valid_dur));
         let _ = self.tx.try_send(CollectorEvent::SetPaused(true));
     }
 
@@ -1779,9 +1884,7 @@ impl CollectorHandle {
         if let Ok(mut until) = self.paused_until.lock() {
             *until = None;
         }
-        if let Ok(mut slot) = self.pending_pause_cmd.lock() {
-            *slot = Some(PauseCommand::Resume);
-        }
+        self.controls.set_pause_cmd(PauseCommand::Resume);
         let _ = self.tx.try_send(CollectorEvent::SetPaused(false));
     }
 
@@ -1810,6 +1913,7 @@ impl CollectorHandle {
     }
 
     pub fn flush_now(&self) {
+        self.controls.request_flush();
         let _ = self.tx.try_send(CollectorEvent::FlushNow);
     }
 
@@ -1843,10 +1947,7 @@ fn run_collector_worker(
     tx_self: SyncSender<CollectorEvent>,
     overflow: Arc<OverflowTracker>,
     latest_capsule: Arc<Mutex<LiveCapsuleState>>,
-    pending_config: Arc<Mutex<Option<AppConfig>>>,
-    pending_rules: Arc<Mutex<Option<RulesConfig>>>,
-    pending_uia_toggle: Arc<Mutex<Option<bool>>>,
-    pending_pause_cmd: Arc<Mutex<Option<PauseCommand>>>,
+    controls: Arc<PendingControls>,
     paused_until: Arc<Mutex<Option<Instant>>>,
 ) {
     let clock = OsClock::new(epoch);
@@ -1897,60 +1998,36 @@ fn run_collector_worker(
 
     loop {
         let timeout = engine.next_wait_timeout(clock.now_mono());
-        match source.recv_timeout(timeout) {
+        let received = source.recv_timeout(timeout);
+
+        // Drain any queued control updates on EVERY loop turn so full-channel `try_send`
+        // drops or rapid pause/resume toggles can never lose or reorder control state.
+        if let Some(taken) = controls.take_all() {
+            if let Some(want_uia) = apply_taken_controls(
+                taken,
+                &mut engine,
+                &clock,
+                &mut inspector,
+                &mut probe,
+                &mut sink,
+            ) {
+                sync_uia_thread(want_uia, &uia_handle, &tx_self, &mut engine);
+                if want_uia {
+                    engine.maybe_trigger_uia(clock.now_mono());
+                }
+            }
+        }
+
+        match received {
             Some(ev) => {
-                let is_reload_cfg = matches!(ev, CollectorEvent::ReloadConfig);
-                let is_reload_rules = matches!(ev, CollectorEvent::ReloadRules);
-                let is_set_paused = matches!(ev, CollectorEvent::SetPaused(_));
-                if is_set_paused {
-                    if let Ok(mut slot) = pending_pause_cmd.lock() {
-                        if let Some(cmd) = slot.take() {
-                            let now_mono = clock.now_mono();
-                            let now_unix = clock.now_wall().timestamp();
-                            match cmd {
-                                PauseCommand::Pause(dur) => {
-                                    engine.pause_for(dur, now_mono, now_unix, &mut sink);
-                                }
-                                PauseCommand::Resume => {
-                                    engine.resume_tracking(
-                                        now_mono,
-                                        now_unix,
-                                        &mut inspector,
-                                        &mut sink,
-                                    );
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                }
-                if is_reload_cfg {
-                    let mut uia_changed: Option<bool> = None;
-                    if let Ok(mut slot) = pending_config.lock() {
-                        if let Some(new_cfg) = slot.take() {
-                            uia_changed = Some(new_cfg.collector.enable_browser_uia);
-                            engine.update_config(new_cfg);
-                        }
-                    }
-                    if let Ok(mut slot) = pending_uia_toggle.lock() {
-                        if let Some(enabled) = slot.take() {
-                            engine.set_browser_uia_enabled(enabled);
-                            uia_changed = Some(enabled);
-                        }
-                    }
-                    if let Some(want_uia) = uia_changed {
-                        sync_uia_thread(want_uia, &uia_handle, &tx_self, &mut engine);
-                        if want_uia {
-                            engine.maybe_trigger_uia(clock.now_mono());
-                        }
-                    }
-                }
-                if is_reload_rules {
-                    if let Ok(mut slot) = pending_rules.lock() {
-                        if let Some(new_rules) = slot.take() {
-                            engine.update_rules(new_rules);
-                        }
-                    }
+                if matches!(
+                    ev,
+                    CollectorEvent::ReloadConfig
+                        | CollectorEvent::ReloadRules
+                        | CollectorEvent::SetPaused(_)
+                        | CollectorEvent::FlushNow
+                ) {
+                    continue;
                 }
                 if engine.handle_event(ev, &clock, &mut inspector, &mut probe, &mut sink) {
                     break;
@@ -3516,5 +3593,161 @@ mod tests {
             engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
         }
         assert_eq!(sink.last_live.as_ref().unwrap().recent_away_span, None);
+    }
+
+    #[test]
+    fn recorded_app_paths_matches_seeded_lowercase_keys_and_respects_cap() {
+        struct MixedCaseInspector;
+        impl WindowInspector for MixedCaseInspector {
+            fn inspect(&mut self, hwnd: RawHwnd) -> Option<WindowInfo> {
+                match hwnd {
+                    1 => Some(WindowInfo {
+                        hwnd: 1,
+                        pid: 100,
+                        exe_basename: "Code.exe".into(),
+                        app_display_name: "VS Code".into(),
+                        title: "main.rs - daydial - Visual Studio Code".into(),
+                        class_name: "Chrome_WidgetWin_1".into(),
+                        resolution: ProcessResolution::FullPath("C:\\Apps\\Code.exe".into()),
+                        is_shell_chrome: false,
+                        is_cloaked: false,
+                        uwp_unresolved: false,
+                    }),
+                    2 => Some(WindowInfo {
+                        hwnd: 2,
+                        pid: 101,
+                        exe_basename: "Firefox.exe".into(),
+                        app_display_name: "Firefox".into(),
+                        title: "Docs - Mozilla Firefox".into(),
+                        class_name: "MozillaWindowClass".into(),
+                        resolution: ProcessResolution::FullPath("C:\\Apps\\Firefox.exe".into()),
+                        is_shell_chrome: false,
+                        is_cloaked: false,
+                        uwp_unresolved: false,
+                    }),
+                    3 => Some(WindowInfo {
+                        hwnd: 3,
+                        pid: 102,
+                        exe_basename: "OverflowApp.exe".into(),
+                        app_display_name: "OverflowApp".into(),
+                        title: "Overflow".into(),
+                        class_name: "OverflowClass".into(),
+                        resolution: ProcessResolution::FullPath("C:\\Apps\\OverflowApp.exe".into()),
+                        is_shell_chrome: false,
+                        is_cloaked: false,
+                        uwp_unresolved: false,
+                    }),
+                    _ => None,
+                }
+            }
+            fn foreground_hwnd(&self) -> Option<RawHwnd> {
+                Some(1)
+            }
+        }
+
+        let cfg = AppConfig::default();
+        let rules = daydial_core::rules::default_rules_config();
+        let clock = TestClock::at_local(2026, 12, 1, 10, 0, 0);
+        let mut inspector = MixedCaseInspector;
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let mut engine = CollectorEngine::new(cfg, rules, clock.now_wall().date_naive());
+        engine.seed_recorded_app_paths(["code.exe".to_string()]);
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        engine.set_app_path_recorder(Some(move |exe: &str, _path: &str| {
+            rec_clone.lock().unwrap().push(exe.to_string());
+        }));
+
+        // Mixed-case `Code.exe` matches pre-seeded `code.exe` -> 0 recorder writes
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged {
+                hwnd: 1,
+                at_mono: clock.now_mono(),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // Unseen `Firefox.exe` records once even across repeated mixed-case observations
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged {
+                hwnd: 2,
+                at_mono: clock.now_mono() + Duration::from_secs(2),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged {
+                hwnd: 2,
+                at_mono: clock.now_mono() + Duration::from_secs(4),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        assert_eq!(*recorded.lock().unwrap(), vec!["Firefox.exe".to_string()]);
+
+        // Once RECORDED_APP_PATHS_CAP is reached, new unseen exes must not churn recorder I/O
+        engine.seed_recorded_app_paths((0..RECORDED_APP_PATHS_CAP).map(|i| format!("app{i}.exe")));
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged {
+                hwnd: 3,
+                at_mono: clock.now_mono() + Duration::from_secs(6),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        assert_eq!(*recorded.lock().unwrap(), vec!["Firefox.exe".to_string()]);
+    }
+
+    #[test]
+    fn pending_controls_drains_updates_without_channel_wakeup_and_handles_rapid_toggles() {
+        let cfg = AppConfig::default();
+        let rules = daydial_core::rules::default_rules_config();
+        let clock = TestClock::at_local(2026, 12, 1, 10, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 100, "C:\\Apps\\Code.exe", "main.rs", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut engine = CollectorEngine::new(cfg, rules, clock.now_wall().date_naive());
+
+        let controls = PendingControls::default();
+        assert!(controls.take_all().is_none());
+
+        // Simulate full-channel control writes (no channel wakeup needed to drain)
+        let mut next_cfg = AppConfig::default();
+        next_cfg.collector.enable_browser_uia = true;
+        controls.set_config(next_cfg);
+        controls.set_uia_toggle(false);
+        controls.set_pause_cmd(PauseCommand::Pause(Some(Duration::from_secs(300))));
+        controls.set_pause_cmd(PauseCommand::Resume);
+        controls.request_flush();
+
+        let taken = controls.take_all().expect("dirty controls");
+        let uia_changed = apply_taken_controls(
+            taken,
+            &mut engine,
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        // Explicit `set_uia_toggle(false)` overrides config's `true`; rapid Pause->Resume ends resumed
+        assert_eq!(uia_changed, Some(false));
+        assert!(!engine.is_browser_uia_enabled());
+        assert!(!engine.is_paused());
+        assert!(controls.take_all().is_none());
     }
 }

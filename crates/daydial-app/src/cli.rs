@@ -1171,24 +1171,11 @@ fn run_summary(opts: &AppOptions, days: u32) -> i32 {
     }
 
     let (snap, _) = load_cli_snapshot(opts, true);
-    let privacy = snap.config.privacy_mode;
-    let mut redactor = Redactor::new(privacy, snap.config.language);
     let r = &snap.rhythm;
 
     if opts.json {
-        let mut out = r.clone();
-        if privacy {
-            for cell in &mut out.heatmap {
-                for (proj, _) in &mut cell.top_projects {
-                    *proj = redactor.project(proj);
-                }
-            }
-            if let Some(pb) = &mut out.personal_best {
-                for (proj, _) in &mut pb.top_projects {
-                    *proj = redactor.project(proj);
-                }
-            }
-        }
+        let mut redactor = Redactor::new(snap.config.privacy_mode, snap.config.language);
+        let out = redactor.redact_rhythm_summary(r);
         println!(
             "{}",
             serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())

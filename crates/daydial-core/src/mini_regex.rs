@@ -79,7 +79,9 @@ impl CharMatcher {
                 for item in items {
                     let matched = match item {
                         ClassItem::Single(s) => c == *s,
-                        ClassItem::Range(lo, hi) => c >= *lo && c <= *hi,
+                        ClassItem::Range(lo, hi) => {
+                            range_matches(*lo, *hi, ch, case_insensitive)
+                        }
                         ClassItem::Digit { negated: n } => ch.is_ascii_digit() ^ *n,
                         ClassItem::Word { negated: n } => is_word_char(ch) ^ *n,
                         ClassItem::Space { negated: n } => ch.is_whitespace() ^ *n,
@@ -102,6 +104,26 @@ fn fold_char(c: char) -> char {
     } else {
         c.to_lowercase().next().unwrap_or(c)
     }
+}
+
+#[inline]
+fn range_matches(lo: char, hi: char, ch: char, case_insensitive: bool) -> bool {
+    if ch >= lo && ch <= hi {
+        return true;
+    }
+    if !case_insensitive {
+        return false;
+    }
+    let folded = fold_char(ch);
+    if folded >= lo && folded <= hi {
+        return true;
+    }
+    let upper = if ch.is_ascii() {
+        ch.to_ascii_uppercase()
+    } else {
+        ch.to_uppercase().next().unwrap_or(ch)
+    };
+    upper >= lo && upper <= hi && fold_char(upper) == folded
 }
 
 #[inline]
@@ -195,7 +217,9 @@ impl MiniRegex {
 
     /// Returns `true` if the regex matches anywhere inside `text` (respecting `^`/`$`/`\b`).
     pub fn is_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().take(MAX_INPUT_CHARS).collect();
+        let mut iter = text.chars();
+        let chars: Vec<char> = iter.by_ref().take(MAX_INPUT_CHARS).collect();
+        let truncated_next = iter.next();
         let n_states = self.insts.len();
         if n_states == 0 {
             return false;
@@ -229,7 +253,7 @@ impl MiniRegex {
                 visited.fill(0);
                 gen = 1;
             }
-            let after_ch = chars.get(i + 1).copied();
+            let after_ch = chars.get(i + 1).copied().or(truncated_next);
 
             // Unanchored search: allow a fresh match to begin at every character position
             if !self.anchored_start {
@@ -618,16 +642,23 @@ impl<'a> Parser<'a> {
                         items.push(ClassItem::Range(lo, hi));
                         continue;
                     } else {
-                        items.push(ClassItem::Single(lo));
+                        items.push(self.finalize_class_item(ClassItem::Single(lo)));
                         items.push(ClassItem::Single('-'));
-                        items.push(hi_item);
+                        items.push(self.finalize_class_item(hi_item));
                         continue;
                     }
                 }
             }
-            items.push(item);
+            items.push(self.finalize_class_item(item));
         }
         Err(RegexError::InvalidSyntax("字符类缺少闭合 ']'".to_string()))
+    }
+
+    fn finalize_class_item(&self, item: ClassItem) -> ClassItem {
+        match item {
+            ClassItem::Single(c) if self.case_insensitive => ClassItem::Single(fold_char(c)),
+            other => other,
+        }
     }
 
     fn parse_class_item(&mut self) -> Result<ClassItem, RegexError> {
@@ -648,18 +679,10 @@ impl<'a> Parser<'a> {
                 't' => ClassItem::Single('\t'),
                 'n' => ClassItem::Single('\n'),
                 'r' => ClassItem::Single('\r'),
-                other => ClassItem::Single(if self.case_insensitive {
-                    fold_char(other)
-                } else {
-                    other
-                }),
+                other => ClassItem::Single(other),
             });
         }
-        Ok(ClassItem::Single(if self.case_insensitive {
-            fold_char(c)
-        } else {
-            c
-        }))
+        Ok(ClassItem::Single(c))
     }
 }
 
@@ -887,5 +910,50 @@ mod tests {
         assert!(MiniRegex::compile("(unclosed").is_err());
         assert!(MiniRegex::compile("*invalid").is_err());
         assert!(MiniRegex::compile(r"trailing\").is_err());
+    }
+
+    #[test]
+    fn case_insensitive_char_class_ranges_preserve_raw_bounds() {
+        // `[Z-a]` covers ASCII 90..=97 (`Z`, `[`, `\`, `]`, `^`, `_`, `` ` ``, `a`)
+        let za = MiniRegex::compile(r"^[Z-a]$").expect("compile [Z-a]");
+        for ch in ["Z", "z", "A", "a", "[", "_", "`"] {
+            assert!(za.is_match(ch), "[Z-a] should match `{ch}`");
+        }
+        for ch in ["B", "b", "Y", "y", "0"] {
+            assert!(!za.is_match(ch), "[Z-a] should not match `{ch}`");
+        }
+
+        // `[A-z]` must still include punctuation between `Z` and `a` (e.g. `_`)
+        let az = MiniRegex::compile(r"^[A-z]+$").expect("compile [A-z]");
+        assert!(az.is_match("Hello_World"));
+        assert!(!az.is_match("Hello123"));
+
+        // Case-sensitive mode must strictly match exact code points
+        let cs = MiniRegex::compile(r"(?-i)^[Z-a]$").expect("compile (?-i)[Z-a]");
+        assert!(cs.is_match("Z"));
+        assert!(cs.is_match("_"));
+        assert!(cs.is_match("a"));
+        assert!(!cs.is_match("z"));
+        assert!(!cs.is_match("A"));
+    }
+
+    #[test]
+    fn truncated_input_does_not_falsely_match_end_anchor_or_word_boundary() {
+        let mut long_input = "a".repeat(MAX_INPUT_CHARS);
+        long_input.push('b');
+
+        let re_end = MiniRegex::compile(r"^a+$").unwrap();
+        assert!(!re_end.is_match(&long_input));
+
+        let re_tail = MiniRegex::compile(r"a$").unwrap();
+        assert!(!re_tail.is_match(&long_input));
+
+        let re_boundary = MiniRegex::compile(r"a\b").unwrap();
+        assert!(!re_boundary.is_match(&long_input));
+
+        // Exact MAX_INPUT_CHARS without trailing chars MUST still match `$`
+        let exact_input = "a".repeat(MAX_INPUT_CHARS);
+        assert!(re_end.is_match(&exact_input));
+        assert!(re_tail.is_match(&exact_input));
     }
 }

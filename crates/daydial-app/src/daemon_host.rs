@@ -2458,7 +2458,8 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
         }
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // `GetMessageW` returns > 0 for normal messages, 0 for WM_QUIT, and -1 on error.
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

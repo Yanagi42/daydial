@@ -1306,11 +1306,17 @@ pub fn encode_bgra_png_wic(
 ) -> Result<()> {
     let w = width_px.max(1);
     let h = height_px.max(1);
-    let stride = w * 4;
-    if bgra.len() < (stride * h) as usize {
-        return Err(Error::from_hresult(HRESULT(0x8007_0057u32 as i32))); // E_INVALIDARG
-    }
+    let e_invalidarg = || Error::from_hresult(HRESULT(0x8007_0057u32 as i32)); // E_INVALIDARG
+    let stride = w.checked_mul(4).ok_or_else(e_invalidarg)?;
+    let total_bytes = (stride as usize)
+        .checked_mul(h as usize)
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or_else(e_invalidarg)?;
+    let pixels = bgra.get(..total_bytes).ok_or_else(e_invalidarg)?;
     let _com = ComInitGuard::init()?;
+    // SAFETY: `ComInitGuard::init()` initialized COM on the current thread. Checked arithmetic
+    // above guarantees `stride == w * 4` and `pixels.len() == stride * h <= u32::MAX`, so WIC's
+    // `CreateBitmapFromMemory` receives a valid buffer length and never reads past `pixels`.
     unsafe {
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -1319,7 +1325,7 @@ pub fn encode_bgra_png_wic(
             h,
             &GUID_WICPixelFormat32bppPBGRA,
             stride,
-            bgra,
+            pixels,
         )?;
         write_wic_bitmap_to_png(&wic, &bitmap, out_path)
     }
@@ -2249,5 +2255,18 @@ mod tests {
         let d1 = D2DFactories::new().expect("first D2DFactories");
         let d2 = D2DFactories::new().expect("cached D2DFactories");
         drop((d1, d2));
+    }
+
+    #[test]
+    fn encode_bgra_png_wic_rejects_overflowing_dimensions_before_ffi() {
+        let dummy = std::env::temp_dir().join("daydial_unused_overflow_test.png");
+        let tiny = [0u8; 64];
+        // `0x4000_0001 * 4` wraps to 4 in unchecked u32 arithmetic
+        let err1 = encode_bgra_png_wic(&dummy, 0x4000_0001, 1, &tiny).unwrap_err();
+        assert_eq!(err1.code(), HRESULT(0x8007_0057u32 as i32));
+        // `stride * h` wraps u32 (`65536 * 4 * 16384 == 2^32`)
+        let err2 = encode_bgra_png_wic(&dummy, 65_536, 16_384, &tiny).unwrap_err();
+        assert_eq!(err2.code(), HRESULT(0x8007_0057u32 as i32));
+        assert!(!dummy.exists());
     }
 }
