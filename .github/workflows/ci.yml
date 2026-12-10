@@ -17,6 +17,7 @@ jobs:
   windows-gnu:
     name: Windows x64 (GNU + IAT Audit + Self-Test)
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
