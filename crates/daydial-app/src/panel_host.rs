@@ -1014,6 +1014,7 @@ impl PanelHostState {
                         created_at: now_ts,
                     };
                     if self.store.append_day_annotation(d, &ann).is_ok() {
+                        let _ = notify_daemon_rules_changed();
                         self.reload_date(self.current_date, true);
                         self.show_toast("已补录离线活动（原采集日志保持只读）");
                     } else {
@@ -1046,6 +1047,7 @@ impl PanelHostState {
                         updated_at: now_ts,
                     };
                     if self.store.append_day_annotation(d, &ann).is_ok() {
+                        let _ = notify_daemon_rules_changed();
                         self.reload_date(self.current_date, true);
                         if ui_set_toast && self.view.toast_text.is_some() {
                             self.arm_toast_timer();

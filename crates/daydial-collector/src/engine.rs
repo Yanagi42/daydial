@@ -11,10 +11,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
-use daydial_core::analytics::LiveMetricsTracker;
+use daydial_core::analytics::{is_neutral_companion_tool, LiveMetricsTracker};
+use daydial_core::merger::local_day_start_unix;
 use daydial_core::model::{
-    ActivitySegment, AfkState, AppConfig, CapsuleStatus, Category, DomainSource, LiveCapsuleState,
-    LiveState, RulesConfig, SegmentState,
+    ActivitySegment, AfkState, AppConfig, CapsuleStatus, Category, DomainSource, FocusRole,
+    LiveCapsuleState, LiveState, RulesConfig, SegmentState,
 };
 use daydial_core::rules::{RuleEngine, SegmentClassification};
 use daydial_core::storage::{DataDir, DataStore};
@@ -111,6 +112,8 @@ pub struct CollectorEngine {
     today_committed: Vec<ActivitySegment>,
     metrics_tracker: LiveMetricsTracker,
     focus_streak_start_unix: Option<i64>,
+    focus_streak_anchor_project: Option<String>,
+    focus_streak_break_start_unix: Option<i64>,
     distraction_streak_start_unix: Option<i64>,
     continuous_screen_start_unix: Option<i64>,
     last_live_push_mono: Option<Duration>,
@@ -149,6 +152,8 @@ impl CollectorEngine {
             today_committed: Vec::new(),
             metrics_tracker: LiveMetricsTracker::new(),
             focus_streak_start_unix: None,
+            focus_streak_anchor_project: None,
+            focus_streak_break_start_unix: None,
             distraction_streak_start_unix: None,
             continuous_screen_start_unix: None,
             last_live_push_mono: None,
@@ -185,12 +190,126 @@ impl CollectorEngine {
         self.app_path_recorder = f.map(|cb| Box::new(cb) as Box<dyn FnMut(&str, &str) + Send>);
     }
 
+    pub fn today_date(&self) -> NaiveDate {
+        self.today_date
+    }
+
     /// Seeds already-persisted today segments (e.g. after daemon restart mid-day) so live
     /// capsule counters match the day's real totals from the first second.
     pub fn seed_today_segments(&mut self, segments: Vec<ActivitySegment>) {
         self.today_committed = segments;
         self.metrics_tracker
             .rebuild(&self.today_committed, &self.rules);
+    }
+
+    fn clear_all_streaks(&mut self) {
+        self.focus_streak_start_unix = None;
+        self.focus_streak_anchor_project = None;
+        self.focus_streak_break_start_unix = None;
+        self.distraction_streak_start_unix = None;
+        self.continuous_screen_start_unix = None;
+    }
+
+    fn clear_focus_streak(&mut self) {
+        self.focus_streak_start_unix = None;
+        self.focus_streak_anchor_project = None;
+        self.focus_streak_break_start_unix = None;
+    }
+
+    /// Synchronize live focus, distraction, and continuous-screen streaks with the current
+    /// `ActiveTrack`'s resolved `FocusRole` & companion status using the exact same grace
+    /// (`deep_focus_grace_secs`) and cross-project continuity policy as `daydial_core::analytics`.
+    fn sync_active_streaks(&mut self, at_unix: i64) {
+        if self.paused || matches!(self.afk.state(), AfkState::Idle | AfkState::Locked) {
+            self.clear_all_streaks();
+            return;
+        }
+        let Some((
+            act_start_unix,
+            is_distraction,
+            is_active_state,
+            focus_role,
+            act_project,
+            is_neutral_companion,
+        )) = self.active.as_ref().map(|act| {
+            (
+                act.start_unix,
+                act.classified.is_distraction,
+                act.segment.state == SegmentState::Active,
+                act.classified.focus_role,
+                act.classified.project.clone(),
+                is_neutral_companion_tool(&act.segment),
+            )
+        })
+        else {
+            self.distraction_streak_start_unix = None;
+            return;
+        };
+
+        if is_distraction {
+            self.distraction_streak_start_unix
+                .get_or_insert(act_start_unix.min(at_unix));
+        } else {
+            self.distraction_streak_start_unix = None;
+        }
+        self.continuous_screen_start_unix
+            .get_or_insert(act_start_unix.min(at_unix));
+
+        let grace_secs = self.config.collector.deep_focus_grace_secs as i64;
+        let break_expired = self
+            .focus_streak_break_start_unix
+            .is_some_and(|b| at_unix.saturating_sub(b) > grace_secs);
+        if break_expired {
+            self.clear_focus_streak();
+        }
+
+        let is_core_deep =
+            is_active_state && focus_role == FocusRole::Deep && !is_distraction;
+
+        if is_core_deep {
+            if self.focus_streak_start_unix.is_none() {
+                self.focus_streak_start_unix = Some(act_start_unix.min(at_unix));
+                self.focus_streak_anchor_project = act_project;
+            } else if act_project.is_some() {
+                // Cross-project deep work stays continuous while updating companion anchor.
+                self.focus_streak_anchor_project = act_project;
+            }
+            self.focus_streak_break_start_unix = None;
+            return;
+        }
+
+        if self.focus_streak_start_unix.is_some() {
+            let same_proj = matches!(
+                (
+                    self.focus_streak_anchor_project.as_deref(),
+                    act_project.as_deref()
+                ),
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
+            );
+            let conflict_proj = matches!(
+                (
+                    self.focus_streak_anchor_project.as_deref(),
+                    act_project.as_deref()
+                ),
+                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)
+            );
+            let is_companion = is_active_state
+                && !is_distraction
+                && focus_role == FocusRole::Neutral
+                && (same_proj || (!conflict_proj && is_neutral_companion));
+
+            if is_companion {
+                if self.focus_streak_anchor_project.is_none() && act_project.is_some() {
+                    self.focus_streak_anchor_project = act_project;
+                }
+                self.focus_streak_break_start_unix = None;
+            } else {
+                let break_since = *self.focus_streak_break_start_unix.get_or_insert(at_unix);
+                if at_unix.saturating_sub(break_since) > grace_secs {
+                    self.clear_focus_streak();
+                }
+            }
+        }
     }
 
     /// Attaches a callback invoked ONLY when `enable_browser_uia == true` and a browser
@@ -235,9 +354,7 @@ impl CollectorEngine {
         self.paused = true;
         self.paused_until_mono = duration.filter(|d| !d.is_zero()).map(|d| now_mono + d);
         self.pending = None;
-        self.focus_streak_start_unix = None;
-        self.distraction_streak_start_unix = None;
-        self.continuous_screen_start_unix = None;
+        self.clear_all_streaks();
         self.close_active_at(now_unix, sink);
         sink.on_flush();
         self.push_live(now_unix, now_mono, sink);
@@ -303,14 +420,14 @@ impl CollectorEngine {
         self.rules = RuleEngine::from_config(rules);
         self.metrics_tracker
             .rebuild(&self.today_committed, &self.rules);
-        if let Some(act) = &mut self.active {
-            let classified = self.rules.classify_meta(&act.segment);
-            if classified.is_distraction {
-                self.distraction_streak_start_unix.get_or_insert(act.start_unix);
-            } else {
-                self.distraction_streak_start_unix = None;
-            }
-            act.classified = classified;
+        let at_unix = if let Some(act) = &mut self.active {
+            act.classified = self.rules.classify_meta(&act.segment);
+            Some(act.segment.e.max(act.start_unix))
+        } else {
+            None
+        };
+        if let Some(ts) = at_unix {
+            self.sync_active_streaks(ts);
         }
     }
 
@@ -390,7 +507,7 @@ impl CollectorEngine {
         let now_wall = clock.now_wall();
         let now_unix = now_wall.timestamp();
         let now_mono = clock.now_mono();
-        self.roll_day_if_needed(now_wall.date_naive());
+        self.roll_day_if_needed(now_wall.date_naive(), now_unix, sink);
 
         match event {
             CollectorEvent::ForegroundChanged { hwnd, at_mono }
@@ -470,7 +587,7 @@ impl CollectorEngine {
                 }
             }
             CollectorEvent::FlushNow => {
-                self.flush_due_pending(now_mono, inspector, sink);
+                self.flush_due_pending(now_mono, now_unix, inspector, sink);
                 self.checkpoint_active(now_unix, now_mono, sink);
                 sink.on_flush();
             }
@@ -506,7 +623,7 @@ impl CollectorEngine {
         let now_wall = clock.now_wall();
         let now_unix = now_wall.timestamp();
         let now_mono = clock.now_mono();
-        self.roll_day_if_needed(now_wall.date_naive());
+        self.roll_day_if_needed(now_wall.date_naive(), now_unix, sink);
 
         if self.paused {
             if let Some(until) = self.paused_until_mono {
@@ -533,7 +650,7 @@ impl CollectorEngine {
         self.check_foreground_drift(now_mono, now_unix, inspector, sink);
 
         // 2. Flush any pending 1.5s debounce candidate whose deadline has expired
-        self.flush_due_pending(now_mono, inspector, sink);
+        self.flush_due_pending(now_mono, now_unix, inspector, sink);
 
         // 3. Evaluate 3-signal AFK state machine (0 Signal C calls while idle < soft or Locked!)
         let action = self.afk.evaluate(
@@ -613,18 +730,95 @@ impl CollectorEngine {
             .is_some_and(|a| a.is_media_or_meeting)
     }
 
-    fn roll_day_if_needed(&mut self, date: NaiveDate) {
-        if date != self.today_date {
-            self.today_date = date;
-            self.today_date_str = format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
-            self.today_committed.clear();
-            self.today_committed.shrink_to_fit();
-            self.metrics_tracker.clear();
-            self.recent_away_span = None;
-            // Ensure idle/background state refreshes `live_state.json` once after midnight rollover
-            if self.active.is_none() {
-                self.last_live_push_mono = None;
+    fn prepare_segment_for_commit(
+        &self,
+        mut seg: ActivitySegment,
+        classified: &SegmentClassification,
+    ) -> ActivitySegment {
+        if !self.config.collector.record_window_titles {
+            seg.cat = Some(classified.category);
+            if let Some(proj) = &classified.project {
+                seg.proj = Some(proj.clone());
             }
+            seg.title.clear();
+        }
+        seg
+    }
+
+    fn roll_day_if_needed<S: SegmentSink>(&mut self, date: NaiveDate, now_unix: i64, sink: &mut S) {
+        if date == self.today_date {
+            return;
+        }
+        let midnight_unix = local_day_start_unix(date);
+
+        // Flush pre-midnight portion of an ongoing active segment before clearing today's state
+        // so the new day's `metrics_tracker` and `live_state.json` never inherit yesterday's time.
+        let pre_midnight_active = if let Some(act) = &mut self.active {
+            if act.start_unix < midnight_unix {
+                let mut prev_seg = act.segment.clone();
+                prev_seg.s = act.start_unix;
+                prev_seg.e = midnight_unix;
+                let cls = act.classified.clone();
+                let next_start = midnight_unix.min(now_unix.max(midnight_unix));
+                act.start_unix = next_start;
+                act.segment.s = next_start;
+                act.segment.e = now_unix.max(next_start);
+                Some((prev_seg, cls))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let pre_midnight_away = if let Some((away_start, away_state)) = self.away_span {
+            if away_start < midnight_unix {
+                self.away_span = Some((midnight_unix, away_state));
+                Some((away_start, midnight_unix, away_state))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((seg, cls)) = pre_midnight_active {
+            if seg.duration_secs() >= self.config.collector.min_segment_secs {
+                let prepared = self.prepare_segment_for_commit(seg, &cls);
+                for piece in split_segment_at_local_midnight(prepared) {
+                    if piece.duration_secs() >= self.config.collector.min_segment_secs {
+                        sink.on_segment_commit(piece);
+                    }
+                }
+            }
+        }
+        if let Some((away_s, away_e, away_state)) = pre_midnight_away {
+            self.emit_away_segment(away_s, away_e, away_state, sink);
+        }
+
+        self.today_date = date;
+        self.today_date_str = format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+        self.today_committed.clear();
+        self.today_committed.shrink_to_fit();
+        self.metrics_tracker.clear();
+        self.recent_away_span = None;
+
+        if self.active.is_some() {
+            if let Some(s) = &mut self.focus_streak_start_unix {
+                *s = (*s).max(midnight_unix);
+            }
+            if let Some(b) = &mut self.focus_streak_break_start_unix {
+                *b = (*b).max(midnight_unix);
+            }
+            if let Some(s) = &mut self.distraction_streak_start_unix {
+                *s = (*s).max(midnight_unix);
+            }
+            if let Some(s) = &mut self.continuous_screen_start_unix {
+                *s = (*s).max(midnight_unix);
+            }
+        } else {
+            self.clear_all_streaks();
+            self.last_live_push_mono = None;
         }
     }
 
@@ -718,6 +912,7 @@ impl CollectorEngine {
             }
         }
         if active_upgraded {
+            self.sync_active_streaks(now_unix);
             self.push_live(now_unix, now_mono, sink);
         }
 
@@ -849,6 +1044,7 @@ impl CollectorEngine {
                     title_hash,
                     at_mono,
                     now_unix,
+                    now_unix,
                     sink,
                 );
             }
@@ -860,16 +1056,25 @@ impl CollectorEngine {
         if same_as_active {
             // Focus returned to A (or noisy title tick on A): cancel any transient pending B!
             self.pending = None;
+            let mut classification_changed = false;
             if let Some(act) = &mut self.active {
                 act.last_seen_mono = at_mono;
                 act.is_media_or_meeting = ctx.is_media_or_meeting;
                 if act.title_hash != title_hash {
+                    let prev_role = act.classified.focus_role;
+                    let prev_dist = act.classified.is_distraction;
                     act.title_hash = title_hash;
                     act.segment.title = cleaned_title;
                     act.classified = self.rules.classify_meta(&act.segment);
                     act.uia_stable_since_mono = at_mono;
                     act.uia_probed = false;
+                    classification_changed =
+                        act.classified.focus_role != prev_role || act.classified.is_distraction != prev_dist;
                 }
+            }
+            if classification_changed {
+                self.sync_active_streaks(now_unix);
+                self.push_live(now_unix, at_mono, sink);
             }
             return;
         }
@@ -923,6 +1128,7 @@ impl CollectorEngine {
     fn flush_due_pending<W: WindowInspector, S: SegmentSink>(
         &mut self,
         now_mono: Duration,
+        now_unix: i64,
         inspector: &mut W,
         sink: &mut S,
     ) {
@@ -961,7 +1167,9 @@ impl CollectorEngine {
             return;
         }
 
-        // Exact boundary timestamping: close A at `t_switch` (NOT `t_switch + 1.5s`!)
+        // Exact boundary timestamping: close A at `t_switch` (NOT `t_switch + 1.5s`!),
+        // while pushing live state at the real current timestamp so distraction detection
+        // and `updated_at` stay strictly up to date.
         let switch_ts = cand.candidate_start_unix;
         self.close_active_at(switch_ts, sink);
         self.open_active(
@@ -972,6 +1180,7 @@ impl CollectorEngine {
             cand.title_hash,
             now_mono,
             switch_ts,
+            now_unix.max(switch_ts),
             sink,
         );
     }
@@ -986,6 +1195,7 @@ impl CollectorEngine {
         title_hash: u64,
         now_mono: Duration,
         start_unix: i64,
+        live_now_unix: i64,
         sink: &mut S,
     ) {
         let dom_src = ctx.site.as_ref().map(|_| DomainSource::Title);
@@ -1008,7 +1218,7 @@ impl CollectorEngine {
         let segment = ActivitySegment {
             v: ActivitySegment::SCHEMA_VERSION,
             s: start_unix,
-            e: start_unix,
+            e: live_now_unix.max(start_unix),
             app: app_exe,
             name: ctx.app_name.clone(),
             title: cleaned_title,
@@ -1022,23 +1232,7 @@ impl CollectorEngine {
             state: seg_state,
         };
 
-        // Update focus, distraction, and continuous-screen streak tracking
         let classified = self.rules.classify_meta(&segment);
-        if classified.category.is_focus() {
-            if self.focus_streak_start_unix.is_none() {
-                self.focus_streak_start_unix = Some(start_unix);
-            }
-        } else if classified.is_distraction {
-            self.focus_streak_start_unix = None;
-        }
-        if classified.is_distraction {
-            self.distraction_streak_start_unix.get_or_insert(start_unix);
-        } else {
-            self.distraction_streak_start_unix = None;
-        }
-        if !matches!(self.afk.state(), AfkState::Idle | AfkState::Locked) {
-            self.continuous_screen_start_unix.get_or_insert(start_unix);
-        }
 
         self.active = Some(ActiveTrack {
             key,
@@ -1055,7 +1249,8 @@ impl CollectorEngine {
             uia_stable_since_mono: now_mono,
             last_checkpoint_mono: now_mono,
         });
-        self.push_live(start_unix, now_mono, sink);
+        self.sync_active_streaks(start_unix);
+        self.push_live(live_now_unix.max(start_unix), now_mono, sink);
     }
 
     fn close_active_at<S: SegmentSink>(&mut self, end_unix: i64, sink: &mut S) {
@@ -1073,16 +1268,10 @@ impl CollectorEngine {
         // Respect privacy setting `record_window_titles == false`: keep full in-memory parsing
         // & rule classification (including title-matching rules), then scrub raw `title` before
         // persisting to JSONL.
-        if !self.config.collector.record_window_titles {
-            act.segment.cat = Some(act.classified.category);
-            if act.classified.project.is_some() {
-                act.segment.proj = act.classified.project;
-            }
-            act.segment.title.clear();
-        }
+        let prepared = self.prepare_segment_for_commit(act.segment, &act.classified);
 
         // Split cleanly across local midnight (`23:59:59 -> 00:00:00`)
-        let pieces = split_segment_at_local_midnight(act.segment);
+        let pieces = split_segment_at_local_midnight(prepared);
         for piece in pieces {
             if piece.duration_secs() < self.config.collector.min_segment_secs {
                 continue;
@@ -1157,6 +1346,55 @@ impl CollectorEngine {
         }
     }
 
+    /// Splits the currently open `ActiveTrack` cleanly at `split_unix` when its `SegmentState`
+    /// transitions between `Active` and `PassiveMedia`, committing the completed prefix instead
+    /// of rewriting history in-place.
+    fn transition_active_state<S: SegmentSink>(
+        &mut self,
+        split_unix: i64,
+        next_state: SegmentState,
+        sink: &mut S,
+    ) {
+        let Some(act) = &mut self.active else {
+            return;
+        };
+        if act.segment.state == next_state {
+            return;
+        }
+        let split_ts = split_unix.max(act.start_unix);
+        let prefix_dur = split_ts.saturating_sub(act.start_unix).clamp(0, u32::MAX as i64) as u32;
+        let committed_prefix = if prefix_dur >= self.config.collector.min_segment_secs {
+            let mut prev_seg = act.segment.clone();
+            prev_seg.s = act.start_unix;
+            prev_seg.e = split_ts;
+            let cls = act.classified.clone();
+            act.start_unix = split_ts;
+            act.segment.s = split_ts;
+            act.segment.e = split_ts;
+            act.segment.state = next_state;
+            act.classified = self.rules.classify_meta(&act.segment);
+            Some((prev_seg, cls))
+        } else {
+            act.segment.state = next_state;
+            act.classified = self.rules.classify_meta(&act.segment);
+            None
+        };
+        if let Some((seg, cls)) = committed_prefix {
+            let prepared = self.prepare_segment_for_commit(seg, &cls);
+            for piece in split_segment_at_local_midnight(prepared) {
+                if piece.duration_secs() < self.config.collector.min_segment_secs {
+                    continue;
+                }
+                if let Some(dt) = Local.timestamp_opt(piece.s, 0).earliest() {
+                    if dt.date_naive() == self.today_date {
+                        self.record_today_committed(piece.clone());
+                    }
+                }
+                sink.on_segment_commit(piece);
+            }
+        }
+    }
+
     fn apply_afk_action<W: WindowInspector, S: SegmentSink>(
         &mut self,
         action: AfkAction,
@@ -1172,9 +1410,7 @@ impl CollectorEngine {
                 away_state,
             } => {
                 self.pending = None;
-                self.focus_streak_start_unix = None;
-                self.distraction_streak_start_unix = None;
-                self.continuous_screen_start_unix = None;
+                self.clear_all_streaks();
                 self.close_active_at(cutoff_unix_secs, sink);
                 if self.away_span.is_none() {
                     self.away_span = Some((cutoff_unix_secs, away_state));
@@ -1184,9 +1420,7 @@ impl CollectorEngine {
             }
             AfkAction::EnterIdle { cutoff_unix_secs } => {
                 self.pending = None;
-                self.focus_streak_start_unix = None;
-                self.distraction_streak_start_unix = None;
-                self.continuous_screen_start_unix = None;
+                self.clear_all_streaks();
                 self.close_active_at(cutoff_unix_secs, sink);
                 if self.away_span.is_none() {
                     self.away_span = Some((cutoff_unix_secs, SegmentState::Idle));
@@ -1196,9 +1430,7 @@ impl CollectorEngine {
             }
             AfkAction::ClockJumpGap { cutoff_unix_secs } => {
                 self.pending = None;
-                self.focus_streak_start_unix = None;
-                self.distraction_streak_start_unix = None;
-                self.continuous_screen_start_unix = None;
+                self.clear_all_streaks();
                 self.close_active_at(cutoff_unix_secs, sink);
                 let away_start = self
                     .away_span
@@ -1213,10 +1445,9 @@ impl CollectorEngine {
                 }
             }
             AfkAction::EnterPassiveMedia => {
-                if let Some(act) = &mut self.active {
-                    act.segment.state = SegmentState::PassiveMedia;
-                    act.classified = self.rules.classify_meta(&act.segment);
-                }
+                let passive_start = now_unix.saturating_sub(self.afk.last_idle_secs() as i64);
+                self.transition_active_state(passive_start, SegmentState::PassiveMedia, sink);
+                self.sync_active_streaks(now_unix);
                 self.push_live(now_unix, now_mono, sink);
             }
             AfkAction::ResumeActive {
@@ -1231,10 +1462,8 @@ impl CollectorEngine {
                         self.push_live(now_unix, now_mono, sink);
                     }
                 } else {
-                    if let Some(act) = &mut self.active {
-                        act.segment.state = SegmentState::Active;
-                        act.classified = self.rules.classify_meta(&act.segment);
-                    }
+                    self.transition_active_state(resume_unix_secs, SegmentState::Active, sink);
+                    self.sync_active_streaks(now_unix);
                     self.push_live(now_unix, now_mono, sink);
                 }
             }
@@ -1277,12 +1506,7 @@ impl CollectorEngine {
                 act.segment.src = Some(DomainSource::Uia);
                 act.key.site = Some(domain);
                 act.classified = self.rules.classify_meta(&act.segment);
-                if act.classified.is_distraction {
-                    self.distraction_streak_start_unix.get_or_insert(act.start_unix);
-                    self.focus_streak_start_unix = None;
-                } else {
-                    self.distraction_streak_start_unix = None;
-                }
+                self.sync_active_streaks(now_unix);
                 self.push_live(now_unix, now_mono, sink);
                 return;
             }
@@ -1320,17 +1544,33 @@ impl CollectorEngine {
             act.last_checkpoint_mono = now_mono;
             act.segment.e = now_unix.max(act.start_unix);
         }
+        self.sync_active_streaks(now_unix);
         self.push_live(now_unix, now_mono, sink);
     }
 
     fn push_live<S: SegmentSink>(&mut self, now_unix: i64, now_mono: Duration, sink: &mut S) {
         self.last_live_push_mono = Some(now_mono);
 
+        // Auto-expire focus grace window if user lingered in a non-focus activity past grace_secs
+        let grace_secs = self.config.collector.deep_focus_grace_secs as i64;
+        if self
+            .focus_streak_break_start_unix
+            .is_some_and(|b| now_unix.saturating_sub(b) > grace_secs)
+        {
+            self.clear_focus_streak();
+        }
+
         // Auto-expire the optional AFK-return backfill suggestion 30m after returning
         if let Some((_, away_end)) = self.recent_away_span {
             if now_unix.saturating_sub(away_end) > 30 * 60 {
                 self.recent_away_span = None;
             }
+        }
+        if self
+            .focus_streak_break_start_unix
+            .is_some_and(|b| now_unix.saturating_sub(b) > self.config.collector.deep_focus_grace_secs as i64)
+        {
+            self.clear_focus_streak();
         }
 
         let current_seg = self.active.as_ref().map(|a| {
@@ -1346,17 +1586,35 @@ impl CollectorEngine {
             &self.config.collector,
         );
         let today_active_secs = metrics.active_secs;
-        let streak_secs = self
-            .focus_streak_start_unix
-            .map(|s| now_unix.saturating_sub(s).clamp(0, u32::MAX as i64) as u32)
-            .unwrap_or_else(|| current_seg.as_ref().map_or(0, ActivitySegment::duration_secs));
 
-        let streak_start_hhmm = self
-            .focus_streak_start_unix
-            .or_else(|| current_seg.as_ref().map(|s| s.s))
-            .and_then(|ts| Local.timestamp_opt(ts, 0).earliest())
-            .map(|dt| format!("{:02}:{:02}", dt.hour(), dt.minute()))
-            .unwrap_or_default();
+        let is_distracting = !self.paused
+            && !matches!(self.afk.state(), AfkState::Idle | AfkState::Locked)
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.classified.is_distraction);
+
+        let currently_in_focus_streak = !self.paused
+            && self.afk.state() == AfkState::Active
+            && self.focus_streak_start_unix.is_some()
+            && self.focus_streak_break_start_unix.is_none();
+
+        let streak_secs = if currently_in_focus_streak {
+            self.focus_streak_start_unix
+                .map(|s| now_unix.saturating_sub(s).clamp(0, u32::MAX as i64) as u32)
+                .unwrap_or(0)
+        } else {
+            current_seg.as_ref().map_or(0, ActivitySegment::duration_secs)
+        };
+
+        let streak_start_hhmm = if currently_in_focus_streak {
+            self.focus_streak_start_unix
+        } else {
+            current_seg.as_ref().map(|s| s.s)
+        }
+        .and_then(|ts| Local.timestamp_opt(ts, 0).earliest())
+        .map(|dt| format!("{:02}:{:02}", dt.hour(), dt.minute()))
+        .unwrap_or_default();
 
         let (mut label, app_name, category) = match (&current_seg, &self.active) {
             (Some(seg), Some(act)) => {
@@ -1391,11 +1649,16 @@ impl CollectorEngine {
                 AfkState::Idle | AfkState::Locked => CapsuleStatus::Idle,
                 AfkState::PassiveMedia => CapsuleStatus::MeetingMedia,
                 AfkState::Active => {
-                    if category == Category::MediaMeeting {
-                        CapsuleStatus::MeetingMedia
-                    } else if category.is_focus()
-                        && streak_secs >= self.config.collector.deep_focus_min_secs
+                    let in_deep_now = if current_seg.as_ref().is_some_and(|s| s.duration_secs() > 0)
                     {
+                        metrics.current_in_deep_block
+                    } else {
+                        streak_secs >= self.config.collector.deep_focus_min_secs
+                            && metrics.longest_deep_secs >= self.config.collector.deep_focus_min_secs
+                    };
+                    if category == Category::MediaMeeting && !is_distracting {
+                        CapsuleStatus::MeetingMedia
+                    } else if currently_in_focus_streak && in_deep_now {
                         CapsuleStatus::DeepFocus
                     } else {
                         CapsuleStatus::Shallow
@@ -1464,9 +1727,11 @@ impl CollectorEngine {
             today_active_secs,
             today_deep_secs: metrics.deep_focus_secs,
             today_deep_goal_secs: self.config.collector.daily_deep_goal_secs,
+            deep_focus_min_secs: self.config.collector.deep_focus_min_secs,
             today_longest_deep_secs: metrics.longest_deep_secs,
             today_switches: metrics.context_switches,
             today_focus_score: metrics.focus_score,
+            is_distracting,
             distraction_streak_secs,
             continuous_screen_secs,
             timer_phase: daydial_core::model::FocusTimerPhase::Idle,
@@ -2003,6 +2268,7 @@ fn run_collector_worker(
         // Drain any queued control updates on EVERY loop turn so full-channel `try_send`
         // drops or rapid pause/resume toggles can never lose or reorder control state.
         if let Some(taken) = controls.take_all() {
+            let reload_today_effective = taken.rules.is_some();
             if let Some(want_uia) = apply_taken_controls(
                 taken,
                 &mut engine,
@@ -2014,6 +2280,18 @@ fn run_collector_worker(
                 sync_uia_thread(want_uia, &uia_handle, &tx_self, &mut engine);
                 if want_uia {
                     engine.maybe_trigger_uia(clock.now_mono());
+                }
+            }
+            if reload_today_effective {
+                if let Ok(effective) = sink.store.read_day_segments_effective(engine.today_date()) {
+                    engine.seed_today_segments(effective);
+                    let _ = engine.handle_event(
+                        CollectorEvent::ReloadRules,
+                        &clock,
+                        &mut inspector,
+                        &mut probe,
+                        &mut sink,
+                    );
                 }
             }
         }
@@ -3749,5 +4027,189 @@ mod tests {
         assert!(!engine.is_browser_uia_enabled());
         assert!(!engine.is_paused());
         assert!(controls.take_all().is_none());
+    }
+
+    fn advance_active_ticks<W: WindowInspector, S: SegmentSink>(
+        engine: &mut CollectorEngine,
+        clock: &mut TestClock,
+        inspector: &mut W,
+        probe: &mut TestIdleProbe,
+        sink: &mut S,
+        total_secs: u64,
+    ) {
+        let mut rem = total_secs;
+        while rem > 0 {
+            let step = rem.min(30);
+            clock.advance_secs(step);
+            probe.last_input_tick = clock.tick_u32;
+            engine.tick(clock, inspector, probe, sink);
+            rem -= step;
+        }
+    }
+
+    fn switch_window_now<W: WindowInspector, S: SegmentSink>(
+        engine: &mut CollectorEngine,
+        clock: &TestClock,
+        inspector: &mut W,
+        probe: &mut TestIdleProbe,
+        sink: &mut S,
+        hwnd: RawHwnd,
+    ) {
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged {
+                hwnd,
+                at_mono: clock.now_mono(),
+            },
+            clock,
+            inspector,
+            probe,
+            sink,
+        );
+        engine.tick(clock, inspector, probe, sink);
+    }
+
+    #[test]
+    fn live_focus_streak_and_capsule_align_with_focus_role_grace_and_cross_project() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 10, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Code.exe", "main.rs - alpha - Visual Studio Code", "Chrome_WidgetWin_1");
+        raw.add_win(2, 10, "C:\\Apps\\Code.exe", "lib.rs - beta - Visual Studio Code", "Chrome_WidgetWin_1");
+        raw.add_win(3, 20, "C:\\Apps\\msedge.exe", "Gemini - Google AI - Microsoft Edge", "Chrome_WidgetWin_1");
+        raw.add_win(4, 20, "C:\\Apps\\msedge.exe", "知乎 - 有问题，就会有答案 - Microsoft Edge", "Chrome_WidgetWin_1");
+        raw.add_win(5, 30, "C:\\Apps\\WeChat.exe", "微信", "WeChatMainWndForPC");
+        raw.add_win(6, 40, "C:\\Apps\\Zoom.exe", "Zoom Meeting", "ZPContentViewWndClass");
+
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut cfg = AppConfig::default();
+        cfg.collector.debounce_ms = 0;
+        let rules = daydial_core::rules::default_rules_config();
+        let mut engine = CollectorEngine::new(cfg, rules, clock.now_wall().date_naive());
+
+        // 1. 2s Code + 30m Gemini must NOT turn capsule into DeepFocus (<50% core deep)
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 1);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 2);
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 3);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 1_800);
+        let cap_gemini = sink.last_capsule.as_ref().unwrap();
+        assert_eq!(cap_gemini.status, CapsuleStatus::Shallow);
+        assert_eq!(cap_gemini.today_deep_secs, 0);
+
+        // 2. Social feed (zhihu.com) immediately sets `is_distracting == true` even at < 15s and clears streak
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 4);
+        let cap_zhihu_0 = sink.last_capsule.as_ref().unwrap();
+        assert!(cap_zhihu_0.is_distracting, "zhihu.com must set is_distracting immediately (<15s)");
+        assert_eq!(cap_zhihu_0.status, CapsuleStatus::Shallow);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 120);
+
+        // 3. 20m Code(alpha) -> 45s WeChat (Policy 1 grace) -> 10m Code(beta) (Policy 2 cross-project)
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 1);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 1_200);
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 5);
+        let cap_wc = sink.last_capsule.as_ref().unwrap();
+        assert!(cap_wc.is_distracting);
+        assert_eq!(cap_wc.status, CapsuleStatus::Shallow);
+
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 45);
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 2);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 600);
+        let cap_deep = sink.last_capsule.as_ref().unwrap();
+        assert_eq!(cap_deep.status, CapsuleStatus::DeepFocus);
+        assert_eq!(cap_deep.today_deep_secs, 1_800);
+
+        // 4. Zoom Meeting (MediaMeeting) drops DeepFocus status and expires streak after > 90s
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 6);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 120);
+        let cap_zoom = sink.last_capsule.as_ref().unwrap();
+        assert_eq!(cap_zoom.status, CapsuleStatus::MeetingMedia);
+        assert!(!cap_zoom.is_distracting);
+    }
+
+    #[test]
+    fn roll_day_at_midnight_splits_ongoing_active_segment_and_clamps_streaks() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 23, 50, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Code.exe", "main.rs - alpha - Visual Studio Code", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut cfg = AppConfig::default();
+        cfg.collector.debounce_ms = 0;
+        let rules = daydial_core::rules::default_rules_config();
+        let mut engine = CollectorEngine::new(cfg, rules, clock.now_wall().date_naive());
+
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 1);
+        // Advance 15 minutes in active 30s ticks across midnight -> 00:05:00 on 2026-12-02
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 900);
+
+        assert_eq!(engine.today_date(), NaiveDate::from_ymd_opt(2026, 12, 2).unwrap());
+        // Yesterday's 10m piece (23:50..00:00) must have been committed!
+        assert!(
+            sink.committed.iter().any(|s| s.duration_secs() == 600),
+            "pre-midnight 10m slice must be committed: {:?}",
+            sink.committed
+        );
+        // Today's active & streak must only reflect the 5m after midnight (300s), not 900s!
+        let cap = sink.last_capsule.as_ref().unwrap();
+        assert_eq!(cap.today_active_secs, 300);
+        assert_eq!(cap.streak_secs, 300);
+    }
+
+    #[test]
+    fn passive_media_transition_splits_segment_without_rewriting_history() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 14, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, "C:\\Apps\\Zoom.exe", "Zoom Meeting", "ZPContentViewWndClass");
+        raw.add_win(2, 20, "C:\\Apps\\Code.exe", "main.rs - alpha - Visual Studio Code", "Chrome_WidgetWin_1");
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        probe.audio_peak = 0.25;
+        let mut sink = MemorySink::default();
+        let mut cfg = AppConfig::default();
+        cfg.collector.debounce_ms = 0;
+        cfg.collector.idle_timeout_secs = 60;
+        let rules = daydial_core::rules::default_rules_config();
+        let mut engine = CollectorEngine::new(cfg, rules, clock.now_wall().date_naive());
+
+        // Start active in Zoom with user input for 30s
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 1);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 30);
+
+        // Stop mouse/keyboard input for 75s with active audio -> EnterPassiveMedia
+        for _ in 0..5 {
+            clock.advance_secs(15);
+            engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        }
+        assert_eq!(engine.afk_state(), AfkState::PassiveMedia);
+
+        // Stay in PassiveMedia for 120s, then move mouse -> ResumeActive
+        for _ in 0..8 {
+            clock.advance_secs(15);
+            engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        }
+        probe.last_input_tick = clock.tick_u32;
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(engine.afk_state(), AfkState::Active);
+
+        // Stay Active 60s then switch to Code to commit final Active slice
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 60);
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 2);
+
+        let zoom_states: Vec<SegmentState> = sink
+            .committed
+            .iter()
+            .filter(|s| s.app.eq_ignore_ascii_case("Zoom.exe"))
+            .map(|s| s.state)
+            .collect();
+        assert_eq!(
+            zoom_states,
+            vec![
+                SegmentState::Active,
+                SegmentState::PassiveMedia,
+                SegmentState::Active
+            ],
+            "PassiveMedia transition must split segments instead of mutating state in-place"
+        );
     }
 }

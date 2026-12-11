@@ -1426,7 +1426,7 @@ fn draw_capsule_at(
                 theme.text
             }
         }
-        _ if state.streak_secs >= 1500 || status == CapsuleStatus::DeepFocus => theme.accent,
+        _ if status == CapsuleStatus::DeepFocus => theme.accent,
         _ => theme.text,
     };
 
@@ -1529,7 +1529,7 @@ fn draw_capsule_at(
                 let frac = (state.streak_secs as f32 / 5400.0).clamp(0.04, 1.0);
                 let fill_col = if status == CapsuleStatus::MeetingMedia {
                     theme.cat_engineering
-                } else if state.streak_secs >= 1500 || status == CapsuleStatus::DeepFocus {
+                } else if status == CapsuleStatus::DeepFocus {
                     theme.accent
                 } else {
                     theme.amber
@@ -1547,8 +1547,13 @@ fn draw_capsule_at(
     }
 
     if show_25m_tick {
-        // Subtle 25-minute deep-focus milestone tick along the 90m track (25/90 = 0.278)
-        let mark_x = bar_x + bar_w * (1500.0 / 5400.0);
+        // Subtle deep-focus milestone tick along the 90m track (honoring configured threshold)
+        let deep_min = if state.deep_focus_min_secs > 0 {
+            state.deep_focus_min_secs as f32
+        } else {
+            1500.0
+        };
+        let mark_x = bar_x + bar_w * (deep_min / 5400.0).clamp(0.05, 0.95);
         surf.draw_line_aa(
             mark_x,
             bar_y - 0.5,

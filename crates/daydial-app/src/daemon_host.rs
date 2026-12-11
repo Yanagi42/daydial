@@ -857,6 +857,9 @@ impl DaemonState {
         if st.today_deep_goal_secs == 0 {
             st.today_deep_goal_secs = self.config.collector.daily_deep_goal_secs;
         }
+        if st.deep_focus_min_secs == 0 {
+            st.deep_focus_min_secs = self.config.collector.deep_focus_min_secs;
+        }
         st.timer_phase = self.focus_timer.phase;
         st.timer_remaining_secs = self.focus_timer.remaining_secs(now);
         st.timer_total_secs = self.focus_timer.total_secs;
@@ -1741,7 +1744,7 @@ unsafe extern "system" fn capsule_wndproc(
                     d.capsule.continuous_screen_secs,
                 );
                 d.focus_timer
-                    .observe_distraction(d.capsule.distraction_streak_secs > 0);
+                    .observe_distraction(d.capsule.is_distracting);
                 d.sync_tray_icon_and_tip();
                 let want_show = d.should_show_capsule(now);
                 if want_show != d.capsule_shown {
