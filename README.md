@@ -16,6 +16,7 @@
   <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-社区交流-1B7A5E?style=flat-square" alt="LINUX DO 社区" /></a>
 </p>
 
 <p>
@@ -303,6 +304,10 @@ daydial doctor --privacy                                        # 只读诊断�
 | `T` / `R` | 回到今日 / 立即刷新本地数据 | `Esc` | 关闭弹层/测距框选，再按一次关闭面板释放内存 |
 
 <br />
+
+## 社区
+
+本项目发布于 [LINUX DO](https://linux.do) 社区，欢迎在社区交流使用体验、反馈问题或提交规则适配建议。
 
 ## 开源协议
 

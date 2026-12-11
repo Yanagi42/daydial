@@ -16,6 +16,7 @@
   <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-Community-1B7A5E?style=flat-square" alt="LINUX DO Community" /></a>
 </p>
 
 <p>
@@ -302,6 +303,10 @@ daydial doctor --privacy
 | `T` / `R` | Jump to today / refresh local data | `Esc` | Dismiss modal or selection, press again to close panel |
 
 <br />
+
+## Community
+
+Shared with the [LINUX DO](https://linux.do) community — feedback, bug reports, and rule suggestions are always welcome.
 
 ## License
 
