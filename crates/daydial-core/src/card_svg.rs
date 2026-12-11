@@ -272,7 +272,7 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
     } else if card.deep_focus_secs > 0 {
         format!("深度专注 {deep_str}")
     } else {
-        "暂无 ≥25m 深度块".to_string()
+        "暂无达标深度块".to_string()
     };
 
     // Col 1: Active Time
@@ -294,7 +294,7 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
     );
 
     // Col 2: Longest Deep Block
-    let longest_color = if card.longest_deep_secs >= 1500 {
+    let longest_color = if card.longest_deep_secs > 0 {
         p.accent
     } else {
         p.text

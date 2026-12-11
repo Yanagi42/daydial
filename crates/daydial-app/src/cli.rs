@@ -30,7 +30,9 @@ use daydial_core::storage::{
 };
 use daydial_ui::platform::{copy_text_to_clipboard, is_autostart_enabled};
 
-use crate::ipc::{is_daemon_running, is_panel_running, notify_panel_data_updated};
+use crate::ipc::{
+    is_daemon_running, is_panel_running, notify_daemon_rules_changed, notify_panel_data_updated,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -1094,7 +1096,11 @@ fn run_today(opts: &AppOptions) -> i32 {
             let app_label = redactor.app_display_name(&a.display_name, a.domain.as_deref());
             let cat_def = resolve_category(&snap.rules, a.category, a.category_id.as_deref());
             let tag = if a.is_distraction {
-                format!(" [打断 ×{}]", a.switches)
+                if a.switches > 0 {
+                    format!(" [分心切入 ×{}]", a.switches)
+                } else {
+                    " [分心]".to_string()
+                }
             } else if a.is_passive_media {
                 " [影音/会议]".to_string()
             } else {
@@ -1730,6 +1736,7 @@ fn run_log(
         let _ = writeln!(std::io::stderr(), "daydial log: failed to append annotation: {e}");
         return 1;
     }
+    let _ = notify_daemon_rules_changed();
     let _ = notify_panel_data_updated();
 
     let mut redactor = Redactor::new(privacy, lang);
@@ -1841,6 +1848,7 @@ fn run_annotate(
         let _ = writeln!(std::io::stderr(), "daydial annotate: failed to append annotation: {e}");
         return 1;
     }
+    let _ = notify_daemon_rules_changed();
     let _ = notify_panel_data_updated();
 
     let redactor = Redactor::new(privacy, lang);

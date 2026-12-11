@@ -189,7 +189,7 @@ fn render_daily_zh(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
             format_duration_badge(best.focus_secs)
         ));
     } else {
-        out.push_str("- 最长连续：暂无 ≥ 25m 深度专注块\n");
+        out.push_str("- 最长连续：暂无达标深度专注块\n");
     }
 
     out.push_str(&format!(
@@ -221,7 +221,7 @@ fn render_daily_zh(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
     // Standard & Detailed: Deep Focus Blocks
     if matches!(style, ReportStyle::Standard | ReportStyle::Detailed) && !day.deep_blocks.is_empty()
     {
-        out.push_str("\n### 深度专注区块（≥ 25m）\n");
+        out.push_str("\n### 深度专注区块\n");
         for b in &day.deep_blocks {
             let win = format_time_window(b.start_sod, b.end_sod);
             let proj = b
@@ -282,7 +282,11 @@ fn render_daily_zh(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
             out.push_str("\n### 高频应用（Top 5）\n");
             for app in day.apps.iter().take(5) {
                 let tag = if app.is_distraction {
-                    format!(" · 打断 ×{}", app.switches.max(1))
+                    if app.switches > 0 {
+                        format!(" · 分心切入 ×{}", app.switches)
+                    } else {
+                        " · 分心".to_string()
+                    }
                 } else if app.is_passive_media {
                     " · 会议/影音".to_string()
                 } else {
@@ -331,7 +335,7 @@ fn render_daily_en(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
             format_duration_badge(best.focus_secs)
         ));
     } else {
-        out.push_str("- **Longest Deep Block**: None (>= 25m threshold)\n");
+        out.push_str("- **Longest Deep Block**: None\n");
     }
 
     out.push_str(&format!(
@@ -361,7 +365,7 @@ fn render_daily_en(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
 
     if matches!(style, ReportStyle::Standard | ReportStyle::Detailed) && !day.deep_blocks.is_empty()
     {
-        out.push_str("\n### Deep Focus Blocks (>= 25m)\n");
+        out.push_str("\n### Deep Focus Blocks\n");
         for b in &day.deep_blocks {
             let win = format_time_window(b.start_sod, b.end_sod);
             let proj = b
@@ -583,7 +587,7 @@ fn aggregate_week(days: &[&HeatmapDay]) -> WeekAggregate {
         if d.longest_deep_secs > 0 {
             let replace = best_block
                 .as_ref()
-                .is_none_or(|b| d.longest_deep_secs > b.1);
+                .is_none_or(|b| d.longest_deep_secs >= b.1);
             if replace {
                 best_block = Some((
                     d.date.clone(),
@@ -1447,5 +1451,99 @@ mod tests {
         );
         assert!(range_zh.contains("VS Code / 终端"));
         assert!(range_zh.contains("- **终端** —"));
+    }
+
+    #[test]
+    fn weekly_tie_break_prefers_latest_date_and_detailed_top_apps_avoid_fake_interruptions() {
+        let mut day = DaySummary {
+            date: "2026-12-03".into(),
+            active_secs: 3_600,
+            ..DaySummary::default()
+        };
+        day.apps.push(crate::model::AppBreakdown {
+            app_exe: "WeChat.exe".into(),
+            display_name: "WeChat".into(),
+            domain: None,
+            category: Category::CommsChat,
+            category_id: Some("comms_chat".into()),
+            total_secs: 600,
+            avg_span_secs: 600,
+            switches: 0,
+            is_distraction: true,
+            is_passive_media: false,
+            top_hint: String::new(),
+            project: None,
+        });
+        day.apps.push(crate::model::AppBreakdown {
+            app_exe: "msedge.exe".into(),
+            display_name: "Edge · zhihu.com".into(),
+            domain: Some("zhihu.com".into()),
+            category: Category::ResearchWeb,
+            category_id: Some("research_web".into()),
+            total_secs: 300,
+            avg_span_secs: 100,
+            switches: 3,
+            is_distraction: true,
+            is_passive_media: false,
+            top_hint: String::new(),
+            project: None,
+        });
+
+        let mut redactor = Redactor::new(false, LanguageMode::Zh);
+        let daily_md = generate_markdown_report_styled(
+            &day,
+            &RhythmSummary::default(),
+            ReportScope::Daily,
+            ReportStyle::Detailed,
+            &mut redactor,
+            LanguageMode::Zh,
+        );
+        assert!(daily_md.contains("- WeChat：10m · 分心\n"));
+        assert!(!daily_md.contains("打断 ×1"));
+        assert!(daily_md.contains("- Edge · zhihu.com：5m · 分心切入 ×3\n"));
+
+        let mut rhythm = RhythmSummary::default();
+        rhythm.heatmap = vec![
+            HeatmapDay {
+                date: "2026-12-01".into(),
+                weekday_mon0: 1,
+                active_secs: 3_600,
+                deep_focus_secs: 2_400,
+                longest_deep_secs: 2_400,
+                longest_deep_start_sod: 32_400,
+                longest_deep_end_sod: 34_800,
+                context_switches: 2,
+                focus_score: 80,
+                intensity_level: 2,
+                top_projects: Vec::new(),
+                mini_ribbon: Vec::new(),
+            },
+            HeatmapDay {
+                date: "2026-12-03".into(),
+                weekday_mon0: 3,
+                active_secs: 3_600,
+                deep_focus_secs: 2_400,
+                longest_deep_secs: 2_400,
+                longest_deep_start_sod: 50_400,
+                longest_deep_end_sod: 52_800,
+                context_switches: 2,
+                focus_score: 80,
+                intensity_level: 2,
+                top_projects: Vec::new(),
+                mini_ribbon: Vec::new(),
+            },
+        ];
+        let weekly_md = generate_markdown_report_styled(
+            &day,
+            &rhythm,
+            ReportScope::Weekly,
+            ReportStyle::Standard,
+            &mut redactor,
+            LanguageMode::Zh,
+        );
+        assert!(
+            weekly_md.contains("2026-12-03") && weekly_md.contains("14:00–14:40"),
+            "weekly longest deep tie-break must pick latest date: {weekly_md}"
+        );
     }
 }

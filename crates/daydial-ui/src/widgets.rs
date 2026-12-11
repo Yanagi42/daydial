@@ -1948,7 +1948,7 @@ pub fn draw_share_focus_card_dash(
     } else {
         "—".to_string()
     };
-    let longest_col = if card.longest_deep_secs >= 1500 {
+    let longest_col = if card.longest_deep_secs > 0 {
         theme.accent
     } else {
         theme.text

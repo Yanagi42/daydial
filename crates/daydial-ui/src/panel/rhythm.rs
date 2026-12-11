@@ -586,6 +586,7 @@ fn draw_heatmap_and_spotlight(
     );
 
     // Row 3: Longest Continuous Deep Block Window
+    let deep_min_mins = snapshot.config.collector.deep_focus_min_secs.max(60).div_ceil(60);
     let row3_y = stat_y + if bh < 224.0 { 46.0 } else { 50.0 };
     let longest_line = if spot.longest_deep_secs > 0 {
         format!(
@@ -594,7 +595,7 @@ fn draw_heatmap_and_spotlight(
             fmt_sod_range(spot.longest_deep_start_sod, spot.longest_deep_end_sod)
         )
     } else if spot.active_secs > 0 {
-        "当日无 ≥25m 连续深度段".to_string()
+        format!("当日无 ≥{deep_min_mins}m 连续深度段")
     } else {
         "休整日，暂无专注记录".to_string()
     };

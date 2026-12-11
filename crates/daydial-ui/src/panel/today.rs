@@ -271,6 +271,7 @@ pub fn render(
             theme,
             kpi_rect,
             period,
+            snapshot.config.collector.deep_focus_min_secs,
             &mut redactor,
             ui,
             hits,
@@ -354,6 +355,7 @@ pub fn render(
         theme,
         kpi_rect,
         &snapshot.day,
+        snapshot.config.collector.deep_focus_min_secs,
         &mut redactor,
         ui,
         hits,
@@ -618,10 +620,12 @@ fn draw_period_kpi_strip(
     theme: &Theme,
     r: D2D_RECT_F,
     period: &PeriodSummary,
+    deep_focus_min_secs: u32,
     redactor: &mut Redactor,
     ui: &PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    let deep_min_mins = deep_focus_min_secs.max(60).div_ceil(60);
     // Open-canvas borderless editorial typography (NO boxed card walls or vertical dividers)
     let x0 = r.left + 2.0;
     let col_step = (((r.right - r.left) - 130.0) / 3.0).clamp(170.0, 250.0);
@@ -667,7 +671,7 @@ fn draw_period_kpi_strip(
     let sub2 = if period.active_secs > 0 {
         format!("占活跃 {}% · 日均 {}", deep_pct, fmt_duration(avg_deep))
     } else {
-        "单段 ≥25m 计入深度".to_string()
+        format!("单段 ≥{deep_min_mins}m 计入深度")
     };
     draw_text(rt, &sub2, &fonts.ui_small, rect_f(x1, sub_y, col_step - 16.0, 16.0), theme.sub);
 
@@ -689,7 +693,7 @@ fn draw_period_kpi_strip(
                 .unwrap_or_else(|| format!(" · {}", fmt_sod_range(b.start_sod, b.end_sod)));
             (b.focus_secs, format!("{date_part}{proj_part}"))
         }
-        None => (0, "本周期暂无 ≥25m 深度段".to_string()),
+        None => (0, format!("本周期暂无 ≥{deep_min_mins}m 深度段")),
     };
     let longest_val = if longest_secs > 0 {
         fmt_duration_badge(longest_secs)
@@ -701,7 +705,7 @@ fn draw_period_kpi_strip(
         &longest_val,
         &fonts.mono_hero,
         rect_f(x2, val_y, c3_w, 32.0),
-        if longest_secs >= 1500 { theme.text } else { theme.muted },
+        if longest_secs > 0 { theme.text } else { theme.muted },
     );
     draw_text(rt, &longest_sub, &fonts.mono_small, rect_f(x2, sub_y, c3_w, 16.0), theme.sub);
 
@@ -1105,10 +1109,12 @@ fn draw_kpi_strip(
     theme: &Theme,
     r: D2D_RECT_F,
     day: &DaySummary,
+    deep_focus_min_secs: u32,
     redactor: &mut Redactor,
     ui: &PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    let deep_min_mins = deep_focus_min_secs.max(60).div_ceil(60);
     // Open-canvas editorial hero metrics (zero box walls, generous horizontal rhythm)
     let x0 = r.left + 2.0;
     let col_step = (((r.right - r.left) - 130.0) / 3.0).clamp(170.0, 250.0);
@@ -1159,7 +1165,7 @@ fn draw_kpi_strip(
     let sub2 = if day.active_secs > 0 {
         format!("占活跃 {}% · {} 段", deep_pct, day.deep_blocks.len())
     } else {
-        "单段 ≥25m 计入深度".to_string()
+        format!("单段 ≥{deep_min_mins}m 计入深度")
     };
     draw_text(rt, &sub2, &fonts.ui_small, rect_f(x1, sub_y, col_step - 16.0, 16.0), theme.sub);
 
@@ -1177,7 +1183,7 @@ fn draw_kpi_strip(
                 .unwrap_or_default();
             (b.focus_secs, format!("{win}{proj_part}"))
         }
-        None => (0, "暂无 ≥25m 深度段".to_string()),
+        None => (0, format!("暂无 ≥{deep_min_mins}m 深度段")),
     };
     let longest_val = if longest_secs > 0 {
         fmt_duration_badge(longest_secs)
@@ -1189,7 +1195,7 @@ fn draw_kpi_strip(
         &longest_val,
         &fonts.mono_hero,
         rect_f(x2, val_y, c3_w, 32.0),
-        if longest_secs >= 1500 { theme.text } else { theme.muted },
+        if longest_secs > 0 { theme.text } else { theme.muted },
     );
     draw_text(rt, &longest_sub, &fonts.mono_small, rect_f(x2, sub_y, c3_w, 16.0), theme.sub);
 
