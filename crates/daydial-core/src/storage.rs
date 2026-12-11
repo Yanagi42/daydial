@@ -2,6 +2,7 @@
 //! atomic JSON persistence (`config.json`, `rules.json`, `live_state.json`),
 //! crash-salvage recovery, and `(file_len, mtime_secs, rules_hash)` daily summary cache.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -29,6 +30,21 @@ use crate::rules::{
 };
 
 const PERIOD_DETAIL_RETENTION_DAYS: i64 = 62;
+
+/// Effective cache key combining `rules.rules_hash()` with deep-focus threshold settings.
+/// Keeps the exact legacy `rules_hash()` string for default thresholds (1500s / 90s) so
+/// existing on-disk `daily_summaries.json` caches remain warm across upgrades.
+fn effective_cache_rules_key<'a>(rules: &'a RuleEngine, cfg: &CollectorConfig) -> Cow<'a, str> {
+    let base = rules.rules_hash();
+    if cfg.deep_focus_min_secs == 1500 && cfg.deep_focus_grace_secs == 90 {
+        Cow::Borrowed(base)
+    } else {
+        Cow::Owned(format!(
+            "{base}:df{}:gr{}",
+            cfg.deep_focus_min_secs, cfg.deep_focus_grace_secs
+        ))
+    }
+}
 
 /// Fast zero-alloc ASCII `YYYY-MM-DD` date parser avoiding `chrono`'s format-string parser.
 #[inline]
@@ -601,11 +617,12 @@ impl DataStore {
     ) {
         let mut cache = self.load_daily_cache();
         let mut dirty = false;
+        let cache_key = effective_cache_rules_key(rules, cfg);
 
-        if cache.v != 1 || cache.rules_hash != rules.rules_hash() {
+        if cache.v != 1 || cache.rules_hash != cache_key.as_ref() {
             cache = DailyCache {
                 v: 1,
-                rules_hash: rules.rules_hash().to_string(),
+                rules_hash: cache_key.into_owned(),
                 days: BTreeMap::new(),
             };
             dirty = true;
@@ -751,7 +768,8 @@ impl DataStore {
     ) -> PeriodSummary {
         let (start_date, end_date) = period_date_range(scope, anchor, cap_today);
         let cache = self.load_daily_cache();
-        let cache_valid = cache.v == 1 && cache.rules_hash == rules.rules_hash();
+        let cache_key = effective_cache_rules_key(rules, cfg);
+        let cache_valid = cache.v == 1 && cache.rules_hash == cache_key.as_ref();
         let event_files = self.scan_event_files_meta();
 
         let mut fallback_days: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
@@ -825,7 +843,8 @@ impl DataStore {
             (end_date, start_date)
         };
         let cache = self.load_daily_cache();
-        let cache_valid = cache.v == 1 && cache.rules_hash == rules.rules_hash();
+        let cache_key = effective_cache_rules_key(rules, cfg);
+        let cache_valid = cache.v == 1 && cache.rules_hash == cache_key.as_ref();
         let event_files = self.scan_event_files_meta();
         let live = self.load_live_state();
         let live_date = live
@@ -993,7 +1012,8 @@ impl DataStore {
 
         // Populate prev_day_delta_secs vs yesterday
         let prev_date = date - Duration::days(1);
-        let prev_active = if cache.rules_hash == engine.rules_hash() {
+        let cache_key = effective_cache_rules_key(&engine, &config.collector);
+        let prev_active = if cache.rules_hash == cache_key.as_ref() {
             YmdBuf::from_date(prev_date)
                 .and_then(|b| cache.days.get(b.as_str()))
                 .or_else(|| cache.days.get(&format_ymd(prev_date)))
@@ -2940,5 +2960,45 @@ mod tests {
         assert_eq!(store.read_day_segments(d1).unwrap().len(), 1);
         assert_eq!(store.read_day_segments(d2).unwrap().len(), 1);
         assert!(store.load_live_state().unwrap().current_segment.is_none());
+    }
+
+    #[test]
+    fn daily_cache_invalidates_when_deep_focus_thresholds_change() {
+        let dir = TempDirGuard::new("cache_deep_thresholds");
+        let store = DataStore::new(DataDir::resolve(Some(dir.path()), false));
+        store.ensure_dirs().unwrap();
+
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let s1 = local_day_start_unix(d1) + 36_000;
+        // 20m continuous Code.exe: below default 25m (1500s), above custom 15m (900s)
+        let seg = make_seg(s1, s1 + 1_200, "Code.exe", Some("daydial"));
+        store.append_segments(&[seg]).unwrap();
+
+        let engine = RuleEngine::with_builtins();
+        let default_cfg = CollectorConfig::default();
+        let c1 = store.refresh_daily_cache(anchor, 7, &engine, &default_cfg);
+        assert_eq!(c1.rules_hash, engine.rules_hash(), "default thresholds preserve legacy rules_hash key");
+        assert_eq!(c1.days["2026-12-10"].deep_focus_secs, 0);
+
+        let mut custom_cfg = CollectorConfig::default();
+        custom_cfg.deep_focus_min_secs = 900;
+        let c2 = store.refresh_daily_cache(anchor, 7, &engine, &custom_cfg);
+        assert_ne!(c2.rules_hash, c1.rules_hash);
+        assert_eq!(c2.days["2026-12-10"].deep_focus_secs, 1_200);
+
+        let period = store.load_period_summary(
+            PeriodScope::Week,
+            anchor,
+            anchor,
+            &engine,
+            &custom_cfg,
+            None,
+        );
+        assert_eq!(period.deep_focus_secs, 1_200);
+
+        custom_cfg.deep_focus_grace_secs = 180;
+        let c3 = store.refresh_daily_cache(anchor, 7, &engine, &custom_cfg);
+        assert_ne!(c3.rules_hash, c2.rules_hash);
     }
 }

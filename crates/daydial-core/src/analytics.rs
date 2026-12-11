@@ -67,9 +67,8 @@ pub(crate) fn format_ymd(d: NaiveDate) -> String {
     }
 }
 
-/// Companion dev & AI assistant tools exempt from context-switch penalties during active
-/// Deep Focus sessions (e.g., VS Code <-> Terminal <-> Docs.rs <-> Gemini/Claude).
-const COMPANION_TOOL_EXES: [&str; 11] = [
+/// Terminal executables exempt as intra-project tool hops when actively classified as `Deep`.
+const DEV_TERMINAL_EXES: [&str; 11] = [
     "windowsterminal.exe",
     "pwsh.exe",
     "powershell.exe",
@@ -78,12 +77,21 @@ const COMPANION_TOOL_EXES: [&str; 11] = [
     "wezterm-gui.exe",
     "warp.exe",
     "mintty.exe",
-    "gemini.exe",
-    "claude.exe",
-    "chatgpt.exe",
+    "conhost.exe",
+    "tabby.exe",
+    "hyper.exe",
 ];
 
-const COMPANION_DOC_DOMAINS: [&str; 17] = [
+/// Code-forge / local dev hosts exempt as intra-project tool hops when classified as `Deep`.
+const DEV_FORGE_DOMAINS: [&str; 4] = ["localhost", "127.0.0.1", "github.com", "gitlab.com"];
+
+/// Standalone AI assistant desktop apps that qualify as neutral companion tools during active
+/// Deep Focus sessions (never starting a Deep Focus block on their own).
+const NEUTRAL_COMPANION_EXES: [&str; 3] = ["gemini.exe", "claude.exe", "chatgpt.exe"];
+
+/// Reference documentation & AI assistant web domains that qualify as neutral companion tools
+/// during active Deep Focus sessions (browser-only; never override user-downgraded code forges).
+const NEUTRAL_COMPANION_DOMAINS: [&str; 13] = [
     "docs.rs",
     "doc.rust-lang.org",
     "learn.microsoft.com",
@@ -91,10 +99,6 @@ const COMPANION_DOC_DOMAINS: [&str; 17] = [
     "stackoverflow.com",
     "cppreference.com",
     "crates.io",
-    "localhost",
-    "127.0.0.1",
-    "github.com",
-    "gitlab.com",
     "chatgpt.com",
     "chat.openai.com",
     "claude.ai",
@@ -103,6 +107,150 @@ const COMPANION_DOC_DOMAINS: [&str; 17] = [
     "deepseek.com",
 ];
 
+#[inline]
+fn eq_opt_ci(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn projects_conflict(a: Option<&str>, b: Option<&str>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if !x.eq_ignore_ascii_case(y))
+}
+
+#[inline]
+fn domain_matches_list(dom: &str, list: &[&str]) -> bool {
+    let mut d = dom.trim();
+    if d.len() >= 4 && d.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
+        d = &d[4..];
+    }
+    for &cand in list {
+        if d.eq_ignore_ascii_case(cand) {
+            return true;
+        }
+        if d.len() > cand.len() + 1 {
+            let split = d.len() - cand.len() - 1;
+            if d.as_bytes()[split] == b'.' && d[split + 1..].eq_ignore_ascii_case(cand) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True if `seg` is a neutral documentation or AI-assistant companion tool (browser-gated for
+/// domain checks) allowed to sustain an already-active Deep Focus session.
+#[inline]
+pub fn is_neutral_companion_tool(seg: &ActivitySegment) -> bool {
+    if seg.state.is_away() {
+        return false;
+    }
+    if NEUTRAL_COMPANION_EXES
+        .iter()
+        .any(|&e| seg.app.eq_ignore_ascii_case(e))
+    {
+        return true;
+    }
+    let name_trim = seg.name.trim();
+    if name_trim.eq_ignore_ascii_case("gemini")
+        || name_trim.eq_ignore_ascii_case("claude")
+        || name_trim.eq_ignore_ascii_case("chatgpt")
+    {
+        return true;
+    }
+    if is_browser_exe_ci(&seg.app) {
+        if let Some(dom) = effective_browser_domain(seg) {
+            return domain_matches_list(dom, &NEUTRAL_COMPANION_DOMAINS);
+        }
+    }
+    false
+}
+
+/// True if `seg` is an exempt dev/docs/AI companion tool for intra-project tool-hop detection
+/// (includes terminals and browser code forges in addition to neutral docs/AI tools).
+#[inline]
+pub(crate) fn is_dev_tool_hop(seg: &ActivitySegment) -> bool {
+    if seg.state.is_away() {
+        return false;
+    }
+    if is_neutral_companion_tool(seg) {
+        return true;
+    }
+    if DEV_TERMINAL_EXES
+        .iter()
+        .any(|&e| seg.app.eq_ignore_ascii_case(e))
+    {
+        return true;
+    }
+    if is_browser_exe_ci(&seg.app) {
+        if let Some(dom) = effective_browser_domain(seg) {
+            return domain_matches_list(dom, &DEV_FORGE_DOMAINS);
+        }
+    }
+    false
+}
+
+/// Normalized browser site/domain string (browser-only) used by `SameContext` to distinguish
+/// switching tabs between distinct websites inside the same browser process.
+#[inline]
+fn normalized_browser_domain(seg: &ActivitySegment) -> Option<&str> {
+    if is_browser_exe_ci(&seg.app) {
+        effective_browser_domain(seg)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation read-only segment interface shared by `analyze_day` and `LiveMetricsTracker`
+/// so offline and live focus/interruption analytics execute the exact same state machine.
+trait AnalyticsSeg<'a>: Copy {
+    fn start_ts(self) -> i64;
+    fn end_ts(self) -> i64;
+    fn dur(self) -> u32;
+    fn state(self) -> SegmentState;
+    fn category(self) -> Category;
+    fn category_id(self) -> &'a str;
+    fn focus_role(self) -> FocusRole;
+    fn project(self) -> Option<&'a str>;
+    fn app(self) -> &'a str;
+    fn browser_domain(self) -> Option<&'a str>;
+    fn is_distraction(self) -> bool;
+    fn is_neutral_companion(self) -> bool;
+    fn is_dev_tool_hop(self) -> bool;
+
+    #[inline]
+    fn is_active_focus(self) -> bool {
+        self.state() == SegmentState::Active && self.focus_role() == FocusRole::Deep
+    }
+
+    #[inline]
+    fn is_counted_active(self) -> bool {
+        self.state().is_counted_active()
+    }
+
+    /// True if this segment sustains an already-active Deep Focus session without starting one
+    /// on its own (same-project neutral work or browser-gated docs/AI assistant).
+    #[inline]
+    fn is_deep_companion_hop(self, in_deep_context: bool, anchor_project: Option<&str>) -> bool {
+        if !in_deep_context || self.state() != SegmentState::Active || self.is_distraction() {
+            return false;
+        }
+        if self.focus_role() == FocusRole::Deep {
+            return true;
+        }
+        if self.focus_role() != FocusRole::Neutral {
+            return false;
+        }
+        if let (Some(anchor), Some(proj)) = (anchor_project, self.project()) {
+            return anchor.eq_ignore_ascii_case(proj);
+        }
+        !projects_conflict(anchor_project, self.project()) && self.is_neutral_companion()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct NormalizedSeg<'a> {
     seg: &'a ActivitySegment,
@@ -110,8 +258,10 @@ struct NormalizedSeg<'a> {
     category_id: &'a str,
     focus_role: FocusRole,
     project: Option<&'a str>,
+    browser_domain: Option<&'a str>,
     is_distraction: bool,
-    is_companion: bool,
+    is_neutral_companion: bool,
+    is_dev_tool_hop: bool,
     in_deep_block: bool,
     start_ts: i64,
     end_ts: i64,
@@ -121,37 +271,6 @@ struct NormalizedSeg<'a> {
 }
 
 impl<'a> NormalizedSeg<'a> {
-    /// True if this segment's resolved `CategoryDef.focus_role` is `FocusRole::Deep`
-    /// and it is actively tracked (eligible to anchor and earn Deep Focus blocks).
-    #[inline]
-    fn is_active_focus(&self) -> bool {
-        self.seg.state == SegmentState::Active && self.focus_role == FocusRole::Deep
-    }
-
-    /// True if this segment is a non-distraction companion tool or intra-project hop
-    /// (e.g. `docs.rs`, Terminal, `gemini.exe`/`claude.ai`) during an active Deep Focus
-    /// session (`in_deep_context == true`) that keeps flow alive without shattering deep blocks.
-    #[inline]
-    fn is_deep_companion_hop(&self, in_deep_context: bool, anchor_project: Option<&str>) -> bool {
-        if !in_deep_context || self.seg.state != SegmentState::Active || self.is_distraction {
-            return false;
-        }
-        if self.focus_role == FocusRole::Deep {
-            return true;
-        }
-        if self.focus_role != FocusRole::Neutral {
-            return false;
-        }
-        if let (Some(anchor), Some(proj)) = (anchor_project, self.project) {
-            if anchor.eq_ignore_ascii_case(proj) {
-                return true;
-            }
-            return false; // Distinct conflicting project is not a companion hop
-        }
-        let no_conflicting_project = self.project.is_none() || anchor_project.is_none();
-        no_conflicting_project && self.is_companion
-    }
-
     #[inline]
     fn effective_category_id(&self) -> &'a str {
         if self.category_id.trim().is_empty() {
@@ -160,11 +279,35 @@ impl<'a> NormalizedSeg<'a> {
             self.category_id
         }
     }
+}
 
+impl<'a> AnalyticsSeg<'a> for NormalizedSeg<'a> {
     #[inline]
-    fn is_counted_active(&self) -> bool {
-        self.seg.state.is_counted_active()
-    }
+    fn start_ts(self) -> i64 { self.start_ts }
+    #[inline]
+    fn end_ts(self) -> i64 { self.end_ts }
+    #[inline]
+    fn dur(self) -> u32 { self.dur }
+    #[inline]
+    fn state(self) -> SegmentState { self.seg.state }
+    #[inline]
+    fn category(self) -> Category { self.category }
+    #[inline]
+    fn category_id(self) -> &'a str { self.category_id }
+    #[inline]
+    fn focus_role(self) -> FocusRole { self.focus_role }
+    #[inline]
+    fn project(self) -> Option<&'a str> { self.project }
+    #[inline]
+    fn app(self) -> &'a str { self.seg.app.as_str() }
+    #[inline]
+    fn browser_domain(self) -> Option<&'a str> { self.browser_domain }
+    #[inline]
+    fn is_distraction(self) -> bool { self.is_distraction }
+    #[inline]
+    fn is_neutral_companion(self) -> bool { self.is_neutral_companion }
+    #[inline]
+    fn is_dev_tool_hop(self) -> bool { self.is_dev_tool_hop }
 }
 
 /// Analyze a single calendar day's segments into a complete `DaySummary`.
@@ -208,7 +351,13 @@ pub fn analyze_day(
 
     for raw in raw_sorted {
         let mut s = raw.s;
-        let e = raw.e;
+        let mut e = raw.e;
+        // Clamp real unix timestamps overlapping `[day_start_ts, day_end_ts]` so an unsplit
+        // cross-midnight live segment never bills yesterday's time into today's metrics.
+        if !(raw.s >= 0 && raw.e <= 86_400 * 30) && e > day_start_ts && s < day_end_ts {
+            s = s.clamp(day_start_ts, day_end_ts);
+            e = e.clamp(day_start_ts, day_end_ts);
+        }
         if s < prev_end_ts {
             s = prev_end_ts;
         }
@@ -223,7 +372,9 @@ pub fn analyze_day(
             continue;
         }
         let cls = rules.classify_borrowed(raw);
-        let is_companion = !raw.state.is_away() && is_companion_dev_tool(raw);
+        let is_neutral_companion = is_neutral_companion_tool(raw);
+        let is_dev_hop = is_neutral_companion || is_dev_tool_hop(raw);
+        let browser_domain = normalized_browser_domain(raw);
 
         norm.push(NormalizedSeg {
             seg: raw,
@@ -231,8 +382,10 @@ pub fn analyze_day(
             category_id: cls.category_id,
             focus_role: cls.focus_role,
             project: cls.project,
+            browser_domain,
             is_distraction: cls.is_distraction,
-            is_companion,
+            is_neutral_companion,
+            is_dev_tool_hop: is_dev_hop,
             in_deep_block: false,
             start_ts: s,
             end_ts: e,
@@ -287,191 +440,123 @@ pub fn analyze_day(
     }
 
     // 3. Context switches, intra-project & AI companion exemption, switch seismograph, & avg focus span
-    //    (with 90s non-distraction grace tolerance aligned with Deep Focus block detection).
+    //    (single-bucket grace & cross-project boundaries aligned with Deep Focus block detection).
     let mut project_switches: HashMap<&str, u32> = HashMap::new();
     let mut app_switches: HashMap<String, u32> = HashMap::new();
-    let mut focus_runs_sum: u64 = 0;
-    let mut focus_runs_count: u64 = 0;
-    let mut current_focus_run_secs: u32 = 0;
-    let mut pending_neutral_grace_secs: u32 = 0;
-    let mut prev_active: Option<&NormalizedSeg<'_>> = None;
-    let mut in_deep_context = false;
-    let mut active_anchor_project: Option<&str> = None;
-    let grace_limit = cfg.deep_focus_grace_secs;
+    let trans = scan_transitions_generic(
+        norm.len(),
+        |idx| norm[idx],
+        cfg,
+        |prev_idx, curr_idx, is_interruption| {
+            let prev = &norm[prev_idx];
+            let item = &norm[curr_idx];
+            let is_distraction_tick = is_interruption || item.is_distraction;
+            summary.switch_ticks.push(SwitchTick {
+                sod: item.start_sod,
+                is_distraction: is_distraction_tick,
+            });
+            let hour_idx = (item.start_sod / 3600).min(23) as usize;
+            summary.hourly_switches[hour_idx] =
+                summary.hourly_switches[hour_idx].saturating_add(1);
 
-    for item in &norm {
-        if !item.is_counted_active() {
-            if current_focus_run_secs > 0
-                && item.dur <= 60
-                && pending_neutral_grace_secs.saturating_add(item.dur) <= grace_limit
-            {
-                pending_neutral_grace_secs = pending_neutral_grace_secs.saturating_add(item.dur);
+            if let Some(p) = item.project {
+                *project_switches.entry(p).or_insert(0) += 1;
+            } else if let Some(p) = prev.project {
+                if is_interruption {
+                    *project_switches.entry(p).or_insert(0) += 1;
+                }
+            }
+            let app_key = app_group_key_cow(item.seg);
+            if let Some(slot) = app_switches.get_mut(app_key.as_ref()) {
+                *slot += 1;
             } else {
-                if current_focus_run_secs > 0 {
-                    focus_runs_sum += current_focus_run_secs as u64;
-                    focus_runs_count += 1;
-                    current_focus_run_secs = 0;
-                }
-                pending_neutral_grace_secs = 0;
-                in_deep_context = false;
-                active_anchor_project = None;
+                app_switches.insert(app_key.into_owned(), 1);
             }
-            continue;
-        }
+        },
+    );
+    summary.context_switches = trans.context_switches;
+    summary.focus_interruptions = trans.focus_interruptions;
+    summary.intra_project_hops = trans.intra_project_hops;
+    summary.avg_focus_span_secs = trans.avg_focus_span_secs;
 
-        if let Some(prev) = prev_active {
-            let gap = item.start_ts.saturating_sub(prev.end_ts);
-            if gap > 120 {
-                // Separate session after away/idle gap
-                if current_focus_run_secs > 0 {
-                    focus_runs_sum += current_focus_run_secs as u64;
-                    focus_runs_count += 1;
-                    current_focus_run_secs = 0;
-                }
-                pending_neutral_grace_secs = 0;
-                if item.is_active_focus() {
-                    current_focus_run_secs = item.dur;
-                    in_deep_context = true;
-                    active_anchor_project = item.project;
-                } else {
-                    in_deep_context = false;
-                    active_anchor_project = None;
-                }
-            } else {
-                let eval = evaluate_transition(prev, item, in_deep_context, active_anchor_project);
-                match eval {
-                    TransitionKind::SameContext => {
-                        if item.is_active_focus()
-                            || (in_deep_context
-                                && current_focus_run_secs > 0
-                                && pending_neutral_grace_secs == 0)
-                        {
-                            current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur);
-                            pending_neutral_grace_secs = 0;
-                        }
+    // 4. Deep Focus Block detection (>= deep_focus_min_secs, single-bucket grace, >= 85% density,
+    //    >= 50% core-deep ratio, sub-window trimming against toxic tails/prefixes) + exact `in_deep_block` tagging.
+    let mut deep_blocks: Vec<DeepFocusBlock> = Vec::new();
+    let mut deep_seg_flags: Vec<bool> = vec![false; norm.len()];
+    scan_deep_focus_blocks_generic(
+        norm.len(),
+        |idx| norm[idx],
+        cfg,
+        |blk_l, blk_r, focus_secs, total_span_secs| {
+            let start_ts = norm[blk_l].start_ts;
+            let end_ts = norm[blk_r].end_ts;
+            let start_sod = norm[blk_l].start_sod;
+            let end_sod = norm[blk_r].end_sod;
+
+            let mut interruption_count: u16 = 0;
+            let mut in_break_run = false;
+            let mut proj_secs: HashMap<&str, u32> = HashMap::new();
+            let mut cat_secs = [0u32; 8];
+            let mut running_anchor: Option<&str> = norm[blk_l].project;
+
+            for idx in blk_l..=blk_r {
+                let seg = &norm[idx];
+                if seg.is_active_focus() || seg.is_deep_companion_hop(true, running_anchor) {
+                    in_break_run = false;
+                    deep_seg_flags[idx] = true;
+                    if seg.is_active_focus() && seg.project.is_some() {
+                        running_anchor = seg.project;
+                    } else if running_anchor.is_none() && seg.project.is_some() {
+                        running_anchor = seg.project;
                     }
-                    TransitionKind::IntraProjectHop => {
-                        summary.intra_project_hops += 1;
-                        pending_neutral_grace_secs = 0;
-                        if item.is_active_focus() || current_focus_run_secs > 0 {
-                            current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur);
-                        }
+                    if let Some(p) = seg.project {
+                        *proj_secs.entry(p).or_insert(0) += seg.dur;
                     }
-                    TransitionKind::ContextSwitch { is_interruption } => {
-                        summary.context_switches += 1;
-                        if is_interruption {
-                            summary.focus_interruptions += 1;
-                        }
-                        let is_distraction_tick = is_interruption || item.is_distraction;
-                        summary.switch_ticks.push(SwitchTick {
-                            sod: item.start_sod,
-                            is_distraction: is_distraction_tick,
-                        });
-                        let hour_idx = (item.start_sod / 3600).min(23) as usize;
-                        summary.hourly_switches[hour_idx] =
-                            summary.hourly_switches[hour_idx].saturating_add(1);
-
-                        if let Some(p) = item.project {
-                            *project_switches.entry(p).or_insert(0) += 1;
-                        } else if let Some(p) = prev.project {
-                            if is_interruption {
-                                *project_switches.entry(p).or_insert(0) += 1;
-                            }
-                        }
-                        let app_key = app_group_key_cow(item.seg);
-                        if let Some(slot) = app_switches.get_mut(app_key.as_ref()) {
-                            *slot += 1;
-                        } else {
-                            app_switches.insert(app_key.into_owned(), 1);
-                        }
-
-                        // Evaluate focus run continuity with 90s non-distraction grace
-                        if item.is_active_focus() {
-                            let same_or_unanchored_project =
-                                match (active_anchor_project, item.project) {
-                                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                                    _ => true,
-                                };
-                            if pending_neutral_grace_secs > 0
-                                && current_focus_run_secs > 0
-                                && same_or_unanchored_project
-                            {
-                                // Returned to deep focus within 90s non-distraction grace!
-                                current_focus_run_secs =
-                                    current_focus_run_secs.saturating_add(item.dur);
-                                pending_neutral_grace_secs = 0;
-                                in_deep_context = true;
-                            } else {
-                                if current_focus_run_secs > 0 {
-                                    focus_runs_sum += current_focus_run_secs as u64;
-                                    focus_runs_count += 1;
-                                }
-                                current_focus_run_secs = item.dur;
-                                pending_neutral_grace_secs = 0;
-                                in_deep_context = true;
-                                active_anchor_project = item.project;
-                            }
-                        } else if !item.is_distraction
-                            && current_focus_run_secs > 0
-                            && pending_neutral_grace_secs.saturating_add(item.dur) <= grace_limit
-                        {
-                            // Brief non-distraction neutral check inside 90s grace window
-                            pending_neutral_grace_secs =
-                                pending_neutral_grace_secs.saturating_add(item.dur);
-                        } else {
-                            if current_focus_run_secs > 0 {
-                                focus_runs_sum += current_focus_run_secs as u64;
-                                focus_runs_count += 1;
-                                current_focus_run_secs = 0;
-                            }
-                            pending_neutral_grace_secs = 0;
-                            in_deep_context = false;
-                            active_anchor_project = None;
-                        }
+                    cat_secs[seg.category.index()] += seg.dur;
+                } else if seg.is_counted_active() {
+                    if !in_break_run {
+                        interruption_count = interruption_count.saturating_add(1);
+                        in_break_run = true;
                     }
                 }
             }
-        } else if item.is_active_focus() {
-            current_focus_run_secs = item.dur;
-            pending_neutral_grace_secs = 0;
-            in_deep_context = true;
-            active_anchor_project = item.project;
-        }
 
-        if item.project.is_some() && item.is_active_focus() {
-            active_anchor_project = item.project;
-        }
-        prev_active = Some(item);
-    }
-    if current_focus_run_secs > 0 {
-        focus_runs_sum += current_focus_run_secs as u64;
-        focus_runs_count += 1;
-    }
+            let primary_project = proj_secs
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(p, _)| p.to_string());
+            let primary_category = Category::ALL
+                .into_iter()
+                .filter_map(|c| {
+                    let s = cat_secs[c.index()];
+                    (s > 0).then_some((c, s))
+                })
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+                .map(|(c, _)| c)
+                .unwrap_or(Category::Engineering);
 
-    if focus_runs_count > 0 {
-        summary.avg_focus_span_secs = (focus_runs_sum / focus_runs_count) as u32;
-    }
-
-    // 4. Deep Focus Block detection (>= deep_focus_min_secs, <= deep_focus_grace_secs interruption, >= 85% density).
-    let deep_blocks = detect_deep_focus_blocks(&norm, cfg);
-    for block in &deep_blocks {
-        summary.deep_focus_secs = summary.deep_focus_secs.saturating_add(block.focus_secs);
-    }
-    // Single O(N + B) two-pointer sweep: tag `in_deep_block` and distribute hourly deep-focus seconds.
-    if !deep_blocks.is_empty() {
-        let mut blk_idx = 0usize;
-        for item in &mut norm {
-            while blk_idx < deep_blocks.len() && deep_blocks[blk_idx].end_ts <= item.start_ts {
-                blk_idx += 1;
-            }
-            if blk_idx < deep_blocks.len()
-                && item.seg.state == SegmentState::Active
-                && !item.is_distraction
-                && item.start_ts < deep_blocks[blk_idx].end_ts
-                && item.end_ts > deep_blocks[blk_idx].start_ts
-            {
-                item.in_deep_block = true;
-                distribute_hourly(&mut summary.hourly_deep_secs, item.start_sod, item.end_sod);
+            summary.deep_focus_secs = summary.deep_focus_secs.saturating_add(focus_secs);
+            deep_blocks.push(DeepFocusBlock {
+                start_ts,
+                end_ts,
+                start_sod,
+                end_sod,
+                focus_secs,
+                total_span_secs,
+                primary_project,
+                primary_category,
+                interruption_count,
+            });
+        },
+    );
+    for (item, is_deep) in norm.iter_mut().zip(deep_seg_flags.into_iter()) {
+        if is_deep {
+            item.in_deep_block = true;
+            distribute_hourly(&mut summary.hourly_deep_secs, item.start_sod, item.end_sod);
+            if !item.is_active_focus() {
+                // Keep `deep_focus_secs <= focus_work_secs <= active_secs` invariant when a
+                // neutral companion tool (e.g. Docs.rs / Gemini) is credited inside a Deep Block.
+                summary.focus_work_secs = summary.focus_work_secs.saturating_add(item.dur);
             }
         }
     }
@@ -511,19 +596,34 @@ enum TransitionKind {
     ContextSwitch { is_interruption: bool },
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct TransitionTotals {
+    context_switches: u32,
+    focus_interruptions: u32,
+    intra_project_hops: u32,
+    avg_focus_span_secs: u32,
+}
+
 #[inline]
-fn evaluate_transition(
-    prev: &NormalizedSeg<'_>,
-    curr: &NormalizedSeg<'_>,
+fn evaluate_transition_generic<'a, S: AnalyticsSeg<'a>>(
+    prev: S,
+    curr: S,
     in_deep_context: bool,
     anchor_project: Option<&str>,
+    in_grace_window: bool,
 ) -> TransitionKind {
-    // Exact same app + project + category_id + state -> same continuous context
-    if prev.seg.app.eq_ignore_ascii_case(&curr.seg.app)
-        && prev.project == curr.project
-        && prev.category == curr.category
-        && prev.category_id == curr.category_id
-        && prev.seg.state == curr.seg.state
+    // Exact same app + project (case-insensitive) + category + state + distraction/companion flags
+    // + browser site/domain -> same continuous context.
+    let same_browser_site = !is_browser_exe_ci(prev.app())
+        || eq_opt_ci(prev.browser_domain(), curr.browser_domain());
+    if prev.app().eq_ignore_ascii_case(curr.app())
+        && eq_opt_ci(prev.project(), curr.project())
+        && prev.category() == curr.category()
+        && prev.category_id() == curr.category_id()
+        && prev.state() == curr.state()
+        && prev.is_distraction() == curr.is_distraction()
+        && prev.is_neutral_companion() == curr.is_neutral_companion()
+        && same_browser_site
     {
         return TransitionKind::SameContext;
     }
@@ -533,122 +633,307 @@ fn evaluate_transition(
     let curr_focus =
         curr.is_active_focus() || curr.is_deep_companion_hop(in_deep_context, anchor_project);
 
-    // Intra-Project & AI Companion Tool-Hop Exemption:
+    // Intra-Project & Dev/AI Companion Tool-Hop Exemption:
     // Both are deep/companion work with no conflicting project -> tool hop, NOT fragmentation!
-    if prev_focus && curr_focus && !prev.is_distraction && !curr.is_distraction {
-        if let (Some(p1), Some(p2)) = (prev.project, curr.project) {
+    if prev_focus && curr_focus && !prev.is_distraction() && !curr.is_distraction() {
+        if let (Some(p1), Some(p2)) = (prev.project(), curr.project()) {
             if p1.eq_ignore_ascii_case(p2) {
                 return TransitionKind::IntraProjectHop;
             }
         }
-        // Hopping during active deep context to a companion terminal/docs/AI assistant tool
-        let no_conflict_to_curr = match (anchor_project, curr.project) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            _ => true,
-        };
-        if in_deep_context && no_conflict_to_curr && curr.is_companion {
+        let no_conflict_to_curr = !projects_conflict(anchor_project, curr.project());
+        if in_deep_context && no_conflict_to_curr && curr.is_dev_tool_hop() {
             return TransitionKind::IntraProjectHop;
         }
-        // Returning from a companion dev/AI tool right back into active deep work (same or unanchored project)
-        if in_deep_context && no_conflict_to_curr && prev.is_companion && curr.is_active_focus() {
+        if in_deep_context && no_conflict_to_curr && prev.is_dev_tool_hop() && curr.is_active_focus() {
             return TransitionKind::IntraProjectHop;
         }
     }
 
-    let is_interruption = prev_focus && curr.is_distraction;
+    // Count an interruption both when jumping directly from focus/companion into a distraction
+    // AND when hopping through a brief neutral transition window (e.g. New Tab / Explorer)
+    // while still inside an active Deep Focus grace window (avoiding double-counting distraction->distraction).
+    let is_interruption = curr.is_distraction()
+        && (prev_focus || (in_deep_context && in_grace_window && !prev.is_distraction()));
     TransitionKind::ContextSwitch { is_interruption }
 }
 
-/// Zero-allocation check for whether a segment is a companion dev/docs/AI tool.
-#[inline]
-pub(crate) fn is_companion_dev_tool(seg: &ActivitySegment) -> bool {
-    if COMPANION_TOOL_EXES
-        .iter()
-        .any(|&e| seg.app.eq_ignore_ascii_case(e))
-    {
-        return true;
-    }
-    let name_trim = seg.name.trim();
-    if name_trim.eq_ignore_ascii_case("gemini")
-        || name_trim.eq_ignore_ascii_case("claude")
-        || name_trim.eq_ignore_ascii_case("chatgpt")
-    {
-        return true;
-    }
-    if let Some(dom) = effective_browser_domain(seg) {
-        let mut d = dom.trim();
-        if d.len() >= 4 && d.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
-            d = &d[4..];
-        }
-        for &cand in &COMPANION_DOC_DOMAINS {
-            if d.eq_ignore_ascii_case(cand) {
-                return true;
+/// Shared transition, interruption, and average-focus-span state machine used identically by
+/// `analyze_day` and `LiveMetricsTracker` (zero allocations).
+fn scan_transitions_generic<'a, S, G, F>(
+    n: usize,
+    get: G,
+    cfg: &CollectorConfig,
+    mut on_switch: F,
+) -> TransitionTotals
+where
+    S: AnalyticsSeg<'a>,
+    G: Fn(usize) -> S,
+    F: FnMut(usize, usize, bool),
+{
+    let grace_limit = cfg.deep_focus_grace_secs;
+    let away_grace = 60u32.min(grace_limit);
+
+    let mut totals = TransitionTotals::default();
+    let mut focus_runs_sum: u64 = 0;
+    let mut focus_runs_count: u64 = 0;
+    let mut current_focus_run_secs: u32 = 0;
+    let mut pending_grace_secs: u32 = 0;
+    let mut pending_away_or_gap_secs: u32 = 0;
+    let mut prev_active: Option<(usize, S)> = None;
+    let mut last_seg_end_ts: Option<i64> = None;
+    let mut in_deep_context = false;
+    let mut active_anchor_project: Option<&'a str> = None;
+
+    macro_rules! close_focus_run {
+        () => {
+            if current_focus_run_secs > 0 {
+                focus_runs_sum += current_focus_run_secs as u64;
+                focus_runs_count += 1;
+                current_focus_run_secs = 0;
             }
-            if d.len() > cand.len() + 1 {
-                let split = d.len() - cand.len() - 1;
-                if d.as_bytes()[split] == b'.' && d[split + 1..].eq_ignore_ascii_case(cand) {
-                    return true;
+            pending_grace_secs = 0;
+            pending_away_or_gap_secs = 0;
+            in_deep_context = false;
+            active_anchor_project = None;
+        };
+    }
+
+    for idx in 0..n {
+        let item = get(idx);
+
+        // Charge any untracked gap since the previous segment (active or away) into the same
+        // single-bucket grace budget used by Deep Focus detection.
+        if let Some(last_end) = last_seg_end_ts {
+            let gap = item.start_ts().saturating_sub(last_end);
+            if gap > 0 {
+                let gap_u32 = gap.min(u32::MAX as i64) as u32;
+                let next_away = pending_away_or_gap_secs.saturating_add(gap_u32);
+                let next_grace = pending_grace_secs.saturating_add(gap_u32);
+                if next_away > away_grace || next_grace > grace_limit {
+                    close_focus_run!();
+                    prev_active = None;
+                } else if current_focus_run_secs > 0 {
+                    pending_away_or_gap_secs = next_away;
+                    pending_grace_secs = next_grace;
                 }
             }
         }
+        last_seg_end_ts = Some(item.end_ts());
+
+        if !item.is_counted_active() {
+            let next_away = pending_away_or_gap_secs.saturating_add(item.dur());
+            let next_grace = pending_grace_secs.saturating_add(item.dur());
+            if current_focus_run_secs > 0 && next_away <= away_grace && next_grace <= grace_limit {
+                pending_away_or_gap_secs = next_away;
+                pending_grace_secs = next_grace;
+            } else {
+                close_focus_run!();
+                prev_active = None;
+            }
+            continue;
+        }
+
+        if let Some((prev_idx, prev)) = prev_active {
+            let in_grace = current_focus_run_secs > 0 && pending_grace_secs > 0;
+            let eval = evaluate_transition_generic(
+                prev,
+                item,
+                in_deep_context,
+                active_anchor_project,
+                in_grace,
+            );
+            match eval {
+                TransitionKind::SameContext => {
+                    if item.is_active_focus() {
+                        current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur());
+                        pending_grace_secs = 0;
+                        pending_away_or_gap_secs = 0;
+                        in_deep_context = true;
+                        if active_anchor_project.is_none() && item.project().is_some() {
+                            active_anchor_project = item.project();
+                        }
+                    } else if pending_grace_secs == 0
+                        && current_focus_run_secs > 0
+                        && item.is_deep_companion_hop(in_deep_context, active_anchor_project)
+                    {
+                        current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur());
+                        pending_away_or_gap_secs = 0;
+                    } else if current_focus_run_secs > 0 && pending_grace_secs > 0 {
+                        // Still inside grace window on the same non-focus context: keep charging grace!
+                        let next_grace = pending_grace_secs.saturating_add(item.dur());
+                        if next_grace <= grace_limit {
+                            pending_grace_secs = next_grace;
+                        } else {
+                            close_focus_run!();
+                        }
+                    }
+                }
+                TransitionKind::IntraProjectHop => {
+                    totals.intra_project_hops += 1;
+                    pending_grace_secs = 0;
+                    pending_away_or_gap_secs = 0;
+                    if item.is_active_focus() || current_focus_run_secs > 0 {
+                        current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur());
+                    }
+                    if item.is_active_focus() {
+                        in_deep_context = true;
+                        if active_anchor_project.is_none() && item.project().is_some() {
+                            active_anchor_project = item.project();
+                        }
+                    } else if active_anchor_project.is_none()
+                        && item.project().is_some()
+                        && item.is_deep_companion_hop(in_deep_context, active_anchor_project)
+                    {
+                        active_anchor_project = item.project();
+                    }
+                }
+                TransitionKind::ContextSwitch { is_interruption } => {
+                    totals.context_switches += 1;
+                    if is_interruption {
+                        totals.focus_interruptions += 1;
+                    }
+                    on_switch(prev_idx, idx, is_interruption);
+
+                    if item.is_active_focus() {
+                        // Cross-project deep work and in-grace returns sustain the same continuous focus run.
+                        if in_deep_context && current_focus_run_secs > 0 {
+                            current_focus_run_secs =
+                                current_focus_run_secs.saturating_add(item.dur());
+                            pending_grace_secs = 0;
+                            pending_away_or_gap_secs = 0;
+                            if item.project().is_some() {
+                                active_anchor_project = item.project();
+                            }
+                        } else {
+                            if current_focus_run_secs > 0 {
+                                focus_runs_sum += current_focus_run_secs as u64;
+                                focus_runs_count += 1;
+                            }
+                            current_focus_run_secs = item.dur();
+                            pending_grace_secs = 0;
+                            pending_away_or_gap_secs = 0;
+                            in_deep_context = true;
+                            active_anchor_project = item.project();
+                        }
+                    } else if pending_grace_secs > 0
+                        && current_focus_run_secs > 0
+                        && item.is_deep_companion_hop(in_deep_context, active_anchor_project)
+                    {
+                        // Returned within grace directly to an active companion tool for this project
+                        current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur());
+                        pending_grace_secs = 0;
+                        pending_away_or_gap_secs = 0;
+                        if active_anchor_project.is_none() && item.project().is_some() {
+                            active_anchor_project = item.project();
+                        }
+                    } else if current_focus_run_secs > 0
+                        && pending_grace_secs.saturating_add(item.dur()) <= grace_limit
+                    {
+                        // Brief non-focus / distraction detour within unified grace budget
+                        pending_grace_secs = pending_grace_secs.saturating_add(item.dur());
+                    } else {
+                        close_focus_run!();
+                    }
+                }
+            }
+        } else if item.is_active_focus() {
+            current_focus_run_secs = item.dur();
+            pending_grace_secs = 0;
+            pending_away_or_gap_secs = 0;
+            in_deep_context = true;
+            active_anchor_project = item.project();
+        }
+
+        prev_active = Some((idx, item));
     }
-    false
+
+    if current_focus_run_secs > 0 {
+        focus_runs_sum += current_focus_run_secs as u64;
+        focus_runs_count += 1;
+    }
+
+    if focus_runs_count > 0 {
+        totals.avg_focus_span_secs = (focus_runs_sum / focus_runs_count) as u32;
+    }
+    totals
 }
 
-fn detect_deep_focus_blocks(norm: &[NormalizedSeg<'_>], cfg: &CollectorConfig) -> Vec<DeepFocusBlock> {
+/// Shared Deep Focus Block detector used identically by `analyze_day` and `LiveMetricsTracker`.
+///
+/// Enforces:
+/// 1. Single-bucket grace (`away_or_gap <= min(60, grace)` and `away_or_gap + non_focus <= grace`),
+///    bridging brief interruptions (including `<= grace` distractions) while recording interruptions;
+/// 2. Cross-project deep work stays continuous within the same Deep Focus block (updating the
+///    companion anchor project to the latest active deep project);
+/// 3. Minimum duration (`focus_secs >= deep_focus_min_secs`), `>= 85%` density, and `>= 50%`
+///    core-deep share (`core_focus_secs * 2 >= focus_secs`, blocking 2s-code + 3h-AI fabrication);
+/// 4. Non-overlapping maximal qualifying sub-window extraction whenever a connected component fails
+///    whole-block density or core-deep checks (eliminating "toxic tail/prefix" loss of valid blocks).
+fn scan_deep_focus_blocks_generic<'a, S, G, F>(
+    n: usize,
+    get: G,
+    cfg: &CollectorConfig,
+    mut on_block: F,
+) where
+    S: AnalyticsSeg<'a>,
+    G: Fn(usize) -> S,
+    F: FnMut(usize, usize, u32, u32),
+{
     let min_secs = cfg.deep_focus_min_secs.max(60);
     let grace_secs = cfg.deep_focus_grace_secs as i64;
-    let away_grace_secs: i64 = 60;
+    let away_grace_secs: i64 = 60i64.min(grace_secs);
 
-    let mut blocks = Vec::new();
-    let n = norm.len();
     let mut i = 0usize;
-
     while i < n {
-        if !norm[i].is_active_focus() {
+        let seg_i = get(i);
+        if !seg_i.is_active_focus() {
             i += 1;
             continue;
         }
 
-        let start_idx = i;
+        let comp_start = i;
         let mut last_focus_idx = i;
-        let mut anchor_project: Option<&str> = norm[i].project;
+        let mut anchor_project: Option<&'a str> = seg_i.project();
         let mut j = i + 1;
 
         while j < n {
-            // Look ahead from `last_focus_idx` through any non-focus / away / gap until next focus/companion segment
             let mut k = j;
             let mut non_focus_dur: i64 = 0;
             let mut away_or_gap_dur: i64 = 0;
             let mut bridged_ok = false;
 
             while k < n {
-                let prev_end = norm[k - 1].end_ts;
-                let gap = norm[k].start_ts.saturating_sub(prev_end);
+                let prev_end = get(k - 1).end_ts();
+                let seg_k = get(k);
+                let gap = seg_k.start_ts().saturating_sub(prev_end);
                 if gap > 0 {
                     away_or_gap_dur += gap;
                 }
-                if away_or_gap_dur > away_grace_secs || non_focus_dur > grace_secs {
+                if away_or_gap_dur > away_grace_secs
+                    || away_or_gap_dur.saturating_add(non_focus_dur) > grace_secs
+                {
                     break;
                 }
-                if norm[k].is_active_focus()
-                    || norm[k].is_deep_companion_hop(true, anchor_project)
-                {
+                if seg_k.is_active_focus() || seg_k.is_deep_companion_hop(true, anchor_project) {
                     bridged_ok = true;
                     break;
                 }
-                if norm[k].seg.state.is_away() {
-                    away_or_gap_dur += norm[k].dur as i64;
+                if seg_k.state().is_away() {
+                    away_or_gap_dur += seg_k.dur() as i64;
                 } else {
-                    non_focus_dur += norm[k].dur as i64;
+                    non_focus_dur += seg_k.dur() as i64;
                 }
                 k += 1;
             }
 
             if bridged_ok {
                 last_focus_idx = k;
-                if norm[k].is_active_focus() && norm[k].project.is_some() {
-                    anchor_project = norm[k].project;
+                let seg_k = get(k);
+                if seg_k.is_active_focus() && seg_k.project().is_some() {
+                    anchor_project = seg_k.project();
+                } else if anchor_project.is_none() && seg_k.project().is_some() {
+                    anchor_project = seg_k.project();
                 }
                 j = k + 1;
             } else {
@@ -656,80 +941,194 @@ fn detect_deep_focus_blocks(norm: &[NormalizedSeg<'_>], cfg: &CollectorConfig) -
             }
         }
 
-        // Evaluate candidate [start_idx ..= last_focus_idx]
-        let slice = &norm[start_idx..=last_focus_idx];
-        let start_ts = slice[0].start_ts;
-        let end_ts = slice[slice.len() - 1].end_ts;
-        let start_sod = slice[0].start_sod;
-        let end_sod = slice[slice.len() - 1].end_sod;
-        let total_span_secs = end_ts.saturating_sub(start_ts).clamp(0, 86_400) as u32;
-
-        let mut focus_secs: u32 = 0;
-        let mut interruption_count: u16 = 0;
-        let mut proj_secs: HashMap<&str, u32> = HashMap::new();
-        let mut cat_secs = [0u32; 8];
-        let mut running_anchor: Option<&str> = slice[0].project;
-
-        for seg in slice {
-            if seg.is_active_focus() || seg.is_deep_companion_hop(true, running_anchor) {
-                focus_secs = focus_secs.saturating_add(seg.dur);
-                if seg.is_active_focus() && seg.project.is_some() {
-                    running_anchor = seg.project;
+        // Fast path (99% of blocks, zero heap allocations): evaluate whole component first.
+        let comp_span = get(last_focus_idx)
+            .end_ts()
+            .saturating_sub(get(comp_start).start_ts())
+            .clamp(0, 86_400) as u32;
+        let mut comp_focus: u32 = 0;
+        let mut comp_core: u32 = 0;
+        let mut running_anchor = get(comp_start).project();
+        for m in comp_start..=last_focus_idx {
+            let seg = get(m);
+            if seg.is_active_focus() {
+                comp_focus = comp_focus.saturating_add(seg.dur());
+                comp_core = comp_core.saturating_add(seg.dur());
+                if seg.project().is_some() {
+                    running_anchor = seg.project();
                 }
-                if let Some(p) = seg.project {
-                    *proj_secs.entry(p).or_insert(0) += seg.dur;
+            } else if seg.is_deep_companion_hop(true, running_anchor) {
+                comp_focus = comp_focus.saturating_add(seg.dur());
+                if running_anchor.is_none() && seg.project().is_some() {
+                    running_anchor = seg.project();
                 }
-                cat_secs[seg.category.index()] += seg.dur;
-            } else if seg.is_counted_active() {
-                interruption_count = interruption_count.saturating_add(1);
             }
         }
 
-        let density = if total_span_secs > 0 {
-            focus_secs as f64 / total_span_secs as f64
-        } else {
-            0.0
+        let qualifies = |focus: u32, core: u32, span: u32| -> bool {
+            focus >= min_secs
+                && span > 0
+                && (focus as u64) * 100 >= (span as u64) * 85
+                && core.saturating_mul(2) >= focus
         };
 
-        if focus_secs >= min_secs && density >= 0.85 {
-            let primary_project = proj_secs
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
-                .map(|(p, _)| p.to_string());
-            let primary_category = Category::ALL
-                .into_iter()
-                .filter_map(|c| {
-                    let s = cat_secs[c.index()];
-                    (s > 0).then_some((c, s))
-                })
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-                .map(|(c, _)| c)
-                .unwrap_or(Category::Engineering);
+        if qualifies(comp_focus, comp_core, comp_span) {
+            on_block(comp_start, last_focus_idx, comp_focus, comp_span);
+        } else if comp_focus >= min_secs && comp_core.saturating_mul(2) >= min_secs {
+            // Slow path: component has enough focus & core seconds overall, but failed whole-span
+            // density (toxic tail/prefix) or companion ratio. Extract all non-overlapping maximal
+            // qualifying sub-windows chronologically.
+            let len = last_focus_idx - comp_start + 1;
+            let mut pref_focus = Vec::with_capacity(len + 1);
+            let mut pref_core = Vec::with_capacity(len + 1);
+            let mut is_core = Vec::with_capacity(len);
+            let mut is_elig = Vec::with_capacity(len);
+            pref_focus.push(0u32);
+            pref_core.push(0u32);
+            let mut acc_f = 0u32;
+            let mut acc_c = 0u32;
+            let mut scan_anchor = get(comp_start).project();
+            for offset in 0..len {
+                let seg = get(comp_start + offset);
+                let core = seg.is_active_focus();
+                let elig = core || seg.is_deep_companion_hop(true, scan_anchor);
+                if core && seg.project().is_some() {
+                    scan_anchor = seg.project();
+                } else if elig && scan_anchor.is_none() && seg.project().is_some() {
+                    scan_anchor = seg.project();
+                }
+                if elig {
+                    acc_f = acc_f.saturating_add(seg.dur());
+                }
+                if core {
+                    acc_c = acc_c.saturating_add(seg.dur());
+                }
+                is_core.push(core);
+                is_elig.push(elig);
+                pref_focus.push(acc_f);
+                pref_core.push(acc_c);
+            }
 
-            blocks.push(DeepFocusBlock {
-                start_ts,
-                end_ts,
-                start_sod,
-                end_sod,
-                focus_secs,
-                total_span_secs,
-                primary_project,
-                primary_category,
-                interruption_count,
-            });
+            let mut extracted: Vec<(usize, usize, u32, u32)> = Vec::new();
+            let mut stack: Vec<(usize, usize)> = vec![(0, len - 1)];
+            while let Some((lo, hi)) = stack.pop() {
+                if lo > hi {
+                    continue;
+                }
+                let avail_f = pref_focus[hi + 1] - pref_focus[lo];
+                let avail_c = pref_core[hi + 1] - pref_core[lo];
+                if avail_f < min_secs || avail_c.saturating_mul(2) < min_secs {
+                    continue;
+                }
+
+                let mut best: Option<(usize, usize, u32, u32)> = None;
+                for l in lo..=hi {
+                    if !is_core[l] {
+                        continue;
+                    }
+                    let max_possible_f = pref_focus[hi + 1] - pref_focus[l];
+                    if max_possible_f < min_secs {
+                        break;
+                    }
+                    if let Some((_, _, bf, _)) = best {
+                        if max_possible_f < bf {
+                            break;
+                        }
+                    }
+                    let l_start = get(comp_start + l).start_ts();
+                    for r in (l..=hi).rev() {
+                        if !is_elig[r] {
+                            continue;
+                        }
+                        let f = pref_focus[r + 1] - pref_focus[l];
+                        if f < min_secs {
+                            break;
+                        }
+                        if let Some((_, _, bf, _)) = best {
+                            if f < bf {
+                                break;
+                            }
+                        }
+                        let c = pref_core[r + 1] - pref_core[l];
+                        let span = get(comp_start + r)
+                            .end_ts()
+                            .saturating_sub(l_start)
+                            .clamp(0, 86_400) as u32;
+                        if qualifies(f, c, span) {
+                            let better = match best {
+                                None => true,
+                                Some((_, _, bf, bspan)) => {
+                                    f > bf || (f == bf && span > bspan)
+                                }
+                            };
+                            if better {
+                                best = Some((l, r, f, span));
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if let Some((bl, br, bf, bspan)) = best {
+                    // Recompute exact `(focus, core)` anchored at `comp_start + bl` so sub-blocks
+                    // never depend on an earlier project anchor outside `[bl..=br]`.
+                    let abs_l = comp_start + bl;
+                    let abs_r = comp_start + br;
+                    let mut exact_f = 0u32;
+                    let mut exact_c = 0u32;
+                    let mut sub_anchor = get(abs_l).project();
+                    for m in abs_l..=abs_r {
+                        let seg = get(m);
+                        if seg.is_active_focus() {
+                            exact_f = exact_f.saturating_add(seg.dur());
+                            exact_c = exact_c.saturating_add(seg.dur());
+                            if seg.project().is_some() {
+                                sub_anchor = seg.project();
+                            }
+                        } else if seg.is_deep_companion_hop(true, sub_anchor) {
+                            exact_f = exact_f.saturating_add(seg.dur());
+                            if sub_anchor.is_none() && seg.project().is_some() {
+                                sub_anchor = seg.project();
+                            }
+                        }
+                    }
+                    if qualifies(exact_f, exact_c, bspan) {
+                        extracted.push((abs_l, abs_r, exact_f, bspan));
+                    } else if qualifies(bf, pref_core[br + 1] - pref_core[bl], bspan) {
+                        // Fallback when a leading unanchored companion depended on prior anchor:
+                        // skip to next range split.
+                        if br + 1 <= hi {
+                            stack.push((br + 1, hi));
+                        }
+                        if bl > lo {
+                            stack.push((lo, bl - 1));
+                        }
+                        continue;
+                    }
+                    if br + 1 <= hi {
+                        stack.push((br + 1, hi));
+                    }
+                    if bl > lo {
+                        stack.push((lo, bl - 1));
+                    }
+                }
+            }
+
+            extracted.sort_unstable_by_key(|&(l, _, _, _)| l);
+            for (bl, br, bf, bspan) in extracted {
+                on_block(bl, br, bf, bspan);
+            }
         }
 
         i = last_focus_idx + 1;
     }
-
-    blocks
 }
 
 // ============================================================================
 // Lightweight Allocation-Free Live Day KPI Tracker (Daemon Collector Hot Path)
 // ============================================================================
 
-/// The 5 live headline KPIs persisted to `live_state.json` & pushed to Focus Capsule.
+/// The live headline KPIs persisted to `live_state.json` & pushed to Focus Capsule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LiveDayMetrics {
     pub active_secs: u32,
@@ -737,6 +1136,8 @@ pub struct LiveDayMetrics {
     pub longest_deep_secs: u32,
     pub context_switches: u32,
     pub focus_score: u8,
+    /// True iff the live `current` tail segment is credited inside a qualifying Deep Focus block.
+    pub current_in_deep_block: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -750,8 +1151,10 @@ struct LightSeg {
     focus_role: FocusRole,
     project: Option<String>,
     app: String,
+    browser_domain: Option<String>,
     is_distraction: bool,
-    is_companion: bool,
+    is_neutral_companion: bool,
+    is_dev_tool_hop: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -765,8 +1168,10 @@ struct LightSegView<'a> {
     focus_role: FocusRole,
     project: Option<&'a str>,
     app: &'a str,
+    browser_domain: Option<&'a str>,
     is_distraction: bool,
-    is_companion: bool,
+    is_neutral_companion: bool,
+    is_dev_tool_hop: bool,
 }
 
 impl<'a> LightSegView<'a> {
@@ -782,85 +1187,45 @@ impl<'a> LightSegView<'a> {
             focus_role: s.focus_role,
             project: s.project.as_deref(),
             app: s.app.as_str(),
+            browser_domain: s.browser_domain.as_deref(),
             is_distraction: s.is_distraction,
-            is_companion: s.is_companion,
+            is_neutral_companion: s.is_neutral_companion,
+            is_dev_tool_hop: s.is_dev_tool_hop,
         }
-    }
-
-    #[inline]
-    fn is_active_focus(&self) -> bool {
-        self.state == SegmentState::Active && self.focus_role == FocusRole::Deep
-    }
-
-    #[inline]
-    fn is_counted_active(&self) -> bool {
-        self.state.is_counted_active()
-    }
-
-    #[inline]
-    fn is_deep_companion_hop(&self, in_deep_context: bool, anchor_project: Option<&str>) -> bool {
-        if !in_deep_context || self.state != SegmentState::Active || self.is_distraction {
-            return false;
-        }
-        if self.focus_role == FocusRole::Deep {
-            return true;
-        }
-        if self.focus_role != FocusRole::Neutral {
-            return false;
-        }
-        if let (Some(anchor), Some(proj)) = (anchor_project, self.project) {
-            return anchor.eq_ignore_ascii_case(proj);
-        }
-        (self.project.is_none() || anchor_project.is_none()) && self.is_companion
     }
 }
 
-#[inline]
-fn evaluate_light_transition(
-    prev: LightSegView<'_>,
-    curr: LightSegView<'_>,
-    in_deep_context: bool,
-    anchor_project: Option<&str>,
-) -> TransitionKind {
-    if prev.app.eq_ignore_ascii_case(curr.app)
-        && prev.project == curr.project
-        && prev.category == curr.category
-        && prev.category_id == curr.category_id
-        && prev.state == curr.state
-    {
-        return TransitionKind::SameContext;
-    }
-
-    let prev_focus =
-        prev.is_active_focus() || prev.is_deep_companion_hop(in_deep_context, anchor_project);
-    let curr_focus =
-        curr.is_active_focus() || curr.is_deep_companion_hop(in_deep_context, anchor_project);
-
-    if prev_focus && curr_focus && !prev.is_distraction && !curr.is_distraction {
-        if let (Some(p1), Some(p2)) = (prev.project, curr.project) {
-            if p1.eq_ignore_ascii_case(p2) {
-                return TransitionKind::IntraProjectHop;
-            }
-        }
-        let no_conflict = match (anchor_project, curr.project) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            _ => true,
-        };
-        if in_deep_context && no_conflict && curr.is_companion {
-            return TransitionKind::IntraProjectHop;
-        }
-        if in_deep_context && no_conflict && prev.is_companion && curr.is_active_focus() {
-            return TransitionKind::IntraProjectHop;
-        }
-    }
-
-    TransitionKind::ContextSwitch {
-        is_interruption: prev_focus && curr.is_distraction,
-    }
+impl<'a> AnalyticsSeg<'a> for LightSegView<'a> {
+    #[inline]
+    fn start_ts(self) -> i64 { self.start_ts }
+    #[inline]
+    fn end_ts(self) -> i64 { self.end_ts }
+    #[inline]
+    fn dur(self) -> u32 { self.dur }
+    #[inline]
+    fn state(self) -> SegmentState { self.state }
+    #[inline]
+    fn category(self) -> Category { self.category }
+    #[inline]
+    fn category_id(self) -> &'a str { self.category_id }
+    #[inline]
+    fn focus_role(self) -> FocusRole { self.focus_role }
+    #[inline]
+    fn project(self) -> Option<&'a str> { self.project }
+    #[inline]
+    fn app(self) -> &'a str { self.app }
+    #[inline]
+    fn browser_domain(self) -> Option<&'a str> { self.browser_domain }
+    #[inline]
+    fn is_distraction(self) -> bool { self.is_distraction }
+    #[inline]
+    fn is_neutral_companion(self) -> bool { self.is_neutral_companion }
+    #[inline]
+    fn is_dev_tool_hop(self) -> bool { self.is_dev_tool_hop }
 }
 
-/// Zero-allocation calculation of `LiveDayMetrics` over pre-classified committed segments
-/// plus an optional in-flight `tail` segment.
+/// Calculation of `LiveDayMetrics` sharing the exact transition and Deep Focus algorithms
+/// with `analyze_day` (zero allocations on steady-state fast paths).
 fn compute_light_metrics(
     committed: &[LightSeg],
     tail: Option<LightSegView<'_>>,
@@ -880,252 +1245,44 @@ fn compute_light_metrics(
     };
 
     let mut active_secs: u32 = 0;
-    let mut context_switches: u32 = 0;
-    let mut focus_interruptions: u32 = 0;
-    let mut focus_runs_sum: u64 = 0;
-    let mut focus_runs_count: u64 = 0;
-    let mut current_focus_run_secs: u32 = 0;
-    let mut pending_neutral_grace_secs: u32 = 0;
-    let mut prev_active: Option<LightSegView<'_>> = None;
-    let mut in_deep_context = false;
-    let mut active_anchor_project: Option<&str> = None;
-    let grace_limit = cfg.deep_focus_grace_secs;
-
     for idx in 0..n {
         let item = get(idx);
         if !item.state.is_away() {
             active_secs = active_secs.saturating_add(item.dur);
         }
-
-        if !item.is_counted_active() {
-            if current_focus_run_secs > 0
-                && item.dur <= 60
-                && pending_neutral_grace_secs.saturating_add(item.dur) <= grace_limit
-            {
-                pending_neutral_grace_secs = pending_neutral_grace_secs.saturating_add(item.dur);
-            } else {
-                if current_focus_run_secs > 0 {
-                    focus_runs_sum += current_focus_run_secs as u64;
-                    focus_runs_count += 1;
-                    current_focus_run_secs = 0;
-                }
-                pending_neutral_grace_secs = 0;
-                in_deep_context = false;
-                active_anchor_project = None;
-            }
-            continue;
-        }
-
-        if let Some(prev) = prev_active {
-            let gap = item.start_ts.saturating_sub(prev.end_ts);
-            if gap > 120 {
-                if current_focus_run_secs > 0 {
-                    focus_runs_sum += current_focus_run_secs as u64;
-                    focus_runs_count += 1;
-                    current_focus_run_secs = 0;
-                }
-                pending_neutral_grace_secs = 0;
-                if item.is_active_focus() {
-                    current_focus_run_secs = item.dur;
-                    in_deep_context = true;
-                    active_anchor_project = item.project;
-                } else {
-                    in_deep_context = false;
-                    active_anchor_project = None;
-                }
-            } else {
-                match evaluate_light_transition(prev, item, in_deep_context, active_anchor_project)
-                {
-                    TransitionKind::SameContext => {
-                        if item.is_active_focus()
-                            || (in_deep_context
-                                && current_focus_run_secs > 0
-                                && pending_neutral_grace_secs == 0)
-                        {
-                            current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur);
-                            pending_neutral_grace_secs = 0;
-                        }
-                    }
-                    TransitionKind::IntraProjectHop => {
-                        pending_neutral_grace_secs = 0;
-                        if item.is_active_focus() || current_focus_run_secs > 0 {
-                            current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur);
-                        }
-                    }
-                    TransitionKind::ContextSwitch { is_interruption } => {
-                        context_switches += 1;
-                        if is_interruption {
-                            focus_interruptions += 1;
-                        }
-                        if item.is_active_focus() {
-                            let same_or_unanchored =
-                                match (active_anchor_project, item.project) {
-                                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                                    _ => true,
-                                };
-                            if pending_neutral_grace_secs > 0
-                                && current_focus_run_secs > 0
-                                && same_or_unanchored
-                            {
-                                current_focus_run_secs =
-                                    current_focus_run_secs.saturating_add(item.dur);
-                                pending_neutral_grace_secs = 0;
-                                in_deep_context = true;
-                            } else {
-                                if current_focus_run_secs > 0 {
-                                    focus_runs_sum += current_focus_run_secs as u64;
-                                    focus_runs_count += 1;
-                                }
-                                current_focus_run_secs = item.dur;
-                                pending_neutral_grace_secs = 0;
-                                in_deep_context = true;
-                                active_anchor_project = item.project;
-                            }
-                        } else if !item.is_distraction
-                            && current_focus_run_secs > 0
-                            && pending_neutral_grace_secs.saturating_add(item.dur) <= grace_limit
-                        {
-                            pending_neutral_grace_secs =
-                                pending_neutral_grace_secs.saturating_add(item.dur);
-                        } else {
-                            if current_focus_run_secs > 0 {
-                                focus_runs_sum += current_focus_run_secs as u64;
-                                focus_runs_count += 1;
-                                current_focus_run_secs = 0;
-                            }
-                            pending_neutral_grace_secs = 0;
-                            in_deep_context = false;
-                            active_anchor_project = None;
-                        }
-                    }
-                }
-            }
-        } else if item.is_active_focus() {
-            current_focus_run_secs = item.dur;
-            pending_neutral_grace_secs = 0;
-            in_deep_context = true;
-            active_anchor_project = item.project;
-        }
-
-        if item.project.is_some() && item.is_active_focus() {
-            active_anchor_project = item.project;
-        }
-        prev_active = Some(item);
-    }
-    if current_focus_run_secs > 0 {
-        focus_runs_sum += current_focus_run_secs as u64;
-        focus_runs_count += 1;
     }
 
-    let avg_focus_span_secs = if focus_runs_count > 0 {
-        (focus_runs_sum / focus_runs_count) as u32
-    } else {
-        0
-    };
+    let trans = scan_transitions_generic(n, get, cfg, |_, _, _| {});
 
-    // Deep Focus Block scan (stack-only, zero Vec/HashMap allocations)
-    let min_secs = cfg.deep_focus_min_secs.max(60);
-    let grace_secs = cfg.deep_focus_grace_secs as i64;
-    let away_grace_secs: i64 = 60;
     let mut deep_focus_secs: u32 = 0;
     let mut longest_deep_secs: u32 = 0;
-    let mut i = 0usize;
-
-    while i < n {
-        let seg_i = get(i);
-        if !seg_i.is_active_focus() {
-            i += 1;
-            continue;
-        }
-
-        let start_idx = i;
-        let mut last_focus_idx = i;
-        let mut anchor_project = seg_i.project;
-        let mut j = i + 1;
-
-        while j < n {
-            let mut k = j;
-            let mut non_focus_dur: i64 = 0;
-            let mut away_or_gap_dur: i64 = 0;
-            let mut bridged_ok = false;
-
-            while k < n {
-                let prev_end = get(k - 1).end_ts;
-                let seg_k = get(k);
-                let gap = seg_k.start_ts.saturating_sub(prev_end);
-                if gap > 0 {
-                    away_or_gap_dur += gap;
-                }
-                if away_or_gap_dur > away_grace_secs || non_focus_dur > grace_secs {
-                    break;
-                }
-                if seg_k.is_active_focus() || seg_k.is_deep_companion_hop(true, anchor_project) {
-                    bridged_ok = true;
-                    break;
-                }
-                if seg_k.state.is_away() {
-                    away_or_gap_dur += seg_k.dur as i64;
-                } else {
-                    non_focus_dur += seg_k.dur as i64;
-                }
-                k += 1;
-            }
-
-            if bridged_ok {
-                last_focus_idx = k;
-                let seg_k = get(k);
-                if seg_k.is_active_focus() && seg_k.project.is_some() {
-                    anchor_project = seg_k.project;
-                }
-                j = k + 1;
-            } else {
-                break;
+    let mut current_in_deep_block = false;
+    let tail_idx = tail.map(|_| n - 1);
+    scan_deep_focus_blocks_generic(n, get, cfg, |first_i, last_i, focus_secs, _| {
+        deep_focus_secs = deep_focus_secs.saturating_add(focus_secs);
+        longest_deep_secs = longest_deep_secs.max(focus_secs);
+        if let Some(ti) = tail_idx {
+            if ti >= first_i && ti <= last_i {
+                current_in_deep_block = true;
             }
         }
-
-        let start_ts = get(start_idx).start_ts;
-        let end_ts = get(last_focus_idx).end_ts;
-        let total_span_secs = end_ts.saturating_sub(start_ts).clamp(0, 86_400) as u32;
-        let mut focus_secs: u32 = 0;
-        let mut running_anchor = get(start_idx).project;
-
-        for m in start_idx..=last_focus_idx {
-            let seg = get(m);
-            if seg.is_active_focus() || seg.is_deep_companion_hop(true, running_anchor) {
-                focus_secs = focus_secs.saturating_add(seg.dur);
-                if seg.is_active_focus() && seg.project.is_some() {
-                    running_anchor = seg.project;
-                }
-            }
-        }
-
-        let density = if total_span_secs > 0 {
-            focus_secs as f64 / total_span_secs as f64
-        } else {
-            0.0
-        };
-        if focus_secs >= min_secs && density >= 0.85 {
-            deep_focus_secs = deep_focus_secs.saturating_add(focus_secs);
-            longest_deep_secs = longest_deep_secs.max(focus_secs);
-        }
-
-        i = last_focus_idx + 1;
-    }
+    });
 
     let (focus_score, _, _, _) = compute_focus_score_with_interruptions(
         active_secs,
         deep_focus_secs,
-        avg_focus_span_secs,
-        context_switches,
-        focus_interruptions,
+        trans.avg_focus_span_secs,
+        trans.context_switches,
+        trans.focus_interruptions,
     );
 
     LiveDayMetrics {
         active_secs,
         deep_focus_secs,
         longest_deep_secs,
-        context_switches,
+        context_switches: trans.context_switches,
         focus_score,
+        current_in_deep_block,
     }
 }
 
@@ -1200,7 +1357,9 @@ impl LiveMetricsTracker {
             }
             prev_end = e;
             let cls = rules.classify_borrowed(raw);
-            let is_companion = !raw.state.is_away() && is_companion_dev_tool(raw);
+            let is_neutral_companion = is_neutral_companion_tool(raw);
+            let is_dev_hop = is_neutral_companion || is_dev_tool_hop(raw);
+            let browser_domain = normalized_browser_domain(raw).map(str::to_string);
             self.committed.push(LightSeg {
                 start_ts: s,
                 end_ts: e,
@@ -1211,8 +1370,10 @@ impl LiveMetricsTracker {
                 focus_role: cls.focus_role,
                 project: cls.project.map(str::to_string),
                 app: raw.app.clone(),
+                browser_domain,
                 is_distraction: cls.is_distraction,
-                is_companion,
+                is_neutral_companion,
+                is_dev_tool_hop: is_dev_hop,
             });
         }
         self.last_end_ts = prev_end;
@@ -1245,7 +1406,9 @@ impl LiveMetricsTracker {
         }
         self.last_end_ts = e;
         let cls = rules.classify_borrowed(raw);
-        let is_companion = !raw.state.is_away() && is_companion_dev_tool(raw);
+        let is_neutral_companion = is_neutral_companion_tool(raw);
+        let is_dev_hop = is_neutral_companion || is_dev_tool_hop(raw);
+        let browser_domain = normalized_browser_domain(raw).map(str::to_string);
         self.committed.push(LightSeg {
             start_ts: s,
             end_ts: e,
@@ -1256,8 +1419,10 @@ impl LiveMetricsTracker {
             focus_role: cls.focus_role,
             project: cls.project.map(str::to_string),
             app: raw.app.clone(),
+            browser_domain,
             is_distraction: cls.is_distraction,
-            is_companion,
+            is_neutral_companion,
+            is_dev_tool_hop: is_dev_hop,
         });
         true
     }
@@ -1280,7 +1445,9 @@ impl LiveMetricsTracker {
                     if e > s {
                         let dur = (e - s).clamp(0, 86_400) as u32;
                         if dur > 0 {
-                            let is_companion = !cur.state.is_away() && is_companion_dev_tool(cur);
+                            let is_neutral_companion = is_neutral_companion_tool(cur);
+                            let is_dev_hop = is_neutral_companion || is_dev_tool_hop(cur);
+                            let browser_domain = normalized_browser_domain(cur);
                             let tail = if let Some(cls) = current_cls {
                                 LightSegView {
                                     start_ts: s,
@@ -1295,8 +1462,10 @@ impl LiveMetricsTracker {
                                     focus_role: cls.focus_role,
                                     project: cls.project.as_deref(),
                                     app: cur.app.as_str(),
+                                    browser_domain,
                                     is_distraction: cls.is_distraction,
-                                    is_companion,
+                                    is_neutral_companion,
+                                    is_dev_tool_hop: is_dev_hop,
                                 }
                             } else {
                                 let cls = rules.classify_borrowed(cur);
@@ -1310,8 +1479,10 @@ impl LiveMetricsTracker {
                                     focus_role: cls.focus_role,
                                     project: cls.project,
                                     app: cur.app.as_str(),
+                                    browser_domain,
                                     is_distraction: cls.is_distraction,
-                                    is_companion,
+                                    is_neutral_companion,
+                                    is_dev_tool_hop: is_dev_hop,
                                 }
                             };
                             return compute_light_metrics(&self.committed, Some(tail), cfg);
@@ -1321,7 +1492,9 @@ impl LiveMetricsTracker {
                     // Rare out-of-order active segment: build temporary sorted view
                     let mut tmp = self.committed.clone();
                     let cls = rules.classify_borrowed(cur);
-                    let is_companion = !cur.state.is_away() && is_companion_dev_tool(cur);
+                    let is_neutral_companion = is_neutral_companion_tool(cur);
+                    let is_dev_hop = is_neutral_companion || is_dev_tool_hop(cur);
+                    let browser_domain = normalized_browser_domain(cur).map(str::to_string);
                     tmp.push(LightSeg {
                         start_ts: cur.s,
                         end_ts: cur.e,
@@ -1332,8 +1505,10 @@ impl LiveMetricsTracker {
                         focus_role: cls.focus_role,
                         project: cls.project.map(str::to_string),
                         app: cur.app.clone(),
+                        browser_domain,
                         is_distraction: cls.is_distraction,
-                        is_companion,
+                        is_neutral_companion,
+                        is_dev_tool_hop: is_dev_hop,
                     });
                     tmp.sort_by_key(|x| (x.start_ts, x.end_ts));
                     let mut prev_end = i64::MIN;
@@ -1493,11 +1668,12 @@ fn build_timeline_blocks(
         }
     }
 
-    // Count switches falling inside each timeline block via O(B log T) binary search
+    // Count switches falling inside each timeline block `[start_sod, end_sod)` via O(B log T)
+    // binary search so boundary switch ticks are attributed once (to the entered block) rather than twice.
     if !switch_ticks.is_empty() {
         for block in &mut out {
             let lo = switch_ticks.partition_point(|t| t.sod < block.start_sod);
-            let hi = switch_ticks[lo..].partition_point(|t| t.sod <= block.end_sod);
+            let hi = switch_ticks[lo..].partition_point(|t| t.sod < block.end_sod);
             block.switches_inside = hi.min(u16::MAX as usize) as u16;
         }
     }
@@ -1747,7 +1923,13 @@ pub(crate) fn effective_browser_domain(seg: &ActivitySegment) -> Option<&str> {
     seg.dom
         .as_deref()
         .filter(|d| !d.trim().is_empty())
-        .or_else(|| crate::rules::infer_domain_from_title(&seg.title))
+        .or_else(|| {
+            if crate::rules::is_browser_exe_ci(&seg.app) {
+                crate::rules::infer_domain_from_title(&seg.title)
+            } else {
+                None
+            }
+        })
 }
 
 #[inline]
@@ -1776,14 +1958,7 @@ fn app_group_key_cow(seg: &ActivitySegment) -> Cow<'_, str> {
 
 #[inline]
 fn is_browser_exe_ci(exe: &str) -> bool {
-    exe.eq_ignore_ascii_case("msedge.exe")
-        || exe.eq_ignore_ascii_case("chrome.exe")
-        || exe.eq_ignore_ascii_case("firefox.exe")
-        || exe.eq_ignore_ascii_case("brave.exe")
-        || exe.eq_ignore_ascii_case("arc.exe")
-        || exe.eq_ignore_ascii_case("vivaldi.exe")
-        || exe.eq_ignore_ascii_case("opera.exe")
-        || exe.eq_ignore_ascii_case("zen.exe")
+    crate::rules::is_browser_exe_ci(exe)
 }
 
 fn friendly_site_name_cow(dom: &str) -> Cow<'_, str> {
@@ -3731,5 +3906,458 @@ mod tests {
         assert_eq!(range.active_secs, (30 + 60 + 90) * 60);
         assert_eq!(range.projects.len(), 1);
         assert_eq!(range.projects[0].name, "daydial");
+    }
+
+    fn mk_seg_sec(
+        day_start: i64,
+        start_sec: i64,
+        end_sec: i64,
+        app: &str,
+        name: &str,
+        title: &str,
+        proj: Option<&str>,
+        dom: Option<&str>,
+        state: SegmentState,
+    ) -> ActivitySegment {
+        ActivitySegment {
+            v: 1,
+            s: day_start + start_sec,
+            e: day_start + end_sec,
+            app: app.into(),
+            name: name.into(),
+            title: title.into(),
+            proj: proj.map(Into::into),
+            dom: dom.map(Into::into),
+            src: None,
+            cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
+            state,
+        }
+    }
+
+    fn assert_live_matches_day(
+        date: NaiveDate,
+        segs: &[ActivitySegment],
+        engine: &RuleEngine,
+        cfg: &CollectorConfig,
+        label: &str,
+    ) {
+        let day = analyze_day(date, segs, engine, cfg);
+        let live = compute_live_day_metrics(segs, None, engine, cfg);
+        assert_eq!(live.active_secs, day.active_secs, "{label}: active_secs");
+        assert_eq!(live.deep_focus_secs, day.deep_focus_secs, "{label}: deep_focus_secs");
+        assert_eq!(
+            live.longest_deep_secs,
+            day.longest_deep.as_ref().map_or(0, |b| b.focus_secs),
+            "{label}: longest_deep_secs"
+        );
+        assert_eq!(live.context_switches, day.context_switches, "{label}: context_switches");
+        assert_eq!(live.focus_score, day.focus_score, "{label}: focus_score");
+    }
+
+    #[test]
+    fn toxic_tail_and_prefix_never_erase_qualifying_deep_block() {
+        let date = test_date();
+        let d0 = local_day_start_unix(date);
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+
+        // 1. 40m Code followed by 20 alternating 60s WeChat + 10s Code (same component, low total density)
+        let mut tail_segs = vec![mk_seg_sec(
+            d0,
+            32_400,
+            34_800,
+            "Code.exe",
+            "VS Code",
+            "main.rs",
+            Some("alpha"),
+            None,
+            SegmentState::Active,
+        )];
+        let mut cur = 34_800;
+        for _ in 0..20 {
+            tail_segs.push(mk_seg_sec(
+                d0,
+                cur,
+                cur + 60,
+                "WeChat.exe",
+                "WeChat",
+                "WeChat",
+                None,
+                None,
+                SegmentState::Active,
+            ));
+            cur += 60;
+            tail_segs.push(mk_seg_sec(
+                d0,
+                cur,
+                cur + 10,
+                "Code.exe",
+                "VS Code",
+                "main.rs",
+                Some("alpha"),
+                None,
+                SegmentState::Active,
+            ));
+            cur += 10;
+        }
+        let s_tail = analyze_day(date, &tail_segs, &engine, &cfg);
+        assert_eq!(s_tail.deep_blocks.len(), 1);
+        assert!(
+            s_tail.deep_focus_secs >= 2_400,
+            "toxic tail must never erase a 40m deep block (got {})",
+            s_tail.deep_focus_secs
+        );
+        assert_live_matches_day(date, &tail_segs, &engine, &cfg, "toxic-tail");
+
+        // 2. Symmetric toxic prefix before a clean 40m Code block
+        let mut prefix_segs = Vec::new();
+        let mut pcur = 32_400;
+        for _ in 0..20 {
+            prefix_segs.push(mk_seg_sec(
+                d0,
+                pcur,
+                pcur + 10,
+                "Code.exe",
+                "VS Code",
+                "main.rs",
+                Some("alpha"),
+                None,
+                SegmentState::Active,
+            ));
+            pcur += 10;
+            prefix_segs.push(mk_seg_sec(
+                d0,
+                pcur,
+                pcur + 60,
+                "WeChat.exe",
+                "WeChat",
+                "WeChat",
+                None,
+                None,
+                SegmentState::Active,
+            ));
+            pcur += 60;
+        }
+        prefix_segs.push(mk_seg_sec(
+            d0,
+            pcur,
+            pcur + 2_400,
+            "Code.exe",
+            "VS Code",
+            "main.rs",
+            Some("alpha"),
+            None,
+            SegmentState::Active,
+        ));
+        let s_pref = analyze_day(date, &prefix_segs, &engine, &cfg);
+        assert_eq!(s_pref.deep_blocks.len(), 1);
+        assert!(
+            s_pref.deep_focus_secs >= 2_400,
+            "toxic prefix must never erase a 40m deep block (got {})",
+            s_pref.deep_focus_secs
+        );
+        assert_live_matches_day(date, &prefix_segs, &engine, &cfg, "toxic-prefix");
+    }
+
+    #[test]
+    fn same_context_distinguishes_browser_sites_and_distraction_flags() {
+        let date = test_date();
+        let d0 = local_day_start_unix(date);
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+
+        // Code(10m) -> Edge docs.rs (10m companion) -> Edge zhihu.com (10m distraction in same ResearchWeb category)
+        let segs = vec![
+            mk_seg_sec(
+                d0,
+                31_800,
+                32_400,
+                "Code.exe",
+                "VS Code",
+                "main.rs",
+                Some("alpha"),
+                None,
+                SegmentState::Active,
+            ),
+            mk_seg_sec(
+                d0,
+                32_400,
+                33_000,
+                "msedge.exe",
+                "Edge",
+                "tokio - Rust - docs.rs",
+                None,
+                Some("docs.rs"),
+                SegmentState::Active,
+            ),
+            mk_seg_sec(
+                d0,
+                33_000,
+                33_600,
+                "msedge.exe",
+                "Edge",
+                "知乎 - 有问题，就会有答案",
+                None,
+                Some("zhihu.com"),
+                SegmentState::Active,
+            ),
+        ];
+        let s = analyze_day(date, &segs, &engine, &cfg);
+        assert_eq!(s.context_switches, 1, "docs.rs -> zhihu.com must not be SameContext");
+        assert_eq!(s.focus_interruptions, 1, "docs.rs -> zhihu.com must count as interruption");
+        assert_eq!(s.avg_focus_span_secs, 1_200, "zhihu.com must not be added to focus span");
+        assert_live_matches_day(date, &segs, &engine, &cfg, "docs-to-zhihu");
+
+        // Edge meet.google.com (MediaMeeting neutral) -> Edge bilibili.com (MediaMeeting distraction)
+        let segs2 = vec![
+            mk_seg_sec(
+                d0,
+                36_000,
+                36_600,
+                "msedge.exe",
+                "Edge",
+                "Weekly Sync - meet.google.com",
+                None,
+                Some("meet.google.com"),
+                SegmentState::Active,
+            ),
+            mk_seg_sec(
+                d0,
+                36_600,
+                37_200,
+                "msedge.exe",
+                "Edge",
+                "Bilibili Video",
+                None,
+                Some("bilibili.com"),
+                SegmentState::Active,
+            ),
+        ];
+        let s2 = analyze_day(date, &segs2, &engine, &cfg);
+        assert_eq!(s2.context_switches, 1, "meet -> bilibili must not be SameContext");
+        assert_live_matches_day(date, &segs2, &engine, &cfg, "meet-to-bilibili");
+    }
+
+    #[test]
+    fn neutral_detour_interruption_away_reset_and_repeated_grace_charging() {
+        let date = test_date();
+        let d0 = local_day_start_unix(date);
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+
+        // 1. Code(30m) -> Explorer(15s, neutral) -> WeChat(20s, distraction) -> Code(10m)
+        // Total detour = 35s <= 90s: bridged under Policy 1, interruption fires on Explorer->WeChat,
+        // interruption_count counts 1 contiguous detour run, and neither Explorer nor WeChat enters hourly_deep_secs.
+        let segs = vec![
+            mk_seg_sec(d0, 32_400, 34_200, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d0, 34_200, 34_215, "explorer.exe", "Explorer", "Downloads", None, None, SegmentState::Active),
+            mk_seg_sec(d0, 34_215, 34_235, "WeChat.exe", "WeChat", "WeChat", None, None, SegmentState::Active),
+            mk_seg_sec(d0, 34_235, 34_835, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+        ];
+        let s = analyze_day(date, &segs, &engine, &cfg);
+        assert_eq!(s.focus_interruptions, 1, "brief neutral detour into distraction must count interruption");
+        assert_eq!(s.deep_blocks.len(), 1);
+        assert_eq!(s.deep_blocks[0].focus_secs, 2_400);
+        assert_eq!(s.deep_blocks[0].interruption_count, 1, "contiguous detour counts as 1 event, not 2 segments");
+        assert_eq!(s.hourly_deep_secs.iter().sum::<u32>(), 2_400);
+        assert_eq!(s.avg_focus_span_secs, 2_400);
+        assert_live_matches_day(date, &segs, &engine, &cfg, "neutral-detour-interruption");
+
+        // 2. 75s Locked (> 60s away grace) clears prev_active:
+        // unlock -> WeChat is NOT an interruption; unlock -> Code restores in_deep_context so Code->docs.rs is exempted.
+        let segs_unlock_wc = vec![
+            mk_seg_sec(d0, 32_400, 33_000, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d0, 33_000, 33_075, "LockApp.exe", "Locked", "", None, None, SegmentState::Locked),
+            mk_seg_sec(d0, 33_075, 33_135, "WeChat.exe", "WeChat", "WeChat", None, None, SegmentState::Active),
+        ];
+        let s_wc = analyze_day(date, &segs_unlock_wc, &engine, &cfg);
+        assert_eq!(s_wc.focus_interruptions, 0, "unlocking after >60s away into WeChat is not an interruption");
+
+        let segs_unlock_code = vec![
+            mk_seg_sec(d0, 32_400, 33_000, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d0, 33_000, 33_075, "LockApp.exe", "Locked", "", None, None, SegmentState::Locked),
+            mk_seg_sec(d0, 33_075, 33_675, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d0, 33_675, 33_975, "msedge.exe", "Edge", "docs.rs", None, Some("docs.rs"), SegmentState::Active),
+        ];
+        let s_code = analyze_day(date, &segs_unlock_code, &engine, &cfg);
+        assert_eq!(s_code.context_switches, 0);
+        assert_eq!(s_code.intra_project_hops, 1, "returning to Code after away must restore in_deep_context");
+
+        // 3. Repeated SameContext neutral segments inside grace keep charging grace (50s + 50s = 100s > 90s -> splits!)
+        let segs_rep = vec![
+            mk_seg_sec(d0, 32_400, 34_200, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d0, 34_200, 34_250, "explorer.exe", "Explorer", "Dir1", None, None, SegmentState::Active),
+            mk_seg_sec(d0, 34_250, 34_300, "explorer.exe", "Explorer", "Dir2", None, None, SegmentState::Active),
+            mk_seg_sec(d0, 34_300, 36_100, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+        ];
+        let s_rep = analyze_day(date, &segs_rep, &engine, &cfg);
+        assert_eq!(s_rep.deep_blocks.len(), 2, "50s+50s=100s > 90s must split deep blocks");
+        assert_eq!(s_rep.avg_focus_span_secs, 1_800, "50s+50s=100s > 90s must split avg_focus_span");
+        assert_live_matches_day(date, &segs_rep, &engine, &cfg, "repeated-same-context-grace");
+    }
+
+    #[test]
+    fn single_bucket_grace_policy1_and_policy2_cross_project_continuity() {
+        let date = test_date();
+        let d0 = local_day_start_unix(date);
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+
+        // 1. Single-bucket grace: 60s Locked + 60s WeChat = 120s > 90s -> splits (neither 20m side hits 25m)
+        let split_segs = vec![
+            mk_seg_sec(d0, 32_400, 33_600, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d0, 33_600, 33_660, "LockApp.exe", "Locked", "", None, None, SegmentState::Locked),
+            mk_seg_sec(d0, 33_660, 33_720, "WeChat.exe", "WeChat", "WeChat", None, None, SegmentState::Active),
+            mk_seg_sec(d0, 33_720, 34_920, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+        ];
+        let s_split = analyze_day(date, &split_segs, &engine, &cfg);
+        assert!(s_split.deep_blocks.is_empty(), "60s away + 60s distraction = 120s > 90s must split");
+        assert_eq!(s_split.avg_focus_span_secs, 1_200);
+        assert_live_matches_day(date, &split_segs, &engine, &cfg, "single-bucket-split");
+
+        // 2. Single-bucket grace: 30s Locked + 60s WeChat = 90s <= 90s -> bridges under Policy 1!
+        let bridge_segs = vec![
+            mk_seg_sec(d0, 32_400, 33_600, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d0, 33_600, 33_630, "LockApp.exe", "Locked", "", None, None, SegmentState::Locked),
+            mk_seg_sec(d0, 33_630, 33_690, "WeChat.exe", "WeChat", "WeChat", None, None, SegmentState::Active),
+            mk_seg_sec(d0, 33_690, 34_890, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+        ];
+        let s_bridge = analyze_day(date, &bridge_segs, &engine, &cfg);
+        assert_eq!(s_bridge.deep_blocks.len(), 1);
+        assert_eq!(s_bridge.deep_focus_secs, 2_400);
+        assert_eq!(s_bridge.focus_interruptions, 1);
+        assert_eq!(s_bridge.avg_focus_span_secs, 2_400, "Policy 1 bridges brief <=90s distraction");
+        assert_live_matches_day(date, &bridge_segs, &engine, &cfg, "single-bucket-bridge");
+
+        // 3. Policy 2: cross-project deep work stays one continuous span + companion credited keeps
+        // `deep_focus_secs <= focus_work_secs <= active_secs`.
+        let cross_proj = vec![
+            mk_seg_sec(d0, 32_400, 33_300, "Code.exe", "VS Code", "a.rs", Some("proj-a"), None, SegmentState::Active),
+            mk_seg_sec(d0, 33_300, 34_200, "Code.exe", "VS Code", "b.rs", Some("proj-b"), None, SegmentState::Active),
+            mk_seg_sec(d0, 34_200, 34_500, "msedge.exe", "Edge", "Claude", None, Some("claude.ai"), SegmentState::Active),
+        ];
+        let s_cross = analyze_day(date, &cross_proj, &engine, &cfg);
+        assert_eq!(s_cross.deep_blocks.len(), 1, "Policy 2 merges cross-project deep work into 1 block");
+        assert_eq!(s_cross.deep_focus_secs, 2_100);
+        assert_eq!(s_cross.longest_deep.as_ref().unwrap().focus_secs, 2_100);
+        assert_eq!(s_cross.avg_focus_span_secs, 2_100);
+        assert_eq!(s_cross.context_switches, 1, "project switch is still counted in context_switches");
+        assert_eq!(s_cross.focus_interruptions, 0);
+        assert!(s_cross.deep_focus_secs <= s_cross.focus_work_secs);
+        assert!(s_cross.focus_work_secs <= s_cross.active_secs);
+        assert_live_matches_day(date, &cross_proj, &engine, &cfg, "policy2-cross-project");
+    }
+
+    #[test]
+    fn companion_guardrails_prevent_fabrication_and_non_browser_false_positives() {
+        let date = test_date();
+        let d0 = local_day_start_unix(date);
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+
+        // 1. 2s Code + 60m Gemini must NOT fabricate a Deep Focus block (<50% core deep)
+        let fake_segs = vec![
+            mk_seg_sec(d0, 32_400, 32_402, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d0, 32_402, 36_002, "msedge.exe", "Edge", "Gemini", None, Some("gemini.google.com"), SegmentState::Active),
+        ];
+        let s_fake = analyze_day(date, &fake_segs, &engine, &cfg);
+        assert_eq!(s_fake.deep_focus_secs, 0);
+        assert!(s_fake.deep_blocks.is_empty());
+        assert_live_matches_day(date, &fake_segs, &engine, &cfg, "2s-code-60m-gemini");
+
+        // 2. Non-browser windows containing site keywords in title must NOT trigger web-domain
+        // inference or companion rules (Notepad "GitHub", VS Code "bilibili_api.rs", WeChat "GitHub 群")
+        let notepad_segs = vec![
+            mk_seg_sec(d0, 32_400, 33_600, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d0, 33_600, 34_200, "notepad.exe", "Notepad", "GitHub release notes.txt", None, None, SegmentState::Active),
+        ];
+        let s_np = analyze_day(date, &notepad_segs, &engine, &cfg);
+        assert_eq!(s_np.deep_focus_secs, 0);
+        assert!(s_np.deep_blocks.is_empty());
+
+        let code_bili = mk_seg_sec(d0, 32_400, 34_200, "Code.exe", "VS Code", "bilibili_api.rs - alpha", Some("alpha"), None, SegmentState::Active);
+        let cls_code = engine.classify(&code_bili);
+        assert_eq!(cls_code.category, Category::Engineering);
+        assert!(!cls_code.is_distraction, "VS Code editing bilibili_api.rs must not be misclassified as bilibili.com");
+
+        let wechat_gh = mk_seg_sec(d0, 34_200, 34_500, "WeChat.exe", "WeChat", "GitHub 讨论群", None, None, SegmentState::Active);
+        let cls_wc = engine.classify(&wechat_gh);
+        assert_eq!(cls_wc.category, Category::CommsChat);
+        assert!(cls_wc.is_distraction, "WeChat group named GitHub must stay a distraction");
+
+        // 3. User-downgraded github.com (Uncategorized / Neutral) must NOT keep earning deep time as companion
+        let mut rcfg = crate::rules::default_rules_config();
+        rcfg.rules.insert(
+            0,
+            crate::model::MatchRule {
+                id: "downgrade-github".into(),
+                priority: 200,
+                enabled: true,
+                builtin: false,
+                match_app: Vec::new(),
+                match_domain: vec!["github.com".into()],
+                match_title_contains: Vec::new(),
+                exclude_app: Vec::new(),
+                exclude_domain: Vec::new(),
+                exclude_title_contains: Vec::new(),
+                assign_category: Category::Uncategorized,
+                category_id: Some("uncategorized".into()),
+                assign_project: None,
+                mark_distraction: Some(false),
+            },
+        );
+        let downgraded_engine = RuleEngine::from_config(rcfg);
+        let gh_segs = vec![
+            mk_seg_sec(d0, 32_400, 33_600, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d0, 33_600, 34_200, "msedge.exe", "Edge", "GitHub", None, Some("github.com"), SegmentState::Active),
+        ];
+        let s_gh = analyze_day(date, &gh_segs, &downgraded_engine, &cfg);
+        assert_eq!(s_gh.deep_focus_secs, 0, "user-downgraded github.com must not earn companion deep focus");
+    }
+
+    #[test]
+    fn cross_midnight_clamping_and_timeline_switch_half_open_boundaries() {
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let d2_start = local_day_start_unix(d2);
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+
+        // Unsplit cross-midnight segment (23:30 prev day .. 00:20 d2) must clamp to 20m on d2
+        let cross_segs = vec![ActivitySegment {
+            v: 1,
+            s: d2_start - 1_800,
+            e: d2_start + 1_200,
+            app: "Code.exe".into(),
+            name: "VS Code".into(),
+            title: "main.rs".into(),
+            proj: Some("daydial".into()),
+            dom: None,
+            src: None,
+            cat: None,
+            cat_id: None,
+            note: None,
+            manual: false,
+            state: SegmentState::Active,
+        }];
+        let s_cross = analyze_day(d2, &cross_segs, &engine, &cfg);
+        assert_eq!(s_cross.active_secs, 1_200, "cross-midnight segment must clamp to day bounds");
+        assert_eq!(s_cross.deep_focus_secs, 0, "20m clamped segment must not qualify as 25m deep block");
+
+        // Half-open [start_sod, end_sod) attribution avoids double-counting boundary switch ticks
+        let boundary_segs = vec![
+            mk_seg_sec(d2_start, 32_400, 33_000, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+            mk_seg_sec(d2_start, 33_000, 33_300, "WeChat.exe", "WeChat", "WeChat", None, None, SegmentState::Active),
+            mk_seg_sec(d2_start, 33_300, 33_900, "Code.exe", "VS Code", "a.rs", Some("p"), None, SegmentState::Active),
+        ];
+        let s_b = analyze_day(d2, &boundary_segs, &engine, &cfg);
+        let total_block_switches: u32 = s_b.timeline.iter().map(|b| b.switches_inside as u32).sum();
+        assert_eq!(
+            total_block_switches,
+            s_b.switch_ticks.len() as u32,
+            "boundary switch ticks must be counted exactly once across timeline blocks"
+        );
     }
 }

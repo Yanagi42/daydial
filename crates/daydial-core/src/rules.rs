@@ -282,6 +282,24 @@ pub fn match_title_pattern(pattern: &str, title: &str) -> bool {
     }
 }
 
+/// Case-insensitive check for known browser executables (mirrors `daydial_collector::title::is_browser_exe`).
+#[inline]
+pub fn is_browser_exe_ci(exe: &str) -> bool {
+    exe.eq_ignore_ascii_case("msedge.exe")
+        || exe.eq_ignore_ascii_case("chrome.exe")
+        || exe.eq_ignore_ascii_case("firefox.exe")
+        || exe.eq_ignore_ascii_case("brave.exe")
+        || exe.eq_ignore_ascii_case("arc.exe")
+        || exe.eq_ignore_ascii_case("vivaldi.exe")
+        || exe.eq_ignore_ascii_case("opera.exe")
+        || exe.eq_ignore_ascii_case("zen.exe")
+        || exe.eq_ignore_ascii_case("chromium.exe")
+        || exe.eq_ignore_ascii_case("waterfox.exe")
+        || exe.eq_ignore_ascii_case("floorp.exe")
+        || exe.eq_ignore_ascii_case("librewolf.exe")
+        || exe.eq_ignore_ascii_case("thorium.exe")
+}
+
 /// Infer a canonical domain from a window title when `seg.dom` is `None`
 /// (e.g., Browser UIA OFF or unusual page title format). Zero-regex, zero-allocation scan.
 pub fn infer_domain_from_title(title: &str) -> Option<&'static str> {
@@ -600,8 +618,12 @@ impl<'a> ClassifyContext<'a> {
                     return Some((normalize_domain_cow(trimmed), trimmed));
                 }
             }
-            infer_domain_from_title(&self.seg.title)
-                .map(|inferred| (Cow::Borrowed(inferred), inferred))
+            if is_browser_exe_ci(&self.seg.app) {
+                infer_domain_from_title(&self.seg.title)
+                    .map(|inferred| (Cow::Borrowed(inferred), inferred))
+            } else {
+                None
+            }
         });
         entry.as_ref().map(|(norm, raw)| (norm.as_ref(), *raw))
     }
