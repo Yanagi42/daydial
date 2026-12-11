@@ -17,7 +17,9 @@ pub use afk::{compute_idle_ms, AfkAction, AfkMachine, OsClock, OsIdleProbe};
 pub use engine::{
     split_segment_at_local_midnight, CollectorEngine, CollectorHandle, CollectorOptions,
 };
-pub use hook::{HookPumpHandle, OverflowTracker};
+pub use hook::{
+    dispatch_collector_event, CriticalEdge, CriticalEdges, HookPumpHandle, OverflowTracker,
+};
 pub use title::{build_activity_key, clean_title, fnv1a_64, parse_window_context};
 pub use traits::*;
 pub use uia::{extract_domain_only, UiaDomainCache, UiaReaderHandle};

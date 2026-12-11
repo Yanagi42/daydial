@@ -124,6 +124,9 @@ pub enum CollectorEvent {
     ReloadRules,
     SetPaused(bool),
     FlushNow,
+    /// Non-blocking sideband wakeup nudge emitted after recording a `CriticalEdge`
+    /// in `OverflowTracker` so an `INFINITE`-waiting worker wakes without duplicating state.
+    Wakeup,
     Shutdown,
 }
 

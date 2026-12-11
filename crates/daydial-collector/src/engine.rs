@@ -24,7 +24,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 use crate::afk::{AfkAction, AfkMachine, OsClock, OsIdleProbe};
-use crate::hook::{HookPumpHandle, OverflowTracker};
+use crate::hook::{dispatch_collector_event, HookPumpHandle, OverflowTracker};
 use crate::title::{build_activity_key, clean_title, fnv1a_64, parse_window_context_cleaned};
 use crate::traits::{
     ActivityKey, Clock, CollectorEvent, IdleProbe, ParsedContext, ProcessResolution, RawHwnd,
@@ -594,6 +594,7 @@ impl CollectorEngine {
             CollectorEvent::ReloadConfig | CollectorEvent::ReloadRules => {
                 self.push_live(now_unix, now_mono, sink);
             }
+            CollectorEvent::Wakeup => {}
             CollectorEvent::Shutdown => {
                 self.pending = None;
                 self.close_active_at(now_unix, sink);
@@ -676,6 +677,61 @@ impl CollectorEngine {
         }
     }
 
+    /// Drains any pending critical lifecycle edges (`SessionLocked`/`Unlocked`, `DisplayOff`/`On`,
+    /// `SystemSuspend`/`Resume`, `Shutdown`) from `overflow` in causal order.
+    /// Returns `true` if `Shutdown` was processed.
+    pub fn drain_critical_overflow<C, W, I, S>(
+        &mut self,
+        overflow: &OverflowTracker,
+        clock: &C,
+        inspector: &mut W,
+        probe: &mut I,
+        sink: &mut S,
+    ) -> bool
+    where
+        C: Clock,
+        W: WindowInspector,
+        I: IdleProbe,
+        S: SegmentSink,
+    {
+        for edge in overflow.take_critical_edges() {
+            let ev = edge.into_event(clock.now_mono());
+            if self.handle_event(ev, clock, inspector, probe, sink) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn recover_foreground_overflow<C, W, I, S>(
+        &mut self,
+        overflow: &OverflowTracker,
+        clock: &C,
+        inspector: &mut W,
+        probe: &mut I,
+        sink: &mut S,
+    ) where
+        C: Clock,
+        W: WindowInspector,
+        I: IdleProbe,
+        S: SegmentSink,
+    {
+        if overflow.take_overflow().is_some() {
+            if let Some(fg) = inspector.foreground_hwnd() {
+                let _ = self.handle_event(
+                    CollectorEvent::ForegroundChanged {
+                        hwnd: fg,
+                        at_mono: clock.now_mono(),
+                    },
+                    clock,
+                    inspector,
+                    probe,
+                    sink,
+                );
+            }
+        }
+    }
+
     /// Drives the engine over an abstract `SessionEventSource` until `Shutdown` or EOF.
     pub fn run_loop<C, W, I, E, S>(
         &mut self,
@@ -692,26 +748,54 @@ impl CollectorEngine {
         E: SessionEventSource,
         S: SegmentSink,
     {
-        loop {
-            let timeout = self.next_wait_timeout(clock.now_mono());
-            match source.recv_timeout(timeout) {
+        'outer: loop {
+            let timeout = loop {
+                if let Some(ov) = overflow {
+                    if self.drain_critical_overflow(ov, clock, inspector, probe, sink) {
+                        break 'outer;
+                    }
+                }
+                let t = self.next_wait_timeout(clock.now_mono());
+                if t.is_none() {
+                    if let Some(ov) = overflow {
+                        std::sync::atomic::fence(Ordering::SeqCst);
+                        if ov.has_critical_edges() {
+                            continue;
+                        }
+                    }
+                }
+                break t;
+            };
+
+            let received = source.recv_timeout(timeout);
+            // Drain pending critical lifecycle edges FIRST on every wakeup so a saturated
+            // foreground burst can never delay or outrun Lock / DisplayOff / Suspend / Shutdown.
+            if let Some(ov) = overflow {
+                if self.drain_critical_overflow(ov, clock, inspector, probe, sink) {
+                    break;
+                }
+            }
+
+            match received {
                 Some(ev) => {
                     if self.handle_event(ev, clock, inspector, probe, sink) {
                         break;
                     }
-                    // Recover from channel burst overflow if hook callback dropped events
                     if let Some(ov) = overflow {
-                        if ov.take_overflow().is_some() {
-                            if let Some(fg) = inspector.foreground_hwnd() {
-                                let now_mono = clock.now_mono();
-                                let now_unix = clock.now_wall().timestamp();
-                                self.observe_hwnd(fg, now_mono, now_unix, inspector, sink);
-                            }
+                        if self.drain_critical_overflow(ov, clock, inspector, probe, sink) {
+                            break;
                         }
+                        self.recover_foreground_overflow(ov, clock, inspector, probe, sink);
                     }
                 }
                 None => {
                     self.tick(clock, inspector, probe, sink);
+                    if let Some(ov) = overflow {
+                        if self.drain_critical_overflow(ov, clock, inspector, probe, sink) {
+                            break;
+                        }
+                        self.recover_foreground_overflow(ov, clock, inspector, probe, sink);
+                    }
                 }
             }
         }
@@ -2054,6 +2138,7 @@ where
 /// Live handle owned by `daydial-app::daemon_host` to control the running collector cleanly.
 pub struct CollectorHandle {
     tx: SyncSender<CollectorEvent>,
+    overflow: Arc<OverflowTracker>,
     latest_capsule: Arc<Mutex<LiveCapsuleState>>,
     controls: Arc<PendingControls>,
     paused_until: Arc<Mutex<Option<Instant>>>,
@@ -2079,6 +2164,7 @@ impl CollectorHandle {
         let latest_bg = Arc::clone(&latest_capsule);
         let controls_bg = Arc::clone(&controls);
         let paused_until_bg = Arc::clone(&paused_until);
+        let overflow_bg = Arc::clone(&overflow);
         let tx_bg = tx.clone();
 
         let worker_join = thread::Builder::new()
@@ -2091,7 +2177,7 @@ impl CollectorHandle {
                     epoch,
                     rx,
                     tx_bg,
-                    overflow,
+                    overflow_bg,
                     latest_bg,
                     controls_bg,
                     paused_until_bg,
@@ -2101,6 +2187,7 @@ impl CollectorHandle {
 
         Ok(Self {
             tx,
+            overflow,
             latest_capsule,
             controls,
             paused_until,
@@ -2187,7 +2274,7 @@ impl CollectorHandle {
     }
 
     fn shutdown_inner(&mut self) {
-        let _ = self.tx.send(CollectorEvent::Shutdown);
+        dispatch_collector_event(&self.tx, &self.overflow, CollectorEvent::Shutdown);
         if let Some(pump) = self.hook_pump.take() {
             pump.stop();
         }
@@ -2261,9 +2348,39 @@ fn run_collector_worker(
     };
     let mut source = ChannelEventSource { rx };
 
-    loop {
-        let timeout = engine.next_wait_timeout(clock.now_mono());
+    'worker: loop {
+        let timeout = loop {
+            if engine.drain_critical_overflow(
+                &overflow,
+                &clock,
+                &mut inspector,
+                &mut probe,
+                &mut sink,
+            ) {
+                break 'worker;
+            }
+            let t = engine.next_wait_timeout(clock.now_mono());
+            if t.is_none() {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if overflow.has_critical_edges() {
+                    continue;
+                }
+            }
+            break t;
+        };
         let received = source.recv_timeout(timeout);
+
+        // Drain critical lifecycle edges immediately upon wakeup so Lock / DisplayOff /
+        // Suspend / Shutdown can never be delayed or outrun by a saturated UI event burst.
+        if engine.drain_critical_overflow(
+            &overflow,
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        ) {
+            break;
+        }
 
         // Drain any queued control updates on EVERY loop turn so full-channel `try_send`
         // drops or rapid pause/resume toggles can never lose or reorder control state.
@@ -2298,6 +2415,16 @@ fn run_collector_worker(
 
         match received {
             Some(ev) => {
+                if matches!(ev, CollectorEvent::Wakeup) {
+                    engine.recover_foreground_overflow(
+                        &overflow,
+                        &clock,
+                        &mut inspector,
+                        &mut probe,
+                        &mut sink,
+                    );
+                    continue;
+                }
                 if matches!(
                     ev,
                     CollectorEvent::ReloadConfig
@@ -2310,20 +2437,22 @@ fn run_collector_worker(
                 if engine.handle_event(ev, &clock, &mut inspector, &mut probe, &mut sink) {
                     break;
                 }
-                if overflow.take_overflow().is_some() {
-                    if let Some(fg) = inspector.foreground_hwnd() {
-                        let _ = engine.handle_event(
-                            CollectorEvent::ForegroundChanged {
-                                hwnd: fg,
-                                at_mono: clock.now_mono(),
-                            },
-                            &clock,
-                            &mut inspector,
-                            &mut probe,
-                            &mut sink,
-                        );
-                    }
+                if engine.drain_critical_overflow(
+                    &overflow,
+                    &clock,
+                    &mut inspector,
+                    &mut probe,
+                    &mut sink,
+                ) {
+                    break;
                 }
+                engine.recover_foreground_overflow(
+                    &overflow,
+                    &clock,
+                    &mut inspector,
+                    &mut probe,
+                    &mut sink,
+                );
             }
             None => {
                 let was_paused = engine.is_paused();
@@ -2333,6 +2462,22 @@ fn run_collector_worker(
                         *until = None;
                     }
                 }
+                if engine.drain_critical_overflow(
+                    &overflow,
+                    &clock,
+                    &mut inspector,
+                    &mut probe,
+                    &mut sink,
+                ) {
+                    break;
+                }
+                engine.recover_foreground_overflow(
+                    &overflow,
+                    &clock,
+                    &mut inspector,
+                    &mut probe,
+                    &mut sink,
+                );
             }
         }
     }
@@ -4211,5 +4356,604 @@ mod tests {
             ],
             "PassiveMedia transition must split segments instead of mutating state in-place"
         );
+    }
+
+    fn drain_channel_and_overflow<C, W, I, S>(
+        engine: &mut CollectorEngine,
+        rx: &Receiver<CollectorEvent>,
+        overflow: &OverflowTracker,
+        clock: &C,
+        inspector: &mut W,
+        probe: &mut I,
+        sink: &mut S,
+    ) -> bool
+    where
+        C: Clock,
+        W: WindowInspector,
+        I: IdleProbe,
+        S: SegmentSink,
+    {
+        if engine.drain_critical_overflow(overflow, clock, inspector, probe, sink) {
+            return true;
+        }
+        while let Ok(ev) = rx.try_recv() {
+            if engine.drain_critical_overflow(overflow, clock, inspector, probe, sink) {
+                return true;
+            }
+            if engine.handle_event(ev, clock, inspector, probe, sink) {
+                return true;
+            }
+            if engine.drain_critical_overflow(overflow, clock, inspector, probe, sink) {
+                return true;
+            }
+            engine.recover_foreground_overflow(overflow, clock, inspector, probe, sink);
+        }
+        engine.recover_foreground_overflow(overflow, clock, inspector, probe, sink);
+        false
+    }
+
+    #[test]
+    fn saturated_channel_never_drops_lock_display_suspend_or_shutdown() {
+        let mut clock = TestClock::at_local(2026, 12, 1, 10, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(
+            1,
+            10,
+            "C:\\Apps\\Code.exe",
+            "hook.rs - daydial - Visual Studio Code",
+            "Chrome_WidgetWin_1",
+        );
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+        let mut cfg = AppConfig::default();
+        cfg.collector.debounce_ms = 0;
+        let rules = daydial_core::rules::default_rules_config();
+        let mut engine = CollectorEngine::new(cfg, rules, clock.now_wall().date_naive());
+
+        let (tx, rx) = mpsc::sync_channel::<CollectorEvent>(4);
+        let overflow = OverflowTracker::new();
+
+        // 1. SessionLocked under full-channel burst saturation cuts active segment immediately
+        //    and prevents active duration from inflating across a 2-hour lock!
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 1);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 60);
+        for _ in 0..20 {
+            dispatch_collector_event(
+                &tx,
+                &overflow,
+                CollectorEvent::TitleChanged {
+                    hwnd: 1,
+                    at_mono: clock.now_mono(),
+                },
+            );
+        }
+        dispatch_collector_event(
+            &tx,
+            &overflow,
+            CollectorEvent::SessionLocked {
+                at_mono: clock.now_mono(),
+            },
+        );
+        assert!(!drain_channel_and_overflow(
+            &mut engine,
+            &rx,
+            &overflow,
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        ));
+        assert_eq!(engine.afk_state(), AfkState::Locked);
+        assert!(engine.active_segment().is_none());
+        assert_eq!(engine.next_wait_timeout(clock.now_mono()), None);
+
+        // Advance 2 hours while locked -> active tracked duration MUST stay exactly 60s!
+        clock.advance_secs(7_200);
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(engine.afk_state(), AfkState::Locked);
+        let code_secs_after_lock: u32 = sink
+            .committed
+            .iter()
+            .filter(|s| s.app.eq_ignore_ascii_case("Code.exe"))
+            .map(ActivitySegment::duration_secs)
+            .sum();
+        assert_eq!(code_secs_after_lock, 60);
+
+        // Unlock under burst saturation -> commits 2h Locked away segment & resumes Active.
+        for _ in 0..12 {
+            dispatch_collector_event(
+                &tx,
+                &overflow,
+                CollectorEvent::TitleChanged {
+                    hwnd: 1,
+                    at_mono: clock.now_mono(),
+                },
+            );
+        }
+        dispatch_collector_event(
+            &tx,
+            &overflow,
+            CollectorEvent::SessionUnlocked {
+                at_mono: clock.now_mono(),
+            },
+        );
+        assert!(!drain_channel_and_overflow(
+            &mut engine,
+            &rx,
+            &overflow,
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        ));
+        assert_eq!(engine.afk_state(), AfkState::Active);
+        assert!(sink
+            .committed
+            .iter()
+            .any(|s| s.state == SegmentState::Locked && s.duration_secs() == 7_200));
+
+        // 2. DisplayOff -> DisplayOn under saturation
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 45);
+        for _ in 0..12 {
+            dispatch_collector_event(
+                &tx,
+                &overflow,
+                CollectorEvent::TitleChanged {
+                    hwnd: 1,
+                    at_mono: clock.now_mono(),
+                },
+            );
+        }
+        dispatch_collector_event(
+            &tx,
+            &overflow,
+            CollectorEvent::DisplayOff {
+                at_mono: clock.now_mono(),
+            },
+        );
+        assert!(!drain_channel_and_overflow(
+            &mut engine,
+            &rx,
+            &overflow,
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        ));
+        assert_eq!(engine.afk_state(), AfkState::Locked);
+        assert!(engine.active_segment().is_none());
+
+        clock.advance_secs(300);
+        for _ in 0..12 {
+            dispatch_collector_event(
+                &tx,
+                &overflow,
+                CollectorEvent::TitleChanged {
+                    hwnd: 1,
+                    at_mono: clock.now_mono(),
+                },
+            );
+        }
+        dispatch_collector_event(
+            &tx,
+            &overflow,
+            CollectorEvent::DisplayOn {
+                at_mono: clock.now_mono(),
+            },
+        );
+        assert!(!drain_channel_and_overflow(
+            &mut engine,
+            &rx,
+            &overflow,
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        ));
+        assert_eq!(engine.afk_state(), AfkState::Active);
+
+        // 3. SystemSuspend + SessionLocked + SystemResume (3 AM wakeup while locked) under saturation
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 30);
+        for _ in 0..12 {
+            dispatch_collector_event(
+                &tx,
+                &overflow,
+                CollectorEvent::TitleChanged {
+                    hwnd: 1,
+                    at_mono: clock.now_mono(),
+                },
+            );
+        }
+        dispatch_collector_event(
+            &tx,
+            &overflow,
+            CollectorEvent::SessionLocked {
+                at_mono: clock.now_mono(),
+            },
+        );
+        dispatch_collector_event(
+            &tx,
+            &overflow,
+            CollectorEvent::SystemSuspend {
+                at_mono: clock.now_mono(),
+            },
+        );
+        dispatch_collector_event(
+            &tx,
+            &overflow,
+            CollectorEvent::SystemResume {
+                at_mono: clock.now_mono(),
+            },
+        );
+        assert!(!drain_channel_and_overflow(
+            &mut engine,
+            &rx,
+            &overflow,
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        ));
+        assert_eq!(
+            engine.afk_state(),
+            AfkState::Locked,
+            "SystemResume while session_locked must remain Locked"
+        );
+        dispatch_collector_event(
+            &tx,
+            &overflow,
+            CollectorEvent::SessionUnlocked {
+                at_mono: clock.now_mono(),
+            },
+        );
+        assert!(!drain_channel_and_overflow(
+            &mut engine,
+            &rx,
+            &overflow,
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        ));
+        assert_eq!(engine.afk_state(), AfkState::Active);
+
+        // 4. Shutdown under full-channel saturation MUST terminate `run_loop` cleanly
+        //    even while `tx` stays alive (never disconnected)!
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 25);
+        for _ in 0..20 {
+            dispatch_collector_event(
+                &tx,
+                &overflow,
+                CollectorEvent::TitleChanged {
+                    hwnd: 1,
+                    at_mono: clock.now_mono(),
+                },
+            );
+        }
+        dispatch_collector_event(&tx, &overflow, CollectorEvent::Shutdown);
+
+        let flushes_before = sink.flushes;
+        let mut source = ChannelEventSource { rx };
+        engine.run_loop(
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut source,
+            &mut sink,
+            Some(&overflow),
+        );
+        // Keep `tx` alive past `run_loop` to prove exit came from critical `Shutdown`, not EOF!
+        drop(tx);
+        assert!(sink.flushes > flushes_before);
+        assert!(engine.active_segment().is_none());
+        let total_code_secs: u32 = sink
+            .committed
+            .iter()
+            .filter(|s| s.app.eq_ignore_ascii_case("Code.exe"))
+            .map(ActivitySegment::duration_secs)
+            .sum();
+        assert_eq!(total_code_secs, 60 + 45 + 30 + 25);
+    }
+
+    #[test]
+    fn saturated_channel_preserves_causal_order_and_wakes_locked_worker_without_lost_wakeup() {
+        use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64};
+        use std::sync::Condvar;
+
+        struct AtomicTestClock {
+            mono_ms: AtomicU64,
+            wall_unix: AtomicI64,
+            tick_u32: AtomicU32,
+        }
+
+        impl Clock for AtomicTestClock {
+            fn now_mono(&self) -> Duration {
+                Duration::from_millis(self.mono_ms.load(Ordering::Acquire))
+            }
+            fn now_wall(&self) -> DateTime<Local> {
+                Local
+                    .timestamp_opt(self.wall_unix.load(Ordering::Acquire), 0)
+                    .earliest()
+                    .unwrap()
+            }
+            fn tick_count_u32(&self) -> u32 {
+                self.tick_u32.load(Ordering::Acquire)
+            }
+        }
+
+        struct SignalingSink {
+            inner: MemorySink,
+            state_signal: Arc<(Mutex<AfkState>, Condvar)>,
+        }
+
+        impl SegmentSink for SignalingSink {
+            fn on_live_update(&mut self, live: &LiveState, capsule: &LiveCapsuleState) {
+                self.inner.on_live_update(live, capsule);
+                let (lock, cv) = &*self.state_signal;
+                if let Ok(mut st) = lock.lock() {
+                    *st = live.afk_state;
+                    cv.notify_all();
+                }
+            }
+            fn on_segment_commit(&mut self, seg: ActivitySegment) {
+                self.inner.on_segment_commit(seg);
+            }
+            fn on_flush(&mut self) {
+                self.inner.on_flush();
+            }
+        }
+
+        // Part A: Causal ordering at the exact channel-full boundary (slot cap-1 = TitleChanged,
+        // then SessionLocked, then SessionUnlocked -> MUST NOT invert into Locked!).
+        let mut clock_a = TestClock::at_local(2026, 12, 1, 11, 0, 0);
+        let mut raw_a = TestProcessInspector::default();
+        raw_a.add_win(
+            1,
+            10,
+            "C:\\Apps\\Code.exe",
+            "engine.rs - daydial - Visual Studio Code",
+            "Chrome_WidgetWin_1",
+        );
+        let mut inspector_a = Win32WindowInspector::with_foreground_provider(raw_a, || Some(1));
+        let mut probe_a = TestIdleProbe::active_at(clock_a.tick_u32);
+        let mut sink_a = MemorySink::default();
+        let mut cfg_a = AppConfig::default();
+        cfg_a.collector.debounce_ms = 0;
+        let mut engine_a = CollectorEngine::new(
+            cfg_a,
+            daydial_core::rules::default_rules_config(),
+            clock_a.now_wall().date_naive(),
+        );
+        switch_window_now(
+            &mut engine_a,
+            &clock_a,
+            &mut inspector_a,
+            &mut probe_a,
+            &mut sink_a,
+            1,
+        );
+        advance_active_ticks(
+            &mut engine_a,
+            &mut clock_a,
+            &mut inspector_a,
+            &mut probe_a,
+            &mut sink_a,
+            40,
+        );
+
+        let (tx_a, rx_a) = mpsc::sync_channel::<CollectorEvent>(2);
+        let ov_a = OverflowTracker::new();
+        // Fill cap - 1 = 1 slot so SessionLocked would fit into the channel under a buggy
+        // fallback-only design while SessionUnlocked overflowed and jumped ahead!
+        dispatch_collector_event(
+            &tx_a,
+            &ov_a,
+            CollectorEvent::TitleChanged {
+                hwnd: 1,
+                at_mono: clock_a.now_mono(),
+            },
+        );
+        dispatch_collector_event(
+            &tx_a,
+            &ov_a,
+            CollectorEvent::SessionLocked {
+                at_mono: clock_a.now_mono(),
+            },
+        );
+        dispatch_collector_event(
+            &tx_a,
+            &ov_a,
+            CollectorEvent::SessionUnlocked {
+                at_mono: clock_a.now_mono(),
+            },
+        );
+        assert!(!drain_channel_and_overflow(
+            &mut engine_a,
+            &rx_a,
+            &ov_a,
+            &clock_a,
+            &mut inspector_a,
+            &mut probe_a,
+            &mut sink_a,
+        ));
+        assert_eq!(engine_a.afk_state(), AfkState::Active);
+        assert!(sink_a
+            .committed
+            .iter()
+            .any(|s| s.app.eq_ignore_ascii_case("Code.exe") && s.duration_secs() == 40));
+
+        // Reverse order (starting Locked -> Unlock -> Lock under saturation -> MUST end Locked!).
+        dispatch_collector_event(
+            &tx_a,
+            &ov_a,
+            CollectorEvent::SessionLocked {
+                at_mono: clock_a.now_mono(),
+            },
+        );
+        assert!(!drain_channel_and_overflow(
+            &mut engine_a,
+            &rx_a,
+            &ov_a,
+            &clock_a,
+            &mut inspector_a,
+            &mut probe_a,
+            &mut sink_a,
+        ));
+        assert_eq!(engine_a.afk_state(), AfkState::Locked);
+
+        for _ in 0..8 {
+            dispatch_collector_event(
+                &tx_a,
+                &ov_a,
+                CollectorEvent::TitleChanged {
+                    hwnd: 1,
+                    at_mono: clock_a.now_mono(),
+                },
+            );
+        }
+        dispatch_collector_event(
+            &tx_a,
+            &ov_a,
+            CollectorEvent::SessionUnlocked {
+                at_mono: clock_a.now_mono(),
+            },
+        );
+        dispatch_collector_event(
+            &tx_a,
+            &ov_a,
+            CollectorEvent::SessionLocked {
+                at_mono: clock_a.now_mono(),
+            },
+        );
+        assert!(!drain_channel_and_overflow(
+            &mut engine_a,
+            &rx_a,
+            &ov_a,
+            &clock_a,
+            &mut inspector_a,
+            &mut probe_a,
+            &mut sink_a,
+        ));
+        assert_eq!(engine_a.afk_state(), AfkState::Locked);
+
+        // Part B: Multi-threaded real `ChannelEventSource` wakeup from `AfkState::Locked`
+        // (`next_wait_timeout() == None` / `INFINITE` wait) + saturated `Shutdown`!
+        let dt = Local.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).earliest().unwrap();
+        let clock_b = Arc::new(AtomicTestClock {
+            mono_ms: AtomicU64::new(0),
+            wall_unix: AtomicI64::new(dt.timestamp()),
+            tick_u32: AtomicU32::new(50_000),
+        });
+        let state_signal = Arc::new((Mutex::new(AfkState::Active), Condvar::new()));
+        let (tx_b, rx_b) = mpsc::sync_channel::<CollectorEvent>(4);
+        let ov_b = Arc::new(OverflowTracker::new());
+
+        let clock_w = Arc::clone(&clock_b);
+        let signal_w = Arc::clone(&state_signal);
+        let ov_w = Arc::clone(&ov_b);
+        let worker = thread::spawn(move || {
+            let mut raw = TestProcessInspector::default();
+            raw.add_win(
+                1,
+                10,
+                "C:\\Apps\\Code.exe",
+                "main.rs - daydial - Visual Studio Code",
+                "Chrome_WidgetWin_1",
+            );
+            let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+            let mut probe = TestIdleProbe::active_at(50_000);
+            let mut sink = SignalingSink {
+                inner: MemorySink::default(),
+                state_signal: signal_w,
+            };
+            let mut cfg = AppConfig::default();
+            cfg.collector.debounce_ms = 0;
+            let mut engine = CollectorEngine::new(
+                cfg,
+                daydial_core::rules::default_rules_config(),
+                clock_w.now_wall().date_naive(),
+            );
+            let mut source = ChannelEventSource { rx: rx_b };
+            engine.run_loop(
+                &*clock_w,
+                &mut inspector,
+                &mut probe,
+                &mut source,
+                &mut sink,
+                Some(&ov_w),
+            );
+            (engine.afk_state(), sink.inner.flushes)
+        });
+
+        // Saturate channel + lock -> worker must reach `Locked` (and enter `INFINITE` recv).
+        for _ in 0..16 {
+            dispatch_collector_event(
+                &tx_b,
+                &ov_b,
+                CollectorEvent::TitleChanged {
+                    hwnd: 1,
+                    at_mono: clock_b.now_mono(),
+                },
+            );
+        }
+        dispatch_collector_event(
+            &tx_b,
+            &ov_b,
+            CollectorEvent::SessionLocked {
+                at_mono: clock_b.now_mono(),
+            },
+        );
+        {
+            let (lock, cv) = &*state_signal;
+            let guard = lock.lock().unwrap();
+            let (guard, timeout_res) = cv
+                .wait_timeout_while(guard, Duration::from_secs(5), |st| *st != AfkState::Locked)
+                .unwrap();
+            assert!(!timeout_res.timed_out(), "worker failed to reach Locked");
+            assert_eq!(*guard, AfkState::Locked);
+        }
+
+        // Now wake worker out of `INFINITE` wait with `SessionUnlocked`!
+        clock_b.mono_ms.fetch_add(10_000, Ordering::AcqRel);
+        clock_b.wall_unix.fetch_add(10, Ordering::AcqRel);
+        clock_b.tick_u32.fetch_add(10_000, Ordering::AcqRel);
+        dispatch_collector_event(
+            &tx_b,
+            &ov_b,
+            CollectorEvent::SessionUnlocked {
+                at_mono: clock_b.now_mono(),
+            },
+        );
+        {
+            let (lock, cv) = &*state_signal;
+            let guard = lock.lock().unwrap();
+            let (guard, timeout_res) = cv
+                .wait_timeout_while(guard, Duration::from_secs(5), |st| *st != AfkState::Active)
+                .unwrap();
+            assert!(
+                !timeout_res.timed_out(),
+                "lost wakeup: worker stayed asleep in INFINITE recv after SessionUnlocked"
+            );
+            assert_eq!(*guard, AfkState::Active);
+        }
+
+        // Flood again and fire `Shutdown` while keeping `tx_b` alive.
+        for _ in 0..16 {
+            dispatch_collector_event(
+                &tx_b,
+                &ov_b,
+                CollectorEvent::TitleChanged {
+                    hwnd: 1,
+                    at_mono: clock_b.now_mono(),
+                },
+            );
+        }
+        dispatch_collector_event(&tx_b, &ov_b, CollectorEvent::Shutdown);
+
+        let (final_state, flushes) = worker.join().expect("worker thread must exit cleanly");
+        drop(tx_b);
+        assert_eq!(final_state, AfkState::Active);
+        assert!(flushes >= 1);
     }
 }

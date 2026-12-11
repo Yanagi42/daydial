@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -40,11 +40,168 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::traits::CollectorEvent;
 
-/// Lock-free burst overflow tracker shared between `daydial-hook-pump` and `daydial-collector`.
+const CRITICAL_SLOTS: usize = 16;
+
+/// Critical lifecycle transitions that MUST NEVER be silently dropped under
+/// foreground-window / title-burst channel saturation.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CriticalEdge {
+    SessionLocked = 1,
+    SessionUnlocked = 2,
+    DisplayOff = 3,
+    DisplayOn = 4,
+    SystemSuspend = 5,
+    SystemResume = 6,
+    Shutdown = 7,
+}
+
+impl CriticalEdge {
+    #[inline]
+    pub const fn from_event(ev: &CollectorEvent) -> Option<Self> {
+        match ev {
+            CollectorEvent::SessionLocked { .. } => Some(Self::SessionLocked),
+            CollectorEvent::SessionUnlocked { .. } => Some(Self::SessionUnlocked),
+            CollectorEvent::DisplayOff { .. } => Some(Self::DisplayOff),
+            CollectorEvent::DisplayOn { .. } => Some(Self::DisplayOn),
+            CollectorEvent::SystemSuspend { .. } => Some(Self::SystemSuspend),
+            CollectorEvent::SystemResume { .. } => Some(Self::SystemResume),
+            CollectorEvent::Shutdown => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn into_event(self, at_mono: Duration) -> CollectorEvent {
+        match self {
+            Self::SessionLocked => CollectorEvent::SessionLocked { at_mono },
+            Self::SessionUnlocked => CollectorEvent::SessionUnlocked { at_mono },
+            Self::DisplayOff => CollectorEvent::DisplayOff { at_mono },
+            Self::DisplayOn => CollectorEvent::DisplayOn { at_mono },
+            Self::SystemSuspend => CollectorEvent::SystemSuspend { at_mono },
+            Self::SystemResume => CollectorEvent::SystemResume { at_mono },
+            Self::Shutdown => CollectorEvent::Shutdown,
+        }
+    }
+
+    #[inline]
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::SessionLocked),
+            2 => Some(Self::SessionUnlocked),
+            3 => Some(Self::DisplayOff),
+            4 => Some(Self::DisplayOn),
+            5 => Some(Self::SystemSuspend),
+            6 => Some(Self::SystemResume),
+            7 => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    const fn domain(self) -> u8 {
+        match self {
+            Self::SessionLocked | Self::SessionUnlocked => 0,
+            Self::DisplayOff | Self::DisplayOn => 1,
+            Self::SystemSuspend | Self::SystemResume => 2,
+            Self::Shutdown => 3,
+        }
+    }
+}
+
+/// Zero-allocation stack iterator over drained critical lifecycle edges in causal FIFO order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CriticalEdges {
+    packed: u64,
+}
+
+impl CriticalEdges {
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.packed == 0
+    }
+}
+
+impl Iterator for CriticalEdges {
+    type Item = CriticalEdge;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.packed != 0 {
+            let code = (self.packed & 0xF) as u8;
+            self.packed >>= 4;
+            if let Some(edge) = CriticalEdge::from_code(code) {
+                return Some(edge);
+            }
+        }
+        None
+    }
+}
+
+fn push_critical_packed(packed: u64, edge: CriticalEdge) -> u64 {
+    let code = edge as u8;
+    let target_domain = edge.domain();
+    let mut len = 0usize;
+    let mut latest_in_domain: u8 = 0;
+
+    while len < CRITICAL_SLOTS {
+        let nibble = ((packed >> (len * 4)) & 0xF) as u8;
+        if nibble == 0 {
+            break;
+        }
+        if let Some(existing) = CriticalEdge::from_code(nibble) {
+            if existing.domain() == target_domain {
+                latest_in_domain = nibble;
+            }
+        }
+        len += 1;
+    }
+
+    // Idempotent per-domain dedup: repeated identical edges (e.g. WTS_SESSION_LOCK followed
+    // by WTS_CONSOLE_DISCONNECT) preserve original causal position without consuming extra slots.
+    if latest_in_domain == code {
+        return packed;
+    }
+
+    if len < CRITICAL_SLOTS {
+        return packed | ((code as u64) << (len * 4));
+    }
+
+    // Extreme fallback (>= 17 alternating lifecycle edges without a single consumer drain):
+    // compact in-place to the final occurrence of each distinct edge code (1..=7) in
+    // chronological order (<= 7 slots), preserving exact final polarity for every orthogonal
+    // domain plus any intermediate lock/display/suspend/shutdown boundary crossing.
+    let mut seq = [0u8; CRITICAL_SLOTS + 1];
+    for (i, slot) in seq.iter_mut().take(CRITICAL_SLOTS).enumerate() {
+        *slot = ((packed >> (i * 4)) & 0xF) as u8;
+    }
+    seq[CRITICAL_SLOTS] = code;
+
+    let mut last_idx = [usize::MAX; 8];
+    for (i, &c) in seq.iter().enumerate() {
+        if (1..=7).contains(&c) {
+            last_idx[c as usize] = i;
+        }
+    }
+
+    let mut compacted = 0u64;
+    let mut out_len = 0usize;
+    for (i, &c) in seq.iter().enumerate() {
+        if (1..=7).contains(&c) && last_idx[c as usize] == i {
+            compacted |= (c as u64) << (out_len * 4);
+            out_len += 1;
+        }
+    }
+    compacted
+}
+
+/// Lock-free burst overflow tracker + lossless critical lifecycle edge sideband
+/// shared between `daydial-hook-pump` and `daydial-collector`.
 #[derive(Debug, Default)]
 pub struct OverflowTracker {
     flag: AtomicBool,
     latest_hwnd: AtomicIsize,
+    critical_edges: AtomicU64,
 }
 
 impl OverflowTracker {
@@ -65,6 +222,72 @@ impl OverflowTracker {
         } else {
             None
         }
+    }
+
+    #[inline]
+    pub fn record_critical(&self, edge: CriticalEdge) {
+        let mut cur = self.critical_edges.load(Ordering::Acquire);
+        loop {
+            let next = push_critical_packed(cur, edge);
+            if next == cur {
+                return;
+            }
+            match self.critical_edges.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn has_critical_edges(&self) -> bool {
+        self.critical_edges.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub fn take_critical_edges(&self) -> CriticalEdges {
+        if self.critical_edges.load(Ordering::Acquire) == 0 {
+            return CriticalEdges { packed: 0 };
+        }
+        CriticalEdges {
+            packed: self.critical_edges.swap(0, Ordering::SeqCst),
+        }
+    }
+}
+
+/// Non-blocking event dispatcher shared by `daydial-hook-pump` callbacks and deterministic tests.
+///
+/// - Critical lifecycle edges (`SessionLocked`/`Unlocked`, `DisplayOff`/`On`, `SystemSuspend`/
+///   `Resume`, `Shutdown`) are ALWAYS committed into the lock-free `OverflowTracker` sideband
+///   FIRST, followed by a non-blocking `CollectorEvent::Wakeup` nudge on `tx`. This guarantees
+///   zero drops under channel saturation, zero causal inversion between `tx` and sideband, and
+///   zero lost wakeups when the worker sleeps with `INFINITE` timeout.
+/// - High-frequency foreground/title events use `tx.try_send` and coalesce into the lossy
+///   overflow HWND slot when `tx` is full.
+#[inline]
+pub fn dispatch_collector_event(
+    tx: &SyncSender<CollectorEvent>,
+    overflow: &OverflowTracker,
+    ev: CollectorEvent,
+) {
+    if let Some(edge) = CriticalEdge::from_event(&ev) {
+        overflow.record_critical(edge);
+        let _ = tx.try_send(CollectorEvent::Wakeup);
+        return;
+    }
+
+    let overflow_hwnd = match &ev {
+        CollectorEvent::ForegroundChanged { hwnd, .. }
+        | CollectorEvent::TitleChanged { hwnd, .. } => *hwnd,
+        _ => 0,
+    };
+    if let Err(TrySendError::Full(_)) = tx.try_send(ev) {
+        overflow.record_overflow(overflow_hwnd);
     }
 }
 
@@ -268,13 +491,11 @@ pub fn classify_power_event(code: u32, at_mono: Duration) -> Option<CollectorEve
 }
 
 #[inline]
-fn emit_from_tls(ev: CollectorEvent, overflow_hwnd: isize) {
+fn emit_from_tls(ev: CollectorEvent) {
     let _ = PUMP_TLS.try_with(|cell| {
         if let Ok(borrow) = cell.try_borrow() {
             if let Some(tls) = borrow.as_ref() {
-                if let Err(TrySendError::Full(_)) = tls.tx.try_send(ev) {
-                    tls.overflow.record_overflow(overflow_hwnd);
-                }
+                dispatch_collector_event(&tls.tx, &tls.overflow, ev);
             }
         }
     });
@@ -344,7 +565,7 @@ unsafe extern "system" fn win_event_proc(
             at_mono,
         }
     };
-    emit_from_tls(ev, hwnd_raw);
+    emit_from_tls(ev);
 }
 
 unsafe extern "system" fn pump_wnd_proc(
@@ -357,7 +578,7 @@ unsafe extern "system" fn pump_wnd_proc(
         WM_WTSSESSION_CHANGE => {
             let at_mono = tls_elapsed();
             if let Some(ev) = classify_wts_event(wparam.0 as u32, at_mono) {
-                emit_from_tls(ev, 0);
+                emit_from_tls(ev);
             }
             LRESULT(0)
         }
@@ -367,13 +588,13 @@ unsafe extern "system" fn pump_wnd_proc(
             if code == PBT_POWERSETTINGCHANGE {
                 if let Some(state) = parse_display_power_lparam(lparam) {
                     match state {
-                        0 => emit_from_tls(CollectorEvent::DisplayOff { at_mono }, 0),
-                        1 => emit_from_tls(CollectorEvent::DisplayOn { at_mono }, 0),
+                        0 => emit_from_tls(CollectorEvent::DisplayOff { at_mono }),
+                        1 => emit_from_tls(CollectorEvent::DisplayOn { at_mono }),
                         _ => {} // 2 = dimmed -> let Signal B/C govern
                     }
                 }
             } else if let Some(ev) = classify_power_event(code, at_mono) {
-                emit_from_tls(ev, 0);
+                emit_from_tls(ev);
             }
             LRESULT(1)
         }
@@ -386,7 +607,7 @@ unsafe extern "system" fn pump_wnd_proc(
             if wparam.0 != 0 {
                 // Non-blocking fallback shutdown signal in case the pump window receives
                 // `WM_ENDSESSION` before the daemon window calls `CollectorHandle::shutdown`.
-                emit_from_tls(CollectorEvent::Shutdown, 0);
+                emit_from_tls(CollectorEvent::Shutdown);
             }
             LRESULT(0)
         }
@@ -556,13 +777,10 @@ fn run_pump_thread(
     let fg = unsafe { GetForegroundWindow() };
     if !fg.0.is_null() {
         let fg_raw = fg.0 as isize;
-        emit_from_tls(
-            CollectorEvent::ForegroundChanged {
-                hwnd: fg_raw,
-                at_mono: tls_elapsed(),
-            },
-            fg_raw,
-        );
+        emit_from_tls(CollectorEvent::ForegroundChanged {
+            hwnd: fg_raw,
+            at_mono: tls_elapsed(),
+        });
     }
 
     let _ = ready_tx.send(Ok((hwnd.0 as isize, tid)));
@@ -735,6 +953,155 @@ mod tests {
         tracker.record_overflow(202);
         assert_eq!(tracker.take_overflow(), Some(202));
         assert_eq!(tracker.take_overflow(), None);
+    }
+
+    #[test]
+    fn overflow_tracker_preserves_critical_edges_under_channel_saturation() {
+        let (tx, rx) = mpsc::sync_channel::<CollectorEvent>(2);
+        let tracker = OverflowTracker::new();
+        let t = Duration::from_secs(12);
+
+        // Saturate the bounded channel with a burst of foreground/title events.
+        for i in 1..=10 {
+            dispatch_collector_event(
+                &tx,
+                &tracker,
+                CollectorEvent::TitleChanged {
+                    hwnd: i,
+                    at_mono: t,
+                },
+            );
+        }
+
+        // Fire all critical lifecycle edges while the channel is 100% saturated:
+        // must NEVER block, must NEVER drop, and must NOT clobber `latest_hwnd` with 0!
+        dispatch_collector_event(&tx, &tracker, CollectorEvent::SessionLocked { at_mono: t });
+        dispatch_collector_event(&tx, &tracker, CollectorEvent::DisplayOff { at_mono: t });
+        dispatch_collector_event(&tx, &tracker, CollectorEvent::SystemSuspend { at_mono: t });
+        dispatch_collector_event(&tx, &tracker, CollectorEvent::Shutdown);
+
+        assert_eq!(tracker.take_overflow(), Some(10));
+        assert!(tracker.has_critical_edges());
+        let drained: Vec<CriticalEdge> = tracker.take_critical_edges().collect();
+        assert_eq!(
+            drained,
+            vec![
+                CriticalEdge::SessionLocked,
+                CriticalEdge::DisplayOff,
+                CriticalEdge::SystemSuspend,
+                CriticalEdge::Shutdown,
+            ]
+        );
+        assert!(!tracker.has_critical_edges());
+        assert!(tracker.take_critical_edges().is_empty());
+
+        // Channel still holds only the two initial title events (zero blocking / zero panics).
+        assert!(matches!(rx.try_recv(), Ok(CollectorEvent::TitleChanged { hwnd: 1, .. })));
+        assert!(matches!(rx.try_recv(), Ok(CollectorEvent::TitleChanged { hwnd: 2, .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn overflow_tracker_preserves_causal_order_and_compacts_extreme_bursts() {
+        let tracker = OverflowTracker::new();
+
+        // Per-domain redundant-edge dedup keeps original causal slot.
+        tracker.record_critical(CriticalEdge::SessionLocked);
+        tracker.record_critical(CriticalEdge::DisplayOff);
+        tracker.record_critical(CriticalEdge::SessionLocked);
+        assert_eq!(
+            tracker.take_critical_edges().collect::<Vec<_>>(),
+            vec![CriticalEdge::SessionLocked, CriticalEdge::DisplayOff]
+        );
+
+        // Lock -> Unlock vs Unlock -> Lock retain exact opposite causal orderings.
+        tracker.record_critical(CriticalEdge::SessionLocked);
+        tracker.record_critical(CriticalEdge::SessionUnlocked);
+        assert_eq!(
+            tracker.take_critical_edges().collect::<Vec<_>>(),
+            vec![CriticalEdge::SessionLocked, CriticalEdge::SessionUnlocked]
+        );
+
+        tracker.record_critical(CriticalEdge::SessionUnlocked);
+        tracker.record_critical(CriticalEdge::SessionLocked);
+        assert_eq!(
+            tracker.take_critical_edges().collect::<Vec<_>>(),
+            vec![CriticalEdge::SessionUnlocked, CriticalEdge::SessionLocked]
+        );
+
+        // Exact 16 -> 17 slot compaction boundary: pushing a 17th edge onto a full 16-slot
+        // buffer compacts in-place to <= 7 edges preserving chronological last occurrences.
+        let mut packed = 0u64;
+        packed = push_critical_packed(packed, CriticalEdge::SessionLocked);
+        for _ in 0..7 {
+            packed = push_critical_packed(packed, CriticalEdge::DisplayOff);
+            packed = push_critical_packed(packed, CriticalEdge::DisplayOn);
+        }
+        packed = push_critical_packed(packed, CriticalEdge::DisplayOff); // 16th slot filled
+        assert_eq!(CriticalEdges { packed }.count(), CRITICAL_SLOTS);
+        packed = push_critical_packed(packed, CriticalEdge::DisplayOn); // 17th triggers compaction!
+        assert_eq!(
+            CriticalEdges { packed }.collect::<Vec<_>>(),
+            vec![
+                CriticalEdge::SessionLocked,
+                CriticalEdge::DisplayOff,
+                CriticalEdge::DisplayOn,
+            ]
+        );
+
+        // Extreme burst (> 16 alternating transitions without a single drain) stays bounded
+        // within CRITICAL_SLOTS while preserving exact final polarity for every orthogonal
+        // domain plus Shutdown.
+        tracker.record_critical(CriticalEdge::SessionLocked);
+        for _ in 0..10 {
+            tracker.record_critical(CriticalEdge::DisplayOff);
+            tracker.record_critical(CriticalEdge::DisplayOn);
+        }
+        tracker.record_critical(CriticalEdge::SystemSuspend);
+        tracker.record_critical(CriticalEdge::SystemResume);
+        tracker.record_critical(CriticalEdge::SystemSuspend);
+        tracker.record_critical(CriticalEdge::Shutdown);
+
+        let drained: Vec<CriticalEdge> = tracker.take_critical_edges().collect();
+        assert!(
+            drained.len() <= CRITICAL_SLOTS,
+            "drained edge stream must stay bounded (<= {CRITICAL_SLOTS}), got {drained:?}"
+        );
+        assert_eq!(drained.first(), Some(&CriticalEdge::SessionLocked));
+        assert_eq!(drained.last(), Some(&CriticalEdge::Shutdown));
+        let last_display = drained
+            .iter()
+            .rev()
+            .find(|e| matches!(e, CriticalEdge::DisplayOff | CriticalEdge::DisplayOn));
+        assert_eq!(last_display, Some(&CriticalEdge::DisplayOn));
+        let last_suspend = drained
+            .iter()
+            .rev()
+            .find(|e| matches!(e, CriticalEdge::SystemSuspend | CriticalEdge::SystemResume));
+        assert_eq!(last_suspend, Some(&CriticalEdge::SystemSuspend));
+        assert!(drained.contains(&CriticalEdge::DisplayOff));
+        assert!(drained.contains(&CriticalEdge::SystemResume));
+
+        // 50 alternating lock/unlock ending on Unlocked vs 51 ending on Locked:
+        // must never lose either boundary crossing or invert final polarity.
+        for _ in 0..25 {
+            tracker.record_critical(CriticalEdge::SessionLocked);
+            tracker.record_critical(CriticalEdge::SessionUnlocked);
+        }
+        let even: Vec<CriticalEdge> = tracker.take_critical_edges().collect();
+        assert!(even.len() <= CRITICAL_SLOTS);
+        assert!(even.contains(&CriticalEdge::SessionLocked));
+        assert_eq!(even.last(), Some(&CriticalEdge::SessionUnlocked));
+
+        for _ in 0..25 {
+            tracker.record_critical(CriticalEdge::SessionLocked);
+            tracker.record_critical(CriticalEdge::SessionUnlocked);
+        }
+        tracker.record_critical(CriticalEdge::SessionLocked);
+        let odd: Vec<CriticalEdge> = tracker.take_critical_edges().collect();
+        assert!(odd.len() <= CRITICAL_SLOTS);
+        assert!(odd.contains(&CriticalEdge::SessionUnlocked));
+        assert_eq!(odd.last(), Some(&CriticalEdge::SessionLocked));
     }
 
     #[test]
