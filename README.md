@@ -237,6 +237,8 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 
 首次运行直接启动 `daydial` 会开启后台记录并打开界面，关窗后自动留在托盘（开机自启附带 `--silent` 不弹窗）：左键托盘打开或收起轻浮窗，右键托盘可开专注倒计时、复制今日日报、切换脱敏/主题/定时暂停或打开数据目录。
 
+> **Microsoft Store / MSIX 打包与卸载备份提醒**：Microsoft Store 商店版目前正在准备上架（尚未正式上线）；仓库已内置离线 MSIX 清单、图标资产（`packaging/msix/`）与本地打包校验脚本。需注意 Windows 在 MSIX 模式下会将 `%LOCALAPPDATA%\DayDial` 重定向到应用包沙箱的 `LocalCache\Local\DayDial`，且**卸载 Store / MSIX 应用会自动删除整个 `LocalCache` 目录**——如后续通过 Store / MSIX 安装，卸载前请先打开数据目录备份或导出历史记录（GitHub 安装程序、PowerShell 脚本与便携版卸载均默认保留或询问是否保留数据）。
+
 <details>
 <summary><b>从源码编译、自检与本地打包安装程序</b></summary>
 
@@ -257,6 +259,9 @@ copy target\release\daydial.exe .\daydial.exe
 
 # 本地打包安装程序、便携 ZIP 与 SHA256SUMS.txt（输出到 dist\v<version>\）
 .\scripts\package-release.ps1
+
+# 本地预演并校验离线 MSIX 布局（若本机已装 Windows SDK MakeAppx，额外在 target\msix\ 生成测试包）
+.\scripts\package-msix.ps1
 ```
 
 </details>

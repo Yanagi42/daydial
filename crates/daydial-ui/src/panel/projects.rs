@@ -33,6 +33,10 @@ use crate::widgets::{
 
 const GUTTER: f32 = 12.0;
 const HIT_RULE_ROW_EDIT: u32 = 301;
+/// Concise Chinese reminder surfaced beside the local data directory entry in Preferences
+/// because uninstalling a Microsoft Store (MSIX) app removes its redirected `LocalCache` folder.
+pub(crate) const STORE_UNINSTALL_BACKUP_HINT_ZH: &str =
+    "Microsoft Store 版卸载会清除应用沙箱目录，卸载前请先打开目录备份或导出";
 
 thread_local! {
     /// Cached screen rects of rendered category pills for exact Floating Category Picker anchoring.
@@ -859,7 +863,7 @@ fn draw_calm_preferences(
 
     // --- Card 3: 规则、分类与本地数据（收进次级钻取入口）---
     let c3_y = c2.bottom + 14.0;
-    let c3_h = (body.bottom - c3_y).clamp(88.0, 100.0);
+    let c3_h = (body.bottom - c3_y).clamp(104.0, 112.0);
     let c3 = rect_f(x0, c3_y, col_w, c3_h);
     draw_card(rt, c3, 12.0, theme);
 
@@ -884,11 +888,11 @@ fn draw_calm_preferences(
 
     draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c3.top + 48.0, theme.grid);
 
-    let row_b = rect_f(x0 + 8.0, c3.top + 52.0, col_w - 16.0, 38.0);
+    let row_b = rect_f(x0 + 8.0, c3.top + 52.0, col_w - 16.0, 52.0);
     if ui.is_hovered(&row_b) {
         fill_round_rect(rt, row_b, 7.0, theme.hover);
     }
-    draw_text(rt, "本地数据目录", &fonts.ui_reg, rect_f(x0 + pad, row_b.top + 9.0, 120.0, 20.0), theme.text);
+    draw_text(rt, "本地数据目录", &fonts.ui_reg, rect_f(x0 + pad, row_b.top + 7.0, 104.0, 18.0), theme.text);
     let dir_txt = if snapshot.is_demo {
         "%LOCALAPPDATA%\\DayDial (Demo)"
     } else if privacy_mode {
@@ -900,14 +904,21 @@ fn draw_calm_preferences(
         rt,
         dir_txt,
         &fonts.mono_small,
-        rect_f(x0 + pad + 108.0, row_b.top + 10.0, 260.0, 18.0),
+        rect_f(x0 + pad + 104.0, row_b.top + 8.0, 280.0, 17.0),
+        theme.muted,
+    );
+    draw_text(
+        rt,
+        STORE_UNINSTALL_BACKUP_HINT_ZH,
+        &fonts.ui_micro,
+        rect_f(x0 + pad, row_b.top + 28.0, col_w - pad * 2.0 - 94.0, 16.0),
         theme.muted,
     );
     draw_text(
         rt,
         "打开目录 ›",
         &fonts.ui_small_right,
-        rect_f(x0 + col_w - pad - 88.0, row_b.top + 9.0, 88.0, 20.0),
+        rect_f(x0 + col_w - pad - 88.0, row_b.top + 16.0, 88.0, 20.0),
         if ui.is_hovered(&row_b) { theme.accent } else { theme.sub },
     );
     hits.push(row_b, HitId::OpenDataDir);
@@ -4179,5 +4190,20 @@ mod tests {
         let redacted = format_rule_pattern(&rule, true, &mut r_priv);
         assert!(!redacted.contains("example"));
         assert!(!redacted.contains("foo"));
+    }
+
+    #[test]
+    fn store_uninstall_backup_hint_is_concise_chinese_and_redaction_safe() {
+        let hint = STORE_UNINSTALL_BACKUP_HINT_ZH;
+        assert!(hint.contains("Microsoft Store"));
+        assert!(hint.contains("卸载"));
+        assert!(hint.contains("备份") && hint.contains("导出"));
+        assert!(
+            hint.chars().count() <= 48,
+            "hint must fit cleanly on a single Preferences sub-caption line"
+        );
+        // Never embeds any user-specific path or username
+        assert!(!hint.contains("C:\\"));
+        assert!(!hint.contains("Users"));
     }
 }
