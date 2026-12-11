@@ -12,6 +12,7 @@ config.json
 rules.json
 *.png
 !docs/screenshots/*.png
+!packaging/msix/Assets/*.png
 captures/
 /RESEARCH.md
 /docs/ARCHITECTURE.md
