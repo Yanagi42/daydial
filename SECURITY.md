@@ -14,10 +14,10 @@ Every official GitHub Release publishes `SHA256SUMS.txt` and SLSA-style GitHub A
 
 ```powershell
 # 1. Verify SHA-256 checksum
-Get-FileHash .\daydial-v0.3.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\daydial-v0.3.1-windows-x64.zip -Algorithm SHA256
 
 # 2. Verify GitHub build provenance attestation (requires GitHub CLI `gh`)
-gh attestation verify .\daydial-v0.3.0-windows-x64.zip --owner Yanagi42
+gh attestation verify .\daydial-v0.3.1-windows-x64.zip --owner Yanagi42
 ```
 
 ## Reporting a Vulnerability

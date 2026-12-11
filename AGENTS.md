@@ -14,10 +14,10 @@ Native Windows Rust screen-time tracker and focus chronometer built as a 4-crate
 Toolchain: `x86_64-pc-windows-gnu` with MinGW `windres`.
 
 ```powershell
-# Run full workspace unit test suite (181 tests, must stay 0 warnings)
+# Run full workspace unit test suite (201 tests, must stay 0 warnings)
 cargo test --workspace --all-targets
 
-# Build optimized stripped LTO single binary (~1.72 MiB)
+# Build optimized stripped LTO single binary (~1.74 MiB)
 cargo build --release --workspace
 
 # Verify PE static IAT contains zero D2D / DWrite / WIC / WARP / UIA / comdlg32 / propsys / network DLLs

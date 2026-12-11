@@ -58,7 +58,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "daydial-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "daydial-collector",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "daydial-collector"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "daydial-core",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "daydial-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "memchr",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "daydial-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "daydial-core",

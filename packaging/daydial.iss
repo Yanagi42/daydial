@@ -2,7 +2,7 @@
 ; Built locally via scripts\package-release.ps1 (zero admin privileges required).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.3.1"
 #endif
 #ifndef MyRepoRoot
   #define MyRepoRoot ".."
