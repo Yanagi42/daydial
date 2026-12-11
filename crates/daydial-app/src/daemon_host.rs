@@ -28,7 +28,7 @@ use daydial_ui::platform::{
     get_monitors, is_autostart_enabled, is_pill_top_docked, monitor_index_and_desc_for_point,
     monitor_index_and_desc_for_point_in_list, monitor_work_center, open_folder_in_explorer,
     reclamp_capsule_to_monitor_with_index, register_taskbar_created_msg, set_autostart_enabled,
-    MonitorDesc, TrayIcon,
+    to_wide_null, MonitorDesc, TrayIcon,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -48,8 +48,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG,
     SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::cli::AppOptions;
@@ -64,6 +65,11 @@ use crate::ipc::{
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const ENDSESSION_CLOSEAPP: u32 = 0x0000_0001;
+const RESTART_MAX_CMD_LINE: usize = 1024;
+/// `dwFlags = 0` enables automatic relaunch on Store / Windows Update silent updates
+/// (omitting `RESTART_NO_PATCH`), OS reboots, and post-60s crash/hang recovery.
+const RESTART_FLAGS_ALLOW_ALL: u32 = 0;
 const TIMER_CAPSULE_TICK: usize = 1;
 const TIMER_HOVER_TOOLTIP: usize = 2;
 const TIMER_TOP_AUTO_HIDE: usize = 3;
@@ -79,6 +85,138 @@ const NUDGE_SNOOZE_DURATION: Duration = Duration::from_secs(20 * 60);
 #[link(name = "user32")]
 extern "system" {
     fn MessageBeep(utype: u32) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    /// `HRESULT WINAPI RegisterApplicationRestart(PCWSTR pwzCommandline, DWORD dwFlags);`
+    fn RegisterApplicationRestart(pwz_commandline: *const u16, dw_flags: u32) -> i32;
+    /// `HRESULT WINAPI UnregisterApplicationRestart(void);`
+    fn UnregisterApplicationRestart() -> i32;
+}
+
+/// Appends `arg` formatted per Windows `CommandLineToArgvW` quoting rules.
+fn push_windows_cli_arg(out: &mut String, arg: &str) {
+    let needs_quotes = arg.is_empty() || arg.chars().any(|c| matches!(c, ' ' | '\t' | '"'));
+    if !needs_quotes {
+        out.push_str(arg);
+        return;
+    }
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+}
+
+/// Builds the relaunch argument string (WITHOUT the executable path, per Win32
+/// `RegisterApplicationRestart` contract) for a resident tray daemon, or `None` for
+/// ephemeral/demo/test runs (`--demo`, `--no-ui`, `--allow-multiple`).
+fn build_restart_command_line(opts: &AppOptions) -> Option<String> {
+    if opts.demo || opts.no_ui || opts.allow_multiple {
+        return None;
+    }
+    let mut args = String::from("--silent");
+    if opts.portable {
+        args.push_str(" --portable");
+    }
+    if let Some(dir) = &opts.data_dir {
+        let raw = dir.to_string_lossy();
+        if !raw.is_empty() && !raw.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+            args.push_str(" --data-dir ");
+            push_windows_cli_arg(&mut args, &raw);
+        }
+    }
+    if args.encode_utf16().count() + 1 > RESTART_MAX_CMD_LINE {
+        return Some(if opts.portable {
+            "--silent --portable".to_string()
+        } else {
+            "--silent".to_string()
+        });
+    }
+    Some(args)
+}
+
+/// Returns `true` when `WM_QUERYENDSESSION` / `WM_ENDSESSION`'s `lParam` carries
+/// `ENDSESSION_CLOSEAPP` (Restart Manager / Microsoft Store silent update).
+fn is_restart_manager_closeapp(lparam: LPARAM) -> bool {
+    (lparam.0 as u32 & ENDSESSION_CLOSEAPP) != 0
+}
+
+/// Decides whether `WM_DESTROY` should clear the OS restart registration:
+/// - `true` on user-initiated quit (`WM_CLOSE` / `WM_APP_SHUTDOWN`), so intentional exit clears it;
+/// - `false` during OS shutdown or Store silent update (`WM_ENDSESSION` with `wParam != 0`), so
+///   Windows Restart Manager preserves the registration and auto-relaunches `daydial.exe --silent`.
+fn should_unregister_restart_on_destroy(has_restart_registration: bool, session_ending: bool) -> bool {
+    has_restart_registration && !session_ending
+}
+
+/// Registers the resident daemon with Win32 Restart Manager / WER so Microsoft Store silent
+/// updates and Windows Update reboots relaunch it silently in the system tray.
+fn register_daemon_restart(cmd_line: &str) -> Result<(), i32> {
+    let mut wide = to_wide_null(cmd_line);
+    if wide.len() > RESTART_MAX_CMD_LINE {
+        wide = to_wide_null("--silent");
+    }
+    // SAFETY:
+    // Operation: FFI call to `kernel32!RegisterApplicationRestart(pwz_commandline, dw_flags)`.
+    // Contract (Win32 `RegisterApplicationRestart` in `winbase.h`): `pwz_commandline` must be
+    // null or a valid pointer to a NUL-terminated UTF-16 string of at most
+    // `RESTART_MAX_CMD_LINE` (1024) `WCHAR`s, readable for the duration of the synchronous call;
+    // `dw_flags` must be a valid bitmask of `RESTART_NO_*` flags (`0` enables update/reboot/crash
+    // restarts).
+    // Premises:
+    // - `to_wide_null` always appends a trailing `0u16`, so `wide` is non-empty and NUL-terminated.
+    // - The runtime guard above enforces `wide.len() <= RESTART_MAX_CMD_LINE` (the fallback
+    //   `"--silent"` is 9 UTF-16 units including NUL).
+    // - `wide` is an owned local `Vec<u16>`, immutably alive across the synchronous call.
+    // - `RESTART_FLAGS_ALLOW_ALL` is `0u32`.
+    // Still holds: no code mutates, reallocates, or drops `wide` between the guard and call.
+    // Postcondition: Windows copies the command line internally before returning an `HRESULT`
+    // (`>= 0` indicates success); `wide` may be dropped immediately afterwards.
+    let hr = unsafe { RegisterApplicationRestart(wide.as_ptr(), RESTART_FLAGS_ALLOW_ALL) };
+    if hr >= 0 {
+        Ok(())
+    } else {
+        Err(hr)
+    }
+}
+
+/// Clears any prior `RegisterApplicationRestart` registration on intentional user quit.
+fn unregister_daemon_restart() -> Result<(), i32> {
+    // SAFETY:
+    // Operation: FFI call to `kernel32!UnregisterApplicationRestart()`.
+    // Contract (Win32 `UnregisterApplicationRestart` in `winbase.h`): takes zero parameters and
+    // has no pointer or lifetime preconditions; safe even if no registration is currently active.
+    // Premises: zero pointer arguments; ABI matches `HRESULT WINAPI (void)`.
+    // Still holds: unconditionally valid throughout process lifetime.
+    // Postcondition: clears process-wide Restart Manager registration if present; returns `HRESULT`.
+    let hr = unsafe { UnregisterApplicationRestart() };
+    if hr >= 0 {
+        Ok(())
+    } else {
+        Err(hr)
+    }
 }
 
 fn play_gentle_chime() {
@@ -669,6 +807,8 @@ struct DaemonState {
     portable: bool,
     demo: bool,
     no_ui: bool,
+    restart_args: Option<String>,
+    session_ending: bool,
     pos: (i32, i32),
     hovered: bool,
     tracking_mouse: bool,
@@ -2215,13 +2355,56 @@ unsafe extern "system" fn capsule_wndproc(
             });
             LRESULT(0)
         }
+        WM_QUERYENDSESSION => {
+            // Prepare safe state without blocking OS shutdown or Microsoft Store silent updates:
+            // trigger a non-blocking collector flush and refresh `RegisterApplicationRestart`
+            // (Windows' final synchronous window when `lParam` carries `ENDSESSION_CLOSEAPP`).
+            let _is_closeapp = is_restart_manager_closeapp(lparam);
+            let restart_args = with_daemon(|d| {
+                if let Some(c) = &d.collector {
+                    c.flush_now();
+                }
+                d.restart_args.clone()
+            })
+            .flatten();
+            if let Some(args) = restart_args {
+                let _ = register_daemon_restart(&args);
+            }
+            // Return TRUE (1) so Windows Update / Store silent updates and logoff proceed cleanly.
+            LRESULT(1)
+        }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                with_daemon(|d| {
-                    if let Some(c) = &d.collector {
-                        c.flush_now();
+                // Session or Store-update shutdown is confirmed: extract cleanup handles inside
+                // `with_daemon`, then flush/shut down the collector and destroy the window OUTSIDE
+                // the `DAEMON` `RefCell` borrow so synchronous `WM_DESTROY` never conflicts and
+                // active segments + `live_state.json` are committed before process exit.
+                // Keep `session_ending = true` so `WM_DESTROY` preserves `RegisterApplicationRestart`.
+                let collector = with_daemon(|d| {
+                    d.session_ending = true;
+                    d.destroy_tooltip_hwnd();
+                    d.renderer.release_surfaces();
+                    if let Some(mut t) = d.tray.take() {
+                        t.remove();
                     }
-                });
+                    d.collector.take()
+                })
+                .flatten();
+                if let Some(c) = collector {
+                    c.shutdown();
+                }
+                // SAFETY:
+                // Operation: Win32 `DestroyWindow(hwnd)` inside `WM_ENDSESSION`.
+                // Contract (Win32 `DestroyWindow`): `hwnd` must be a live window created on the
+                // calling thread; `DestroyWindow` synchronously dispatches `WM_DESTROY` to
+                // `capsule_wndproc` on this same thread.
+                // Premises: `hwnd` is the live daemon window passed into `capsule_wndproc` by
+                // Win32; all `DAEMON` `RefCell` borrows were released before this call.
+                // Still holds: no code re-borrowed `DAEMON` or destroyed `hwnd` before this call.
+                // Postcondition: destroys `hwnd`, runs `WM_DESTROY` (which stops all timers and
+                // posts `WM_QUIT` while keeping restart registration intact), and lets `run_daemon`
+                // exit cleanly with code 0 instead of being force-terminated mid-write.
+                let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
@@ -2235,16 +2418,24 @@ unsafe extern "system" fn capsule_wndproc(
             let _ = KillTimer(hwnd, TIMER_TOP_AUTO_HIDE);
             let _ = KillTimer(hwnd, TIMER_FOCUS_TICK);
             let _ = KillTimer(hwnd, TIMER_STARTUP_TRIM);
-            with_daemon(|d| {
+            let (collector, should_unreg) = with_daemon(|d| {
                 d.destroy_tooltip_hwnd();
                 d.renderer.release_surfaces();
                 if let Some(mut t) = d.tray.take() {
                     t.remove();
                 }
-                if let Some(c) = d.collector.take() {
-                    c.shutdown();
-                }
-            });
+                let collector = d.collector.take();
+                let should_unreg =
+                    should_unregister_restart_on_destroy(d.restart_args.is_some(), d.session_ending);
+                (collector, should_unreg)
+            })
+            .unwrap_or((None, false));
+            if let Some(c) = collector {
+                c.shutdown();
+            }
+            if should_unreg {
+                let _ = unregister_daemon_restart();
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -2404,6 +2595,11 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             .ok()
         };
 
+        let restart_args = build_restart_command_line(opts);
+        if let Some(args) = &restart_args {
+            let _ = register_daemon_restart(args);
+        }
+
         let state = DaemonState {
             hwnd,
             tooltip_hwnd: HWND::default(),
@@ -2430,6 +2626,8 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             portable: opts.portable,
             demo: opts.demo,
             no_ui: opts.no_ui,
+            restart_args,
+            session_ending: false,
             pos: (0, 0),
             hovered: false,
             tracking_mouse: false,
@@ -3287,5 +3485,301 @@ mod tests {
         assert!(saved.autostart);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn restart_command_line_builder_handles_silent_portable_spaces_overflow_and_ephemeral_modes() {
+        use std::path::PathBuf;
+        use crate::cli::{parse_args_from, RunMode};
+
+        // 1. Default resident daemon -> `--silent` and round-trips through CLI parser
+        let base = AppOptions::default();
+        let cmd = build_restart_command_line(&base).expect("resident daemon registers restart");
+        assert_eq!(cmd, "--silent");
+        let parsed = parse_args_from(cmd.split_whitespace());
+        assert_eq!(parsed.mode, RunMode::Daemon);
+        assert!(parsed.silent);
+        assert!(!parsed.portable);
+        assert!(parsed.data_dir.is_none());
+
+        // 2. Portable resident daemon -> preserves `--portable`
+        let mut portable = AppOptions::default();
+        portable.portable = true;
+        let cmd_p = build_restart_command_line(&portable).expect("portable daemon registers");
+        assert_eq!(cmd_p, "--silent --portable");
+        let parsed_p = parse_args_from(cmd_p.split_whitespace());
+        assert!(parsed_p.silent);
+        assert!(parsed_p.portable);
+
+        // 3. Explicit `--data-dir` with spaces & trailing backslash gets CommandLineToArgvW quoting
+        let mut with_dir = AppOptions::default();
+        with_dir.data_dir = Some(PathBuf::from(r"C:\Users\Alice\My Data\DayDial\"));
+        let cmd_d = build_restart_command_line(&with_dir).expect("data-dir daemon registers");
+        assert_eq!(cmd_d, r#"--silent --data-dir "C:\Users\Alice\My Data\DayDial\\""#);
+
+        // 4. Oversized `--data-dir` exceeding RESTART_MAX_CMD_LINE falls back cleanly to `--silent`
+        let mut oversized = AppOptions::default();
+        oversized.data_dir = Some(PathBuf::from("a".repeat(RESTART_MAX_CMD_LINE + 64)));
+        assert_eq!(build_restart_command_line(&oversized).as_deref(), Some("--silent"));
+        oversized.portable = true;
+        assert_eq!(
+            build_restart_command_line(&oversized).as_deref(),
+            Some("--silent --portable")
+        );
+
+        // 5. Ephemeral / demo / headless / multi-instance runs never register OS restart
+        for mut ephem in [AppOptions::default(), AppOptions::default(), AppOptions::default()] {
+            ephem.demo = true;
+            assert!(build_restart_command_line(&ephem).is_none());
+        }
+        let mut no_ui = AppOptions::default();
+        no_ui.no_ui = true;
+        assert!(build_restart_command_line(&no_ui).is_none());
+        let mut multi = AppOptions::default();
+        multi.allow_multiple = true;
+        assert!(build_restart_command_line(&multi).is_none());
+    }
+
+    #[test]
+    fn register_and_unregister_application_restart_succeeds_via_kernel32() {
+        register_daemon_restart("--silent").expect("RegisterApplicationRestart must succeed");
+        unregister_daemon_restart().expect("UnregisterApplicationRestart must succeed");
+    }
+
+    #[test]
+    fn session_end_policy_and_win32_query_endsession_lifecycle() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, UnregisterClassW};
+
+        assert!(should_unregister_restart_on_destroy(true, false));
+        assert!(!should_unregister_restart_on_destroy(true, true));
+        assert!(!should_unregister_restart_on_destroy(false, false));
+        assert!(!should_unregister_restart_on_destroy(false, true));
+        assert!(is_restart_manager_closeapp(LPARAM(ENDSESSION_CLOSEAPP as isize)));
+        assert!(!is_restart_manager_closeapp(LPARAM(0)));
+
+        #[derive(Default)]
+        struct SessionHarness {
+            has_restart: bool,
+            session_ending: bool,
+            flush_calls: u32,
+            restart_refresh_calls: u32,
+            tray_removed: u32,
+            collector_shutdown_calls: u32,
+            destroyed: bool,
+            unregistered_restart: bool,
+            has_tray: bool,
+            has_collector: bool,
+        }
+
+        thread_local! {
+            static SESSION_HARNESS: RefCell<SessionHarness> =
+                RefCell::new(SessionHarness::default());
+        }
+
+        // SAFETY: Registered solely on this test thread as a `WNDPROC` for our temporary
+        // off-screen window; all `SESSION_HARNESS` borrows are released before invoking
+        // `DestroyWindow` so synchronous `WM_DESTROY` re-entry cannot conflict.
+        unsafe extern "system" fn session_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_QUERYENDSESSION => {
+                    let should_refresh = SESSION_HARNESS.with(|cell| {
+                        let Ok(mut h) = cell.try_borrow_mut() else {
+                            return false;
+                        };
+                        if h.has_collector {
+                            h.flush_calls += 1;
+                        }
+                        h.has_restart
+                    });
+                    if should_refresh {
+                        SESSION_HARNESS.with(|cell| {
+                            if let Ok(mut h) = cell.try_borrow_mut() {
+                                h.restart_refresh_calls += 1;
+                            }
+                        });
+                    }
+                    LRESULT(1)
+                }
+                WM_ENDSESSION => {
+                    if wparam.0 != 0 {
+                        let take_collector = SESSION_HARNESS.with(|cell| {
+                            let Ok(mut h) = cell.try_borrow_mut() else {
+                                return false;
+                            };
+                            h.session_ending = true;
+                            if h.has_tray {
+                                h.has_tray = false;
+                                h.tray_removed += 1;
+                            }
+                            let c = h.has_collector;
+                            h.has_collector = false;
+                            c
+                        });
+                        if take_collector {
+                            SESSION_HARNESS.with(|cell| {
+                                if let Ok(mut h) = cell.try_borrow_mut() {
+                                    h.collector_shutdown_calls += 1;
+                                }
+                            });
+                        }
+                        // SAFETY: `hwnd` is our live off-screen test window on this thread and
+                        // `SESSION_HARNESS` is not borrowed.
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                WM_DESTROY => {
+                    SESSION_HARNESS.with(|cell| {
+                        if let Ok(mut h) = cell.try_borrow_mut() {
+                            h.destroyed = true;
+                            if h.has_tray {
+                                h.has_tray = false;
+                                h.tray_removed += 1;
+                            }
+                            if h.has_collector {
+                                h.has_collector = false;
+                                h.collector_shutdown_calls += 1;
+                            }
+                            if should_unregister_restart_on_destroy(
+                                h.has_restart,
+                                h.session_ending,
+                            ) {
+                                h.unregistered_restart = true;
+                            }
+                        }
+                    });
+                    LRESULT(0)
+                }
+                // SAFETY: Forwards unhandled messages verbatim with the live Win32 arguments.
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+
+        struct Guard {
+            hwnd: HWND,
+            hinst: HINSTANCE,
+            cls_wide: Vec<u16>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: Destroys our test window (if still alive) and unregisters its class
+                // on this same thread while `cls_wide` remains NUL-terminated.
+                unsafe {
+                    if !self.hwnd.0.is_null() {
+                        let _ = DestroyWindow(self.hwnd);
+                    }
+                    let _ = UnregisterClassW(PCWSTR(self.cls_wide.as_ptr()), self.hinst);
+                }
+            }
+        }
+
+        SESSION_HARNESS.with(|cell| {
+            *cell.borrow_mut() = SessionHarness {
+                has_restart: true,
+                has_tray: true,
+                has_collector: true,
+                ..Default::default()
+            };
+        });
+
+        let cls_name = format!("DayDialSessionEndTest_{}", std::process::id());
+        let cls_wide: Vec<u16> = cls_name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: Registers a unique off-screen test class and guards cleanup via RAII `Drop`.
+        let mut guard = unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).expect("module handle").into();
+            let cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(session_wndproc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(cls_wide.as_ptr()),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassExW(&cls), 0, "RegisterClassExW must succeed");
+            Guard {
+                hwnd: HWND::default(),
+                hinst,
+                cls_wide,
+            }
+        };
+        // SAFETY: Creates a 1×1 off-screen non-activating window owned by `guard`.
+        unsafe {
+            guard.hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(guard.cls_wide.as_ptr()),
+                w!(""),
+                WS_POPUP,
+                -32_000,
+                -32_000,
+                1,
+                1,
+                None,
+                None,
+                guard.hinst,
+                None,
+            )
+            .expect("CreateWindowExW must succeed");
+        }
+
+        // 1) WM_QUERYENDSESSION (Store silent update) -> returns TRUE (1), flushes, refreshes restart
+        // SAFETY: `guard.hwnd` is live on this thread.
+        let query_res = unsafe {
+            SendMessageW(
+                guard.hwnd,
+                WM_QUERYENDSESSION,
+                WPARAM(0),
+                LPARAM(ENDSESSION_CLOSEAPP as isize),
+            )
+        };
+        assert_eq!(query_res, LRESULT(1));
+        SESSION_HARNESS.with(|cell| {
+            let h = cell.borrow();
+            assert_eq!(h.flush_calls, 1);
+            assert_eq!(h.restart_refresh_calls, 1);
+            assert!(!h.destroyed);
+            assert!(h.has_collector);
+        });
+
+        // 2) Cancelled WM_ENDSESSION(FALSE) -> keeps daemon alive untouched
+        // SAFETY: `guard.hwnd` is live on this thread.
+        let cancel_res = unsafe { SendMessageW(guard.hwnd, WM_ENDSESSION, WPARAM(0), LPARAM(0)) };
+        assert_eq!(cancel_res, LRESULT(0));
+        SESSION_HARNESS.with(|cell| {
+            let h = cell.borrow();
+            assert!(!h.destroyed);
+            assert_eq!(h.collector_shutdown_calls, 0);
+            assert_eq!(h.tray_removed, 0);
+        });
+
+        // 3) Confirmed WM_ENDSESSION(TRUE, ENDSESSION_CLOSEAPP) -> shuts down once, removes tray,
+        //    destroys window cleanly, and preserves RegisterApplicationRestart for Store relaunch!
+        // SAFETY: `guard.hwnd` is live on this thread.
+        let end_res = unsafe {
+            SendMessageW(
+                guard.hwnd,
+                WM_ENDSESSION,
+                WPARAM(1),
+                LPARAM(ENDSESSION_CLOSEAPP as isize),
+            )
+        };
+        assert_eq!(end_res, LRESULT(0));
+        guard.hwnd = HWND::default();
+        SESSION_HARNESS.with(|cell| {
+            let h = cell.borrow();
+            assert!(h.destroyed);
+            assert_eq!(h.collector_shutdown_calls, 1);
+            assert_eq!(h.tray_removed, 1);
+            assert!(h.session_ending);
+            assert!(
+                !h.unregistered_restart,
+                "Store update / OS shutdown must preserve RegisterApplicationRestart"
+            );
+        });
     }
 }

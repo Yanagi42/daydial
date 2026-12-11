@@ -64,9 +64,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON,
     SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
-    WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
 };
 
@@ -1553,6 +1554,30 @@ unsafe extern "system" fn panel_wndproc(
             // SAFETY: `hwnd` is the live panel window; called strictly outside `PANEL` borrow
             // so `WM_PAINT` computes `offline_log_edit_rect` and shows/focuses the native `EDIT`.
             let _ = UpdateWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => {
+            // Never block OS shutdown or Microsoft Store silent updates; panel edits are already
+            // persisted immediately on commit and daemon owns activity buffering.
+            LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                let is_self_test = with_panel(|p| p.self_test).unwrap_or(false);
+                if !is_self_test {
+                    let _ = notify_daemon_panel_state(false);
+                }
+                // SAFETY:
+                // Operation: Win32 `DestroyWindow(hwnd)` inside `WM_ENDSESSION`.
+                // Contract (Win32 `DestroyWindow`): `hwnd` must be a live window created on the
+                // calling thread; `DestroyWindow` synchronously dispatches `WM_DESTROY`.
+                // Premises: `hwnd` is the live panel window passed into `panel_wndproc` by Win32,
+                // and no `PANEL` or `RULE_EDIT` `RefCell` borrow is active at this program point.
+                // Still holds: `with_panel` above released its borrow before returning.
+                // Postcondition: runs `WM_DESTROY` to stop timers and post `WM_QUIT`, letting the
+                // `--panel` subprocess exit cleanly during shutdown or Store silent update.
+                let _ = DestroyWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {

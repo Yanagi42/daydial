@@ -32,7 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GA_ROOT, GWLP_WNDPROC, MSG, OBJID_WINDOW,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DESTROY, WM_ENDSESSION,
-    WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_WTSSESSION_CHANGE, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
     WS_POPUP, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
     WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
 };
@@ -376,9 +377,15 @@ unsafe extern "system" fn pump_wnd_proc(
             }
             LRESULT(1)
         }
+        WM_QUERYENDSESSION => {
+            // Always permit OS shutdown / Store silent update promptly; the main daemon window
+            // coordinates collector flush and restart registration.
+            LRESULT(1)
+        }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                emit_from_tls(CollectorEvent::FlushNow, 0);
+                // Non-blocking fallback shutdown signal in case the pump window receives
+                // `WM_ENDSESSION` before the daemon window calls `CollectorHandle::shutdown`.
                 emit_from_tls(CollectorEvent::Shutdown, 0);
             }
             LRESULT(0)
