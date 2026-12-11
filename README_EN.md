@@ -63,7 +63,7 @@ daydial --panel --demo --allow-multiple
 
 | Single Binary | Resident Daemon RAM | Panel Close Reclaim | Static PE Imports |
 | :---: | :---: | :---: | :---: |
-| **`1.72 MiB`** | **`2.3 MB`** | **100% graphics RAM freed** | **0 Graphics / 0 Network DLLs** |
+| **`1.74 MiB`** | **`2.3 MB`** | **100% graphics RAM freed** | **0 Graphics / 0 Network DLLs** |
 
 <br />
 
