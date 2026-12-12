@@ -2,7 +2,7 @@
 //! optional `daydial-uia`, UWP unwrapping, 3-signal AFK, zero-plugin title parsing,
 //! 1.5s debounce / 5s anti-starvation / midnight split, and `daydial-core::storage` together.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -18,7 +18,7 @@ use daydial_core::model::{
     LiveCapsuleState, LiveState, RulesConfig, SegmentState,
 };
 use daydial_core::rules::{RuleEngine, SegmentClassification};
-use daydial_core::storage::{DataDir, DataStore};
+use daydial_core::storage::{is_uwp_host_exe_path, DataDir, DataStore};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
@@ -128,8 +128,10 @@ pub struct CollectorEngine {
     followup_checks: Vec<Duration>,
     /// Last HWND returned by `inspector.foreground_hwnd()` for zero-cost drift detection.
     last_polled_fg_hwnd: Option<RawHwnd>,
-    /// Bounded dedup set of lowercase `exe_basename`s already recorded to `cache/app_paths.json`.
-    recorded_app_paths: HashSet<String>,
+    /// Bounded cache mapping lowercase `exe_basename` -> last recorded full executable path
+    /// in `cache/app_paths.json` (detects auto-updater path changes like `app-1.26.0` -> `app-1.27.4`
+    /// while performing zero disk I/O when the path is unchanged).
+    recorded_app_paths: HashMap<String, String>,
     app_path_recorder: Option<Box<dyn FnMut(&str, &str) + Send>>,
     uia_trigger: Option<Box<dyn FnMut(RawHwnd, u64, String) + Send>>,
 }
@@ -161,33 +163,85 @@ impl CollectorEngine {
             recent_away_span: None,
             followup_checks: Vec::new(),
             last_polled_fg_hwnd: None,
-            recorded_app_paths: HashSet::new(),
+            recorded_app_paths: HashMap::new(),
             app_path_recorder: None,
             uia_trigger: None,
         }
     }
 
-    /// Pre-seeds known `exe_basename`s (e.g. from `cache/app_paths.json` at daemon startup)
-    /// so steady-state observation performs zero disk I/O for already-cached executables.
-    pub fn seed_recorded_app_paths<I: IntoIterator<Item = String>>(&mut self, keys: I) {
-        for key in keys {
-            if self.recorded_app_paths.len() >= RECORDED_APP_PATHS_CAP {
-                break;
-            }
+    /// Pre-seeds known `(exe_basename, full_path)` entries (e.g. from `cache/app_paths.json`
+    /// at daemon startup) so steady-state observation performs zero disk I/O unless an app's
+    /// executable path actually changes (such as Squirrel/MSIX version upgrades).
+    pub fn seed_recorded_app_paths<I: IntoIterator<Item = (String, String)>>(&mut self, entries: I) {
+        for (key, path) in entries {
             let norm = key.trim().to_ascii_lowercase();
-            if !norm.is_empty() {
-                self.recorded_app_paths.insert(norm);
+            let val = path.trim();
+            if norm.is_empty()
+                || val.is_empty()
+                || (norm != "applicationframehost.exe" && is_uwp_host_exe_path(val))
+            {
+                continue;
             }
+            if !self.recorded_app_paths.contains_key(&norm)
+                && self.recorded_app_paths.len() >= RECORDED_APP_PATHS_CAP
+            {
+                continue;
+            }
+            self.recorded_app_paths.insert(norm, val.to_string());
         }
     }
 
-    /// Attaches a lazy callback invoked at most once per unseen `exe_basename` when a real
+    /// Attaches a lazy callback invoked when an unseen `exe_basename` or a changed
     /// `ProcessResolution::FullPath` is observed (used to persist `cache/app_paths.json`).
     pub fn set_app_path_recorder<F>(&mut self, f: Option<F>)
     where
         F: FnMut(&str, &str) + Send + 'static,
     {
         self.app_path_recorder = f.map(|cb| Box::new(cb) as Box<dyn FnMut(&str, &str) + Send>);
+    }
+
+    fn record_app_path_if_changed(
+        recorded: &mut HashMap<String, String>,
+        recorder: &mut Option<Box<dyn FnMut(&str, &str) + Send>>,
+        info: &WindowInfo,
+    ) {
+        if info.uwp_unresolved || info.exe_basename.is_empty() {
+            return;
+        }
+        let ProcessResolution::FullPath(ref full_path) = info.resolution else {
+            return;
+        };
+        let exe_key = info.exe_basename.trim().to_ascii_lowercase();
+        let path_str = full_path.to_string_lossy();
+        let path_trimmed = path_str.trim();
+        if exe_key.is_empty()
+            || path_trimmed.is_empty()
+            || (exe_key != "applicationframehost.exe" && is_uwp_host_exe_path(path_trimmed))
+        {
+            return;
+        }
+        if let Some(prev) = recorded.get_mut(&exe_key) {
+            if prev.eq_ignore_ascii_case(path_trimmed) {
+                return;
+            }
+            prev.clear();
+            prev.push_str(path_trimmed);
+        } else if recorded.len() < RECORDED_APP_PATHS_CAP {
+            recorded.insert(exe_key, path_trimmed.to_string());
+        } else {
+            return;
+        }
+        if let Some(cb) = recorder.as_mut() {
+            cb(&info.exe_basename, path_trimmed);
+        }
+    }
+
+    fn maybe_record_app_path(&mut self, info: &WindowInfo) {
+        Self::record_app_path_if_changed(
+            &mut self.recorded_app_paths,
+            &mut self.app_path_recorder,
+            info,
+        );
     }
 
     pub fn today_date(&self) -> NaiveDate {
@@ -953,6 +1007,11 @@ impl CollectorEngine {
             if pend.info.uwp_unresolved || pend.info.class_name == "ApplicationFrameWindow" {
                 if let Some(fresh) = inspector.inspect(pend.hwnd) {
                     if !fresh.is_shell_chrome && !fresh.exe_basename.is_empty() {
+                        Self::record_app_path_if_changed(
+                            &mut self.recorded_app_paths,
+                            &mut self.app_path_recorder,
+                            &fresh,
+                        );
                         let cleaned = clean_title(&fresh.title);
                         let ctx = parse_window_context_cleaned(
                             &fresh.exe_basename,
@@ -975,6 +1034,11 @@ impl CollectorEngine {
             if act.uwp_unresolved {
                 if let Some(fresh) = inspector.inspect(act.hwnd) {
                     if !fresh.uwp_unresolved && !fresh.exe_basename.is_empty() {
+                        Self::record_app_path_if_changed(
+                            &mut self.recorded_app_paths,
+                            &mut self.app_path_recorder,
+                            &fresh,
+                        );
                         let cleaned = clean_title(&fresh.title);
                         let ctx = parse_window_context_cleaned(
                             &fresh.exe_basename,
@@ -1080,21 +1144,8 @@ impl CollectorEngine {
             return;
         }
 
-        // Lazy app exe path recording (at most once per unique exe -> 0 steady-state I/O)
-        if !info.exe_basename.is_empty() {
-            if let ProcessResolution::FullPath(ref full_path) = info.resolution {
-                let exe_key = info.exe_basename.trim().to_ascii_lowercase();
-                if !exe_key.is_empty()
-                    && self.recorded_app_paths.len() < RECORDED_APP_PATHS_CAP
-                    && self.recorded_app_paths.insert(exe_key)
-                {
-                    if let Some(recorder) = self.app_path_recorder.as_mut() {
-                        let path_str = full_path.to_string_lossy();
-                        recorder(&info.exe_basename, &path_str);
-                    }
-                }
-            }
-        }
+        // Lazy app exe path recording (0 steady-state I/O unless an app upgrades to a new path)
+        self.maybe_record_app_path(&info);
 
         let cleaned_title = clean_title(&info.title);
         let ctx = parse_window_context_cleaned(
@@ -1231,6 +1282,7 @@ impl CollectorEngine {
         if cand.info.uwp_unresolved || cand.info.class_name == "ApplicationFrameWindow" {
             if let Some(fresh) = inspector.inspect(cand.hwnd) {
                 if !fresh.is_shell_chrome && !fresh.exe_basename.is_empty() {
+                    self.maybe_record_app_path(&fresh);
                     let cleaned = clean_title(&fresh.title);
                     let ctx = parse_window_context_cleaned(
                         &fresh.exe_basename,
@@ -2313,14 +2365,16 @@ fn run_collector_worker(
     }
 
     // Lazy executable path cache (`cache/app_paths.json`) for crisp real Win32 app icons:
-    // pre-seed valid existing entries so steady-state tracking performs zero disk I/O.
+    // pre-seed valid `(exe, full_path)` entries so steady-state tracking performs zero disk I/O
+    // while immediately refreshing paths when auto-updating apps change version directories.
     let path_store = store.clone();
     engine.seed_recorded_app_paths(
         path_store
             .load_app_paths()
             .into_iter()
-            .filter(|(_, full_path)| std::path::Path::new(full_path).exists())
-            .map(|(exe, _)| exe),
+            .filter(|(_, full_path)| {
+                !is_uwp_host_exe_path(full_path) && std::path::Path::new(full_path).exists()
+            }),
     );
     engine.set_app_path_recorder(Some(move |exe: &str, full_path: &str| {
         if std::path::Path::new(full_path).exists() {
@@ -2533,7 +2587,6 @@ fn sync_uia_thread(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
     use chrono::{DateTime, Local, TimeZone};
@@ -3475,23 +3528,84 @@ mod tests {
         assert_eq!(entries[1], ("brave.exe".into(), "C:\\Apps\\brave.exe".into()));
         drop(entries);
 
-        // Pre-seeded exe must NEVER trigger recorder callback again (0 steady-state I/O)
+        // Pre-seeded exe with matching path must NEVER trigger recorder callback again (0 steady-state I/O)
         let mut engine2 = CollectorEngine::new(
             AppConfig::default(),
             RulesConfig::default(),
             clock.now_wall().date_naive(),
         );
-        engine2.seed_recorded_app_paths(vec!["CODE.EXE".to_string()]);
-        let rec2 = Arc::new(Mutex::new(Vec::<String>::new()));
+        engine2.seed_recorded_app_paths(vec![(
+            "CODE.EXE".to_string(),
+            "C:\\Apps\\Code.exe".to_string(),
+        )]);
+        let rec2 = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let rec2_bg = Arc::clone(&rec2);
-        engine2.set_app_path_recorder(Some(move |exe: &str, _path: &str| {
-            rec2_bg.lock().unwrap().push(exe.to_string());
+        engine2.set_app_path_recorder(Some(move |exe: &str, path: &str| {
+            rec2_bg.lock().unwrap().push((exe.to_string(), path.to_string()));
         }));
         engine2.handle_event(
             CollectorEvent::ForegroundChanged { hwnd: 1, at_mono: clock.now_mono() },
             &clock, &mut inspector, &mut probe, &mut sink,
         );
         assert!(rec2.lock().unwrap().is_empty());
+
+        // Auto-updated exe moving to a new versioned directory MUST update cache in-place
+        let mut engine3 = CollectorEngine::new(
+            AppConfig::default(),
+            RulesConfig::default(),
+            clock.now_wall().date_naive(),
+        );
+        engine3.seed_recorded_app_paths(vec![(
+            "gemini.exe".to_string(),
+            "C:\\Users\\dev\\AppData\\Local\\Google\\Gemini\\app-1.26.0\\Gemini.exe".to_string(),
+        )]);
+        let rec3 = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let rec3_bg = Arc::clone(&rec3);
+        engine3.set_app_path_recorder(Some(move |exe: &str, path: &str| {
+            rec3_bg.lock().unwrap().push((exe.to_string(), path.to_string()));
+        }));
+        let mut raw_gem = TestProcessInspector::default();
+        raw_gem.add_win(
+            3,
+            30,
+            "C:\\Users\\dev\\AppData\\Local\\Google\\Gemini\\app-1.27.4\\Gemini.exe",
+            "Gemini",
+            "Chrome_WidgetWin_1",
+        );
+        // Unresolved UWP window must never record `ApplicationFrameHost.exe`
+        raw_gem.add_win(
+            4,
+            40,
+            "C:\\Windows\\System32\\ApplicationFrameHost.exe",
+            "计算器",
+            "ApplicationFrameWindow",
+        );
+        let mut insp_gem = Win32WindowInspector::with_foreground_provider(raw_gem, || Some(3));
+        clock.advance_secs(2);
+        probe.last_input_tick = clock.tick_u32;
+        engine3.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 3, at_mono: clock.now_mono() },
+            &clock, &mut insp_gem, &mut probe, &mut sink,
+        );
+        clock.advance_secs(2);
+        probe.last_input_tick = clock.tick_u32;
+        engine3.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 3, at_mono: clock.now_mono() },
+            &clock, &mut insp_gem, &mut probe, &mut sink,
+        );
+        clock.advance_secs(2);
+        probe.last_input_tick = clock.tick_u32;
+        engine3.handle_event(
+            CollectorEvent::ForegroundChanged { hwnd: 4, at_mono: clock.now_mono() },
+            &clock, &mut insp_gem, &mut probe, &mut sink,
+        );
+        assert_eq!(
+            *rec3.lock().unwrap(),
+            vec![(
+                "gemini.exe".to_string(),
+                "C:\\Users\\dev\\AppData\\Local\\Google\\Gemini\\app-1.27.4\\Gemini.exe".to_string()
+            )]
+        );
     }
 
     #[test]
@@ -4076,14 +4190,17 @@ mod tests {
         let mut sink = MemorySink::default();
 
         let mut engine = CollectorEngine::new(cfg, rules, clock.now_wall().date_naive());
-        engine.seed_recorded_app_paths(["code.exe".to_string()]);
-        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        engine.seed_recorded_app_paths([(
+            "code.exe".to_string(),
+            "c:\\apps\\code.exe".to_string(),
+        )]);
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let rec_clone = Arc::clone(&recorded);
-        engine.set_app_path_recorder(Some(move |exe: &str, _path: &str| {
-            rec_clone.lock().unwrap().push(exe.to_string());
+        engine.set_app_path_recorder(Some(move |exe: &str, path: &str| {
+            rec_clone.lock().unwrap().push((exe.to_string(), path.to_string()));
         }));
 
-        // Mixed-case `Code.exe` matches pre-seeded `code.exe` -> 0 recorder writes
+        // Mixed-case `Code.exe` with same path (different casing) matches pre-seeded entry -> 0 recorder writes
         engine.handle_event(
             CollectorEvent::ForegroundChanged {
                 hwnd: 1,
@@ -4117,10 +4234,16 @@ mod tests {
             &mut probe,
             &mut sink,
         );
-        assert_eq!(*recorded.lock().unwrap(), vec!["Firefox.exe".to_string()]);
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![("Firefox.exe".to_string(), "C:\\Apps\\Firefox.exe".to_string())]
+        );
 
-        // Once RECORDED_APP_PATHS_CAP is reached, new unseen exes must not churn recorder I/O
-        engine.seed_recorded_app_paths((0..RECORDED_APP_PATHS_CAP).map(|i| format!("app{i}.exe")));
+        // Once RECORDED_APP_PATHS_CAP is reached, new unseen exes must not churn recorder I/O,
+        // while existing entries whose path changes (e.g. versioned auto-update) still update in-place.
+        engine.seed_recorded_app_paths(
+            (0..RECORDED_APP_PATHS_CAP).map(|i| (format!("app{i}.exe"), format!("C:\\Apps\\app{i}.exe"))),
+        );
         engine.handle_event(
             CollectorEvent::ForegroundChanged {
                 hwnd: 3,
@@ -4131,7 +4254,33 @@ mod tests {
             &mut probe,
             &mut sink,
         );
-        assert_eq!(*recorded.lock().unwrap(), vec!["Firefox.exe".to_string()]);
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![("Firefox.exe".to_string(), "C:\\Apps\\Firefox.exe".to_string())]
+        );
+
+        // Existing key `code.exe` seeded with stale path still refreshes even when at cap
+        engine.seed_recorded_app_paths([(
+            "code.exe".to_string(),
+            "C:\\Old\\Code.exe".to_string(),
+        )]);
+        engine.handle_event(
+            CollectorEvent::ForegroundChanged {
+                hwnd: 1,
+                at_mono: clock.now_mono() + Duration::from_secs(8),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                ("Firefox.exe".to_string(), "C:\\Apps\\Firefox.exe".to_string()),
+                ("Code.exe".to_string(), "C:\\Apps\\Code.exe".to_string()),
+            ]
+        );
     }
 
     #[test]

@@ -2852,7 +2852,7 @@ fn draw_apps_card(
         // Element 1: Crisp 18×18 Native Windows App Icon (or Swiss Monogram) — no cluttered left bar tick
         let disp_app = redactor.app_display_name(&app.display_name, None);
         let exe_key = app.app_exe.to_ascii_lowercase();
-        let full_path = if privacy_mode || app.domain.is_some() {
+        let full_path = if privacy_mode {
             None
         } else {
             app_paths.get(&exe_key).map(String::as_str)
@@ -3767,15 +3767,25 @@ mod tests {
         let fonts = Fonts::new(&factories).expect("fonts init");
         let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
 
-        // Seed a real Windows system exe icon path for one desktop app to exercise native 16x16 icon extraction
+        // Seed a real Windows system exe icon path for a browser-domain row to verify native icons
+        // render even when `app.domain.is_some()` (and stay strictly suppressed in privacy mode).
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
         let explorer = format!("{windir}\\explorer.exe");
-        if std::path::Path::new(&explorer).is_file() {
-            if let Some(first_app) = snap.day.apps.first() {
+        let seeded_browser_exe = if std::path::Path::new(&explorer).is_file() {
+            if let Some(browser_app) = snap.day.apps.iter().find(|a| a.domain.is_some()) {
                 snap.app_paths
-                    .insert(first_app.app_exe.to_ascii_lowercase(), explorer);
+                    .insert(browser_app.app_exe.to_ascii_lowercase(), explorer.clone());
+                Some(browser_app.app_exe.to_ascii_lowercase())
+            } else if let Some(first_app) = snap.day.apps.first() {
+                snap.app_paths
+                    .insert(first_app.app_exe.to_ascii_lowercase(), explorer.clone());
+                Some(first_app.app_exe.to_ascii_lowercase())
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         let mut snap_dark = snap.clone();
         snap_dark.config.theme = ThemeMode::Obsidian;
 
@@ -3803,6 +3813,28 @@ mod tests {
         // 2. Day mode Drag-Scrub Interval Measurement
         let mut vd = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
         render_shot(&factories, &fonts, &mut vd, &snap, 1040.0, 680.0, 144.0, "v1-day-icons-light.png");
+        if seeded_browser_exe.is_some() {
+            assert_eq!(
+                vd.icon_cache.len(),
+                1,
+                "browser-domain row with cached exe path should populate native icon cache"
+            );
+            let mut vd_priv = PanelView::new(DashboardTab::Today, ThemeMode::Paper, true);
+            render_shot(
+                &factories,
+                &fonts,
+                &mut vd_priv,
+                &snap,
+                1040.0,
+                680.0,
+                144.0,
+                "v1-day-icons-privacy.png",
+            );
+            assert!(
+                vd_priv.icon_cache.is_empty(),
+                "privacy mode must never extract or cache native exe icons"
+            );
+        }
         let rib = vd
             .ui
             .timeline_ribbon_rect

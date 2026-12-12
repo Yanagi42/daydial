@@ -31,6 +31,17 @@ use crate::rules::{
 
 const PERIOD_DETAIL_RETENTION_DAYS: i64 = 62;
 
+/// Returns `true` when `full_path` points to the Win32 UWP host binary `ApplicationFrameHost.exe`.
+#[inline]
+pub fn is_uwp_host_exe_path(full_path: &str) -> bool {
+    let base = full_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(full_path)
+        .trim();
+    base.eq_ignore_ascii_case("applicationframehost.exe")
+}
+
 /// Effective cache key combining `rules.rules_hash()` with deep-focus threshold settings.
 /// Keeps the exact legacy `rules_hash()` string for default thresholds (1500s / 90s) so
 /// existing on-disk `daily_summaries.json` caches remain warm across upgrades.
@@ -726,12 +737,22 @@ impl DataStore {
     }
 
     /// Load lazy executable path cache (`cache/app_paths.json`, mapping lowercase exe basename -> full path).
+    /// Filters out legacy poisoned entries where an unresolved UWP app recorded `ApplicationFrameHost.exe`.
     /// Returns an empty map if absent or malformed.
     pub fn load_app_paths(&self) -> BTreeMap<String, String> {
         let Ok(bytes) = fs::read(self.dir.app_paths_cache_path()) else {
             return BTreeMap::new();
         };
-        serde_json::from_slice(&bytes).unwrap_or_default()
+        let mut map: BTreeMap<String, String> = serde_json::from_slice(&bytes).unwrap_or_default();
+        map.retain(|k, v| {
+            let key = k.trim();
+            let val = v.trim();
+            !key.is_empty()
+                && !val.is_empty()
+                && (key.eq_ignore_ascii_case("applicationframehost.exe")
+                    || !is_uwp_host_exe_path(val))
+        });
+        map
     }
 
     /// Lazily record an observed executable full path in `cache/app_paths.json`
@@ -740,11 +761,17 @@ impl DataStore {
     pub fn record_app_path(&self, exe_basename: &str, full_path: &str) -> io::Result<bool> {
         let key = exe_basename.trim().to_ascii_lowercase();
         let val = full_path.trim();
-        if key.is_empty() || val.is_empty() {
+        if key.is_empty()
+            || val.is_empty()
+            || (key != "applicationframehost.exe" && is_uwp_host_exe_path(val))
+        {
             return Ok(false);
         }
         let mut map = self.load_app_paths();
-        if map.get(&key).map(String::as_str) == Some(val) {
+        if map
+            .get(&key)
+            .is_some_and(|prev| prev.eq_ignore_ascii_case(val))
+        {
             return Ok(false);
         }
         map.insert(key, val.to_string());
@@ -2551,6 +2578,19 @@ mod tests {
             snap.app_paths.get("code.exe").map(String::as_str),
             Some(vs_path2)
         );
+
+        // Unresolved UWP apps must never persist or expose `ApplicationFrameHost.exe`
+        assert!(!store
+            .record_app_path(
+                "calculatorapp.exe",
+                r"C:\Windows\System32\ApplicationFrameHost.exe",
+            )
+            .unwrap());
+        let poisoned = r#"{"calculatorapp.exe":"C:\\Windows\\System32\\ApplicationFrameHost.exe","code.exe":"D:\\Tools\\VSCode\\Code.exe"}"#;
+        std::fs::write(store.dir().app_paths_cache_path(), poisoned).unwrap();
+        let cleaned = store.load_app_paths();
+        assert!(!cleaned.contains_key("calculatorapp.exe"));
+        assert_eq!(cleaned.get("code.exe").map(String::as_str), Some(vs_path2));
         let week = snap.period_week.as_ref().expect("snapshot period_week");
         assert_eq!(week.scope, PeriodScope::Week);
         assert_eq!(week.active_secs, 3600);

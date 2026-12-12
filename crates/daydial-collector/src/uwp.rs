@@ -552,6 +552,7 @@ impl<P: ProcessInspector> WindowInspector for Win32WindowInspector<P> {
             // apply clean well-known Win10/11 title fallback while keeping `uwp_unresolved = true`
             // so `engine.rs` follow-up re-inspection (`300ms`/`1200ms`) upgrades to the true binary.
             if uwp_unresolved {
+                resolution = ProcessResolution::UnknownFallback;
                 if let Some((fallback_exe, fallback_name)) = resolve_uwp_by_title(&title) {
                     exe_basename = fallback_exe.to_string();
                     uwp_title_display = Some(fallback_name.to_string());

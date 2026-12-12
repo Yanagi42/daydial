@@ -1925,11 +1925,11 @@ impl AppIconCache {
     }
 
     fn normalize_key(app_exe: &str, full_path: Option<&str>) -> String {
-        let base = app_exe.trim().to_ascii_lowercase();
-        if !base.is_empty() {
-            base
+        let path = full_path.unwrap_or("").trim().to_ascii_lowercase();
+        if !path.is_empty() {
+            path
         } else {
-            full_path.unwrap_or("").trim().to_ascii_lowercase()
+            app_exe.trim().to_ascii_lowercase()
         }
     }
 
@@ -2055,8 +2055,9 @@ pub fn monogram_glyph_for(display_name: &str, app_exe: &str) -> String {
 }
 
 /// Renders a crisp native `16×16` Windows app icon from `cache` when `full_path` resolves to an
-/// existing `.exe`, or falls back cleanly to a Swiss geometric rounded-square monogram (for web
-/// domains, UWP apps, or deterministic `--demo` shots). Returns `true` if a native icon was drawn.
+/// existing `.exe` (including browser rows with parsed domains), or falls back cleanly to a Swiss
+/// geometric rounded-square monogram (for privacy mode, unresolved UWP apps, offline logs, or
+/// deterministic `--demo` shots). Returns `true` if a native icon was drawn.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_app_icon_or_monogram(
     rt: &ID2D1RenderTarget,
@@ -2202,6 +2203,7 @@ mod tests {
         let fonts = Fonts::new(&factories).expect("DirectWrite font discovery");
         let mut cache = AppIconCache::new();
         let mut drew_native = false;
+        let mut drew_stale_then_updated = false;
         let mut drew_fallback = true;
 
         let out = std::env::temp_dir().join(format!(
@@ -2223,6 +2225,30 @@ mod tests {
                     "Explorer",
                     t.cat_engineering,
                 );
+                // Stale auto-updated path fails first, then updated path for same exe must recover
+                let stale_drew = draw_app_icon_or_monogram(
+                    rt,
+                    df,
+                    t,
+                    &mut cache,
+                    rect_f(32.0, 24.0, 16.0, 16.0),
+                    "gemini.exe",
+                    Some(r"C:\NonExistent\app-1.26.0\Gemini.exe"),
+                    "Gemini",
+                    t.cat_research_web,
+                );
+                assert!(!stale_drew, "missing exe path must fall back to monogram");
+                drew_stale_then_updated = draw_app_icon_or_monogram(
+                    rt,
+                    df,
+                    t,
+                    &mut cache,
+                    rect_f(32.0, 24.0, 16.0, 16.0),
+                    "gemini.exe",
+                    Some(&real_exe),
+                    "Gemini",
+                    t.cat_research_web,
+                );
                 drew_fallback = draw_app_icon_or_monogram(
                     rt,
                     df,
@@ -2240,8 +2266,16 @@ mod tests {
         let _ = std::fs::remove_file(&out);
 
         assert!(drew_native, "expected real native Windows icon for system exe");
+        assert!(
+            drew_stale_then_updated,
+            "updated exe path must bypass stale failed cache entry for the same app_exe"
+        );
         assert!(!drew_fallback, "expected monogram fallback when full_path is None");
-        assert_eq!(cache.len(), 1, "only real-path lookup should occupy pixel cache");
+        assert_eq!(
+            cache.len(),
+            2,
+            "distinct normalized full_paths (stale + real) should each occupy one pixel cache entry"
+        );
         cache.clear();
         assert!(cache.is_empty());
     }

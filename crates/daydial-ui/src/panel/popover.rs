@@ -1026,7 +1026,7 @@ fn render_popover_apps(
 
         let disp_app = redactor.app_display_name(&app.display_name, None);
         let exe_key = app.app_exe.to_ascii_lowercase();
-        let full_path = if privacy_mode || app.domain.is_some() {
+        let full_path = if privacy_mode {
             None
         } else {
             snapshot.app_paths.get(&exe_key).map(String::as_str)
@@ -1402,7 +1402,20 @@ mod tests {
         let factories = D2DFactories::new().expect("d2d factories");
         let fonts = Fonts::new(&factories).expect("fonts");
         let date = default_demo_date();
-        let snap = build_demo_snapshot(date, ThemeMode::Paper, false);
+        let mut snap = build_demo_snapshot(date, ThemeMode::Paper, false);
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let explorer = format!("{windir}\\explorer.exe");
+        let seeded_browser = if std::path::Path::new(&explorer).is_file() {
+            if let Some(browser_app) = snap.day.apps.iter().find(|a| a.domain.is_some()) {
+                snap.app_paths
+                    .insert(browser_app.app_exe.to_ascii_lowercase(), explorer);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let snap_dark = build_demo_snapshot(date, ThemeMode::Obsidian, false);
         let mut empty = DashboardSnapshot::default();
         empty.date = date.format("%Y-%m-%d").to_string();
@@ -1418,6 +1431,23 @@ mod tests {
         })
         .expect("popover light render");
         assert!(std::fs::metadata(&p_light).unwrap().len() > 3000);
+        if seeded_browser {
+            assert_eq!(
+                pv.icon_cache.len(),
+                1,
+                "popover browser-domain row should render native browser icon when not in privacy mode"
+            );
+            let mut pv_priv = PanelView::new_popover(ThemeMode::Paper, true);
+            let p_priv = dir.join("pop_priv.png");
+            render_offscreen_png(&factories, 416, 544, 96.0, &p_priv, |rt| {
+                pv_priv.render_to_target(&factories, rt, &fonts, POPOVER_W_DIP, POPOVER_H_DIP, &snap);
+            })
+            .expect("popover privacy render");
+            assert!(
+                pv_priv.icon_cache.is_empty(),
+                "popover privacy mode must suppress native exe icon extraction"
+            );
+        }
 
         // Switch to Projects tab inside popover and verify click routing
         assert_eq!(
