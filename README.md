@@ -162,7 +162,7 @@ DayDial 面向希望安静后台记录、按需打开复盘或写周报的 Windo
 
 离线边界直接由代码和构建门禁兜底：`Cargo.lock` 和 PE 静态导入表都不含任何网络库（无 `ws2_32.dll`、`winhttp.dll`、`wininet.dll`），每次单元测试、GitHub Actions CI 和 `--self-test` 都会自动核查。所有数据以纯文本按天存在 `%LOCALAPPDATA%\DayDial`（便携模式在 `./data`）：原始活动追加在 `events/YYYY-MM-DD.jsonl`，离线补录与单段备注追加在 `annotations/YYYY-MM-DD.jsonl`，崩溃诊断本地滚动写在 `crash.log`（上限 `64 KiB`）。关闭「记录窗口标题」后，标题只在内存里做项目识别，落盘自动置空。
 
-每个官方 Release 都附带 `SHA256SUMS.txt` 与 GitHub 构建溯源证明（`gh attestation verify`），校验步骤与漏洞上报渠道见 [SECURITY.md](SECURITY.md)。
+每个官方 Release 都附带 `SHA256SUMS.txt` 与 GitHub 构建溯源证明（`gh attestation verify`），隐私边界见 [PRIVACY.md](PRIVACY.md)，校验步骤与漏洞上报渠道见 [SECURITY.md](SECURITY.md)。
 
 <br />
 

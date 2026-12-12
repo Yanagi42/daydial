@@ -4,8 +4,9 @@
 .DESCRIPTION
     Builds `daydial.exe` (`cargo build --release --locked`, unless `-SkipBuild`), audits PE static
     DLL isolation and binary size, stages the complete MSIX layout under `target\msix\stage\`,
-    validates `AppxManifest.xml` (schema structure, `runFullTrust`, `uap5:AppExecutionAlias`,
-    version alignment) and every PNG asset's magic header + exact pixel dimensions.
+    validates `AppxManifest.xml` (schema structure, `runFullTrust`, `desktop:StartupTask`,
+    `uap5:AppExecutionAlias`, version alignment), verifies `PRIVACY.md` is present, and checks
+    every PNG asset's magic header + exact pixel dimensions.
 
     If Windows SDK `makeappx.exe` is installed on this machine, generates `resources.pri` (when
     `makepri.exe` is also present) and packs an unsigned `.msix` into `target\msix\` and validates
@@ -129,6 +130,8 @@ $nsm = New-Object System.Xml.XmlNamespaceManager($xmlDoc.NameTable)
 $nsm.AddNamespace('m', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
 $nsm.AddNamespace('uap', 'http://schemas.microsoft.com/appx/manifest/uap/windows10')
 $nsm.AddNamespace('uap5', 'http://schemas.microsoft.com/appx/manifest/uap/windows10/5')
+$nsm.AddNamespace('uap10', 'http://schemas.microsoft.com/appx/manifest/uap/windows10/10')
+$nsm.AddNamespace('desktop', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10')
 $nsm.AddNamespace('rescap', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities')
 
 $identityNode = $xmlDoc.SelectSingleNode('/m:Package/m:Identity', $nsm)
@@ -164,6 +167,8 @@ $vNsm = New-Object System.Xml.XmlNamespaceManager($vXml.NameTable)
 $vNsm.AddNamespace('m', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
 $vNsm.AddNamespace('uap', 'http://schemas.microsoft.com/appx/manifest/uap/windows10')
 $vNsm.AddNamespace('uap5', 'http://schemas.microsoft.com/appx/manifest/uap/windows10/5')
+$vNsm.AddNamespace('uap10', 'http://schemas.microsoft.com/appx/manifest/uap/windows10/10')
+$vNsm.AddNamespace('desktop', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10')
 $vNsm.AddNamespace('rescap', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities')
 
 $id = $vXml.SelectSingleNode('/m:Package/m:Identity', $vNsm)
@@ -201,12 +206,42 @@ if (-not $fullTrustCap) {
     throw 'AppxManifest.xml missing <rescap:Capability Name="runFullTrust" />.'
 }
 
+$tdfNode = $vXml.SelectSingleNode('/m:Package/m:Dependencies/m:TargetDeviceFamily[@Name="Windows.Desktop"]', $vNsm)
+if (-not $tdfNode) {
+    throw 'AppxManifest.xml missing TargetDeviceFamily Name="Windows.Desktop".'
+}
+$minVer = [version]$tdfNode.GetAttribute('MinVersion')
+if ($minVer -lt [version]'10.0.19041.0') {
+    throw "TargetDeviceFamily MinVersion '$minVer' must be >= 10.0.19041.0 for uap10:Parameters."
+}
+
+$startupExt = $vXml.SelectSingleNode(
+    '/m:Package/m:Applications/m:Application/m:Extensions/desktop:Extension[@Category="windows.startupTask"]',
+    $vNsm
+)
+if (-not $startupExt) {
+    throw 'AppxManifest.xml missing desktop:Extension[@Category="windows.startupTask"].'
+}
+$startupParams = $startupExt.GetAttribute('Parameters', 'http://schemas.microsoft.com/appx/manifest/uap/windows10/10')
+if ($startupParams -ne '--silent') {
+    throw "desktop:Extension windows.startupTask must declare uap10:Parameters='--silent', got '$startupParams'."
+}
+$startupTask = $startupExt.SelectSingleNode('desktop:StartupTask[@TaskId="DayDialStartup"]', $vNsm)
+if (-not $startupTask) {
+    throw 'AppxManifest.xml missing desktop:StartupTask[@TaskId="DayDialStartup"].'
+}
+
 $aliasNode = $vXml.SelectSingleNode(
     '/m:Package/m:Applications/m:Application/m:Extensions/uap5:Extension[@Category="windows.appExecutionAlias"]/uap5:AppExecutionAlias/uap5:ExecutionAlias[@Alias="daydial.exe"]',
     $vNsm
 )
 if (-not $aliasNode) {
     throw 'AppxManifest.xml missing uap5:AppExecutionAlias for daydial.exe.'
+}
+
+$privacyPolicy = Join-Path $RepoRoot 'PRIVACY.md'
+if (-not (Test-Path $privacyPolicy)) {
+    throw "Missing Store privacy policy document: $privacyPolicy"
 }
 
 function Test-PngAsset {
@@ -271,7 +306,7 @@ foreach ($ref in $logoRefs) {
     }
 }
 
-Write-Host "      Manifest & assets validation: PASS ($($expectedAssets.Count) PNGs verified, runFullTrust + appExecutionAlias OK)" -ForegroundColor Green
+Write-Host "      Manifest & assets validation: PASS ($($expectedAssets.Count) PNGs verified, runFullTrust + StartupTask + appExecutionAlias + PRIVACY.md OK)" -ForegroundColor Green
 if ($idPub -match 'REPLACE_WITH_PARTNER_CENTER') {
     Write-Host '      [NOTE] Placeholder Publisher is active (fine for offline/local verification; override before Partner Center upload).' -ForegroundColor Yellow
 }

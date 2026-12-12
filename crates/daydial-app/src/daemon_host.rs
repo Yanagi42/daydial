@@ -25,10 +25,11 @@ use daydial_ui::capsule::{
 use daydial_ui::platform::{
     clamp_pos_to_monitor_work, compact_heap_and_trim_working_set, compute_dock_pos,
     compute_top_peek_pos, copy_text_to_clipboard, dpi_for_point, enable_dpi_awareness,
-    get_monitors, is_autostart_enabled, is_pill_top_docked, monitor_index_and_desc_for_point,
-    monitor_index_and_desc_for_point_in_list, monitor_work_center, open_folder_in_explorer,
+    get_monitors, is_autostart_enabled, is_packaged_msix, is_pill_top_docked,
+    monitor_index_and_desc_for_point, monitor_index_and_desc_for_point_in_list,
+    monitor_work_center, open_external_url, open_folder_in_explorer,
     reclamp_capsule_to_monitor_with_index, register_taskbar_created_msg, set_autostart_enabled,
-    to_wide_null, MonitorDesc, TrayIcon,
+    to_wide_null, MonitorDesc, TrayIcon, GITHUB_REPO_URL, WINDOWS_STARTUP_APPS_URI,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -905,6 +906,42 @@ fn toggle_daemon_autostart_if_allowed(
     }
 }
 
+/// Outcome of handling `CapsuleAction::ToggleAutostart` across demo, MSIX, and unpackaged builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonAutostartOutcome {
+    DemoPreview,
+    OpenedStoreStartupSettings,
+    RegistryUpdated,
+    Unchanged,
+}
+
+/// Routes daemon autostart toggle:
+/// - `--demo`: flips in-memory preview flag only (zero OS/disk writes)
+/// - MSIX Store package: opens `ms-settings:startupapps` (zero `HKCU\...\Run` writes)
+/// - Standalone unpackaged build: toggles `HKCU\...\Run` and signals config broadcast
+fn handle_daemon_autostart_toggle(
+    demo: bool,
+    packaged_msix: bool,
+    config: &mut AppConfig,
+    read_autostart: impl FnOnce() -> bool,
+    write_autostart: impl FnOnce(bool) -> bool,
+    open_startup_settings: impl FnOnce(&str) -> bool,
+) -> DaemonAutostartOutcome {
+    if demo {
+        config.autostart = !config.autostart;
+        return DaemonAutostartOutcome::DemoPreview;
+    }
+    if packaged_msix {
+        let _ = open_startup_settings(WINDOWS_STARTUP_APPS_URI);
+        return DaemonAutostartOutcome::OpenedStoreStartupSettings;
+    }
+    if toggle_daemon_autostart_if_allowed(false, config, read_autostart, write_autostart) {
+        DaemonAutostartOutcome::RegistryUpdated
+    } else {
+        DaemonAutostartOutcome::Unchanged
+    }
+}
+
 /// Runs the native context menu strictly OUTSIDE the `DAEMON` `RefCell` borrow so
 /// re-entrant Win32 messages (`WM_TIMER`, `WM_APP_COLLECTOR_EVENT`, `WM_MOUSEMOVE`)
 /// arriving inside `TrackPopupMenu`'s modal loop can never panic across FFI.
@@ -932,6 +969,7 @@ fn show_context_menu_outside_borrow() {
                 } else {
                     is_autostart_enabled()
                 },
+                is_packaged_msix: !d.demo && is_packaged_msix(),
                 paused: d.capsule.tracking_paused,
                 pause_remaining_secs: pause_rem,
                 timer_phase: d.focus_timer.phase,
@@ -1667,12 +1705,15 @@ impl DaemonState {
                 self.sync_visibility_and_topmost();
             }
             CapsuleAction::ToggleAutostart => {
-                if toggle_daemon_autostart_if_allowed(
+                if handle_daemon_autostart_toggle(
                     self.demo,
+                    is_packaged_msix(),
                     &mut self.config,
                     is_autostart_enabled,
                     set_autostart_enabled,
-                ) {
+                    open_external_url,
+                ) == DaemonAutostartOutcome::RegistryUpdated
+                {
                     self.save_config_and_broadcast();
                 }
             }
@@ -1747,6 +1788,9 @@ impl DaemonState {
                     let _ = self.store.ensure_dirs();
                 }
                 open_folder_in_explorer(&self.store.dir().root);
+            }
+            CapsuleAction::OpenGithubRepo => {
+                let _ = open_external_url(GITHUB_REPO_URL);
             }
             CapsuleAction::Quit => unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -3781,5 +3825,51 @@ mod tests {
                 "Store update / OS shutdown must preserve RegisterApplicationRestart"
             );
         });
+    }
+
+    #[test]
+    fn msix_daemon_autostart_opens_windows_startup_settings_without_touching_registry() {
+        let mut cfg = AppConfig::default();
+        let mut reg_read = false;
+        let mut reg_written = false;
+        let mut opened_uri: Option<String> = None;
+
+        let outcome = handle_daemon_autostart_toggle(
+            false,
+            true,
+            &mut cfg,
+            || {
+                reg_read = true;
+                false
+            },
+            |_| {
+                reg_written = true;
+                true
+            },
+            |uri| {
+                opened_uri = Some(uri.to_string());
+                true
+            },
+        );
+        assert_eq!(outcome, DaemonAutostartOutcome::OpenedStoreStartupSettings);
+        assert!(!reg_read && !reg_written, "MSIX must never touch HKCU Run");
+        assert_eq!(opened_uri.as_deref(), Some(WINDOWS_STARTUP_APPS_URI));
+
+        // Unpackaged build still updates HKCU Run normally
+        let mut reg_written_unpackaged = false;
+        let outcome_unpackaged = handle_daemon_autostart_toggle(
+            false,
+            false,
+            &mut cfg,
+            || false,
+            |next| {
+                reg_written_unpackaged = next;
+                true
+            },
+            |_| unreachable!("unpackaged build should not open ms-settings"),
+        );
+        assert_eq!(outcome_unpackaged, DaemonAutostartOutcome::RegistryUpdated);
+        assert!(reg_written_unpackaged);
+        assert!(cfg.autostart);
     }
 }

@@ -720,7 +720,7 @@ fn draw_calm_preferences(
     hits.push(adv_r, HitId::SettingsAdvancedMode(true));
 
     // --- Card 1: 采集与隐私 ---
-    let c1_y = hy + 34.0;
+    let c1_y = hy + 32.0;
     let c1_h = 198.0;
     let c1 = rect_f(x0, c1_y, col_w, c1_h);
     draw_card(rt, c1, 12.0, theme);
@@ -802,7 +802,7 @@ fn draw_calm_preferences(
     }
 
     // --- Card 2: 桌面浮条与提醒 ---
-    let c2_y = c1.bottom + 14.0;
+    let c2_y = c1.bottom + 12.0;
     let c2_h = 152.0;
     let c2 = rect_f(x0, c2_y, col_w, c2_h);
     draw_card(rt, c2, 12.0, theme);
@@ -862,8 +862,8 @@ fn draw_calm_preferences(
     hits.push(sw_tmp, HitId::SettingsToggleTempSurface);
 
     // --- Card 3: 规则、分类与本地数据（收进次级钻取入口）---
-    let c3_y = c2.bottom + 14.0;
-    let c3_h = (body.bottom - c3_y).clamp(104.0, 112.0);
+    let c3_y = c2.bottom + 12.0;
+    let c3_h = (body.bottom - c3_y - 34.0).clamp(104.0, 108.0);
     let c3 = rect_f(x0, c3_y, col_w, c3_h);
     draw_card(rt, c3, 12.0, theme);
 
@@ -922,6 +922,49 @@ fn draw_calm_preferences(
         if ui.is_hovered(&row_b) { theme.accent } else { theme.sub },
     );
     hits.push(row_b, HitId::OpenDataDir);
+
+    // --- Quiet Open-Source Colophon Footer (Store-compliant informational links via ShellExecuteW) ---
+    let foot_y = c3.bottom + 10.0;
+    let foot_h = 24.0;
+    let issues_w = 72.0;
+    let repo_w = 96.0;
+    let issues_r = rect_f(x0 + col_w - issues_w, foot_y, issues_w, foot_h);
+    let repo_r = rect_f(issues_r.left - 8.0 - repo_w, foot_y, repo_w, foot_h);
+    let meta_w = (repo_r.left - 12.0 - (x0 + 4.0)).max(120.0);
+    let meta_txt = format!("DayDial v{} · MIT 开源 · 本地零联网", env!("CARGO_PKG_VERSION"));
+    draw_text(
+        rt,
+        &meta_txt,
+        &fonts.ui_micro,
+        rect_f(x0 + 4.0, foot_y + 4.0, meta_w, 16.0),
+        theme.muted,
+    );
+
+    let repo_hov = ui.is_hovered(&repo_r);
+    if repo_hov {
+        fill_round_rect(rt, repo_r, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "GitHub 开源 ›",
+        &fonts.ui_small_right,
+        rect_f(repo_r.left, repo_r.top, repo_w - 4.0, foot_h),
+        if repo_hov { theme.accent } else { theme.sub },
+    );
+    hits.push(repo_r, HitId::OpenGithubRepo);
+
+    let issues_hov = ui.is_hovered(&issues_r);
+    if issues_hov {
+        fill_round_rect(rt, issues_r, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "问题反馈 ›",
+        &fonts.ui_small_right,
+        rect_f(issues_r.left, issues_r.top, issues_w - 4.0, foot_h),
+        if issues_hov { theme.accent } else { theme.sub },
+    );
+    hits.push(issues_r, HitId::OpenGithubIssues);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3153,6 +3196,8 @@ pub fn handle_click_with_privacy(
             PanelAction::None
         }
         HitId::OpenDataDir => PanelAction::OpenDataDir,
+        HitId::OpenGithubRepo => PanelAction::OpenGithubRepo,
+        HitId::OpenGithubIssues => PanelAction::OpenGithubIssues,
         HitId::RuleFilterCat(cat) => {
             ui.rule_cat_filter = *cat;
             ui.rule_distraction_only = false;
@@ -4205,5 +4250,19 @@ mod tests {
         // Never embeds any user-specific path or username
         assert!(!hint.contains("C:\\"));
         assert!(!hint.contains("Users"));
+    }
+
+    #[test]
+    fn preferences_open_source_links_dispatch_to_shell_actions() {
+        let snap = DashboardSnapshot::default();
+        let mut ui = PanelUiState::default();
+        assert_eq!(
+            handle_click_with_privacy(&HitId::OpenGithubRepo, &snap, false, &mut ui),
+            PanelAction::OpenGithubRepo
+        );
+        assert_eq!(
+            handle_click_with_privacy(&HitId::OpenGithubIssues, &snap, true, &mut ui),
+            PanelAction::OpenGithubIssues
+        );
     }
 }

@@ -1044,9 +1044,7 @@ fn draw_ready_empty_card(
 
     // Autostart Row
     let auto_y = hb_r.bottom + 14.0;
-    let sw_w = 36.0;
-    let sw_h = 18.0;
-    let sw_r = rect_f(lx + inner_w - sw_w - 4.0, auto_y + 9.0, sw_w, sw_h);
+    let is_msix = !snapshot.is_demo && crate::platform::is_packaged_msix();
     draw_text(
         rt,
         "开机自动启动",
@@ -1054,21 +1052,48 @@ fn draw_ready_empty_card(
         rect_f(lx + 4.0, auto_y + 8.0, 120.0, 20.0),
         theme.text,
     );
-    draw_text(
-        rt,
-        "静默驻留系统托盘，随时点开复盘",
-        &fonts.ui_micro,
-        rect_f(lx + 108.0, auto_y + 9.0, (sw_r.left - 12.0 - (lx + 108.0)).max(80.0), 18.0),
-        theme.muted,
-    );
-    draw_toggle_switch(
-        rt,
-        sw_r,
-        snapshot.config.autostart,
-        ui.is_hovered(&sw_r),
-        theme,
-    );
-    hits.push(sw_r, HitId::EmptyToggleAutostart);
+    if is_msix {
+        let btn_w = 104.0;
+        let btn_r = rect_f(lx + inner_w - btn_w - 4.0, auto_y + 6.0, btn_w, 24.0);
+        let btn_hov = ui.is_hovered(&btn_r);
+        draw_text(
+            rt,
+            "商店版在 Windows「启动应用」中管理",
+            &fonts.ui_micro,
+            rect_f(lx + 108.0, auto_y + 9.0, (btn_r.left - 10.0 - (lx + 108.0)).max(80.0), 18.0),
+            theme.muted,
+        );
+        if btn_hov {
+            fill_round_rect(rt, btn_r, 6.0, theme.hover);
+        }
+        draw_text(
+            rt,
+            "前往启动设置 ›",
+            &fonts.ui_small_right,
+            rect_f(btn_r.left, btn_r.top, btn_w - 4.0, 24.0),
+            if btn_hov { theme.accent } else { theme.sub },
+        );
+        hits.push(btn_r, HitId::EmptyToggleAutostart);
+    } else {
+        let sw_w = 36.0;
+        let sw_h = 18.0;
+        let sw_r = rect_f(lx + inner_w - sw_w - 4.0, auto_y + 9.0, sw_w, sw_h);
+        draw_text(
+            rt,
+            "静默驻留系统托盘，随时点开复盘",
+            &fonts.ui_micro,
+            rect_f(lx + 108.0, auto_y + 9.0, (sw_r.left - 12.0 - (lx + 108.0)).max(80.0), 18.0),
+            theme.muted,
+        );
+        draw_toggle_switch(
+            rt,
+            sw_r,
+            snapshot.config.autostart,
+            ui.is_hovered(&sw_r),
+            theme,
+        );
+        hits.push(sw_r, HitId::EmptyToggleAutostart);
+    }
 
     // Quiet 3-keycap hint footer
     let foot_y = r.bottom - 38.0;

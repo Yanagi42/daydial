@@ -68,6 +68,7 @@ const CMD_FOCUS_STOP: u32 = 2045;
 const CMD_SNOOZE_NUDGE: u32 = 2046;
 const CMD_DISPLAY_GOAL: u32 = 2047;
 const CMD_DISPLAY_ACTIVITY: u32 = 2048;
+const CMD_OPEN_GITHUB: u32 = 2049;
 const CMD_QUIT: u32 = 2099;
 
 /// Actions returned from the capsule/tray right-click context menu.
@@ -95,6 +96,7 @@ pub enum CapsuleAction {
     StopFocusTimer,
     SnoozeNudge,
     OpenDataDir,
+    OpenGithubRepo,
     Quit,
 }
 
@@ -104,6 +106,7 @@ pub struct ContextMenuState {
     pub theme_mode: ThemeMode,
     pub privacy_mode: bool,
     pub autostart: bool,
+    pub is_packaged_msix: bool,
     pub paused: bool,
     pub pause_remaining_secs: Option<u32>,
     pub timer_phase: FocusTimerPhase,
@@ -2290,6 +2293,7 @@ impl CapsuleRenderer {
                 theme_mode,
                 privacy_mode,
                 autostart,
+                is_packaged_msix: false,
                 paused,
                 pause_remaining_secs,
                 timer_phase: FocusTimerPhase::Idle,
@@ -2507,13 +2511,23 @@ impl CapsuleRenderer {
                     "常驻桌面浮条"
                 },
             );
-            append_item(
-                menu,
-                MF_STRING | if ms.autostart { MF_CHECKED } else { MF_UNCHECKED },
-                CMD_TOGGLE_AUTOSTART as usize,
-                "开机静默自启",
-            );
+            if ms.is_packaged_msix {
+                append_item(
+                    menu,
+                    MF_STRING,
+                    CMD_TOGGLE_AUTOSTART as usize,
+                    "开机自启（Windows 启动设置）",
+                );
+            } else {
+                append_item(
+                    menu,
+                    MF_STRING | if ms.autostart { MF_CHECKED } else { MF_UNCHECKED },
+                    CMD_TOGGLE_AUTOSTART as usize,
+                    "开机静默自启",
+                );
+            }
             append_item(menu, MF_STRING, CMD_OPEN_DATA_DIR as usize, "打开本地数据目录");
+            append_item(menu, MF_STRING, CMD_OPEN_GITHUB as usize, "开源主页 (GitHub)");
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append_item(menu, MF_STRING, CMD_QUIT as usize, "退出 DayDial");
 
@@ -2560,6 +2574,7 @@ impl CapsuleRenderer {
                     Some(CapsuleAction::SetDisplayMode(CapsuleDisplayMode::CurrentActivity))
                 }
                 CMD_OPEN_DATA_DIR => Some(CapsuleAction::OpenDataDir),
+                CMD_OPEN_GITHUB => Some(CapsuleAction::OpenGithubRepo),
                 CMD_QUIT => Some(CapsuleAction::Quit),
                 x if (CMD_DOCK_BASE..CMD_DOCK_BASE + DockAnchor::ALL.len() as u32).contains(&x) => {
                     Some(CapsuleAction::SetDock(DockAnchor::ALL[(x - CMD_DOCK_BASE) as usize]))

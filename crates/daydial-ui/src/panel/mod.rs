@@ -124,6 +124,8 @@ pub enum PanelAction {
     ShowToast(String),
     StartFocusTimer(u32),
     OpenDataDir,
+    OpenGithubRepo,
+    OpenGithubIssues,
     SwitchToDemo,
     ToggleAutostart,
     OpenDemo,

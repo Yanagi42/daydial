@@ -310,6 +310,8 @@ pub enum HitId {
     SettingsToggleTempSurface,
     StartFocusTimer(u32),
     OpenDataDir,
+    OpenGithubRepo,
+    OpenGithubIssues,
     RuleFilterCat(Option<Category>),
     RuleFilterDistraction,
     ToggleRuleEditor,
@@ -2140,11 +2142,20 @@ pub fn draw_share_focus_card_dash(
         fmt_duration(card.deep_focus_secs),
         card.context_switches
     );
+    let repo_w = 176.0_f32.min(cw * 0.42);
+    let left_w = (cw - 11.0 - repo_w - 8.0).max(40.0);
     draw_text(
         rt,
         &colophon,
         &fonts.mono_small,
-        rect_f(x + pad + 11.0, foot_y + 6.0, (cw - 11.0).max(40.0), 16.0),
+        rect_f(x + pad + 11.0, foot_y + 6.0, left_w, 16.0),
+        theme.muted,
+    );
+    draw_text(
+        rt,
+        "GitHub · Yanagi42/daydial",
+        &fonts.mono_small_right,
+        rect_f(x + w - pad - repo_w, foot_y + 6.0, repo_w, 16.0),
         theme.muted,
     );
 }

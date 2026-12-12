@@ -35,7 +35,7 @@ winget install --id Microsoft.WindowsSDK.10.0.26100 --accept-package-agreements
 - `cargo build --release --locked`
 - 发布二进制体积与 PE 静态导入表隔离审计（零图形 / 零网络 DLL）
 - 暂存 `target\msix\stage\`（`daydial.exe`、`AppxManifest.xml`、`Assets\*.png`）
-- 校验 XML 结构、`runFullTrust`、`uap5:AppExecutionAlias`（`daydial.exe`）与全部 12 张 PNG 尺寸
+- 校验 XML 结构、`MinVersion >= 10.0.19041.0`、`runFullTrust`、`desktop:StartupTask`（`uap10:Parameters="--silent"`）、`uap5:AppExecutionAlias`（`daydial.exe`）、`PRIVACY.md` 与全部 12 张 PNG 尺寸
 - 若本机存在 `makepri.exe` 与 `makeappx.exe`，生成 `resources.pri` 并输出 `target\msix\DayDial-<version>-x64.msix` 及 SHA-256
 
 > **关于代码签名**：上传至 Microsoft Store 的 `.msix` **无需**商业 EV 代码签名证书——Microsoft Store 审核通过后会自动用微软官方商店证书重签名，安装与运行全程免 SmartScreen 拦截。仅在本地旁加载（Sideload）测试时需要临时自签证书。
@@ -45,15 +45,17 @@ winget install --id Microsoft.WindowsSDK.10.0.26100 --accept-package-agreements
 如需在提审前做一次完整真机验证：
 
 1. 用自签测试证书签名并安装到本地（证书 Subject 须与临时 `Publisher` 一致），或直接运行 Windows App Certification Kit（WACK）对 `.msix` 执行桌面桥认证检查。
-2. 确认终端直接输入 `daydial doctor --privacy`（通过 `uap5:AppExecutionAlias`）可正常执行。
-3. 确认应用运行时触发静默更新/会话结束（`WM_QUERYENDSESSION` / `WM_ENDSESSION`）会先落盘当前活动段与 `live_state.json` 再退出，并凭借 `RegisterApplicationRestart("--silent", 0)` 自动静默拉回系统托盘。
+2. 确认终端直接输入 `daydial doctor --privacy`（通过 `uap5:AppExecutionAlias`）可正常执行，且输出包含 `Autostart Windows Startup Apps (MSIX)`。
+3. 确认托盘右键点击「开机自启（Windows 启动设置）」或首次空态页点击「前往启动设置 ›」会跳转至 Windows `启动应用` 页面（`ms-settings:startupapps`），且列表中出现 `DayDial` 启动任务（默认关闭，用户开启后以 `--silent` 静默驻留托盘）。
+4. 确认应用运行时触发静默更新/会话结束（`WM_QUERYENDSESSION` / `WM_ENDSESSION`）会先落盘当前活动段与 `live_state.json` 再退出，并凭借 `RegisterApplicationRestart("--silent", 0)` 自动静默拉回系统托盘。
 
 ## 5. Partner Center 提审填写要点
 
 - **受限能力说明（`runFullTrust`）**：
   DayDial 是纯原生 Win32 桌面时间统计与专注计时工具，需要完整桌面信任权限以订阅系统前台窗口事件钩子（`SetWinEventHook`）、读取窗口标题、在系统托盘常驻以及按需通过本地 UI Automation 读取浏览器地址栏主机名。应用无任何联网功能（无网络库与网络 DLL）。
-- **隐私政策声明**：
-  全本地运行，零遥测、零账号、零联网请求；所有活动日志与配置仅保存在本机应用数据目录，支持一键隐私脱敏与按应用/日期清理。
+- **隐私政策链接与声明**：
+  - 公开隐私政策 URL：`https://github.com/Yanagi42/daydial/blob/main/PRIVACY.md`
+  - 声明内容：全本地运行，零遥测、零账号、零联网请求；所有活动日志与配置仅保存在本机应用数据目录，支持一键隐私脱敏与按应用/日期清理。
 - **商店截图与图标**：
   直接复用 `docs/screenshots/` 中的桌面高清截图（`today-light.png`、`today-dark.png`、`popover-light.png`、`rhythm-dark.png`、`share-dark.png`）与 `packaging/msix/Assets/StoreLogo.scale-200.png`（或由 `app.svg` 导出的 300×300 高清图）。
 - **分类与年龄分级**：

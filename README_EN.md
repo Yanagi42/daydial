@@ -165,7 +165,7 @@ DayDial is built for Windows developers, writers, and solo builders who want qui
 
 The offline boundary is enforced in code and CI: `Cargo.lock` contains no HTTP, socket, TLS, or telemetry crates, and `daydial.exe` has zero static imports of `ws2_32.dll`, `winhttp.dll`, or `wininet.dll` (checked in unit tests, GitHub Actions CI, and `--self-test`). Data is stored under `%LOCALAPPDATA%\DayDial` (or `./data` in portable mode) as daily append-only `events/YYYY-MM-DD.jsonl`, non-destructive `annotations/YYYY-MM-DD.jsonl`, and rolling local crash diagnostics (`crash.log`, capped at `64 KiB`). Turning off window-title recording keeps title parsing in memory only and writes empty titles to disk.
 
-Official releases ship with `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify`). Verification commands and vulnerability reporting instructions are in [SECURITY.md](SECURITY.md).
+Official releases ship with `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify`). See [PRIVACY.md](PRIVACY.md) for the privacy policy and [SECURITY.md](SECURITY.md) for verification commands and vulnerability reporting.
 
 <br />
 

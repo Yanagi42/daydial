@@ -62,6 +62,111 @@ const STARTUP_APPROVED_RUN_SUBKEY: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const AUTOSTART_NAME: PCWSTR = w!("DayDial");
 
+/// Public open-source repository URL (opened exclusively via Win32 `ShellExecuteW`, zero network DLLs).
+pub const GITHUB_REPO_URL: &str = "https://github.com/Yanagi42/daydial";
+/// Public issue tracker URL (opened exclusively via Win32 `ShellExecuteW`, zero network DLLs).
+pub const GITHUB_ISSUES_URL: &str = "https://github.com/Yanagi42/daydial/issues";
+/// Official Windows Settings URI for managing MSIX `windows.startupTask` autostart entries.
+pub const WINDOWS_STARTUP_APPS_URI: &str = "ms-settings:startupapps";
+
+const ERROR_SUCCESS_I32: i32 = 0;
+const ERROR_INSUFFICIENT_BUFFER_I32: i32 = 122;
+
+type GetCurrentPackageFullNameFn = unsafe extern "system" fn(*mut u32, *mut u16) -> i32;
+
+pub(crate) const fn is_msix_package_error_code(code: i32) -> bool {
+    matches!(code, ERROR_SUCCESS_I32 | ERROR_INSUFFICIENT_BUFFER_I32)
+}
+
+/// Detects whether the current process is running with MSIX / Microsoft Store package identity.
+///
+/// Resolves `GetCurrentPackageFullName` dynamically from `kernel32.dll` (`LOAD_LIBRARY_SEARCH_SYSTEM32`)
+/// and caches the result for process lifetime so standalone `.exe` builds stay free of extra static
+/// AppModel IAT imports while Store MSIX builds accurately route autostart to Windows Startup Apps.
+pub fn is_packaged_msix() -> bool {
+    static IS_PACKAGED: OnceLock<bool> = OnceLock::new();
+    *IS_PACKAGED.get_or_init(|| {
+        // SAFETY:
+        // Operation: `LoadLibraryExW` (`kernel32.dll`), `GetProcAddress` (`GetCurrentPackageFullName`),
+        // `transmute` to `GetCurrentPackageFullNameFn`, invocation with `(&mut len, null_mut())`,
+        // and `FreeLibrary`.
+        // Contract (Win32 `appmodel.h` `GetCurrentPackageFullName`):
+        //   `LONG WINAPI GetCurrentPackageFullName(UINT32 *packageFullNameLength, PWSTR packageFullName)`
+        //   Passing `*packageFullNameLength = 0` and `packageFullName = NULL` queries package identity
+        //   presence without dereferencing `packageFullName`, returning `ERROR_INSUFFICIENT_BUFFER` (122)
+        //   or `ERROR_SUCCESS` (0) when packaged, or `APPMODEL_ERROR_NO_PACKAGE` (15700) when unpackaged.
+        // Premises: `w!("kernel32.dll")` and `s!("GetCurrentPackageFullName")` are `'static` NUL-terminated
+        // literals; `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts lookup to System32; `proc` is checked non-null
+        // before transmuting; `len` is a valid initialized local `u32`; `FreeLibrary` runs only after
+        // `func` returns so `hmod` stays live across the call.
+        // Still holds: no aliasing or concurrent mutation of `len` or `hmod`.
+        // Postcondition: returns `true` iff Windows reports an active MSIX/AppX package identity, and
+        // releases the `LoadLibraryExW` refcount without leaking handles.
+        unsafe {
+            let Ok(hmod) = LoadLibraryExW(w!("kernel32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            else {
+                return false;
+            };
+            let packaged = match GetProcAddress(hmod, s!("GetCurrentPackageFullName")) {
+                Some(proc_fn) => {
+                    let func: GetCurrentPackageFullNameFn =
+                        transmute::<usize, GetCurrentPackageFullNameFn>(proc_fn as usize);
+                    let mut len: u32 = 0;
+                    is_msix_package_error_code(func(&mut len, ptr::null_mut()))
+                }
+                None => false,
+            };
+            let _ = FreeLibrary(hmod);
+            packaged
+        }
+    })
+}
+
+/// Validates that an external URI uses an explicitly allowlisted scheme (`https://` or `ms-settings:`)
+/// and contains no whitespace or control characters.
+pub fn is_allowed_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    trimmed.starts_with("https://") || trimmed.starts_with("ms-settings:")
+}
+
+/// Opens an allowlisted external `https://` URL or `ms-settings:` Windows Settings page via Win32
+/// `ShellExecuteW` without linking or loading any network DLLs (`winhttp`/`wininet`/`ws2_32`).
+pub fn open_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !is_allowed_external_url(trimmed) {
+        return false;
+    }
+    let target = to_wide_null(trimmed);
+    // SAFETY:
+    // Operation: Win32 `ShellExecuteW(NULL, "open", target, NULL, NULL, SW_SHOWNORMAL)`.
+    // Contract (Win32 `ShellExecuteW`): `lpOperation` and `lpFile` must be valid NUL-terminated UTF-16
+    // strings remaining live across the synchronous call; return value cast to `isize > 32` indicates
+    // the shell successfully launched the handler.
+    // Premises: `w!("open")` is a `'static` UTF-16 literal; `target` is a live NUL-terminated `Vec<u16>`
+    // validated by `is_allowed_external_url` to start with `https://` or `ms-settings:`.
+    // Still holds: `target` is not mutated or dropped before `ShellExecuteW` returns.
+    // Postcondition: delegates opening to the OS shell (default browser or Windows Settings) with zero
+    // network calls inside DayDial.
+    unsafe {
+        let res = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (res.0 as isize) > 32
+    }
+}
+
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -1046,6 +1151,9 @@ where
 }
 
 pub fn is_autostart_enabled() -> bool {
+    if is_packaged_msix() {
+        return false;
+    }
     // SAFETY:
     // Operation: `RegGetValueW` size query on `HKCU\...\Run\DayDial`.
     // Contract (Win32 `RegGetValueW`): static NUL-terminated subkey/value names; `pvData = None`
@@ -1106,6 +1214,9 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 pub fn set_autostart_enabled(enabled: bool) -> bool {
+    if is_packaged_msix() {
+        return false;
+    }
     // SAFETY:
     // Operation: `RegOpenKeyExW`, `RegSetValueExW` / `RegDeleteValueW`, `slice::from_raw_parts`,
     // and `RegCloseKey` on `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
@@ -1491,5 +1602,29 @@ mod tests {
             }
         });
         assert!(enabled_96_on);
+    }
+
+    #[test]
+    fn msix_package_code_classifier_and_unpackaged_detection() {
+        assert!(is_msix_package_error_code(0)); // ERROR_SUCCESS
+        assert!(is_msix_package_error_code(122)); // ERROR_INSUFFICIENT_BUFFER
+        assert!(!is_msix_package_error_code(15700)); // APPMODEL_ERROR_NO_PACKAGE
+        assert!(!is_msix_package_error_code(87)); // ERROR_INVALID_PARAMETER
+        // Cargo unit tests run outside an MSIX package identity.
+        assert!(!is_packaged_msix());
+    }
+
+    #[test]
+    fn external_url_allowlist_permits_only_https_and_ms_settings() {
+        assert!(is_allowed_external_url(GITHUB_REPO_URL));
+        assert!(is_allowed_external_url(GITHUB_ISSUES_URL));
+        assert!(is_allowed_external_url(WINDOWS_STARTUP_APPS_URI));
+        assert!(!is_allowed_external_url(""));
+        assert!(!is_allowed_external_url("   "));
+        assert!(!is_allowed_external_url("http://github.com/Yanagi42/daydial"));
+        assert!(!is_allowed_external_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_allowed_external_url("cmd.exe"));
+        assert!(!is_allowed_external_url("https://github.com/Yanagi42/daydial --evil"));
+        assert!(!is_allowed_external_url("ms-settings:startupapps\nwhoami"));
     }
 }

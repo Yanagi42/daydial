@@ -33,10 +33,10 @@ use daydial_ui::panel::{
 };
 use daydial_ui::platform::{
     apply_win11_frame, apply_win11_popover_frame, copy_text_to_clipboard, dpi_for_point,
-    enable_dpi_awareness, get_cursor_pos, get_work_area, is_autostart_enabled,
-    monitor_and_work_for_point, monitor_work_center, open_folder_in_explorer,
+    enable_dpi_awareness, get_cursor_pos, get_work_area, is_autostart_enabled, is_packaged_msix,
+    monitor_and_work_for_point, monitor_work_center, open_external_url, open_folder_in_explorer,
     popover_rect_near_tray, prompt_save_file, read_self_private_mb, set_autostart_enabled,
-    to_wide_null, window_dpi_scale,
+    to_wide_null, window_dpi_scale, GITHUB_ISSUES_URL, GITHUB_REPO_URL, WINDOWS_STARTUP_APPS_URI,
 };
 use daydial_ui::theme::theme_for;
 use daydial_ui::widgets::{InlineEditKind, PanelUiState};
@@ -1117,6 +1117,16 @@ impl PanelHostState {
                 let _ = self.store.ensure_dirs();
                 open_folder_in_explorer(&self.store.dir().root);
             }
+            PanelAction::OpenGithubRepo => {
+                if !open_external_url(GITHUB_REPO_URL) {
+                    self.show_toast("无法打开浏览器，请手动访问 github.com/Yanagi42/daydial");
+                }
+            }
+            PanelAction::OpenGithubIssues => {
+                if !open_external_url(GITHUB_ISSUES_URL) {
+                    self.show_toast("无法打开浏览器，请手动访问 github.com/Yanagi42/daydial/issues");
+                }
+            }
             PanelAction::ToggleAutostart => {
                 if self.is_demo || self.self_test {
                     let next = !self.snapshot.config.autostart;
@@ -1126,6 +1136,12 @@ impl PanelHostState {
                     } else {
                         "演示模式：已关闭自启预览（未写入注册表）"
                     });
+                } else if is_packaged_msix() {
+                    if open_external_url(WINDOWS_STARTUP_APPS_URI) {
+                        self.show_toast("商店版请在 Windows「启动应用」中管理开机自启");
+                    } else {
+                        self.show_toast("请前往 Windows 设置 → 应用 → 启动 中开启 DayDial");
+                    }
                 } else {
                     let next = !is_autostart_enabled();
                     if set_autostart_enabled(next) {

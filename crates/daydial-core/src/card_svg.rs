@@ -455,14 +455,18 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
         mono = mono_font,
         fleft = escape_xml(&footer_left),
     );
-    if card.privacy_mode {
-        let _ = writeln!(
-            svg,
-            r#"  <text x="680" y="445" fill="{muted}" font-family="{ui}" font-size="11" text-anchor="end">已脱敏</text>"#,
-            muted = p.muted,
-            ui = ui_font,
-        );
-    }
+    let footer_right = if card.privacy_mode {
+        "已脱敏 · GitHub · Yanagi42/daydial"
+    } else {
+        "GitHub · Yanagi42/daydial"
+    };
+    let _ = writeln!(
+        svg,
+        r#"  <text x="680" y="445" fill="{muted}" font-family="{mono}" font-size="10.5" text-anchor="end">{fright}</text>"#,
+        muted = p.muted,
+        mono = mono_font,
+        fright = footer_right,
+    );
     svg.push_str("</svg>\n");
 
     svg
@@ -805,6 +809,7 @@ mod tests {
         assert!(light.contains("64%"));
         assert!(light.contains("深度占比"));
         assert!(light.contains("DAYDIAL · 深度 4h 18m · 切换 28 次"));
+        assert!(light.contains("GitHub · Yanagi42/daydial"));
         // Zero marketing copy or subjective grade labels
         for banned in [
             "深度心流",
@@ -830,7 +835,7 @@ mod tests {
         assert!(dark_priv.contains("#101113"));
         assert!(dark_priv.contains("#3FB58E"));
         assert!(dark_priv.contains("已脱敏 · P"));
-        assert!(dark_priv.contains("已脱敏"));
+        assert!(dark_priv.contains("已脱敏 · GitHub · Yanagi42/daydial"));
         assert!(dark_priv.contains("64%"));
         assert!(dark_priv.contains("DAYDIAL · 深度 4h 18m · 切换 28 次"));
         assert!(!dark_priv.contains("纯本地"));

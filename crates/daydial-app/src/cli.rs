@@ -28,7 +28,7 @@ use daydial_core::storage::{
     purge_app, purge_before_days, purge_date, search_history, search_history_in_range, DataDir,
     DataStore,
 };
-use daydial_ui::platform::{copy_text_to_clipboard, is_autostart_enabled};
+use daydial_ui::platform::{copy_text_to_clipboard, is_autostart_enabled, is_packaged_msix};
 
 use crate::ipc::{
     is_daemon_running, is_panel_running, notify_daemon_rules_changed, notify_panel_data_updated,
@@ -2008,6 +2008,7 @@ fn run_doctor(opts: &AppOptions) -> i32 {
         .sum();
     let daemon_running = is_daemon_running();
     let panel_running = is_panel_running();
+    let msix_packaged = is_packaged_msix();
     let autostart = is_autostart_enabled();
     let goal_hours = (cfg.collector.daily_deep_goal_secs as f64 / 3600.0 * 10.0).round() / 10.0;
 
@@ -2018,6 +2019,7 @@ fn run_doctor(opts: &AppOptions) -> i32 {
             "exe_bytes": exe_bytes,
             "data_dir": redactor.path(&dir.root.display().to_string()),
             "is_portable": dir.is_portable,
+            "msix_packaged": msix_packaged,
             "data_dir_exists": dir_exists,
             "data_dir_writable": dir_writable,
             "daily_jsonl_files": dates.len(),
@@ -2063,7 +2065,13 @@ fn run_doctor(opts: &AppOptions) -> i32 {
         "  Processes:    Daemon {} | Panel {} | Autostart {}",
         if daemon_running { "RUNNING" } else { "STOPPED" },
         if panel_running { "OPEN" } else { "CLOSED (0 MB)" },
-        if autostart { "ON" } else { "OFF" }
+        if msix_packaged {
+            "Windows Startup Apps (MSIX)"
+        } else if autostart {
+            "ON"
+        } else {
+            "OFF"
+        }
     );
     let _ = writeln!(
         out,
