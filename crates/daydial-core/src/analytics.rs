@@ -252,9 +252,30 @@ trait AnalyticsSeg<'a>: Copy {
     }
 }
 
+#[inline]
+fn normalize_legacy_segment_state(
+    raw_state: SegmentState,
+    seg_cat: Option<Category>,
+    classified_cat: Category,
+    focus_role: FocusRole,
+) -> SegmentState {
+    if raw_state == SegmentState::PassiveMedia
+        && classified_cat != Category::MediaMeeting
+        && seg_cat != Some(Category::MediaMeeting)
+        && focus_role == FocusRole::Deep
+    {
+        // Pre-v0.4 collector background-audio leak could stamp non-media coding/writing apps
+        // (e.g. Windows Terminal / IDEs) as `passive_media`; heal them non-destructively at read time.
+        SegmentState::Active
+    } else {
+        raw_state
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct NormalizedSeg<'a> {
     seg: &'a ActivitySegment,
+    effective_state: SegmentState,
     category: Category,
     category_id: &'a str,
     focus_role: FocusRole,
@@ -290,7 +311,7 @@ impl<'a> AnalyticsSeg<'a> for NormalizedSeg<'a> {
     #[inline]
     fn dur(self) -> u32 { self.dur }
     #[inline]
-    fn state(self) -> SegmentState { self.seg.state }
+    fn state(self) -> SegmentState { self.effective_state }
     #[inline]
     fn category(self) -> Category { self.category }
     #[inline]
@@ -631,9 +652,16 @@ fn normalize_day_inner<'a>(
         let is_neutral_companion = is_neutral_companion_tool(raw);
         let is_dev_hop = is_neutral_companion || is_dev_tool_hop(raw);
         let browser_domain = normalized_browser_domain(raw);
+        let effective_state = normalize_legacy_segment_state(
+            raw.state,
+            raw.cat,
+            cls.category,
+            cls.focus_role,
+        );
 
         norm.push(NormalizedSeg {
             seg: raw,
+            effective_state,
             category: cls.category,
             category_id: cls.category_id,
             focus_role: cls.focus_role,
@@ -690,6 +718,7 @@ pub fn effective_segments_with_overrides(
             let mut seg = item.seg.clone();
             seg.s = item.start_ts;
             seg.e = item.end_ts;
+            seg.state = item.effective_state;
             seg.proj = match item.project {
                 Some(p) => Some(p.to_owned()),
                 None if explicitly_cleared => Some(String::new()),
@@ -773,7 +802,7 @@ pub fn analyze_day_with_overrides(
     // 2. Core durations, category distribution, and hourly active buckets.
     let mut cat_secs_arr = [0u32; 8];
     for item in &norm {
-        if item.seg.state.is_away() {
+        if item.effective_state.is_away() {
             summary.away_secs = summary.away_secs.saturating_add(item.dur);
             continue;
         }
@@ -789,7 +818,7 @@ pub fn analyze_day_with_overrides(
         if item.is_active_focus() {
             summary.focus_work_secs = summary.focus_work_secs.saturating_add(item.dur);
         }
-        match item.seg.state {
+        match item.effective_state {
             SegmentState::PassiveMedia => {
                 summary.passive_media_secs = summary.passive_media_secs.saturating_add(item.dur);
             }
@@ -1733,11 +1762,17 @@ impl LiveMetricsTracker {
             let is_neutral_companion = is_neutral_companion_tool(raw);
             let is_dev_hop = is_neutral_companion || is_dev_tool_hop(raw);
             let browser_domain = normalized_browser_domain(raw).map(str::to_string);
+            let effective_state = normalize_legacy_segment_state(
+                raw.state,
+                raw.cat,
+                cls.category,
+                cls.focus_role,
+            );
             self.committed.push(LightSeg {
                 start_ts: s,
                 end_ts: e,
                 dur,
-                state: raw.state,
+                state: effective_state,
                 category: cls.category,
                 category_id: cls.category_id.to_string(),
                 focus_role: cls.focus_role,
@@ -1782,11 +1817,17 @@ impl LiveMetricsTracker {
         let is_neutral_companion = is_neutral_companion_tool(raw);
         let is_dev_hop = is_neutral_companion || is_dev_tool_hop(raw);
         let browser_domain = normalized_browser_domain(raw).map(str::to_string);
+        let effective_state = normalize_legacy_segment_state(
+            raw.state,
+            raw.cat,
+            cls.category,
+            cls.focus_role,
+        );
         self.committed.push(LightSeg {
             start_ts: s,
             end_ts: e,
             dur,
-            state: raw.state,
+            state: effective_state,
             category: cls.category,
             category_id: cls.category_id.to_string(),
             focus_role: cls.focus_role,
@@ -1822,11 +1863,17 @@ impl LiveMetricsTracker {
                             let is_dev_hop = is_neutral_companion || is_dev_tool_hop(cur);
                             let browser_domain = normalized_browser_domain(cur);
                             let tail = if let Some(cls) = current_cls {
+                                let eff_state = normalize_legacy_segment_state(
+                                    cur.state,
+                                    cur.cat,
+                                    cls.category,
+                                    cls.focus_role,
+                                );
                                 LightSegView {
                                     start_ts: s,
                                     end_ts: e,
                                     dur,
-                                    state: cur.state,
+                                    state: eff_state,
                                     category: cls.category,
                                     category_id: cls
                                         .category_id
@@ -1842,11 +1889,17 @@ impl LiveMetricsTracker {
                                 }
                             } else {
                                 let cls = rules.classify_borrowed(cur);
+                                let eff_state = normalize_legacy_segment_state(
+                                    cur.state,
+                                    cur.cat,
+                                    cls.category,
+                                    cls.focus_role,
+                                );
                                 LightSegView {
                                     start_ts: s,
                                     end_ts: e,
                                     dur,
-                                    state: cur.state,
+                                    state: eff_state,
                                     category: cls.category,
                                     category_id: cls.category_id,
                                     focus_role: cls.focus_role,
@@ -1989,7 +2042,7 @@ fn build_timeline_blocks(
 
     for item in norm {
         // Keep away blocks only if >= 60s so tiny micro-gaps don't clutter timeline.
-        if item.seg.state.is_away() && item.dur < 60 {
+        if item.effective_state.is_away() && item.dur < 60 {
             continue;
         }
         let is_deep = item.in_deep_block;
@@ -2001,7 +2054,7 @@ fn build_timeline_blocks(
                 && !item.seg.manual
                 && last.category == item.category
                 && last.category_id.as_deref() == Some(item.category_id)
-                && last.state == item.seg.state
+                && last.state == item.effective_state
                 && last.project.as_deref() == item.project
                 && last.app_exe.eq_ignore_ascii_case(&item.seg.app)
                 && last.is_deep_focus == is_deep
@@ -2027,7 +2080,7 @@ fn build_timeline_blocks(
                 duration_secs: item.dur,
                 category: item.category,
                 category_id: Some(item.category_id.to_string()),
-                state: item.seg.state,
+                state: item.effective_state,
                 app_name: display_app,
                 app_exe: item.seg.app.clone(),
                 project: item.project.map(str::to_string),
@@ -5538,5 +5591,37 @@ mod tests {
             "explicitly cleared project must not resurrect rule/alias project: {}",
             lines[2]
         );
+    }
+
+    #[test]
+    fn legacy_non_media_passive_media_segments_heal_to_active_deep_focus_with_tracker_parity() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let d0 = local_day_start_unix(date);
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+
+        // Simulate pre-v0.4 collector background-audio leak chopping a 35-minute Windows Terminal
+        // coding stretch into alternating Active and PassiveMedia chunks.
+        let segs = vec![
+            mk_seg(d0, 600, 608, "WindowsTerminal.exe", "Windows Terminal", Some("daydial"), None, SegmentState::Active),
+            mk_seg(d0, 608, 616, "WindowsTerminal.exe", "Windows Terminal", Some("daydial"), None, SegmentState::PassiveMedia),
+            mk_seg(d0, 616, 625, "WindowsTerminal.exe", "Windows Terminal", Some("daydial"), None, SegmentState::Active),
+            mk_seg(d0, 625, 635, "WindowsTerminal.exe", "Windows Terminal", Some("daydial"), None, SegmentState::PassiveMedia),
+        ];
+
+        let summary = analyze_day(date, &segs, &engine, &cfg);
+        assert_eq!(summary.deep_focus_secs, 35 * 60);
+        assert_eq!(summary.passive_media_secs, 0);
+        assert_eq!(summary.deep_blocks.len(), 1);
+        assert_eq!(summary.timeline.len(), 1, "healed adjacent terminal segments should coalesce cleanly");
+        assert!(summary.timeline[0].is_deep_focus);
+        assert_eq!(summary.timeline[0].state, SegmentState::Active);
+
+        let mut tracker = LiveMetricsTracker::new();
+        tracker.rebuild(&segs[..3], &engine);
+        let live = tracker.evaluate(Some(&segs[3]), None, &engine, &cfg);
+        assert_eq!(live.deep_focus_secs, summary.deep_focus_secs);
+        assert_eq!(live.longest_deep_secs, 35 * 60);
+        assert!(live.current_in_deep_block);
     }
 }

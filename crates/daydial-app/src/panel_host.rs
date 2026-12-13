@@ -1375,6 +1375,8 @@ impl PanelHostState {
                 let prev_afk = self.snapshot.config.collector.idle_timeout_secs;
                 let prev_titles = self.snapshot.config.collector.record_window_titles;
                 let prev_goal = self.snapshot.config.collector.daily_deep_goal_secs;
+                let prev_deep_min = self.snapshot.config.collector.deep_focus_min_secs;
+                let prev_deep_grace = self.snapshot.config.collector.deep_focus_grace_secs;
                 let prev_retention = self.snapshot.config.collector.retention_days;
                 let prev_cap_vis = self.snapshot.config.capsule.visible;
                 let prev_cap_mode = self.snapshot.config.capsule.display_mode;
@@ -1397,6 +1399,19 @@ impl PanelHostState {
                     self.reload_date(self.current_date);
                     let hrs = (self.snapshot.config.collector.daily_deep_goal_secs / 3600).max(1);
                     self.show_toast(format!("已将每日深度目标调整为 {hrs} 小时"));
+                } else if self.snapshot.config.collector.deep_focus_min_secs != prev_deep_min {
+                    let mins = (self.snapshot.config.collector.deep_focus_min_secs / 60).max(1);
+                    self.reload_date(self.current_date);
+                    self.show_toast(format!("深度专注门槛已设为 {mins} 分钟（历史记录已实时重算）"));
+                } else if self.snapshot.config.collector.deep_focus_grace_secs != prev_deep_grace {
+                    let g = self.snapshot.config.collector.deep_focus_grace_secs;
+                    let lbl = if g >= 60 && g % 60 == 0 {
+                        format!("{} 分钟", g / 60)
+                    } else {
+                        format!("{g} 秒")
+                    };
+                    self.reload_date(self.current_date);
+                    self.show_toast(format!("切屏宽限期已设为 {lbl}（历史记录已实时重算）"));
                 } else if self.snapshot.config.collector.retention_days != prev_retention {
                     let d = self.snapshot.config.collector.retention_days;
                     if d == 0 {

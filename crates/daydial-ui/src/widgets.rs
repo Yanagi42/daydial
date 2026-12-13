@@ -423,6 +423,8 @@ pub enum HitId {
     ToggleMediaAfkGuard,
     SetAfkTimeout(u32),
     SettingsDeepGoal(u32),
+    SettingsDeepMinSecs(u32),
+    SettingsDeepGraceSecs(u32),
     SettingsToggleRecordTitles,
     SettingsRemoveIgnoredApp(String),
     SettingsNextIgnored(usize),

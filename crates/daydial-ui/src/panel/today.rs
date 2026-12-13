@@ -331,7 +331,7 @@ pub fn render(
         let period = active_period(snapshot, ui.period_scope).unwrap_or(&empty_period);
 
         // Band A: Open-Canvas Editorial Period Metrics
-        draw_period_kpi_strip(
+        let kpi_tip = draw_period_kpi_strip(
             factories,
             rt,
             fonts,
@@ -408,7 +408,7 @@ pub fn render(
             && !ui.focus_popover_open
             && !ui.has_blocking_modal()
         {
-            if let Some(tip) = bar_tip.or(proj_tip).or(app_tip) {
+            if let Some(tip) = kpi_tip.or(bar_tip).or(proj_tip).or(app_tip) {
                 draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
             }
         }
@@ -421,7 +421,7 @@ pub fn render(
     POPOVER_SEG_PROJ_ANCHOR.with(|a| *a.borrow_mut() = None);
 
     // Band A: Open-Canvas Editorial Hero Strip
-    draw_kpi_strip(
+    let kpi_tip = draw_kpi_strip(
         factories,
         rt,
         fonts,
@@ -573,7 +573,7 @@ pub fn render(
                     hits,
                 );
             }
-        } else if let Some(tip) = proj_tip.or(app_tip) {
+        } else if let Some(tip) = kpi_tip.or(proj_tip).or(app_tip) {
             draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
         }
     }
@@ -1038,8 +1038,9 @@ fn draw_period_kpi_strip(
     redactor: &mut Redactor,
     ui: &PanelUiState,
     hits: &mut HitRegistry,
-) {
+) -> Option<RowTooltip> {
     let deep_min_mins = deep_focus_min_secs.max(60).div_ceil(60);
+    let grace_secs = snapshot.config.collector.deep_focus_grace_secs;
     // Open-canvas borderless editorial typography (NO boxed card walls or vertical dividers)
     let right_reserve = 160.0;
     let x0 = r.left + 2.0;
@@ -1074,7 +1075,18 @@ fn draw_period_kpi_strip(
     draw_text(rt, &sub1, &fonts.ui_small, rect_f(x0, sub_y, col_step - 14.0, 16.0), theme.sub);
 
     // Metric 2: Period Deep Focus (emerald + delta vs previous equivalent period)
-    draw_text(rt, "深度专注", &fonts.ui_small, rect_f(x1, lbl_y, col_step - 14.0, 16.0), theme.muted);
+    let m2_hit = rect_f(x1 - 4.0, lbl_y - 2.0, col_step - 8.0, (sub_y + 18.0) - (lbl_y - 2.0));
+    let m2_hov = !ui.has_blocking_modal() && ui.is_hovered(&m2_hit);
+    if m2_hov {
+        fill_round_rect(rt, m2_hit, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "深度专注  ⓘ",
+        &fonts.ui_small,
+        rect_f(x1, lbl_y, col_step - 14.0, 16.0),
+        if m2_hov { theme.accent } else { theme.muted },
+    );
     draw_text(
         rt,
         &fmt_duration(period.deep_focus_secs),
@@ -1103,7 +1115,18 @@ fn draw_period_kpi_strip(
 
     // Metric 3: Longest Continuous Deep Block
     let c3_w = (r.right - right_reserve - x2).max(120.0);
-    draw_text(rt, "最长连续", &fonts.ui_small, rect_f(x2, lbl_y, c3_w, 16.0), theme.muted);
+    let m3_hit = rect_f(x2 - 4.0, lbl_y - 2.0, c3_w + 4.0, (sub_y + 18.0) - (lbl_y - 2.0));
+    let m3_hov = !ui.has_blocking_modal() && ui.is_hovered(&m3_hit);
+    if m3_hov {
+        fill_round_rect(rt, m3_hit, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "最长连续",
+        &fonts.ui_small,
+        rect_f(x2, lbl_y, c3_w, 16.0),
+        if m3_hov { theme.accent } else { theme.muted },
+    );
     let (longest_secs, longest_sub) = match &period.longest_deep_block {
         Some(b) => {
             let date_part = period
@@ -1119,7 +1142,7 @@ fn draw_period_kpi_strip(
                 .unwrap_or_else(|| format!(" · {}", fmt_sod_range(b.start_sod, b.end_sod)));
             (b.focus_secs, format!("{date_part}{proj_part}"))
         }
-        None => (0, format!("本周期暂无 ≥{deep_min_mins}m 深度段")),
+        None => (0, format!("暂无 ≥{deep_min_mins}m 段 · 悬停看规则")),
     };
     let longest_val = if longest_secs > 0 {
         fmt_duration_badge(longest_secs)
@@ -1136,6 +1159,23 @@ fn draw_period_kpi_strip(
     draw_text(rt, &longest_sub, &fonts.mono_small, rect_f(x2, sub_y, c3_w, 16.0), theme.sub);
 
     draw_hero_right_controls(factories, rt, fonts, theme, r, snapshot, ui, hits);
+
+    if m2_hov || m3_hov {
+        let anchor_x = if m3_hov { x2 + c3_w * 0.45 } else { x1 + (col_step - 14.0) * 0.45 };
+        Some(RowTooltip {
+            anchor_x,
+            anchor_y: sub_y + 18.0,
+            lines: build_deep_focus_rule_tooltip_lines(
+                deep_min_mins,
+                grace_secs,
+                period.deep_focus_secs,
+                None,
+                None,
+            ),
+        })
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1557,6 +1597,229 @@ fn draw_ready_empty_card(
     }
 }
 
+fn fmt_grace_plain_zh(grace_secs: u32) -> String {
+    if grace_secs >= 60 && grace_secs.is_multiple_of(60) {
+        format!("{} 分钟", grace_secs / 60)
+    } else {
+        format!("{grace_secs} 秒")
+    }
+}
+
+fn fmt_hhmm_sod(sod: u32) -> String {
+    let h = (sod / 3600).min(24);
+    let m = (sod % 3600) / 60;
+    format!("{h:02}:{m:02}")
+}
+
+/// Inspects `day.timeline` when `day.deep_focus_secs == 0` to find the user's closest near-miss
+/// focus stretch and explain in plain Chinese why it stopped short of `deep_focus_min_secs`.
+fn diagnose_best_near_deep_stretch(
+    day: &DaySummary,
+    rules: &RulesConfig,
+    min_secs: u32,
+    grace_secs: u32,
+    is_today: bool,
+    redactor: &mut Redactor,
+) -> Option<(u32, String)> {
+    use daydial_core::model::FocusRole;
+
+    let tl = &day.timeline;
+    if tl.is_empty() {
+        return None;
+    }
+    let away_grace = 60u32.min(grace_secs);
+    let is_deep_blk = |b: &daydial_core::model::TimelineBlock| -> bool {
+        !b.state.is_away()
+            && !b.state.is_passive_or_meeting()
+            && !b.is_distraction
+            && resolve_category(rules, b.category, b.category_id.as_deref()).focus_role
+                == FocusRole::Deep
+    };
+    let is_companion_blk =
+        |b: &daydial_core::model::TimelineBlock, anchor_proj: Option<&str>| -> bool {
+            if b.state.is_away() || b.state.is_passive_or_meeting() || b.is_distraction {
+                return false;
+            }
+            let role = resolve_category(rules, b.category, b.category_id.as_deref()).focus_role;
+            if role == FocusRole::Deep {
+                return true;
+            }
+            if role != FocusRole::Neutral {
+                return false;
+            }
+            if let (Some(a), Some(p)) = (anchor_proj, b.project.as_deref()) {
+                return a.eq_ignore_ascii_case(p);
+            }
+            let exe = b.app_exe.to_ascii_lowercase();
+            exe.contains("gemini")
+                || exe.contains("chatgpt")
+                || exe.contains("claude")
+                || b.domain.as_deref().is_some_and(|d| {
+                    let dl = d.to_ascii_lowercase();
+                    dl.contains("chatgpt")
+                        || dl.contains("claude")
+                        || dl.contains("gemini")
+                        || dl.contains("docs.rs")
+                        || dl.contains("github.com")
+                })
+        };
+
+    let last_active_idx = tl.iter().rposition(|b| !b.state.is_away());
+    let mut best: Option<(u32, u32, u32, usize)> = None;
+
+    let mut i = 0usize;
+    while i < tl.len() {
+        if !is_deep_blk(&tl[i]) {
+            i += 1;
+            continue;
+        }
+        let mut last_f = i;
+        let mut anchor = tl[i].project.as_deref();
+        let mut j = i + 1;
+        while j < tl.len() {
+            let mut k = j;
+            let mut away_acc = 0u32;
+            let mut non_focus_acc = 0u32;
+            let mut bridged = false;
+            while k < tl.len() {
+                let gap = tl[k].start_sod.saturating_sub(tl[k - 1].end_sod);
+                away_acc = away_acc.saturating_add(gap);
+                if away_acc > away_grace || away_acc.saturating_add(non_focus_acc) > grace_secs {
+                    break;
+                }
+                if is_deep_blk(&tl[k]) || is_companion_blk(&tl[k], anchor) {
+                    bridged = true;
+                    break;
+                }
+                if tl[k].state.is_away() {
+                    away_acc = away_acc.saturating_add(tl[k].duration_secs);
+                } else {
+                    non_focus_acc = non_focus_acc.saturating_add(tl[k].duration_secs);
+                }
+                k += 1;
+            }
+            if bridged {
+                last_f = k;
+                if is_deep_blk(&tl[k]) && tl[k].project.is_some() {
+                    anchor = tl[k].project.as_deref();
+                } else if anchor.is_none() && tl[k].project.is_some() {
+                    anchor = tl[k].project.as_deref();
+                }
+                j = k + 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut focus_secs = 0u32;
+        let mut run_anchor = tl[i].project.as_deref();
+        for blk in &tl[i..=last_f] {
+            if is_deep_blk(blk) {
+                focus_secs = focus_secs.saturating_add(blk.duration_secs);
+                if blk.project.is_some() {
+                    run_anchor = blk.project.as_deref();
+                }
+            } else if is_companion_blk(blk, run_anchor) {
+                focus_secs = focus_secs.saturating_add(blk.duration_secs);
+                if run_anchor.is_none() && blk.project.is_some() {
+                    run_anchor = blk.project.as_deref();
+                }
+            }
+        }
+
+        if focus_secs >= 60 && best.is_none_or(|(bs, _, _, _)| focus_secs > bs) {
+            best = Some((focus_secs, tl[i].start_sod, tl[last_f].end_sod, last_f));
+        }
+        i = last_f + 1;
+    }
+
+    let (focus_secs, s_sod, e_sod, last_f) = best?;
+    let win = fmt_sod_range(s_sod, e_sod);
+    let rem_mins = min_secs.saturating_sub(focus_secs).div_ceil(60).max(1);
+
+    let detail = if is_today && Some(last_f) == last_active_idx {
+        format!("今日最接近：{win} 已攒 {}（正在进行，再坚持 {rem_mins}m 达标）", fmt_duration(focus_secs))
+    } else if last_f + 1 < tl.len() {
+        let next = &tl[last_f + 1];
+        let gap = next.start_sod.saturating_sub(e_sod);
+        if gap > away_grace || next.state.is_away() {
+            let away_dur = if next.state.is_away() {
+                gap.saturating_add(next.duration_secs)
+            } else {
+                gap
+            };
+            format!(
+                "今日最接近：{}（{win}），差 {rem_mins}m · {} 锁屏/离开 {} 中断",
+                fmt_duration(focus_secs),
+                fmt_hhmm_sod(e_sod),
+                fmt_duration(away_dur.max(60))
+            )
+        } else {
+            let mut detour = next.duration_secs;
+            let mut m = last_f + 2;
+            while m < tl.len() && !is_deep_blk(&tl[m]) && !tl[m].state.is_away() {
+                detour = detour.saturating_add(tl[m].duration_secs);
+                m += 1;
+            }
+            let app_lbl = redactor.app_display_name(&next.app_name, next.domain.as_deref());
+            format!(
+                "今日最接近：{}（{win}），{} 切去 {} {} 超出宽限",
+                fmt_duration(focus_secs),
+                fmt_hhmm_sod(next.start_sod),
+                app_lbl,
+                fmt_duration(detour)
+            )
+        }
+    } else {
+        format!(
+            "今日最接近：{}（{win}），差 {rem_mins}m 满 {}m 门槛",
+            fmt_duration(focus_secs),
+            min_secs.div_ceil(60)
+        )
+    };
+
+    Some((focus_secs, detail))
+}
+
+fn build_deep_focus_rule_tooltip_lines(
+    deep_min_mins: u32,
+    grace_secs: u32,
+    deep_focus_secs: u32,
+    blocks_count: Option<usize>,
+    near_miss_line: Option<String>,
+) -> Vec<TooltipLine> {
+    let grace_txt = fmt_grace_plain_zh(grace_secs);
+    let away_txt = fmt_grace_plain_zh(60u32.min(grace_secs));
+    let title = if deep_focus_secs > 0 {
+        match blocks_count {
+            Some(cnt) => format!("深度专注已触发 · 共 {}（{cnt} 段）", fmt_duration(deep_focus_secs)),
+            None => format!("本周期深度专注 · 共 {}", fmt_duration(deep_focus_secs)),
+        }
+    } else {
+        "深度专注怎么触发？（后台自动算，无需开倒计时）".to_string()
+    };
+
+    let mut lines = vec![
+        TooltipLine::title(title),
+        TooltipLine::text("1. 干深度类的活：代码/写作应用（同项目查网页或问 AI 不断连，核心 ≥50%）"),
+        TooltipLine::text(format!(
+            "2. 攒够连续时长：单段有效专注满 {deep_min_mins} 分钟（区间专注占比 ≥85%）"
+        )),
+        TooltipLine::text(format!(
+            "3. 允许短暂走神：中途切去其他窗口 ≤{grace_txt}、锁屏/离开 ≤{away_txt} 不断连"
+        )),
+    ];
+    if let Some(near) = near_miss_line {
+        lines.push(TooltipLine::mono(near, None));
+    } else if deep_focus_secs > 0 {
+        lines.push(TooltipLine::muted("已达标时段在时间轴顶部会亮起翠绿色细冠条"));
+    }
+    lines.push(TooltipLine::muted(
+        "提示：按 3 进入「偏好设置」可随时调整达标分钟数（15/20/25m）与切屏宽限（90s/3m/5m）",
+    ));
+    lines
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_kpi_strip(
     factories: &D2DFactories,
@@ -1570,8 +1833,9 @@ fn draw_kpi_strip(
     redactor: &mut Redactor,
     ui: &PanelUiState,
     hits: &mut HitRegistry,
-) {
+) -> Option<RowTooltip> {
     let deep_min_mins = deep_focus_min_secs.max(60).div_ceil(60);
+    let grace_secs = snapshot.config.collector.deep_focus_grace_secs;
     // Open-canvas editorial hero metrics (zero box walls, generous horizontal rhythm)
     let right_reserve = 160.0;
     let x0 = r.left + 2.0;
@@ -1582,6 +1846,20 @@ fn draw_kpi_strip(
     let lbl_y = r.top + 2.0;
     let val_y = r.top + 19.0;
     let sub_y = r.top + 53.0;
+
+    let is_today = !snapshot.is_demo && snapshot.date == Local::now().format("%Y-%m-%d").to_string();
+    let near_miss = if day.deep_focus_secs == 0 && day.active_secs > 0 {
+        diagnose_best_near_deep_stretch(
+            day,
+            &snapshot.rules,
+            deep_focus_min_secs.max(60),
+            grace_secs,
+            is_today,
+            redactor,
+        )
+    } else {
+        None
+    };
 
     // Metric 1: Active Time
     draw_text(rt, "活跃时长", &fonts.ui_small, rect_f(x0, lbl_y, col_step - 14.0, 16.0), theme.muted);
@@ -1605,8 +1883,19 @@ fn draw_kpi_strip(
     };
     draw_text(rt, &sub1, &fonts.ui_small, rect_f(x0, sub_y, col_step - 14.0, 16.0), theme.sub);
 
-    // Metric 2: Deep Focus (Chronometer Emerald + vs yesterday delta)
-    draw_text(rt, "深度专注", &fonts.ui_small, rect_f(x1, lbl_y, col_step - 14.0, 16.0), theme.muted);
+    // Metric 2: Deep Focus (Chronometer Emerald + vs yesterday delta + hover rule card)
+    let m2_hit = rect_f(x1 - 4.0, lbl_y - 2.0, col_step - 8.0, (sub_y + 18.0) - (lbl_y - 2.0));
+    let m2_hov = !ui.has_blocking_modal() && ui.is_hovered(&m2_hit);
+    if m2_hov {
+        fill_round_rect(rt, m2_hit, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "深度专注  ⓘ",
+        &fonts.ui_small,
+        rect_f(x1, lbl_y, col_step - 14.0, 16.0),
+        if m2_hov { theme.accent } else { theme.muted },
+    );
     let deep_val = if day.deep_focus_secs > 0 {
         fmt_duration(day.deep_focus_secs)
     } else {
@@ -1639,7 +1928,18 @@ fn draw_kpi_strip(
 
     // Metric 3: Longest Continuous Deep Block
     let c3_w = (r.right - right_reserve - x2).max(120.0);
-    draw_text(rt, "最长连续", &fonts.ui_small, rect_f(x2, lbl_y, c3_w, 16.0), theme.muted);
+    let m3_hit = rect_f(x2 - 4.0, lbl_y - 2.0, c3_w + 4.0, (sub_y + 18.0) - (lbl_y - 2.0));
+    let m3_hov = !ui.has_blocking_modal() && ui.is_hovered(&m3_hit);
+    if m3_hov {
+        fill_round_rect(rt, m3_hit, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        "最长连续",
+        &fonts.ui_small,
+        rect_f(x2, lbl_y, c3_w, 16.0),
+        if m3_hov { theme.accent } else { theme.muted },
+    );
     let (longest_secs, longest_sub) = match &day.longest_deep {
         Some(b) => {
             let win = fmt_sod_range(b.start_sod, b.end_sod);
@@ -1651,7 +1951,13 @@ fn draw_kpi_strip(
                 .unwrap_or_default();
             (b.focus_secs, format!("{win}{proj_part}"))
         }
-        None => (0, format!("暂无 ≥{deep_min_mins}m 深度段")),
+        None => {
+            if let Some((best_s, _)) = &near_miss {
+                (0, format!("最接近 {} · 悬停看原因", fmt_duration(*best_s)))
+            } else {
+                (0, format!("暂无 ≥{deep_min_mins}m 段 · 悬停看规则"))
+            }
+        }
     };
     let longest_val = if longest_secs > 0 {
         fmt_duration_badge(longest_secs)
@@ -1668,6 +1974,23 @@ fn draw_kpi_strip(
     draw_text(rt, &longest_sub, &fonts.mono_small, rect_f(x2, sub_y, c3_w, 16.0), theme.sub);
 
     draw_hero_right_controls(factories, rt, fonts, theme, r, snapshot, ui, hits);
+
+    if m2_hov || m3_hov {
+        let anchor_x = if m3_hov { x2 + c3_w * 0.45 } else { x1 + (col_step - 14.0) * 0.45 };
+        Some(RowTooltip {
+            anchor_x,
+            anchor_y: sub_y + 18.0,
+            lines: build_deep_focus_rule_tooltip_lines(
+                deep_min_mins,
+                grace_secs,
+                day.deep_focus_secs,
+                Some(day.deep_blocks.len()),
+                near_miss.map(|(_, line)| line),
+            ),
+        })
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

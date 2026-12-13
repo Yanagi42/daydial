@@ -1456,9 +1456,9 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
     }
 
     let mut h = FNV_OFFSET;
-    // Domain-separate v0.4+ cross-app discovered-project attribution so pre-v0.4
-    // `cache/daily_summaries.json` rollups automatically rebuild once on upgrade.
-    feed(&mut h, b"analytics-v0.4-proj:");
+    // Domain-separate v0.4+ cross-app discovered-project attribution & legacy PassiveMedia healing
+    // so pre-v0.4 `cache/daily_summaries.json` rollups automatically rebuild once on upgrade.
+    feed(&mut h, b"analytics-v0.4-proj-pm:");
     feed(&mut h, &[cfg.v]);
 
     // Hash all category definitions (names, short_names, color_keys, focus_roles, builtins)

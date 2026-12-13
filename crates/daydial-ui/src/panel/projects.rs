@@ -722,7 +722,7 @@ fn draw_calm_preferences(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let c1_h = 228.0_f32;
+    let c1_h = 274.0_f32;
     let c2_h = 198.0_f32 + if snapshot.config.hotkeys.enabled { 34.0 } else { 0.0 }
         + if hotkey_warn.is_some() { 28.0 } else { 0.0 };
     let c3_h = 92.0_f32;
@@ -880,6 +880,54 @@ fn draw_calm_preferences(
         push_vp_hit(hits, asegs[0], HitId::SetAfkTimeout(180));
         push_vp_hit(hits, asegs[1], HitId::SetAfkTimeout(300));
         push_vp_hit(hits, asegs[2], HitId::SetAfkTimeout(600));
+    }
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 222.0, theme.grid);
+
+    // Row 6: Deep Focus Min Duration (left) + Switch Grace Period (right)
+    let r5_y = c1.top + 234.0;
+    draw_text(rt, "深度达标门槛", &fonts.ui_reg, rect_f(x0 + pad, r5_y, 92.0, 24.0), theme.text);
+    let min_idx = match snapshot.config.collector.deep_focus_min_secs {
+        0..=1049 => 0,
+        1050..=1349 => 1,
+        _ => 2,
+    };
+    let min_r = rect_f(x0 + pad + 96.0, r5_y, 126.0, 24.0);
+    let msegs = draw_segmented_control(
+        rt,
+        fonts,
+        theme,
+        min_r,
+        &["15m", "20m", "25m"],
+        min_idx,
+        if mouse_in_vp { ui.mouse_dip } else { None },
+    );
+    if msegs.len() == 3 {
+        push_vp_hit(hits, msegs[0], HitId::SettingsDeepMinSecs(900));
+        push_vp_hit(hits, msegs[1], HitId::SettingsDeepMinSecs(1200));
+        push_vp_hit(hits, msegs[2], HitId::SettingsDeepMinSecs(1500));
+    }
+
+    let gr_lbl_x = x0 + col_w - pad - 126.0 - 68.0;
+    draw_text(rt, "切屏宽限", &fonts.ui_reg, rect_f(gr_lbl_x, r5_y, 64.0, 24.0), theme.text);
+    let gr_idx = match snapshot.config.collector.deep_focus_grace_secs {
+        0..=134 => 0,
+        135..=239 => 1,
+        _ => 2,
+    };
+    let gr_r = rect_f(x0 + col_w - pad - 126.0, r5_y, 126.0, 24.0);
+    let grsegs = draw_segmented_control(
+        rt,
+        fonts,
+        theme,
+        gr_r,
+        &["90s", "3m", "5m"],
+        gr_idx,
+        if mouse_in_vp { ui.mouse_dip } else { None },
+    );
+    if grsegs.len() == 3 {
+        push_vp_hit(hits, grsegs[0], HitId::SettingsDeepGraceSecs(90));
+        push_vp_hit(hits, grsegs[1], HitId::SettingsDeepGraceSecs(180));
+        push_vp_hit(hits, grsegs[2], HitId::SettingsDeepGraceSecs(300));
     }
 
     y = c1.bottom + 12.0;
@@ -4093,6 +4141,16 @@ pub fn handle_click_with_privacy(
         HitId::SettingsDeepGoal(secs) => {
             let mut cfg = snapshot.config.clone();
             cfg.collector.daily_deep_goal_secs = (*secs).max(600);
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SettingsDeepMinSecs(secs) => {
+            let mut cfg = snapshot.config.clone();
+            cfg.collector.deep_focus_min_secs = (*secs).clamp(300, 7200);
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SettingsDeepGraceSecs(secs) => {
+            let mut cfg = snapshot.config.clone();
+            cfg.collector.deep_focus_grace_secs = (*secs).clamp(15, 1800);
             PanelAction::SaveConfig(cfg)
         }
         HitId::SettingsToggleRecordTitles => {
