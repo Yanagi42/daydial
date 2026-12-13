@@ -523,80 +523,131 @@ pub fn render(
 
         let active_idx = ui.pinned_timeline_idx.or(ui.hovered_timeline_idx);
         let rules = &snapshot.rules;
+        let has_filter = ui.selected_project.is_some() || ui.selected_app.is_some();
+        let neutral_ghost = theme
+            .muted
+            .with_alpha(if theme.is_dark { 0.13 } else { 0.11 })
+            .over(track_bg);
 
-        for (idx, blk) in day.timeline.iter().enumerate() {
-            if blk.category.is_idle() || blk.state.is_away() || blk.duration_secs == 0 {
-                continue;
-            }
-            if blk.end_sod <= win_s || blk.start_sod >= win_e {
-                continue;
-            }
-            let bx0 = sod_to_x(blk.start_sod);
-            let bx1 = sod_to_x(blk.end_sod);
-            let bw_seg = (bx1 - bx0).max(2.0);
-            let seg_r = rect_f(bx0, track_r.top + 4.0, bw_seg, 22.0);
-
-            let proj_dim = ui
-                .selected_project
-                .as_deref()
-                .is_some_and(|p| blk.project.as_deref() != Some(p));
-            let app_dim = !block_matches_selected_app(
-                &ui.selected_app,
-                &blk.app_exe,
-                blk.domain.as_deref(),
-            );
-            let dimmed = proj_dim || app_dim;
-            let base_col =
-                theme.category_def_color(rules, blk.category, blk.category_id.as_deref());
-            let col = if dimmed {
-                base_col.with_alpha(0.20)
-            } else {
-                base_col
-            };
-
-            if blk.state.is_passive_or_meeting() {
-                draw_hatched_round_rect(rt, seg_r, 2.5, col, theme.passive_hatch_color(), 5.0);
-            } else {
-                fill_round_rect(rt, seg_r, 2.5, col);
-            }
-            if blk.is_deep_focus && !dimmed {
-                fill_round_rect(rt, rect_f(seg_r.left, seg_r.top, bw_seg, 2.0), 1.0, theme.accent);
-            }
-            if active_idx == Some(idx) {
-                stroke_round_rect(rt, seg_r, 2.5, theme.text, 1.3);
-                let cat_def = resolve_category(rules, blk.category, blk.category_id.as_deref());
-                let name = if let Some(p) = blk.project.as_deref().filter(|s| !s.is_empty()) {
-                    redactor.project(p)
-                } else {
-                    redactor.app_display_name(&blk.app_name, blk.domain.as_deref())
-                };
-                let mut lines = vec![
-                    TooltipLine::title(format!(
-                        "{} · {}",
-                        fmt_sod_range(blk.start_sod, blk.end_sod),
-                        fmt_duration(blk.duration_secs)
-                    )),
-                    TooltipLine::mono(
-                        format!("{name} · {}", cat_def.short_name),
-                        Some(if blk.is_deep_focus {
-                            theme.accent
-                        } else {
-                            theme.text
-                        }),
-                    ),
-                ];
-                if !privacy_mode {
-                    let app_disp = redactor.app_display_name(&blk.app_name, blk.domain.as_deref());
-                    if app_disp != name {
-                        lines.push(TooltipLine::muted(app_disp));
-                    }
+        for pass in 0..2u8 {
+            for (idx, blk) in day.timeline.iter().enumerate() {
+                if blk.category.is_idle() || blk.state.is_away() || blk.duration_secs == 0 {
+                    continue;
                 }
-                hovered_tip = Some((bx0 + bw_seg * 0.5, lines));
+                if blk.end_sod <= win_s || blk.start_sod >= win_e {
+                    continue;
+                }
+                let proj_dim = ui
+                    .selected_project
+                    .as_deref()
+                    .is_some_and(|p| blk.project.as_deref() != Some(p));
+                let app_dim = !block_matches_selected_app(
+                    &ui.selected_app,
+                    &blk.app_exe,
+                    blk.domain.as_deref(),
+                );
+                let dimmed = proj_dim || app_dim;
+                if (pass == 0) != dimmed {
+                    continue;
+                }
+
+                let bx0 = sod_to_x(blk.start_sod);
+                let bx1 = sod_to_x(blk.end_sod);
+                let min_w = if dimmed {
+                    1.2
+                } else if has_filter {
+                    3.0
+                } else {
+                    2.0
+                };
+                let bw_seg = (bx1 - bx0).max(min_w);
+                let seg_r = if dimmed {
+                    rect_f(bx0, track_r.top + 7.5, bw_seg, 15.0)
+                } else if has_filter {
+                    rect_f(bx0, track_r.top + 3.0, bw_seg, 24.0)
+                } else {
+                    rect_f(bx0, track_r.top + 4.0, bw_seg, 22.0)
+                };
+
+                let base_col =
+                    theme.category_def_color(rules, blk.category, blk.category_id.as_deref());
+                let col = if dimmed {
+                    base_col.with_alpha(0.03).over(neutral_ghost)
+                } else {
+                    base_col
+                };
+
+                if has_filter && !dimmed {
+                    stroke_round_rect(
+                        rt,
+                        rect_f(seg_r.left - 0.5, seg_r.top - 0.5, bw_seg + 1.0, 25.0),
+                        3.0,
+                        track_bg,
+                        1.0,
+                    );
+                }
+
+                if blk.state.is_passive_or_meeting() {
+                    let hc = theme.passive_hatch_color();
+                    let stripe = if dimmed {
+                        hc.with_alpha(0.04).over(col)
+                    } else {
+                        hc
+                    };
+                    draw_hatched_round_rect(rt, seg_r, 2.5, col, stripe, 5.0);
+                } else {
+                    fill_round_rect(rt, seg_r, 2.5, col);
+                }
+                if blk.is_deep_focus && !dimmed {
+                    fill_round_rect(
+                        rt,
+                        rect_f(seg_r.left, seg_r.top, bw_seg, 2.0),
+                        1.0,
+                        theme.accent,
+                    );
+                }
+                if active_idx == Some(idx) {
+                    stroke_round_rect(rt, seg_r, 2.5, theme.text, 1.3);
+                    let cat_def = resolve_category(rules, blk.category, blk.category_id.as_deref());
+                    let name = if let Some(p) = blk.project.as_deref().filter(|s| !s.is_empty()) {
+                        redactor.project(p)
+                    } else {
+                        redactor.app_display_name(&blk.app_name, blk.domain.as_deref())
+                    };
+                    let mut lines = vec![
+                        TooltipLine::title(format!(
+                            "{} · {}",
+                            fmt_sod_range(blk.start_sod, blk.end_sod),
+                            fmt_duration(blk.duration_secs)
+                        )),
+                        TooltipLine::mono(
+                            format!("{name} · {}", cat_def.short_name),
+                            Some(if blk.is_deep_focus {
+                                theme.accent
+                            } else {
+                                theme.text
+                            }),
+                        ),
+                    ];
+                    if !privacy_mode {
+                        let app_disp =
+                            redactor.app_display_name(&blk.app_name, blk.domain.as_deref());
+                        if app_disp != name {
+                            lines.push(TooltipLine::muted(app_disp));
+                        }
+                    }
+                    hovered_tip = Some((bx0 + bw_seg * 0.5, lines));
+                }
+                hits.push(
+                    rect_f(
+                        bx0 - 0.6,
+                        track_r.top,
+                        bw_seg + 1.2,
+                        track_r.bottom - track_r.top,
+                    ),
+                    HitId::TimelineBlock(idx),
+                );
             }
-            hits.push(
-                rect_f(bx0 - 0.6, track_r.top, bw_seg + 1.2, track_r.bottom - track_r.top),
-                HitId::TimelineBlock(idx),
-            );
         }
 
         // Subtle live current-time needle on today
@@ -1089,6 +1140,7 @@ fn render_popover_apps(
     let mouse_in_vp = ui.cat_picker.is_none()
         && ui.mouse_dip.map(|(mx, my)| hit_rect(&vp, mx, my)).unwrap_or(false);
 
+    let any_app_sel = ui.selected_app.is_some();
     push_clip(rt, vp);
     let mut cur_y = vp.top - ui.popover_scroll;
     for (orig_idx, app) in items.iter() {
@@ -1115,8 +1167,18 @@ fn render_popover_apps(
             }) if app_exe.eq_ignore_ascii_case(&app.app_exe) && *domain == app.domain
         );
         let is_hov = mouse_in_vp && ui.is_hovered(&rr);
+        let row_dim = any_app_sel && !is_selected && !is_hov && !is_picker_target;
         if is_picker_target || is_selected {
             fill_round_rect(rt, rr, 7.0, theme.accent_soft);
+            stroke_round_rect(rt, rr, 7.0, theme.accent.with_alpha(0.68), 1.1);
+            if is_selected {
+                fill_round_rect(
+                    rt,
+                    rect_f(rr.left + 2.0, rr.top + 8.0, 3.0, 17.0),
+                    1.5,
+                    theme.accent,
+                );
+            }
         } else if is_hov {
             fill_round_rect(rt, rr, 7.0, theme.hover);
         }
@@ -1154,7 +1216,7 @@ fn render_popover_apps(
             &fmt_duration(app.usage(project).0),
             &fonts.mono_med_right,
             rect_f(dur_x, rr.top + 4.0, dur_w, 17.0),
-            theme.text,
+            if row_dim { theme.sub.with_alpha(0.48) } else { theme.text },
         );
 
         // Hover-only (or selected-row) quick recategorize pill
@@ -1195,7 +1257,7 @@ fn render_popover_apps(
                 &pct_lbl,
                 &fonts.mono_small_right,
                 rect_f(dur_x - pct_w - 4.0, rr.top + 5.0, pct_w, 16.0),
-                theme.muted,
+                if row_dim { theme.muted.with_alpha(0.45) } else { theme.muted },
             );
             dur_x - pct_w - 10.0
         };
@@ -1206,7 +1268,7 @@ fn render_popover_apps(
             &disp_app,
             &fonts.ui_reg,
             rect_f(name_x, rr.top + 4.0, (name_right - name_x).max(40.0), 17.0),
-            theme.text,
+            if row_dim { theme.sub.with_alpha(0.50) } else { theme.text },
         );
 
         // Sleek proportional duration bar underneath
@@ -1218,7 +1280,13 @@ fn render_popover_apps(
             rt,
             rect_f(bar_r.left, bar_r.top, (bar_w * frac).max(3.5), 3.5),
             1.75,
-            cat_col.with_alpha(if theme.is_dark { 0.85 } else { 0.78 }),
+            cat_col.with_alpha(if row_dim {
+                if theme.is_dark { 0.22 } else { 0.18 }
+            } else if theme.is_dark {
+                0.85
+            } else {
+                0.78
+            }),
         );
 
         // In-place drilldown detail line when row is clicked (shows exact time spans today!)
@@ -1307,6 +1375,7 @@ fn render_popover_projects(
     let mouse_in_vp = ui.cat_picker.is_none()
         && ui.mouse_dip.map(|(mx, my)| hit_rect(&vp, mx, my)).unwrap_or(false);
 
+    let any_proj_sel = ui.selected_project.is_some();
     push_clip(rt, vp);
     for (vis_idx, (orig_idx, proj)) in items.iter().enumerate() {
         let ry = vp.top + vis_idx as f32 * row_h - ui.popover_scroll;
@@ -1316,14 +1385,27 @@ fn render_popover_projects(
         let rr = rect_f(vp.left, ry, row_w, row_h - 3.0);
         let is_selected = ui.selected_project.as_deref() == Some(proj.name.as_str());
         let is_hov = mouse_in_vp && ui.is_hovered(&rr);
+        let row_dim = any_proj_sel && !is_selected && !is_hov;
         if is_selected {
             fill_round_rect(rt, rr, 7.0, theme.accent_soft);
+            stroke_round_rect(rt, rr, 7.0, theme.accent.with_alpha(0.68), 1.1);
+            fill_round_rect(
+                rt,
+                rect_f(rr.left + 2.0, rr.top + 7.5, 3.0, 16.0),
+                1.5,
+                theme.accent,
+            );
         } else if is_hov {
             fill_round_rect(rt, rr, 7.0, theme.hover);
         }
 
         let cat_col = theme.category_def_color(rules, proj.category, proj.category_id.as_deref());
-        fill_round_rect(rt, rect_f(rr.left + 10.0, rr.top + 10.0, 8.0, 8.0), 2.5, cat_col);
+        fill_round_rect(
+            rt,
+            rect_f(rr.left + 10.0, rr.top + 10.0, 8.0, 8.0),
+            2.5,
+            if row_dim { cat_col.with_alpha(0.26) } else { cat_col },
+        );
 
         let right_edge = rr.right - 8.0;
         let pct_w = 28.0;
@@ -1333,14 +1415,14 @@ fn render_popover_projects(
             &format!("{}%", proj.share_pct),
             &fonts.mono_small_right,
             rect_f(right_edge - pct_w, rr.top + 5.0, pct_w, 16.0),
-            theme.muted,
+            if row_dim { theme.muted.with_alpha(0.45) } else { theme.muted },
         );
         draw_text(
             rt,
             &fmt_duration(proj.total_secs),
             &fonts.mono_med_right,
             rect_f(right_edge - pct_w - dur_w - 4.0, rr.top + 4.0, dur_w, 17.0),
-            theme.text,
+            if row_dim { theme.sub.with_alpha(0.48) } else { theme.text },
         );
 
         let name_x = rr.left + 26.0;
@@ -1354,7 +1436,7 @@ fn render_popover_projects(
             &disp_name,
             &fonts.ui_reg_semi,
             rect_f(name_x, rr.top + 4.0, name_w + 2.0, 17.0),
-            theme.text,
+            if row_dim { theme.sub.with_alpha(0.50) } else { theme.text },
         );
 
         // Quiet source hint when width allows
@@ -1374,7 +1456,7 @@ fn render_popover_projects(
                     &srcs.join(" · "),
                     &fonts.ui_micro,
                     rect_f(src_x, rr.top + 5.0, src_avail, 16.0),
-                    theme.muted,
+                    if row_dim { theme.muted.with_alpha(0.38) } else { theme.muted },
                 );
             }
         }
@@ -1386,8 +1468,8 @@ fn render_popover_projects(
             proj.total_secs as f32 / max_secs,
             proj.deep_secs as f32 / max_secs,
             theme.grid,
-            cat_col.with_alpha(0.38),
-            theme.accent,
+            cat_col.with_alpha(if row_dim { 0.14 } else { 0.38 }),
+            if row_dim { theme.accent.with_alpha(0.22) } else { theme.accent },
         );
 
         let hit_r = D2D_RECT_F {

@@ -1923,90 +1923,139 @@ fn draw_timeline_ribbon(
     // action buttons never steals focus to an adjacent segment.
     let active_scrubber_idx = ui.pinned_timeline_idx.or(ui.hovered_timeline_idx);
     let mut overlay: Option<ScrubberOverlay> = None;
+    let has_timeline_filter = custom_filter_id.is_some()
+        || ui.timeline_cat_filter.is_some()
+        || ui.selected_project.is_some()
+        || ui.selected_app.is_some();
+    let neutral_ghost = theme
+        .muted
+        .with_alpha(if theme.is_dark { 0.13 } else { 0.11 })
+        .over(theme.surface_subtle);
 
-    for (idx, blk) in day.timeline.iter().enumerate() {
-        if blk.category.is_idle() || blk.state.is_away() || blk.duration_secs == 0 {
-            continue;
-        }
-        if blk.end_sod <= win_s || blk.start_sod >= win_e {
-            continue;
-        }
-        let bx0 = sod_to_x(blk.start_sod);
-        let bx1 = sod_to_x(blk.end_sod);
-        let bw_seg = (bx1 - bx0).max(2.2);
-        let seg_r = rect_f(bx0, track_r.top + 4.0, bw_seg, track_h - 8.0);
-
-        let cat_dim = if let Some(ref cid) = custom_filter_id {
-            blk.category_id.as_deref() != Some(cid.as_str())
-        } else {
-            ui.timeline_cat_filter
-                .is_some_and(|c| c != blk.category)
-        };
-        let proj_dim = ui
-            .selected_project
-            .as_deref()
-            .is_some_and(|p| blk.project.as_deref() != Some(p));
-        let app_dim = !block_matches_selected_app(
-            &ui.selected_app,
-            &blk.app_exe,
-            blk.domain.as_deref(),
-        );
-        let dimmed = cat_dim || proj_dim || app_dim;
-
-        let base_col = theme.category_def_color(rules, blk.category, blk.category_id.as_deref());
-        let fill_col = if dimmed {
-            base_col.with_alpha(0.20)
-        } else {
-            base_col
-        };
-
-        if blk.state.is_passive_or_meeting() {
-            let hc = theme.passive_hatch_color();
-            let stripe = if dimmed { hc.with_alpha(0.08) } else { hc };
-            draw_hatched_round_rect(rt, seg_r, 2.5, fill_col, stripe, 6.0);
-        } else {
-            fill_round_rect(rt, seg_r, 2.5, fill_col);
-        }
-
-        // 2.5 DIP solid emerald crown stripe on qualifying deep-focus segments
-        if blk.is_deep_focus && !dimmed {
-            fill_round_rect(
-                rt,
-                rect_f(seg_r.left, seg_r.top, bw_seg, 2.5),
-                1.2,
-                theme.accent,
+    // Two-pass rendering: Pass 0 draws recessed, desaturated opaque ghost bars (preventing
+    // compound alpha stacking across dense switch clusters); Pass 1 draws matching spotlight
+    // segments on top so narrow filtered slices are never occluded and win hit-test priority.
+    for pass in 0..2u8 {
+        for (idx, blk) in day.timeline.iter().enumerate() {
+            if blk.category.is_idle() || blk.state.is_away() || blk.duration_secs == 0 {
+                continue;
+            }
+            if blk.end_sod <= win_s || blk.start_sod >= win_e {
+                continue;
+            }
+            let cat_dim = if let Some(ref cid) = custom_filter_id {
+                blk.category_id.as_deref() != Some(cid.as_str())
+            } else {
+                ui.timeline_cat_filter
+                    .is_some_and(|c| c != blk.category)
+            };
+            let proj_dim = ui
+                .selected_project
+                .as_deref()
+                .is_some_and(|p| blk.project.as_deref() != Some(p));
+            let app_dim = !block_matches_selected_app(
+                &ui.selected_app,
+                &blk.app_exe,
+                blk.domain.as_deref(),
             );
-        }
+            let dimmed = cat_dim || proj_dim || app_dim;
+            if (pass == 0) != dimmed {
+                continue;
+            }
 
-        if active_scrubber_idx == Some(idx) {
-            stroke_round_rect(rt, seg_r, 2.5, theme.text, 1.4);
-            let is_pinned_blk = ui.pinned_timeline_idx == Some(idx);
-            let ax = if is_pinned_blk {
-                bx0 + bw_seg * 0.5
-            } else if let Some((mx, my)) = ui.mouse_dip {
-                if ui.hovered_timeline_idx == Some(idx) && hit_rect(&track_r, mx, my) {
-                    mx.clamp(bx0, bx0 + bw_seg)
+            let bx0 = sod_to_x(blk.start_sod);
+            let bx1 = sod_to_x(blk.end_sod);
+            let min_w = if dimmed {
+                1.3
+            } else if has_timeline_filter {
+                3.4
+            } else {
+                2.2
+            };
+            let bw_seg = (bx1 - bx0).max(min_w);
+            let seg_r = if dimmed {
+                rect_f(bx0, track_r.top + 8.5, bw_seg, (track_h - 17.0).max(8.0))
+            } else if has_timeline_filter {
+                rect_f(bx0, track_r.top + 2.5, bw_seg, track_h - 5.0)
+            } else {
+                rect_f(bx0, track_r.top + 4.0, bw_seg, track_h - 8.0)
+            };
+
+            let base_col =
+                theme.category_def_color(rules, blk.category, blk.category_id.as_deref());
+            let fill_col = if dimmed {
+                base_col.with_alpha(0.03).over(neutral_ghost)
+            } else {
+                base_col
+            };
+
+            if has_timeline_filter && !dimmed {
+                stroke_round_rect(
+                    rt,
+                    rect_f(
+                        seg_r.left - 0.6,
+                        seg_r.top - 0.6,
+                        bw_seg + 1.2,
+                        (seg_r.bottom - seg_r.top) + 1.2,
+                    ),
+                    3.0,
+                    theme.surface_subtle,
+                    1.1,
+                );
+            }
+
+            if blk.state.is_passive_or_meeting() {
+                let hc = theme.passive_hatch_color();
+                let stripe = if dimmed {
+                    hc.with_alpha(0.04).over(fill_col)
+                } else {
+                    hc
+                };
+                draw_hatched_round_rect(rt, seg_r, 2.5, fill_col, stripe, 6.0);
+            } else {
+                fill_round_rect(rt, seg_r, 2.5, fill_col);
+            }
+
+            // 2.5 DIP solid emerald crown stripe on qualifying deep-focus segments
+            if blk.is_deep_focus && !dimmed {
+                fill_round_rect(
+                    rt,
+                    rect_f(seg_r.left, seg_r.top, bw_seg, 2.5),
+                    1.2,
+                    theme.accent,
+                );
+            }
+
+            if active_scrubber_idx == Some(idx) {
+                stroke_round_rect(rt, seg_r, 2.5, theme.text, 1.4);
+                let is_pinned_blk = ui.pinned_timeline_idx == Some(idx);
+                let ax = if is_pinned_blk {
+                    bx0 + bw_seg * 0.5
+                } else if let Some((mx, my)) = ui.mouse_dip {
+                    if ui.hovered_timeline_idx == Some(idx) && hit_rect(&track_r, mx, my) {
+                        mx.clamp(bx0, bx0 + bw_seg)
+                    } else {
+                        bx0 + bw_seg * 0.5
+                    }
                 } else {
                     bx0 + bw_seg * 0.5
-                }
-            } else {
-                bx0 + bw_seg * 0.5
-            };
-            overlay = Some(ScrubberOverlay {
-                block_idx: idx,
-                anchor_x: ax,
-                crosshair_top: track_r.top - 2.0,
-                crosshair_bottom: seis_y + 9.0,
-                track_top: track_r.top,
-                track_bottom: track_r.bottom,
-            });
-        }
+                };
+                overlay = Some(ScrubberOverlay {
+                    block_idx: idx,
+                    anchor_x: ax,
+                    crosshair_top: track_r.top - 2.0,
+                    crosshair_bottom: seis_y + 9.0,
+                    track_top: track_r.top,
+                    track_bottom: track_r.bottom,
+                });
+            }
 
-        // Generous clickable band across full track height
-        hits.push(
-            rect_f(bx0 - 0.8, track_r.top, bw_seg + 1.6, track_h),
-            HitId::TimelineBlock(idx),
-        );
+            // Generous clickable band across full track height
+            hits.push(
+                rect_f(bx0 - 0.8, track_r.top, bw_seg + 1.6, track_h),
+                HitId::TimelineBlock(idx),
+            );
+        }
     }
 
     // --- 4. Live Current-Time Amber Needle (only when viewing today) ---
@@ -2063,6 +2112,7 @@ fn draw_timeline_ribbon(
 
     // Quiet hover-only/whisper distraction ticks (no noisy baseline stripe across card width)
     let _ = seis_y;
+    let tick_alpha = if has_timeline_filter { 0.14 } else { 0.55 };
     for tick in &day.switch_ticks {
         if !tick.is_distraction || tick.sod < win_s || tick.sod > win_e {
             continue;
@@ -2074,7 +2124,7 @@ fn draw_timeline_ribbon(
             track_r.bottom + 1.0,
             sx,
             track_r.bottom + 4.5,
-            theme.danger.with_alpha(0.55),
+            theme.danger.with_alpha(tick_alpha),
             1.15,
         );
     }
@@ -3315,6 +3365,7 @@ fn draw_projects_card(
 
     let mut hover_tip: Option<RowTooltip> = None;
 
+    let any_proj_sel = ui.selected_project.is_some();
     push_clip(rt, vp);
     for (vis_idx, (orig_idx, proj)) in ordered.iter().enumerate() {
         let ry = vp.top + vis_idx as f32 * row_h - ui.project_scroll;
@@ -3324,16 +3375,28 @@ fn draw_projects_card(
         let rr = rect_f(vp.left, ry, row_w, row_h - 4.0);
         let is_selected = ui.selected_project.as_deref() == Some(proj.name.as_str());
         let is_hov = mouse_in_vp && ui.is_hovered(&rr);
+        let row_dim = any_proj_sel && !is_selected && !is_hov;
 
         if is_selected {
             fill_round_rect(rt, rr, 6.0, theme.accent_soft);
-            stroke_round_rect(rt, rr, 6.0, theme.accent.with_alpha(0.55), 1.0);
+            stroke_round_rect(rt, rr, 6.0, theme.accent.with_alpha(0.70), 1.15);
+            fill_round_rect(
+                rt,
+                rect_f(rr.left + 2.5, rr.top + 8.0, 3.0, (rr.bottom - rr.top - 16.0).max(12.0)),
+                1.5,
+                theme.accent,
+            );
         } else if is_hov {
             fill_round_rect(rt, rr, 6.0, theme.hover);
         }
 
         let cat_col = theme.category_def_color(rules, proj.category, proj.category_id.as_deref());
-        fill_round_rect(rt, rect_f(rr.left + 8.0, rr.top + 10.5, 7.0, 7.0), 2.0, cat_col);
+        fill_round_rect(
+            rt,
+            rect_f(rr.left + 8.5, rr.top + 10.5, 7.0, 7.0),
+            2.0,
+            if row_dim { cat_col.with_alpha(0.26) } else { cat_col },
+        );
 
         let disp_name = redactor.project(&proj.name);
         let dur_str = fmt_duration(proj.total_secs);
@@ -3362,6 +3425,8 @@ fn draw_projects_card(
                 theme.accent
             } else if is_hov || is_selected {
                 theme.sub
+            } else if row_dim {
+                theme.muted.with_alpha(0.35)
             } else {
                 theme.muted.with_alpha(0.75)
             },
@@ -3372,14 +3437,14 @@ fn draw_projects_card(
             &pct_str,
             &fonts.mono_small_right,
             rect_f(metrics_right - pct_w, rr.top + 5.0, pct_w, 18.0),
-            theme.sub,
+            if row_dim { theme.muted.with_alpha(0.45) } else { theme.sub },
         );
         draw_text(
             rt,
             &dur_str,
             &fonts.mono_med_right,
             rect_f(metrics_right - pct_w - dur_w - 4.0, rr.top + 5.0, dur_w, 18.0),
-            theme.text,
+            if row_dim { theme.sub.with_alpha(0.48) } else { theme.text },
         );
 
         let name_x = rr.left + 21.0;
@@ -3394,7 +3459,7 @@ fn draw_projects_card(
             &disp_name,
             &fonts.ui_reg_semi,
             rect_f(name_x, rr.top + 5.0, measured_name + 2.0, 18.0),
-            theme.text,
+            if row_dim { theme.sub.with_alpha(0.50) } else { theme.text },
         );
 
         // Cross-app source chips (scrubbed through Redactor in Privacy Mode)
@@ -3414,7 +3479,7 @@ fn draw_projects_card(
                 &src_txt,
                 &fonts.ui_micro,
                 rect_f(src_x, rr.top + 6.0, src_avail, 16.0),
-                theme.muted,
+                if row_dim { theme.muted.with_alpha(0.38) } else { theme.muted },
             );
         }
 
@@ -3429,8 +3494,8 @@ fn draw_projects_card(
             total_frac,
             deep_frac,
             theme.grid,
-            cat_col.with_alpha(0.38),
-            theme.accent,
+            cat_col.with_alpha(if row_dim { 0.14 } else { 0.38 }),
+            if row_dim { theme.accent.with_alpha(0.22) } else { theme.accent },
         );
 
         if is_hov {
@@ -3756,6 +3821,7 @@ fn draw_apps_card(
         .unwrap_or(1)
         .max(1) as f32;
 
+    let any_app_sel = ui.selected_app.is_some();
     push_clip(rt, vp);
     let mut cur_y = vp.top - ui.app_scroll;
     for (orig_idx, app) in filtered.iter() {
@@ -3782,8 +3848,18 @@ fn draw_apps_card(
             }) if app_exe.eq_ignore_ascii_case(&app.app_exe) && *domain == app.domain
         );
         let is_hov = mouse_in_vp && ui.is_hovered(&rr);
+        let row_dim = any_app_sel && !is_selected && !is_hov && !is_picker_target;
         if is_picker_target || is_selected {
             fill_round_rect(rt, rr, 7.0, theme.accent_soft);
+            stroke_round_rect(rt, rr, 7.0, theme.accent.with_alpha(0.68), 1.15);
+            if is_selected {
+                fill_round_rect(
+                    rt,
+                    rect_f(rr.left + 2.5, rr.top + 9.0, 3.0, 18.0),
+                    1.5,
+                    theme.accent,
+                );
+            }
         } else if is_hov {
             fill_round_rect(rt, rr, 7.0, theme.hover);
         }
@@ -3823,7 +3899,7 @@ fn draw_apps_card(
             &fmt_duration(app.usage(project).0),
             &fonts.mono_med_right,
             rect_f(dur_x, rr.top + 5.0, dur_w, 18.0),
-            theme.text,
+            if row_dim { theme.sub.with_alpha(0.48) } else { theme.text },
         );
 
         // Hover-only (or selected-row) quick-recategorize pill (`def.short_name ▾`)
@@ -3882,7 +3958,7 @@ fn draw_apps_card(
             &disp_app,
             &fonts.ui_reg,
             rect_f(name_x, rr.top + 5.0, avail, 18.0),
-            theme.text,
+            if row_dim { theme.sub.with_alpha(0.50) } else { theme.text },
         );
 
         // Element 4: Sleek 3.5 DIP proportional duration bar in category color (Trace/ScreenTime style)
@@ -3894,7 +3970,13 @@ fn draw_apps_card(
             rt,
             rect_f(bar_r.left, bar_r.top, (bar_w * frac).max(3.5), 3.5),
             1.75,
-            cat_col.with_alpha(if theme.is_dark { 0.85 } else { 0.78 }),
+            cat_col.with_alpha(if row_dim {
+                if theme.is_dark { 0.22 } else { 0.18 }
+            } else if theme.is_dark {
+                0.85
+            } else {
+                0.78
+            }),
         );
 
         // In-place App Drilldown Drawer when row is clicked (shows exact spans + title hint!)
