@@ -29,9 +29,10 @@ use daydial_ui::platform::{
     get_monitors, is_autostart_enabled, is_os_ui_english, is_packaged_msix, is_pill_top_docked,
     monitor_index_and_desc_for_point, monitor_index_and_desc_for_point_in_list,
     monitor_work_center, open_external_url, open_folder_in_explorer,
-    reclamp_capsule_to_monitor_with_index, register_global_hotkey, register_taskbar_created_msg,
-    set_autostart_enabled, to_wide_null, unregister_global_hotkey, MonitorDesc, TrayIcon,
-    GITHUB_REPO_URL, HOTKEY_ID_PRIVACY, HOTKEY_ID_QUICK_FOCUS, WINDOWS_STARTUP_APPS_URI,
+    reclamp_capsule_to_monitor_with_shadow, refresh_windows_text_scale_pct, register_global_hotkey,
+    register_taskbar_created_msg, set_autostart_enabled, to_wide_null, unregister_global_hotkey,
+    windows_text_scale_pct, MonitorDesc, TrayIcon, GITHUB_REPO_URL, HOTKEY_ID_PRIVACY,
+    HOTKEY_ID_QUICK_FOCUS, WINDOWS_STARTUP_APPS_URI,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -52,7 +53,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
     WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -1585,7 +1587,7 @@ impl DaemonState {
             return false;
         }
         let (_, mon) = self.resolve_live_monitor();
-        let scale = (self.dpi / 96.0).max(1.0);
+        let scale = (self.dpi / 96.0).max(0.75);
         let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
         is_pill_top_docked(
             mon.work,
@@ -1682,6 +1684,14 @@ impl DaemonState {
         compact_heap_and_trim_working_set();
     }
 
+    fn effective_dpi_for_monitor(&self, raw_dpi: f32) -> f32 {
+        (raw_dpi.max(96.0)
+            * self
+                .config
+                .effective_capsule_scale(windows_text_scale_pct()))
+        .max(72.0)
+    }
+
     fn refresh_monitors_and_dpi(&mut self) {
         self.monitors = get_monitors();
         let (idx, mon) = if let Some((cx, cy)) = self.config.capsule.custom_pos {
@@ -1693,7 +1703,7 @@ impl DaemonState {
         };
         self.config.capsule.monitor_index = idx;
         let (wcx, wcy) = monitor_work_center(mon.work);
-        self.dpi = dpi_for_point(wcx, wcy).max(96.0);
+        self.dpi = self.effective_dpi_for_monitor(dpi_for_point(wcx, wcy));
     }
 
     fn resolve_live_monitor_from(&self, mons: &[MonitorDesc]) -> (usize, MonitorDesc) {
@@ -1817,7 +1827,7 @@ impl DaemonState {
         if self.top_auto_hide.expanded_px_size.0 > 0 && self.top_auto_hide.expanded_px_size.1 > 0 {
             return self.top_auto_hide.expanded_px_size;
         }
-        let scale = (self.dpi / 96.0).max(1.0);
+        let scale = (self.dpi / 96.0).max(0.75);
         let w_dip = if self.config.capsule.compact {
             PILL_W_MIN_DIP
         } else {
@@ -1842,7 +1852,7 @@ impl DaemonState {
     ) -> (i32, i32) {
         let (_, mon) = self.resolve_live_monitor();
         let work = mon.work;
-        let scale = (self.dpi / 96.0).max(1.0);
+        let scale = (self.dpi / 96.0).max(0.75);
         let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
         let (exp_w, exp_h) = if !collapsed_peek && px_w > 0 && px_h > 0 {
             (px_w, px_h)
@@ -1925,7 +1935,7 @@ impl DaemonState {
                         false,
                     );
                 } else {
-                    let scale = (self.dpi / 96.0).max(1.0);
+                    let scale = (self.dpi / 96.0).max(0.75);
                     let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
                     self.top_auto_hide.expanded_rect = Some(RECT {
                         left: self.pos.0 + shadow_px,
@@ -2130,7 +2140,7 @@ impl DaemonState {
                 let (live_idx, live_mon) = self.resolve_live_monitor();
                 let (wcx, wcy) = monitor_work_center(live_mon.work);
                 self.config.capsule.monitor_index = live_idx;
-                self.dpi = dpi_for_point(wcx, wcy).max(96.0);
+                self.dpi = self.effective_dpi_for_monitor(dpi_for_point(wcx, wcy));
                 self.config.capsule.dock_anchor = anchor;
                 self.config.capsule.custom_pos = None;
                 self.config.capsule.tray_hover_mode = false;
@@ -2146,9 +2156,9 @@ impl DaemonState {
                 let (live_idx, live_mon) = self.resolve_live_monitor();
                 let (wcx, wcy) = monitor_work_center(live_mon.work);
                 self.config.capsule.monitor_index = live_idx;
-                self.dpi = dpi_for_point(wcx, wcy).max(96.0);
+                self.dpi = self.effective_dpi_for_monitor(dpi_for_point(wcx, wcy));
                 if self.config.capsule.top_auto_hide {
-                    let scale = (self.dpi / 96.0).max(1.0);
+                    let scale = (self.dpi / 96.0).max(0.75);
                     let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
                     let top_margin = (4.0 * scale).round() as i32;
                     if !is_pill_top_docked(
@@ -2215,8 +2225,15 @@ impl DaemonState {
                     self.top_auto_hide.reset();
                     if let Some((cx, cy)) = self.config.capsule.custom_pos {
                         let (pw, ph) = self.resolved_expanded_px_size();
-                        let (clamped, mon_idx, mon_dpi) =
-                            reclamp_capsule_to_monitor_with_index(cx, cy, pw, ph, None);
+                        let (clamped, mon_idx, mon_dpi) = reclamp_capsule_to_monitor_with_shadow(
+                            cx,
+                            cy,
+                            pw,
+                            ph,
+                            None,
+                            SHADOW_PAD_DIP,
+                            self.config.effective_capsule_scale(windows_text_scale_pct()),
+                        );
                         self.config.capsule.custom_pos = Some(clamped);
                         self.config.capsule.monitor_index = mon_idx;
                         self.dpi = mon_dpi;
@@ -2354,7 +2371,7 @@ impl DaemonState {
             return;
         }
         let (_, mon) = self.resolve_live_monitor();
-        let scale = (self.dpi / 96.0).max(1.0);
+        let scale = (self.dpi / 96.0).max(0.75);
         let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
         let tip_w = ((TOOLTIP_W_DIP + SHADOW_PAD_DIP * 2.0) * scale).round() as i32;
         let tip_h = ((TOOLTIP_H_DIP + SHADOW_PAD_DIP * 2.0) * scale).round() as i32;
@@ -2500,12 +2517,19 @@ unsafe extern "system" fn capsule_wndproc(
                 if d.demo {
                     return;
                 }
+                let prev_scale = d.config.effective_capsule_scale(windows_text_scale_pct());
                 d.config = d.store.load_config_synced(is_autostart_enabled());
                 d.config.language = d.config.language.resolve(is_os_ui_english());
                 if let Some(c) = &d.collector {
                     c.reload_config(d.config.clone());
                 }
                 d.top_auto_hide.expanded_px_size = (0, 0);
+                let scale_changed =
+                    (d.config.effective_capsule_scale(windows_text_scale_pct()) - prev_scale).abs()
+                        >= 0.001;
+                if scale_changed {
+                    d.refresh_monitors_and_dpi();
+                }
                 if !d.is_top_auto_hide_active() {
                     d.top_auto_hide.reset();
                     d.stop_top_auto_hide_timer();
@@ -2516,6 +2540,9 @@ unsafe extern "system" fn capsule_wndproc(
                 d.check_retention_if_needed();
                 d.sync_tray_icon_and_tip();
                 d.sync_visibility_and_topmost();
+                if scale_changed && d.tooltip_visible {
+                    d.show_tooltip_now();
+                }
             });
             LRESULT(0)
         }
@@ -2634,7 +2661,7 @@ unsafe extern "system" fn capsule_wndproc(
                     return;
                 }
                 let mon_top = d.active_monitor_top();
-                let scale = (d.dpi / 96.0).max(1.0);
+                let scale = (d.dpi / 96.0).max(0.75);
                 if !d.top_auto_hide.expanded {
                     if d.top_auto_hide.poll_should_expand((pt.x, pt.y), mon_top, scale) {
                         d.expand_top_auto_hide();
@@ -2785,12 +2812,12 @@ unsafe extern "system" fn capsule_wndproc(
                 }
                 if let Some(new_pos) = d.drag.update((pt.x, pt.y)) {
                     let (_, drag_mon) = monitor_index_and_desc_for_point(pt.x, pt.y);
-                    let new_dpi = dpi_for_point(pt.x, pt.y).max(96.0);
+                    let new_dpi = d.effective_dpi_for_monitor(dpi_for_point(pt.x, pt.y));
                     if (new_dpi - d.dpi).abs() > 0.5 {
                         d.dpi = new_dpi;
                         d.top_auto_hide.expanded_px_size = (0, 0);
                     }
-                    let scale = (d.dpi / 96.0).max(1.0);
+                    let scale = (d.dpi / 96.0).max(0.75);
                     let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
                     let (pw, ph) = d.renderer.last_px_size();
                     d.pos = clamp_pos_to_monitor_work(
@@ -2858,12 +2885,12 @@ unsafe extern "system" fn capsule_wndproc(
                         let cx = d.pos.0 + pw / 2;
                         let cy = d.pos.1 + ph / 2;
                         let (drop_idx, drop_mon) = monitor_index_and_desc_for_point(cx, cy);
-                        let drop_dpi = dpi_for_point(cx, cy).max(96.0);
+                        let drop_dpi = d.effective_dpi_for_monitor(dpi_for_point(cx, cy));
                         if (drop_dpi - d.dpi).abs() > 0.5 {
                             d.dpi = drop_dpi;
                             d.top_auto_hide.expanded_px_size = (0, 0);
                         }
-                        let scale = (d.dpi / 96.0).max(1.0);
+                        let scale = (d.dpi / 96.0).max(0.75);
                         let shadow_px = (SHADOW_PAD_DIP * scale).round() as i32;
                         let clicked = match d.drag.finish(
                             drop_mon.work,
@@ -2939,21 +2966,32 @@ unsafe extern "system" fn capsule_wndproc(
                 }
                 d.monitors = get_monitors();
                 let (pw, ph) = d.resolved_expanded_px_size();
+                let ui_scale = d.config.effective_capsule_scale(windows_text_scale_pct());
                 if let Some((cx, cy)) = d.config.capsule.custom_pos {
                     let (clamped, rescued_idx, rescued_dpi) =
-                        reclamp_capsule_to_monitor_with_index(cx, cy, pw, ph, None);
+                        reclamp_capsule_to_monitor_with_shadow(
+                            cx,
+                            cy,
+                            pw,
+                            ph,
+                            None,
+                            SHADOW_PAD_DIP,
+                            ui_scale,
+                        );
                     d.config.capsule.custom_pos = Some(clamped);
                     d.config.capsule.monitor_index = rescued_idx;
                     d.dpi = rescued_dpi;
                     d.pos = clamped;
                 } else {
                     let (rescued_pos, rescued_idx, rescued_dpi) =
-                        reclamp_capsule_to_monitor_with_index(
+                        reclamp_capsule_to_monitor_with_shadow(
                             d.pos.0,
                             d.pos.1,
                             pw,
                             ph,
                             Some(d.config.capsule.dock_anchor),
+                            SHADOW_PAD_DIP,
+                            ui_scale,
                         );
                     d.config.capsule.monitor_index = rescued_idx;
                     d.dpi = rescued_dpi;
@@ -2968,13 +3006,36 @@ unsafe extern "system" fn capsule_wndproc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            let _ = refresh_windows_text_scale_pct();
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             with_daemon(|d| {
-                d.dpi = new_dpi.max(96.0);
+                d.monitors = get_monitors();
+                d.dpi = d.effective_dpi_for_monitor(new_dpi);
                 d.top_auto_hide.expanded_px_size = (0, 0);
                 d.redraw_capsule();
                 d.sync_top_auto_hide_timer();
+                if d.tooltip_visible {
+                    d.show_tooltip_now();
+                }
             });
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            let prev_text_pct = windows_text_scale_pct();
+            let next_text_pct = refresh_windows_text_scale_pct();
+            if next_text_pct != prev_text_pct {
+                with_daemon(|d| {
+                    let prev_scale = d.config.effective_capsule_scale(prev_text_pct);
+                    let next_scale = d.config.effective_capsule_scale(next_text_pct);
+                    if (next_scale - prev_scale).abs() >= 0.001 {
+                        d.top_auto_hide.expanded_px_size = (0, 0);
+                        d.refresh_monitors_and_dpi();
+                        if d.tooltip_visible {
+                            d.show_tooltip_now();
+                        }
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_QUERYENDSESSION => {
@@ -3241,6 +3302,8 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             let _ = register_daemon_restart(args);
         }
 
+        let init_text_pct = refresh_windows_text_scale_pct();
+        let init_ui_scale = config.effective_capsule_scale(init_text_pct);
         let state = DaemonState {
             hwnd,
             tooltip_hwnd: HWND::default(),
@@ -3283,7 +3346,7 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             last_rendered_peek: None,
             last_panel_notify: None,
             fullscreen_hidden: false,
-            dpi: sys_dpi as f32,
+            dpi: (sys_dpi as f32 * init_ui_scale).max(72.0),
             hotkey_warning: None,
             last_retention_date: None,
         };

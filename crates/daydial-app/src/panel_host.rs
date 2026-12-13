@@ -21,7 +21,7 @@ use daydial_core::merger::{local_date_of_unix, local_day_start_unix};
 use daydial_core::model::{
     ActivitySegment, Category, DaemonRuntimeState, DashboardSnapshot, DashboardTab, DayAnnotation,
     FocusTimerPhase, LanguageMode, PeriodScope, PurgePreview, ReportScope, ReportVerbosity,
-    RulesConfig, SegmentState, ThemeMode,
+    RulesConfig, SegmentState, ThemeMode, PANEL_BASE_SCALE, UI_SCALE_MAX_PCT, UI_SCALE_MIN_PCT,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::{
@@ -30,7 +30,8 @@ use daydial_core::report::{
 use daydial_core::rules::{merge_projects, upsert_project, RuleEngine};
 use daydial_core::storage::{DataDir, DataStore};
 use daydial_ui::d2d::{
-    create_d2d_factory, init_dwrite_and_fonts_bg, D2DFactories, Fonts, WindowSurface,
+    create_d2d_factory, init_dwrite_and_fonts_bg, init_dwrite_and_fonts_bg_for_lang, D2DFactories,
+    Fonts, WindowSurface,
 };
 use daydial_ui::panel::popover::{POPOVER_H_DIP, POPOVER_W_DIP};
 use daydial_ui::panel::{
@@ -41,8 +42,9 @@ use daydial_ui::platform::{
     apply_win11_frame, apply_win11_popover_frame, copy_text_to_clipboard, dpi_for_point,
     enable_dpi_awareness, get_cursor_pos, get_work_area, is_autostart_enabled, is_os_ui_english,
     is_packaged_msix, monitor_and_work_for_point, monitor_work_center, open_external_url,
-    open_folder_in_explorer, popover_rect_near_tray, prompt_save_file, read_self_private_mb,
-    set_autostart_enabled, to_wide_null, window_dpi_scale, FocusTimerIpcCmd, GITHUB_ISSUES_URL,
+    open_folder_in_explorer, outer_window_size_for_client_px, popover_rect_near_tray,
+    prompt_save_file, read_self_private_mb, refresh_windows_text_scale_pct, set_autostart_enabled,
+    to_wide_null, window_dpi_scale, windows_text_scale_pct, FocusTimerIpcCmd, GITHUB_ISSUES_URL,
     GITHUB_REPO_URL, WINDOWS_STARTUP_APPS_URI,
 };
 use daydial_ui::theme::theme_for;
@@ -52,8 +54,8 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor,
     SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, FF_MODERN, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT,
+    DEFAULT_PITCH, FF_MODERN, FF_SWISS, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -64,18 +66,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MoveWindow,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, ES_AUTOHSCROLL, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, HMENU, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON,
-    SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
+    GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer,
+    LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWL_EXSTYLE, GWL_STYLE, HCURSOR,
+    HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
 };
 
 use crate::cli::AppOptions;
@@ -101,6 +104,8 @@ struct RuleEditControl {
     hwnd: HWND,
     font: HFONT,
     font_dpi: i32,
+    font_mono: bool,
+    font_is_en: bool,
     bg_brush: HBRUSH,
     brush_light: bool,
     visible: bool,
@@ -134,28 +139,47 @@ impl RuleEditControl {
         }
     }
 
-    fn ensure_style(&mut self, dpi: f32, light: bool) {
-        let dpi_i = dpi.round() as i32;
+    fn ensure_brush(&mut self, light: bool) {
         if self.bg_brush.0.is_null() || self.brush_light != light {
             unsafe {
-                if !self.bg_brush.0.is_null() {
-                    let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
-                }
+                let old_brush = self.bg_brush;
                 let (bg, _) = Self::colors(light);
                 self.bg_brush = CreateSolidBrush(bg);
                 self.brush_light = light;
+                if !old_brush.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(old_brush.0));
+                }
                 if !self.hwnd.0.is_null() {
                     let _ = InvalidateRect(self.hwnd, None, true);
                 }
             }
         }
-        if self.font.0.is_null() || self.font_dpi != dpi_i {
+    }
+
+    fn ensure_style(&mut self, dpi: f32, light: bool, is_mono: bool, is_en: bool) {
+        self.ensure_brush(light);
+        let dpi_i = dpi.round() as i32;
+        if self.font.0.is_null()
+            || self.font_dpi != dpi_i
+            || self.font_mono != is_mono
+            || self.font_is_en != is_en
+        {
+            // SAFETY: Create the replacement HFONT and assign it to `self.hwnd` via `WM_SETFONT`
+            // BEFORE deleting the previous `HFONT` so the EDIT control never holds a dangling handle.
             unsafe {
-                if !self.font.0.is_null() {
-                    let _ = DeleteObject(HGDIOBJ(self.font.0));
-                }
-                let height = -((12.5 * dpi / 96.0).round() as i32).max(11);
-                self.font = CreateFontW(
+                let base_pt = if is_mono { 12.5 } else { 13.0 };
+                let height = -((base_pt * dpi / 96.0).round() as i32).max(12);
+                let (pitch_family, face) = if is_mono {
+                    ((DEFAULT_PITCH.0 | FF_MODERN.0) as u32, w!("Consolas"))
+                } else if is_en {
+                    ((DEFAULT_PITCH.0 | FF_SWISS.0) as u32, w!("Segoe UI"))
+                } else {
+                    (
+                        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                        w!("Microsoft YaHei UI"),
+                    )
+                };
+                let new_font = CreateFontW(
                     height,
                     0,
                     0,
@@ -168,13 +192,20 @@ impl RuleEditControl {
                     OUT_DEFAULT_PRECIS.0 as u32,
                     CLIP_DEFAULT_PRECIS.0 as u32,
                     CLEARTYPE_QUALITY.0 as u32,
-                    (DEFAULT_PITCH.0 | FF_MODERN.0) as u32,
-                    w!("Consolas"),
+                    pitch_family,
+                    face,
                 );
-                self.font_dpi = dpi_i;
-                if !self.hwnd.0.is_null() {
-                    let _ = SendMessageW(self.hwnd, WM_SETFONT, WPARAM(self.font.0 as usize), LPARAM(1));
+                if !self.hwnd.0.is_null() && !new_font.0.is_null() {
+                    let _ = SendMessageW(self.hwnd, WM_SETFONT, WPARAM(new_font.0 as usize), LPARAM(1));
                 }
+                let old_font = self.font;
+                self.font = new_font;
+                if !old_font.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(old_font.0));
+                }
+                self.font_dpi = dpi_i;
+                self.font_mono = is_mono;
+                self.font_is_en = is_en;
             }
         }
     }
@@ -209,7 +240,8 @@ impl RuleEditControl {
             }
             return;
         };
-        self.ensure_style(dpi, light);
+        let is_mono = active_kind == InlineEditKind::Rule;
+        self.ensure_style(dpi, light, is_mono, is_en);
         if self.hwnd.0.is_null() {
             unsafe {
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -268,6 +300,11 @@ impl RuleEditControl {
                     "进程 / 域名 / 标题 / re:正则 / !排除",
                     "Process / domain / title / re:regex / !exclude",
                 )),
+                InlineEditKind::RuleSearch => to_wide_null(tr(
+                    is_en,
+                    "筛选规则：进程名 / 域名 / 分类 / 项目…",
+                    "Filter rules by app, domain, category, project…",
+                )),
                 InlineEditKind::Search => to_wide_null(tr(
                     is_en,
                     "搜索历史应用、标题、项目、域名或备注…",
@@ -310,7 +347,7 @@ impl RuleEditControl {
             self.edit_kind = Some(active_kind);
             self.edit_is_en = is_en;
         }
-        let scale = (dpi / 96.0).max(1.0);
+        let scale = (dpi / 96.0).max(0.75);
         let px = (
             (l * scale).round() as i32,
             (t * scale).round() as i32,
@@ -558,6 +595,9 @@ struct PanelHostState {
     current_date: NaiveDate,
     last_calendar_date: NaiveDate,
     is_demo: bool,
+    demo_rules_edited: bool,
+    applied_ui_scale: f32,
+    pending_window_pos: Option<(i32, i32, i32, i32)>,
     self_test: bool,
     suppress_initial_activate: bool,
     popover_activated_once: bool,
@@ -816,9 +856,106 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
     }
 }
 
+/// Executes a queued UI-scale window resize strictly OUTSIDE `PANEL`'s `RefCell` borrow so
+/// synchronous `WM_GETMINMAXINFO` and `WM_SIZE` messages observe up-to-date `PANEL` state.
+fn apply_pending_window_pos(hwnd: HWND, rect: Option<(i32, i32, i32, i32)>) {
+    if let Some((wx, wy, ww, wh)) = rect {
+        // SAFETY: `hwnd` is the live panel window and no `PANEL` `RefCell` borrow is active.
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, wx, wy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
 impl PanelHostState {
-    fn dpi(&self) -> f32 {
+    fn window_dpi(&self) -> f32 {
         (window_dpi_scale(self.hwnd) * 96.0).max(96.0)
+    }
+
+    fn dpi(&self) -> f32 {
+        (self.window_dpi()
+            * self
+                .snapshot
+                .config
+                .effective_panel_scale(windows_text_scale_pct()))
+        .max(72.0)
+    }
+
+    /// Single source of truth for physical-pixel <-> DIP coordinate conversion in `panel_host`.
+    /// Must match `WindowSurface::begin_frame` (`rt.SetDpi(dpi, dpi)` -> `dpi / 96.0`), including
+    /// sub-100% effective scales (e.g. 80%–85% manual zoom on a 96 DPI screen).
+    #[inline]
+    fn dpi_scale(&self) -> f32 {
+        effective_dpi_to_scale(self.dpi())
+    }
+
+    fn queue_ui_scale_resize_if_needed(&mut self) {
+        let new_scale = self
+            .snapshot
+            .config
+            .effective_panel_scale(windows_text_scale_pct());
+        let prev_scale = self.applied_ui_scale;
+        if (new_scale - prev_scale).abs() < 0.001 || self.hwnd.0.is_null() {
+            return;
+        }
+        self.applied_ui_scale = new_scale;
+        self.factories.clear_measure_cache();
+        let win_dpi = self.window_dpi();
+        let new_eff_dpi = (win_dpi * new_scale).max(72.0);
+        unsafe {
+            let mut wrc = RECT::default();
+            let got_wrc = GetWindowRect(self.hwnd, &mut wrc).is_ok();
+            let (mon, work) = if got_wrc {
+                monitor_and_work_for_point(
+                    (wrc.left + wrc.right) / 2,
+                    (wrc.top + wrc.bottom) / 2,
+                )
+            } else {
+                let w = get_work_area(0);
+                (w, w)
+            };
+            if self.view.mode == PanelMode::Popover {
+                let (wx, wy, ww, wh) = popover_rect_near_tray(
+                    None,
+                    work,
+                    mon,
+                    new_eff_dpi,
+                    POPOVER_W_DIP,
+                    POPOVER_H_DIP,
+                );
+                self.pending_window_pos = Some((wx, wy, ww, wh));
+            } else if !IsZoomed(self.hwnd).as_bool() {
+                let mut crc = RECT::default();
+                let _ = GetClientRect(self.hwnd, &mut crc);
+                let old_eff_scale = ((win_dpi * prev_scale) / 96.0).max(0.75);
+                let cur_w_dip = ((crc.right - crc.left).max(1) as f32 / old_eff_scale).max(MIN_W_DIP);
+                let cur_h_dip = ((crc.bottom - crc.top).max(1) as f32 / old_eff_scale).max(MIN_H_DIP);
+                let new_eff_scale = (new_eff_dpi / 96.0).max(0.75);
+                let target_cw = (cur_w_dip * new_eff_scale).round() as i32;
+                let target_ch = (cur_h_dip * new_eff_scale).round() as i32;
+                let (outer_w, outer_h) = outer_window_size_for_client_px(
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                    WINDOW_EX_STYLE::default(),
+                    win_dpi,
+                    target_cw,
+                    target_ch,
+                );
+                let work_w = (work.right - work.left).max(640);
+                let work_h = (work.bottom - work.top).max(480);
+                let ww = outer_w.min((work_w as f32 * 0.96).round() as i32).max(640);
+                let wh = outer_h.min((work_h as f32 * 0.94).round() as i32).max(480);
+                let (cx, cy) = if got_wrc {
+                    ((wrc.left + wrc.right) / 2, (wrc.top + wrc.bottom) / 2)
+                } else {
+                    monitor_work_center(work)
+                };
+                let wx = (cx - ww / 2).clamp(work.left, (work.right - ww).max(work.left));
+                let wy = (cy - wh / 2).clamp(work.top, (work.bottom - wh).max(work.top));
+                self.pending_window_pos = Some((wx, wy, ww, wh));
+            }
+        }
+        self.invalidate();
     }
 
     fn invalidate(&self) {
@@ -876,20 +1013,25 @@ impl PanelHostState {
             (w, w)
         };
         let (wcx, wcy) = monitor_work_center(work);
-        let dpi = dpi_for_point(wcx, wcy).max(96.0);
+        let win_dpi = dpi_for_point(wcx, wcy).max(96.0);
+        let ui_scale = self
+            .snapshot
+            .config
+            .effective_panel_scale(windows_text_scale_pct());
+        let eff_dpi = (win_dpi * ui_scale).max(72.0);
 
         let (style, ex_style, z_insert, (wx, wy, ww, wh)) = match next_mode {
             PanelMode::Popover => (
                 (WS_POPUP | WS_CLIPCHILDREN).0 as i32,
                 (WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0 as i32,
                 HWND_TOPMOST,
-                popover_rect_near_tray(cursor, work, monitor, dpi, POPOVER_W_DIP, POPOVER_H_DIP),
+                popover_rect_near_tray(cursor, work, monitor, eff_dpi, POPOVER_W_DIP, POPOVER_H_DIP),
             ),
             PanelMode::Expanded => (
                 (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN).0 as i32,
                 WS_EX_APPWINDOW.0 as i32,
                 HWND_NOTOPMOST,
-                centered_window_rect_for_work(work, dpi),
+                centered_window_rect_for_work(work, win_dpi, ui_scale),
             ),
         };
 
@@ -1135,8 +1277,12 @@ impl PanelHostState {
             let edited_hotkeys = self.snapshot.config.hotkeys.clone();
             let edited_autostart = self.snapshot.config.autostart;
             let edited_lang = self.snapshot.config.language;
+            let edited_ui_scale_pct = self.snapshot.config.ui_scale_pct;
             let edited_rt = self.snapshot.daemon_runtime.clone();
-            let mut snap = if !edited_rules.rules.is_empty() || !edited_rules.projects.is_empty() {
+            let mut snap = if self.demo_rules_edited
+                || !edited_rules.rules.is_empty()
+                || !edited_rules.projects.is_empty()
+            {
                 build_demo_snapshot_with_rules(clamped, theme, privacy, edited_rules)
             } else {
                 build_demo_snapshot(clamped, theme, privacy)
@@ -1146,6 +1292,7 @@ impl PanelHostState {
             snap.config.hotkeys = edited_hotkeys;
             snap.config.autostart = edited_autostart;
             snap.config.language = edited_lang;
+            snap.config.ui_scale_pct = edited_ui_scale_pct;
             snap.daemon_runtime = edited_rt;
             Self::reclassify_live_segment_in_memory(&mut snap);
             self.snapshot = snap;
@@ -1171,6 +1318,7 @@ impl PanelHostState {
             self.snapshot = snap;
         }
         self.view.is_en = self.snapshot.config.language.is_en();
+        let _ = self.fonts.sync_language(&self.factories, self.view.is_en);
         self.reload_custom_range_into_snapshot();
         self.reload_open_dossier();
         self.refresh_recorded_apps();
@@ -1193,6 +1341,8 @@ impl PanelHostState {
                 self.view.is_en = saved.language.is_en();
                 let is_en = self.view.is_en;
                 self.snapshot.config = saved;
+                let _ = self.fonts.sync_language(&self.factories, is_en);
+                self.queue_ui_scale_resize_if_needed();
                 self.handle_privacy_mode_changed();
                 self.sync_dwm_frame();
                 self.show_toast(if is_en {
@@ -1493,6 +1643,7 @@ impl PanelHostState {
             }
             PanelAction::SaveConfig(cfg) => {
                 let prev_lang = self.snapshot.config.language;
+                let prev_ui_scale_pct = self.snapshot.config.ui_scale_pct;
                 let prev_uia = self.snapshot.config.collector.enable_browser_uia;
                 let prev_afk = self.snapshot.config.collector.idle_timeout_secs;
                 let prev_titles = self.snapshot.config.collector.record_window_titles;
@@ -1511,6 +1662,9 @@ impl PanelHostState {
                 self.view.theme_mode = self.snapshot.config.theme;
                 self.view.privacy_mode = self.snapshot.config.privacy_mode;
                 self.view.is_en = self.snapshot.config.language.is_en();
+                if self.snapshot.config.language != prev_lang {
+                    let _ = self.fonts.sync_language(&self.factories, self.view.is_en);
+                }
                 if prev_privacy != self.view.privacy_mode {
                     self.handle_privacy_mode_changed();
                 }
@@ -1518,8 +1672,35 @@ impl PanelHostState {
                 if !self.persist_config_and_sync() {
                     return None;
                 }
+                if self.snapshot.config.ui_scale_pct != prev_ui_scale_pct {
+                    self.queue_ui_scale_resize_if_needed();
+                }
                 let is_en = self.snapshot.config.language.is_en();
-                if self.snapshot.config.language != prev_lang {
+                if self.snapshot.config.ui_scale_pct != prev_ui_scale_pct {
+                    if self.snapshot.config.is_ui_scale_auto() {
+                        let os_pct = windows_text_scale_pct();
+                        self.show_toast(if os_pct > 100 {
+                            if is_en {
+                                format!("UI scale set to Auto ({os_pct}% OS text)")
+                            } else {
+                                format!("界面缩放已恢复自动（系统文本 {os_pct}%）")
+                            }
+                        } else {
+                            tr(is_en, "界面缩放已恢复自动", "UI scale set to Auto").to_string()
+                        });
+                    } else {
+                        let pct = self
+                            .snapshot
+                            .config
+                            .ui_scale_pct
+                            .clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT);
+                        self.show_toast(if is_en {
+                            format!("UI scale set to {pct}%")
+                        } else {
+                            format!("界面缩放已设为 {pct}%")
+                        });
+                    }
+                } else if self.snapshot.config.language != prev_lang {
                     self.reload_date(self.current_date);
                     if ui_set_toast && self.view.toast_text.is_some() {
                         self.arm_toast_timer();
@@ -2011,6 +2192,9 @@ impl PanelHostState {
                     aliases,
                 ) {
                     Ok(renamed) => {
+                        if self.is_demo {
+                            self.demo_rules_edited = true;
+                        }
                         self.snapshot.rules = next_rules;
                         let mut save_ok = true;
                         if !self.is_demo && !self.self_test {
@@ -2051,6 +2235,9 @@ impl PanelHostState {
                 let mut next_rules = self.snapshot.rules.clone();
                 match merge_projects(&mut next_rules, &source, &target) {
                     Ok(()) => {
+                        if self.is_demo {
+                            self.demo_rules_edited = true;
+                        }
                         self.snapshot.rules = next_rules;
                         let mut save_ok = true;
                         if !self.is_demo && !self.self_test {
@@ -2213,17 +2400,68 @@ impl PanelHostState {
             PanelAction::SaveRules(rules) => {
                 let is_en = self.snapshot.config.language.is_en();
                 let prev_cats = self.snapshot.rules.categories.clone();
+                let prev_builtin_total = self.snapshot.rules.rules.iter().filter(|r| r.builtin).count();
+                let prev_builtin_enabled = self
+                    .snapshot
+                    .rules
+                    .rules
+                    .iter()
+                    .filter(|r| r.builtin && r.enabled)
+                    .count();
+                let next_builtin_total = rules.rules.iter().filter(|r| r.builtin).count();
+                let next_builtin_enabled = rules
+                    .rules
+                    .iter()
+                    .filter(|r| r.builtin && r.enabled)
+                    .count();
                 let inferred_toast = if !ui_set_toast {
-                    if rules.categories.len() > prev_cats.len() {
+                    let mut toast_redactor =
+                        Redactor::new(self.view.privacy_mode, self.snapshot.config.language);
+                    if prev_builtin_total > 1 && next_builtin_total == 0 {
+                        tr(
+                            is_en,
+                            "已清空全部内置规则（保留自定义规则，底部可随时恢复）",
+                            "Cleared all built-in rules (custom rules kept; restore anytime below)",
+                        )
+                        .to_string()
+                    } else if next_builtin_total > prev_builtin_total + 1 {
+                        tr(
+                            is_en,
+                            "已恢复内置默认规则并实时重算",
+                            "Restored built-in default rules & recalculated",
+                        )
+                        .to_string()
+                    } else if prev_builtin_total == next_builtin_total
+                        && prev_builtin_enabled > 1
+                        && next_builtin_enabled == 0
+                    {
+                        tr(
+                            is_en,
+                            "已全部停用内置规则并实时重算",
+                            "Disabled all built-in rules & recalculated",
+                        )
+                        .to_string()
+                    } else if prev_builtin_total == next_builtin_total
+                        && prev_builtin_enabled == 0
+                        && next_builtin_enabled > 1
+                    {
+                        tr(
+                            is_en,
+                            "已全部启用内置规则并实时重算",
+                            "Enabled all built-in rules & recalculated",
+                        )
+                        .to_string()
+                    } else if rules.categories.len() > prev_cats.len() {
                         rules
                             .categories
                             .iter()
                             .find(|c| !prev_cats.iter().any(|p| p.id == c.id))
                             .map(|c| {
+                                let disp = toast_redactor.category_name(c);
                                 if is_en {
-                                    format!("Created category \"{}\" & recalculated", c.name)
+                                    format!("Created category \"{disp}\" & recalculated")
                                 } else {
-                                    format!("已创建自定义分类「{}」并实时重算", c.name)
+                                    format!("已创建自定义分类「{disp}」并实时重算")
                                 }
                             })
                             .unwrap_or_else(|| {
@@ -2233,6 +2471,24 @@ impl PanelHostState {
                     } else if rules.categories.len() < prev_cats.len() {
                         tr(is_en, "已删除自定义分类并实时重算", "Deleted custom category & recalculated")
                             .to_string()
+                    } else if let Some(toggled) = rules.categories.iter().find(|c| {
+                        prev_cats
+                            .iter()
+                            .find(|p| p.id == c.id)
+                            .is_some_and(|p| p.hidden != c.hidden)
+                    }) {
+                        let disp = toast_redactor.category_name(toggled);
+                        if toggled.hidden {
+                            if is_en {
+                                format!("Hid category \"{disp}\" (history preserved)")
+                            } else {
+                                format!("已隐藏内置分类「{disp}」（历史记录保留）")
+                            }
+                        } else if is_en {
+                            format!("Restored category \"{disp}\"")
+                        } else {
+                            format!("已恢复显示分类「{disp}」")
+                        }
                     } else if rules.categories != prev_cats {
                         tr(is_en, "已更新分类配置并实时重算", "Updated categories & recalculated")
                             .to_string()
@@ -2242,6 +2498,9 @@ impl PanelHostState {
                 } else {
                     String::new()
                 };
+                if self.is_demo {
+                    self.demo_rules_edited = true;
+                }
                 self.snapshot.rules = rules;
                 let mut save_ok = true;
                 if !self.is_demo && !self.self_test {
@@ -2309,6 +2568,7 @@ impl PanelHostState {
             PanelAction::OpenDemo => {
                 let is_en = self.snapshot.config.language.is_en();
                 self.is_demo = true;
+                self.demo_rules_edited = false;
                 self.snapshot.rules = Default::default();
                 self.reload_date(default_demo_date());
                 self.show_toast(tr(
@@ -2340,12 +2600,31 @@ impl PanelHostState {
     }
 }
 
-fn centered_window_rect_for_work(work: RECT, dpi: f32) -> (i32, i32, i32, i32) {
-    let scale = (dpi / 96.0).max(1.0);
+#[inline]
+fn effective_dpi_to_scale(dpi: f32) -> f32 {
+    (dpi / 96.0).max(0.75)
+}
+
+fn centered_window_rect_for_work(
+    work: RECT,
+    window_dpi: f32,
+    ui_scale: f32,
+) -> (i32, i32, i32, i32) {
+    let eff_dpi = (window_dpi * ui_scale.clamp(0.75, 2.5)).max(72.0);
+    let scale = (eff_dpi / 96.0).max(0.75);
     let avail_w = (work.right - work.left).max(640);
     let avail_h = (work.bottom - work.top).max(480);
-    let ww = ((DEFAULT_W_DIP * scale).round() as i32).min((avail_w as f32 * 0.92) as i32);
-    let wh = ((DEFAULT_H_DIP * scale).round() as i32).min((avail_h as f32 * 0.90) as i32);
+    let client_w = (DEFAULT_W_DIP * scale).round() as i32;
+    let client_h = (DEFAULT_H_DIP * scale).round() as i32;
+    let (outer_w, outer_h) = outer_window_size_for_client_px(
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        WINDOW_EX_STYLE::default(),
+        window_dpi,
+        client_w,
+        client_h,
+    );
+    let ww = outer_w.min((avail_w as f32 * 0.94) as i32).max(640);
+    let wh = outer_h.min((avail_h as f32 * 0.92) as i32).max(480);
     let wx = work.left + (avail_w - ww) / 2;
     let wy = work.top + (avail_h - wh) / 2;
     (wx, wy, ww, wh)
@@ -2362,14 +2641,44 @@ unsafe extern "system" fn panel_wndproc(
         WM_GETMINMAXINFO => {
             if lparam.0 != 0 {
                 let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-                let scale = window_dpi_scale(hwnd).max(1.0);
-                let is_popover = with_panel(|p| p.view.mode == PanelMode::Popover).unwrap_or(false);
+                let (win_dpi, eff_scale, is_popover) = with_panel(|p| {
+                    (
+                        p.window_dpi(),
+                        (p.dpi() / 96.0).max(0.75),
+                        p.view.mode == PanelMode::Popover,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let d = (window_dpi_scale(hwnd) * 96.0 * PANEL_BASE_SCALE).max(72.0);
+                    (d / PANEL_BASE_SCALE, (d / 96.0).max(0.75), false)
+                });
                 if is_popover {
-                    mmi.ptMinTrackSize.x = (360.0 * scale).round() as i32;
-                    mmi.ptMinTrackSize.y = (420.0 * scale).round() as i32;
+                    mmi.ptMinTrackSize.x = (360.0 * eff_scale).round() as i32;
+                    mmi.ptMinTrackSize.y = (420.0 * eff_scale).round() as i32;
                 } else {
-                    mmi.ptMinTrackSize.x = (MIN_W_DIP * scale).round() as i32;
-                    mmi.ptMinTrackSize.y = (MIN_H_DIP * scale).round() as i32;
+                    let min_cw = (MIN_W_DIP * eff_scale).round() as i32;
+                    let min_ch = (MIN_H_DIP * eff_scale).round() as i32;
+                    let (outer_w, outer_h) = outer_window_size_for_client_px(
+                        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                        WINDOW_EX_STYLE::default(),
+                        win_dpi,
+                        min_cw,
+                        min_ch,
+                    );
+                    let mut wrc = RECT::default();
+                    let work = if GetWindowRect(hwnd, &mut wrc).is_ok() {
+                        let (_, w) = monitor_and_work_for_point(
+                            (wrc.left + wrc.right) / 2,
+                            (wrc.top + wrc.bottom) / 2,
+                        );
+                        w
+                    } else {
+                        get_work_area(0)
+                    };
+                    let max_min_w = ((work.right - work.left) as f32 * 0.94).round() as i32;
+                    let max_min_h = ((work.bottom - work.top) as f32 * 0.92).round() as i32;
+                    mmi.ptMinTrackSize.x = outer_w.min(max_min_w.max(640));
+                    mmi.ptMinTrackSize.y = outer_h.min(max_min_h.max(480));
                 }
             }
             LRESULT(0)
@@ -2379,6 +2688,7 @@ unsafe extern "system" fn panel_wndproc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            let _ = refresh_windows_text_scale_pct();
             if lparam.0 != 0 {
                 let suggested = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -2394,11 +2704,32 @@ unsafe extern "system" fn panel_wndproc(
             with_panel(|p| p.invalidate());
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            let text_pct = refresh_windows_text_scale_pct();
+            let (sync_req, resize_rect) = with_panel(|p| {
+                let target_scale = p.snapshot.config.effective_panel_scale(text_pct);
+                if (target_scale - p.applied_ui_scale).abs() >= 0.001 {
+                    p.queue_ui_scale_resize_if_needed();
+                    let req = p.build_rule_edit_sync_request(p.dpi());
+                    (req, p.pending_window_pos.take())
+                } else {
+                    (None, None)
+                }
+            })
+            .unwrap_or((None, None));
+            apply_pending_window_pos(hwnd, resize_rect);
+            if let Some(req) = sync_req {
+                sync_native_edit_control(req);
+            }
+            LRESULT(0)
+        }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-            if let Some((dpi, light)) = with_panel(|p| (p.dpi(), p.view.theme_mode.is_light())) {
+            if let Some(light) = with_panel(|p| p.view.theme_mode.is_light()) {
                 if let Some((bg, fg, brush)) = with_rule_edit(|ed| {
-                    ed.ensure_style(dpi, light);
+                    // Only ensure the background brush here; never send `WM_SETFONT` inside
+                    // `WM_CTLCOLOREDIT` because `fRedraw=TRUE` can re-enter `WM_CTLCOLOREDIT`.
+                    ed.ensure_brush(light);
                     let (bg, fg) = RuleEditControl::colors(light);
                     (bg, fg, ed.bg_brush)
                 }) {
@@ -2429,6 +2760,9 @@ unsafe extern "system" fn panel_wndproc(
                             if SetTimer(hwnd, TIMER_SEARCH, 180, None) == 0 {
                                 p.run_live_search();
                             }
+                            p.invalidate();
+                        } else if p.view.ui.rule_search_open {
+                            p.view.ui.rules_scroll = 0.0;
                             p.invalidate();
                         }
                     });
@@ -2480,7 +2814,7 @@ unsafe extern "system" fn panel_wndproc(
                     let _ = TrackMouseEvent(&mut tme);
                     p.tracking_mouse = true;
                 }
-                let scale = (p.dpi() / 96.0).max(1.0);
+                let scale = p.dpi_scale();
                 if p.view.on_mouse_move(x_px / scale, y_px / scale, &p.snapshot) {
                     p.invalidate();
                 }
@@ -2499,23 +2833,25 @@ unsafe extern "system" fn panel_wndproc(
         WM_LBUTTONDOWN => {
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let (captured, pending) = with_panel(|p| {
-                let scale = (p.dpi() / 96.0).max(1.0);
+            let (captured, pending, resize_rect) = with_panel(|p| {
+                let scale = p.dpi_scale();
                 let x_dip = x_px / scale;
                 let y_dip = y_px / scale;
                 if p.view.on_mouse_down(x_dip, y_dip) {
                     p.ribbon_captured = true;
                     p.invalidate();
-                    return (true, None);
+                    return (true, None, None);
                 }
                 let prev_toast = p.view.toast_text.clone();
                 let prev_until = p.view.ui.toast_until;
                 let act = p.view.on_click(x_dip, y_dip, &p.snapshot);
                 let ui_set_toast = p.view.toast_text.is_some()
                     && (p.view.toast_text != prev_toast || p.view.ui.toast_until != prev_until);
-                (false, p.handle_action(act, ui_set_toast))
+                let dialog = p.handle_action(act, ui_set_toast);
+                (false, dialog, p.pending_window_pos.take())
             })
-            .unwrap_or((false, None));
+            .unwrap_or((false, None, None));
+            apply_pending_window_pos(hwnd, resize_rect);
             if captured {
                 let _ = SetCapture(hwnd);
             } else if let Some(dialog) = pending {
@@ -2526,23 +2862,25 @@ unsafe extern "system" fn panel_wndproc(
         WM_LBUTTONUP => {
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let (was_captured, pending) = with_panel(|p| {
+            let (was_captured, pending, resize_rect) = with_panel(|p| {
                 if !p.ribbon_captured {
-                    return (false, None);
+                    return (false, None, None);
                 }
                 p.ribbon_captured = false;
-                let scale = (p.dpi() / 96.0).max(1.0);
+                let scale = p.dpi_scale();
                 let prev_toast = p.view.toast_text.clone();
                 let prev_until = p.view.ui.toast_until;
                 let act = p.view.on_mouse_up(x_px / scale, y_px / scale, &p.snapshot);
                 let ui_set_toast = p.view.toast_text.is_some()
                     && (p.view.toast_text != prev_toast || p.view.ui.toast_until != prev_until);
-                (true, p.handle_action(act, ui_set_toast))
+                let dialog = p.handle_action(act, ui_set_toast);
+                (true, dialog, p.pending_window_pos.take())
             })
-            .unwrap_or((false, None));
+            .unwrap_or((false, None, None));
             if was_captured {
                 let _ = ReleaseCapture();
             }
+            apply_pending_window_pos(hwnd, resize_rect);
             if let Some(dialog) = pending {
                 run_pending_save_dialog(dialog);
             }
@@ -2570,7 +2908,7 @@ unsafe extern "system" fn panel_wndproc(
         WM_KEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            let (pending, needs_edit_sync) = with_panel(|p| {
+            let (pending, needs_edit_sync, resize_rect) = with_panel(|p| {
                 let was_edit = p.view.ui.active_text_editor_open();
                 let prev_toast = p.view.toast_text.clone();
                 let prev_until = p.view.ui.toast_until;
@@ -2579,9 +2917,14 @@ unsafe extern "system" fn panel_wndproc(
                     && (p.view.toast_text != prev_toast || p.view.ui.toast_until != prev_until);
                 let dialog = p.handle_action(act, ui_set_toast);
                 let now_edit = p.view.ui.active_text_editor_open();
-                (dialog, was_edit != now_edit || p.view.ui.search_open)
+                (
+                    dialog,
+                    was_edit != now_edit || p.view.ui.search_open,
+                    p.pending_window_pos.take(),
+                )
             })
-            .unwrap_or((None, false));
+            .unwrap_or((None, false, None));
+            apply_pending_window_pos(hwnd, resize_rect);
             if needs_edit_sync {
                 // SAFETY: `hwnd` is the live panel window; invoked strictly outside `PANEL`
                 // borrow so synchronous `WM_PAINT` -> `sync_native_edit_control` immediately
@@ -2650,10 +2993,11 @@ unsafe extern "system" fn panel_wndproc(
             LRESULT(0)
         }
         WM_APP_SYNC_CONFIG => {
-            let (sync_req, needs_immediate_paint) = with_panel(|p| {
+            let (sync_req, needs_immediate_paint, resize_rect) = with_panel(|p| {
                 if !p.is_demo {
                     let prev_privacy = p.view.privacy_mode;
                     let prev_en = p.view.is_en;
+                    let prev_ui_scale = p.applied_ui_scale;
                     let mut cfg = p.store.load_config();
                     cfg.autostart = is_autostart_enabled();
                     if !p.self_test {
@@ -2665,21 +3009,39 @@ unsafe extern "system" fn panel_wndproc(
                     p.snapshot.config = cfg;
                     let priv_changed = prev_privacy != p.view.privacy_mode;
                     let lang_changed = prev_en != p.view.is_en;
+                    let scale_changed = (p
+                        .snapshot
+                        .config
+                        .effective_panel_scale(windows_text_scale_pct())
+                        - prev_ui_scale)
+                        .abs()
+                        >= 0.001;
+                    if lang_changed {
+                        let _ = p.fonts.sync_language(&p.factories, p.view.is_en);
+                    }
                     if priv_changed {
                         p.handle_privacy_mode_changed();
                     }
+                    if scale_changed {
+                        p.queue_ui_scale_resize_if_needed();
+                    }
                     p.sync_dwm_frame();
                     p.invalidate();
-                    let req = if priv_changed || lang_changed {
+                    let req = if priv_changed || lang_changed || scale_changed {
                         p.build_rule_edit_sync_request(p.dpi())
                     } else {
                         None
                     };
-                    return (req, priv_changed || lang_changed);
+                    return (
+                        req,
+                        priv_changed || lang_changed || scale_changed,
+                        p.pending_window_pos.take(),
+                    );
                 }
-                (None, false)
+                (None, false, None)
             })
-            .unwrap_or((None, false));
+            .unwrap_or((None, false, None));
+            apply_pending_window_pos(hwnd, resize_rect);
             if let Some(req) = sync_req {
                 sync_native_edit_control(req);
             }
@@ -2869,6 +3231,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         let snap = if demo {
             let mut s = build_demo_snapshot(date, theme, privacy);
             s.config.language = resolved_lang;
+            s.config.ui_scale_pct = cfg.ui_scale_pct;
             s
         } else {
             let mut s = store_bg.load_dashboard_snapshot(date, true);
@@ -2881,7 +3244,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             s.config.autostart = autostart_now;
             s
         };
-        let dwrite_init = init_dwrite_and_fonts_bg();
+        let dwrite_init = init_dwrite_and_fonts_bg_for_lang(resolved_lang.is_en());
         (date, snap, dwrite_init)
     });
 
@@ -2932,17 +3295,20 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         };
         RegisterClassExW(&cls);
 
+        let init_text_pct = refresh_windows_text_scale_pct();
+        let initial_boot_scale =
+            PANEL_BASE_SCALE * (init_text_pct.clamp(100, UI_SCALE_MAX_PCT) as f32 / 100.0);
         let (wx, wy, ww, wh) = if initial_popover {
             popover_rect_near_tray(
                 cursor_pos,
                 target_work,
                 target_monitor,
-                target_dpi,
+                (target_dpi * initial_boot_scale).max(72.0),
                 POPOVER_W_DIP,
                 POPOVER_H_DIP,
             )
         } else {
-            centered_window_rect_for_work(target_work, target_dpi)
+            centered_window_rect_for_work(target_work, target_dpi, initial_boot_scale)
         };
         let (win_ex_style, win_style) = if initial_popover {
             (
@@ -3017,7 +3383,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         let _ = GetClientRect(hwnd, &mut rc);
         let cw = (rc.right - rc.left).max(1);
         let ch = (rc.bottom - rc.top).max(1);
-        let init_dpi = (window_dpi_scale(hwnd) * 96.0).max(96.0);
+        let init_dpi = (window_dpi_scale(hwnd) * 96.0 * initial_boot_scale).max(72.0);
         let mut surface = WindowSurface::new_from_d2d(&d2d, hwnd, cw, ch, init_dpi).ok();
 
         let (current_date, snapshot, dwrite_res) = load_thread.join().unwrap_or_else(|_| {
@@ -3044,13 +3410,29 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             return 1;
         };
         let (factories, fonts) = D2DFactories::from_d2d_and_dwrite_init(d2d, dwrite_init);
+        let init_ui_scale = snapshot.config.effective_panel_scale(init_text_pct);
 
-        // If cursor position was unavailable, honor saved monitor preference before showing.
+        // Honor saved monitor preference (when cursor was unavailable) AND any manual scale override
+        // before showing the window so Frame 1 opens at the exact scaled dimensions without flashing.
         if !used_cursor && !initial_popover && snapshot.config.capsule.monitor_index != 0 {
             let mon_work = get_work_area(snapshot.config.capsule.monitor_index);
             let (mcx, mcy) = monitor_work_center(mon_work);
             let mdpi = dpi_for_point(mcx, mcy).max(96.0);
-            let (mx, my, mw, mh) = centered_window_rect_for_work(mon_work, mdpi);
+            let (mx, my, mw, mh) = centered_window_rect_for_work(mon_work, mdpi, init_ui_scale);
+            let _ = SetWindowPos(hwnd, None, mx, my, mw, mh, SWP_NOZORDER | SWP_NOACTIVATE);
+        } else if (init_ui_scale - initial_boot_scale).abs() >= 0.001 {
+            let (mx, my, mw, mh) = if initial_popover {
+                popover_rect_near_tray(
+                    cursor_pos,
+                    target_work,
+                    target_monitor,
+                    (target_dpi * init_ui_scale).max(72.0),
+                    POPOVER_W_DIP,
+                    POPOVER_H_DIP,
+                )
+            } else {
+                centered_window_rect_for_work(target_work, target_dpi, init_ui_scale)
+            };
             let _ = SetWindowPos(hwnd, None, mx, my, mw, mh, SWP_NOZORDER | SWP_NOACTIVATE);
         }
 
@@ -3087,6 +3469,9 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             current_date,
             last_calendar_date: Local::now().date_naive(),
             is_demo: demo,
+            demo_rules_edited: false,
+            applied_ui_scale: init_ui_scale,
+            pending_window_pos: None,
             self_test,
             suppress_initial_activate: !self_test && !demo,
             popover_activated_once: false,
@@ -3124,6 +3509,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
                     for lang in [LanguageMode::Zh, LanguageMode::En] {
                         p.snapshot.config.language = lang;
                         p.view.is_en = lang.is_en();
+                        let _ = p.fonts.sync_language(&p.factories, p.view.is_en);
                         for theme in [ThemeMode::Paper, ThemeMode::Obsidian] {
                             for privacy in [false, true] {
                                 for tab in DashboardTab::ALL {
@@ -3198,7 +3584,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
                     }
                     if vk == VK_RETURN.0 {
                         let latest_text = with_rule_edit(|ed| ed.read_text());
-                        let pending = with_panel(|p| {
+                        let (pending, resize_rect) = with_panel(|p| {
                             if let Some(text) = latest_text {
                                 p.view.ui.set_active_inline_text(text);
                             }
@@ -3211,9 +3597,11 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
                             let ui_set_toast = p.view.toast_text.is_some()
                                 && (p.view.toast_text != prev_toast
                                     || p.view.ui.toast_until != prev_until);
-                            p.handle_action(act, ui_set_toast)
+                            let dialog = p.handle_action(act, ui_set_toast);
+                            (dialog, p.pending_window_pos.take())
                         })
-                        .flatten();
+                        .unwrap_or((None, None));
+                        apply_pending_window_pos(hwnd, resize_rect);
                         if let Some(dialog) = pending {
                             run_pending_save_dialog(dialog);
                         }
@@ -3445,5 +3833,25 @@ mod tests {
             custom_segs.len() > weekly_segs.len(),
             "14-day custom demo CSV must include all active days across the 14-day range"
         );
+    }
+
+    #[test]
+    fn sub_100_ui_scale_pointer_conversion_matches_d2d_dpi_without_drift() {
+        let mut cfg = daydial_core::model::AppConfig::default();
+        for pct in [80u16, 85u16, 95u16, 100u16, 125u16, 200u16] {
+            cfg.ui_scale_pct = pct;
+            let eff_dpi = (96.0_f32 * cfg.effective_panel_scale(100)).max(72.0);
+            let render_scale = eff_dpi / 96.0;
+            let pointer_scale = effective_dpi_to_scale(eff_dpi);
+            assert!(
+                (pointer_scale - render_scale).abs() < 1e-6,
+                "pct={pct}: pointer scale {pointer_scale} drifted from D2D render scale {render_scale}"
+            );
+            // Round-trip a button at DIP (920, 40) through physical pixels back to DIP
+            let px_x = 920.0 * render_scale;
+            let px_y = 40.0 * render_scale;
+            assert!(((px_x / pointer_scale) - 920.0).abs() < 1e-4);
+            assert!(((px_y / pointer_scale) - 40.0).abs() < 1e-4);
+        }
     }
 }

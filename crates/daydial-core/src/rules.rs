@@ -774,6 +774,13 @@ impl CompiledRule {
 pub struct RuleEngine {
     config: RulesConfig,
     compiled: Vec<CompiledRule>,
+    /// Explicitly disabled rules plus deleted factory built-in rules, consulted ONLY on the
+    /// unmatched fallback path so collector-stamped `seg.cat` hints never resurrect rules the
+    /// user deliberately disabled or deleted.
+    suppressed_rules: Vec<CompiledRule>,
+    /// True when the source `RulesConfig` represents an initialized rules/categories catalog
+    /// (as loaded from disk or edited in UI) rather than a bare `RulesConfig::default()`.
+    suppress_missing_builtins: bool,
     compiled_ignore_apps: Vec<CompiledAppPattern>,
     /// Lowercased alias -> canonical project name.
     alias_lookup: HashMap<String, String>,
@@ -786,10 +793,13 @@ pub struct RuleEngine {
 
 impl RuleEngine {
     pub fn from_config(mut config: RulesConfig) -> Self {
+        let suppress_missing_builtins = !config.rules.is_empty() || !config.categories.is_empty();
         ensure_builtin_categories(&mut config);
         let mut engine = Self {
             config,
             compiled: Vec::new(),
+            suppressed_rules: Vec::new(),
+            suppress_missing_builtins,
             compiled_ignore_apps: Vec::new(),
             alias_lookup: HashMap::new(),
             title_aliases: Vec::new(),
@@ -984,7 +994,16 @@ impl RuleEngine {
         } else if let Some((proj_cat, proj_cat_id)) = project_override {
             (proj_cat, proj_cat_id)
         } else {
-            (seg.cat.unwrap_or(Category::Uncategorized), None)
+            let fallback_cat = seg.cat.unwrap_or(Category::Uncategorized);
+            let fallback_suppressed = fallback_cat != Category::Uncategorized
+                && (self.is_category_hidden(fallback_cat.builtin_id())
+                    || (!self.suppressed_rules.is_empty()
+                        && self.suppressed_rules.iter().any(|r| r.matches(&mut ctx))));
+            if fallback_suppressed {
+                (Category::Uncategorized, None)
+            } else {
+                (fallback_cat, None)
+            }
         };
 
         let (cat_def_id, cat_focus_role) = self.resolve_category_meta(raw_cat, raw_cat_id);
@@ -1009,6 +1028,8 @@ impl RuleEngine {
 
         let focus_role = if is_distraction {
             FocusRole::Distraction
+        } else if cat_focus_role == FocusRole::Distraction {
+            FocusRole::Neutral
         } else {
             cat_focus_role
         };
@@ -1073,6 +1094,7 @@ impl RuleEngine {
         self.config.rules.retain(|r| r.id != rule_id);
         let removed = self.config.rules.len() != before;
         if removed {
+            self.suppress_missing_builtins = true;
             self.rebuild_indices();
         }
         removed
@@ -1091,16 +1113,13 @@ impl RuleEngine {
 
     /// Toggle `mark_distraction` on a rule by `id`.
     pub fn toggle_rule_distraction(&mut self, rule_id: &str) -> bool {
-        if let Some(r) = self.config.rules.iter_mut().find(|r| r.id == rule_id) {
-            let cur = r
-                .mark_distraction
-                .unwrap_or_else(|| r.assign_category.is_default_distraction());
-            r.mark_distraction = Some(!cur);
-            self.rebuild_indices();
-            true
-        } else {
-            false
-        }
+        let Some(idx) = self.config.rules.iter().position(|r| r.id == rule_id) else {
+            return false;
+        };
+        let cur = rule_effective_distraction(&self.config, &self.config.rules[idx]);
+        self.config.rules[idx].mark_distraction = Some(!cur);
+        self.rebuild_indices();
+        true
     }
 
     /// Reassign a rule's `assign_category` by `id` (syncs `category_id` to built-in ID).
@@ -1257,6 +1276,78 @@ impl RuleEngine {
         None
     }
 
+    fn is_category_hidden(&self, cat_id: &str) -> bool {
+        self.config
+            .categories
+            .iter()
+            .any(|c| c.hidden && c.id.eq_ignore_ascii_case(cat_id))
+    }
+
+    fn compile_rule_entry(
+        &self,
+        rule: MatchRule,
+        factory_defaults: &HashMap<String, MatchRule>,
+    ) -> CompiledRule {
+        let modified_builtin = rule.builtin
+            && factory_defaults
+                .get(rule.id.as_str())
+                .is_some_and(|orig| !rules_semantically_equal(&rule, orig));
+        let has_app = !rule.match_app.is_empty();
+        let has_dom = !rule.match_domain.is_empty();
+        let has_title = !rule.match_title_contains.is_empty();
+        let app_patterns: Vec<CompiledAppPattern> = rule
+            .match_app
+            .iter()
+            .filter_map(|p| CompiledAppPattern::compile(p))
+            .collect();
+        let dom_patterns: Vec<CompiledDomainPattern> = rule
+            .match_domain
+            .iter()
+            .filter_map(|p| CompiledDomainPattern::compile(p))
+            .collect();
+        let title_patterns: Vec<CompiledTitlePattern> = rule
+            .match_title_contains
+            .iter()
+            .filter_map(|p| CompiledTitlePattern::compile(p))
+            .collect();
+        let exclude_app_patterns: Vec<CompiledAppPattern> = rule
+            .exclude_app
+            .iter()
+            .filter_map(|p| CompiledAppPattern::compile(p))
+            .collect();
+        let exclude_dom_patterns: Vec<CompiledDomainPattern> = rule
+            .exclude_domain
+            .iter()
+            .filter_map(|p| CompiledDomainPattern::compile(p))
+            .collect();
+        let exclude_title_patterns: Vec<CompiledTitlePattern> = rule
+            .exclude_title_contains
+            .iter()
+            .filter_map(|p| CompiledTitlePattern::compile(p))
+            .collect();
+        let (_, role) = resolve_category_meta(
+            &self.config,
+            rule.assign_category,
+            rule.category_id.as_deref(),
+        );
+        let matched_is_distraction =
+            effective_rule_distraction_role(&rule, modified_builtin, role);
+        CompiledRule {
+            rule,
+            modified_builtin,
+            has_app,
+            has_dom,
+            has_title,
+            app_patterns,
+            dom_patterns,
+            title_patterns,
+            exclude_app_patterns,
+            exclude_dom_patterns,
+            exclude_title_patterns,
+            matched_is_distraction,
+        }
+    }
+
     fn rebuild_indices(&mut self) {
         // 1. Compile and sort enabled rules deterministically:
         //    tier desc (custom user > modified built-in > factory built-in)
@@ -1268,66 +1359,7 @@ impl RuleEngine {
             .iter()
             .filter(|r| r.enabled)
             .cloned()
-            .map(|rule| {
-                let modified_builtin = rule.builtin
-                    && factory_defaults
-                        .get(rule.id.as_str())
-                        .is_some_and(|orig| !rules_semantically_equal(&rule, orig));
-                let has_app = !rule.match_app.is_empty();
-                let has_dom = !rule.match_domain.is_empty();
-                let has_title = !rule.match_title_contains.is_empty();
-                let app_patterns: Vec<CompiledAppPattern> = rule
-                    .match_app
-                    .iter()
-                    .filter_map(|p| CompiledAppPattern::compile(p))
-                    .collect();
-                let dom_patterns: Vec<CompiledDomainPattern> = rule
-                    .match_domain
-                    .iter()
-                    .filter_map(|p| CompiledDomainPattern::compile(p))
-                    .collect();
-                let title_patterns: Vec<CompiledTitlePattern> = rule
-                    .match_title_contains
-                    .iter()
-                    .filter_map(|p| CompiledTitlePattern::compile(p))
-                    .collect();
-                let exclude_app_patterns: Vec<CompiledAppPattern> = rule
-                    .exclude_app
-                    .iter()
-                    .filter_map(|p| CompiledAppPattern::compile(p))
-                    .collect();
-                let exclude_dom_patterns: Vec<CompiledDomainPattern> = rule
-                    .exclude_domain
-                    .iter()
-                    .filter_map(|p| CompiledDomainPattern::compile(p))
-                    .collect();
-                let exclude_title_patterns: Vec<CompiledTitlePattern> = rule
-                    .exclude_title_contains
-                    .iter()
-                    .filter_map(|p| CompiledTitlePattern::compile(p))
-                    .collect();
-                let (_, role) = resolve_category_meta(
-                    &self.config,
-                    rule.assign_category,
-                    rule.category_id.as_deref(),
-                );
-                let matched_is_distraction =
-                    effective_rule_distraction_role(&rule, modified_builtin, role);
-                CompiledRule {
-                    rule,
-                    modified_builtin,
-                    has_app,
-                    has_dom,
-                    has_title,
-                    app_patterns,
-                    dom_patterns,
-                    title_patterns,
-                    exclude_app_patterns,
-                    exclude_dom_patterns,
-                    exclude_title_patterns,
-                    matched_is_distraction,
-                }
-            })
+            .map(|rule| self.compile_rule_entry(rule, factory_defaults))
             .collect();
         compiled.sort_unstable_by(|a, b| {
             b.tier()
@@ -1336,6 +1368,38 @@ impl RuleEngine {
                 .then_with(|| a.rule.id.cmp(&b.rule.id))
         });
         self.compiled = compiled;
+
+        // 1b. Compile explicitly disabled rules & deleted factory built-ins so collector
+        //     `seg.cat` hints never silently resurrect rules the user disabled or deleted.
+        let mut suppressed: Vec<CompiledRule> = self
+            .config
+            .rules
+            .iter()
+            .filter(|r| !r.enabled)
+            .cloned()
+            .map(|rule| self.compile_rule_entry(rule, factory_defaults))
+            .collect();
+        if self.suppress_missing_builtins {
+            let present_map: HashMap<&str, &MatchRule> = self
+                .config
+                .rules
+                .iter()
+                .map(|r| (r.id.as_str(), r))
+                .collect();
+            for def in default_builtin_rules() {
+                let should_suppress_factory = match present_map.get(def.id.as_str()) {
+                    None => true,
+                    // If the user edited/narrowed an enabled built-in rule in place, suppress
+                    // the factory definition on the unmatched fallback path so collector-stamped
+                    // `seg.cat` never resurrects the old broader category.
+                    Some(cur) => !rules_semantically_equal(cur, &def),
+                };
+                if should_suppress_factory {
+                    suppressed.push(self.compile_rule_entry(def, factory_defaults));
+                }
+            }
+        }
+        self.suppressed_rules = suppressed;
 
         self.compiled_ignore_apps = self
             .config
@@ -1475,7 +1539,7 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
             FocusRole::Neutral => 2u8,
             FocusRole::Distraction => 3u8,
         };
-        feed(&mut h, &[role_tag, c.builtin as u8]);
+        feed(&mut h, &[role_tag, c.builtin as u8, c.hidden as u8]);
     }
 
     let mut rules_sorted: Vec<&MatchRule> = cfg.rules.iter().collect();
@@ -1831,6 +1895,7 @@ pub fn default_categories() -> Vec<CategoryDef> {
             color_key: "steel".into(),
             focus_role: FocusRole::Deep,
             builtin: true,
+            hidden: false,
         },
         CategoryDef {
             id: "design_writing".into(),
@@ -1839,6 +1904,7 @@ pub fn default_categories() -> Vec<CategoryDef> {
             color_key: "amber".into(),
             focus_role: FocusRole::Deep,
             builtin: true,
+            hidden: false,
         },
         CategoryDef {
             id: "research_web".into(),
@@ -1847,6 +1913,7 @@ pub fn default_categories() -> Vec<CategoryDef> {
             color_key: "violet".into(),
             focus_role: FocusRole::Neutral,
             builtin: true,
+            hidden: false,
         },
         CategoryDef {
             id: "comms_chat".into(),
@@ -1855,6 +1922,7 @@ pub fn default_categories() -> Vec<CategoryDef> {
             color_key: "coral".into(),
             focus_role: FocusRole::Distraction,
             builtin: true,
+            hidden: false,
         },
         CategoryDef {
             id: "media_meeting".into(),
@@ -1863,6 +1931,7 @@ pub fn default_categories() -> Vec<CategoryDef> {
             color_key: "slate".into(),
             focus_role: FocusRole::Neutral,
             builtin: true,
+            hidden: false,
         },
         CategoryDef {
             id: "uncategorized".into(),
@@ -1871,22 +1940,27 @@ pub fn default_categories() -> Vec<CategoryDef> {
             color_key: "muted".into(),
             focus_role: FocusRole::Neutral,
             builtin: true,
+            hidden: false,
         },
     ]
 }
 
 /// Ensure all 6 built-in categories exist in `rules.categories` without losing user edits
 /// or custom categories (automatically upgrades legacy `rules.json` files lacking `categories`
-/// and backfills newly supported built-in AI editors such as `Antigravity.exe`).
+/// and backfills `Antigravity.exe` ONLY on unmodified legacy `builtin-ai-editors` rules).
 pub fn ensure_builtin_categories(rules: &mut RulesConfig) {
     for rule in &mut rules.rules {
-        if rule.builtin && rule.id.eq_ignore_ascii_case("builtin-ai-editors") {
-            let already_listed = rule
-                .match_app
-                .iter()
-                .chain(rule.exclude_app.iter())
-                .any(|a| a.trim().eq_ignore_ascii_case("Antigravity.exe") || a.trim().eq_ignore_ascii_case("Antigravity"));
-            if !already_listed {
+        if rule.builtin && rule.enabled && rule.id.eq_ignore_ascii_case("builtin-ai-editors") {
+            let is_exact_legacy_list = rule.match_app.len() == 4
+                && ["Cursor.exe", "Windsurf.exe", "Zed.exe", "Trae.exe"]
+                    .iter()
+                    .all(|legacy| {
+                        rule.match_app
+                            .iter()
+                            .any(|a| a.trim().eq_ignore_ascii_case(legacy))
+                    })
+                && rule.exclude_app.is_empty();
+            if is_exact_legacy_list {
                 rule.match_app.push("Antigravity.exe".to_string());
             }
         }
@@ -1996,6 +2070,7 @@ fn builtin_category_fallback(cat: Category) -> CategoryDef {
             color_key: "emerald".into(),
             focus_role: FocusRole::Deep,
             builtin: true,
+            hidden: false,
         },
         Category::IdleAfk => CategoryDef {
             id: "idle_afk".into(),
@@ -2004,6 +2079,7 @@ fn builtin_category_fallback(cat: Category) -> CategoryDef {
             color_key: "muted".into(),
             focus_role: FocusRole::Neutral,
             builtin: true,
+            hidden: false,
         },
         other => CategoryDef {
             id: other.builtin_id().into(),
@@ -2012,6 +2088,7 @@ fn builtin_category_fallback(cat: Category) -> CategoryDef {
             color_key: "muted".into(),
             focus_role: FocusRole::Neutral,
             builtin: true,
+            hidden: false,
         },
     }
 }
@@ -2119,6 +2196,7 @@ pub fn create_custom_category(
         color_key: clean_color,
         focus_role,
         builtin: false,
+        hidden: false,
     };
 
     if let Some(pos) = rules
@@ -2151,8 +2229,11 @@ pub fn update_category(
     };
     let trimmed = name.trim();
     if !trimmed.is_empty() {
-        slot.name = trimmed.chars().take(24).collect();
-        slot.short_name = derive_short_name(&slot.name);
+        let clamped_name: String = trimmed.chars().take(24).collect();
+        if clamped_name != slot.name {
+            slot.name = clamped_name;
+            slot.short_name = derive_short_name(&slot.name);
+        }
     }
     slot.color_key = sanitize_color_key(color_key);
     let role_changed = slot.focus_role != focus_role;
@@ -2217,7 +2298,29 @@ pub fn delete_custom_category(rules: &mut RulesConfig, id: &str) -> bool {
     true
 }
 
-/// Restore a built-in category's name, swatch color, and focus role to factory defaults.
+/// Hide or unhide an unused built-in category (strictly refuses `"uncategorized"` and custom
+/// categories, which use `delete_custom_category`). Historical records still resolve cleanly.
+pub fn set_builtin_category_hidden(rules: &mut RulesConfig, id: &str, hidden: bool) -> bool {
+    ensure_builtin_categories(rules);
+    if id.eq_ignore_ascii_case("uncategorized") {
+        return false;
+    }
+    let Some(slot) = rules
+        .categories
+        .iter_mut()
+        .find(|c| c.id.eq_ignore_ascii_case(id) && c.builtin)
+    else {
+        return false;
+    };
+    if slot.hidden == hidden {
+        return false;
+    }
+    slot.hidden = hidden;
+    true
+}
+
+/// Restore a built-in category's name, swatch color, focus role, and visibility to factory defaults,
+/// keeping `user-quick-*` distraction flags synchronized if `focus_role` changed.
 pub fn reset_builtin_category(rules: &mut RulesConfig, id: &str) -> bool {
     let Some(orig) = default_categories()
         .into_iter()
@@ -2225,16 +2328,111 @@ pub fn reset_builtin_category(rules: &mut RulesConfig, id: &str) -> bool {
     else {
         return false;
     };
-    if let Some(slot) = rules
+    let orig_id = orig.id.clone();
+    let orig_role = orig.focus_role;
+    let role_changed = if let Some(slot) = rules
         .categories
         .iter_mut()
-        .find(|c| c.id.eq_ignore_ascii_case(&orig.id))
+        .find(|c| c.id.eq_ignore_ascii_case(&orig_id))
     {
+        let changed = slot.focus_role != orig_role;
         *slot = orig;
+        changed
     } else {
         rules.categories.push(orig);
+        false
+    };
+    if role_changed {
+        let is_dist = orig_role == FocusRole::Distraction;
+        for rule in &mut rules.rules {
+            if rule.id.starts_with("user-quick-")
+                && rule
+                    .category_id
+                    .as_deref()
+                    .is_some_and(|cid| cid.eq_ignore_ascii_case(&orig_id))
+            {
+                rule.mark_distraction = Some(is_dist);
+            }
+        }
     }
     true
+}
+
+/// Restore all missing or user-modified factory built-in rules without touching custom user rules.
+/// Returns the number of built-in rules restored or reset.
+pub fn restore_default_builtin_rules(rules: &mut RulesConfig) -> usize {
+    let mut restored = 0usize;
+    let factory = default_builtin_rules();
+    for orig in factory {
+        if let Some(slot) = rules.rules.iter_mut().find(|r| r.id == orig.id) {
+            if !slot.builtin || !rules_semantically_equal(slot, &orig) {
+                *slot = orig;
+                restored += 1;
+            }
+        } else {
+            rules.rules.push(orig);
+            restored += 1;
+        }
+    }
+    restored
+}
+
+/// Enable or disable all built-in rules in one pass without modifying custom user rules.
+/// Returns the number of built-in rules whose `enabled` state changed.
+pub fn set_all_builtin_rules_enabled(rules: &mut RulesConfig, enabled: bool) -> usize {
+    let mut changed = 0usize;
+    for r in &mut rules.rules {
+        if r.builtin && r.enabled != enabled {
+            r.enabled = enabled;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Remove all built-in rules while keeping every custom user rule intact.
+/// Ensures `categories` is populated so `RuleEngine` suppresses collector-stamped `seg.cat`
+/// fallback for all deleted built-ins until the user chooses to restore them.
+pub fn clear_all_builtin_rules(rules: &mut RulesConfig) -> usize {
+    ensure_builtin_categories(rules);
+    let before = rules.rules.len();
+    rules.rules.retain(|r| !r.builtin);
+    before.saturating_sub(rules.rules.len())
+}
+
+/// Returns `true` when any built-in factory rule has been deleted or modified from defaults.
+pub fn has_deleted_or_modified_builtin_rules(rules: &RulesConfig) -> bool {
+    for orig in default_builtin_rules() {
+        match rules.rules.iter().find(|r| r.id == orig.id) {
+            Some(cur) if cur.builtin && rules_semantically_equal(cur, &orig) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Returns `true` when `rule` is a built-in rule modified away from its factory definition
+/// (covering both current `default_builtin_rules()` and legacy `builtin-title-*` rules).
+pub fn is_builtin_rule_modified_from_factory(rule: &MatchRule) -> bool {
+    if !rule.builtin {
+        return false;
+    }
+    all_known_factory_builtins()
+        .get(rule.id.as_str())
+        .is_some_and(|orig| !rules_semantically_equal(rule, orig))
+}
+
+/// Look up the factory default for a current or legacy built-in rule ID.
+pub fn factory_builtin_rule_by_id(rule_id: &str) -> Option<MatchRule> {
+    factory_builtin_by_id(rule_id)
+}
+
+/// Single-source-of-truth effective distraction status for a rule under `rules.categories`
+/// (matches `RuleEngine` evaluation even after the user edits a built-in category's `FocusRole`).
+pub fn rule_effective_distraction(rules: &RulesConfig, rule: &MatchRule) -> bool {
+    let modified = is_builtin_rule_modified_from_factory(rule);
+    let (_, role) = resolve_category_meta(rules, rule.assign_category, rule.category_id.as_deref());
+    effective_rule_distraction_role(rule, modified, role)
 }
 
 /// One-click quick-assign from Today's `应用与活动` list:
@@ -3781,5 +3979,272 @@ mod tests {
         assert_eq!(engine.resolve_project_alias("dd-core"), "daydial");
         assert!(engine.is_project_sensitive("daydial"));
         assert!(engine.is_project_sensitive("dd-core"));
+    }
+
+    #[test]
+    fn issue1_and_issue2_core_ui_scale_hidden_categories_suppressed_builtins_and_restore() {
+        // 1. AppConfig.ui_scale_pct backward-compatible serde default (Auto=0), OS TextScaleFactor
+        //    integration, calibrated panel baseline, clamping (`80..=200`), and stepping
+        let cfg_legacy: crate::model::AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg_legacy.ui_scale_pct, 0);
+        assert!(cfg_legacy.is_ui_scale_auto());
+        assert!((cfg_legacy.effective_ui_scale() - 1.0).abs() < 1e-6);
+        assert!(
+            (cfg_legacy.effective_panel_scale(100) - crate::model::PANEL_BASE_SCALE).abs() < 1e-6
+        );
+        // Auto mode follows Windows Accessibility Text Size automatically
+        assert!((cfg_legacy.effective_ui_scale_with_text_pct(125) - 1.25).abs() < 1e-6);
+        assert!(
+            (cfg_legacy.effective_panel_scale(125) - crate::model::PANEL_BASE_SCALE * 1.25).abs()
+                < 1e-5
+        );
+        // Stepping up from Auto(100%) -> 105%, then stepping down returns cleanly to Auto(0)
+        assert_eq!(cfg_legacy.stepped_ui_scale_pct(5, 100), 105);
+        let mut cfg_scaled = cfg_legacy.clone();
+        cfg_scaled.ui_scale_pct = 105;
+        assert_eq!(cfg_scaled.stepped_ui_scale_pct(-5, 100), 0);
+        // Non-multiple OS text scale snaps cleanly to 5% steps
+        assert_eq!(cfg_legacy.stepped_ui_scale_pct(5, 117), 120);
+        assert_eq!(cfg_legacy.stepped_ui_scale_pct(-5, 117), 115);
+        // Manual override clamps cleanly to 80..=200 (panel) and 80..=160 (capsule)
+        cfg_scaled.ui_scale_pct = 125;
+        assert!((cfg_scaled.effective_ui_scale() - 1.25).abs() < 1e-6);
+        cfg_scaled.ui_scale_pct = 250;
+        assert!((cfg_scaled.effective_ui_scale() - 2.0).abs() < 1e-6);
+        assert!((cfg_scaled.effective_capsule_scale(100) - 1.6).abs() < 1e-6);
+        cfg_scaled.ui_scale_pct = 50;
+        assert!((cfg_scaled.effective_ui_scale() - 0.8).abs() < 1e-6);
+        assert!((cfg_scaled.effective_capsule_scale(100) - 0.8).abs() < 1e-6);
+
+        // 2. Hidden built-in categories: set/refuse/hash/reset
+        let mut rules = default_rules_config();
+        let h_before = compute_rules_hash(&rules);
+        assert!(!set_builtin_category_hidden(&mut rules, "uncategorized", true));
+        let custom = create_custom_category(&mut rules, "考研复习", "emerald", FocusRole::Deep);
+        assert!(!set_builtin_category_hidden(&mut rules, &custom.id, true));
+        assert!(set_builtin_category_hidden(&mut rules, "engineering", true));
+        let h_hidden = compute_rules_hash(&rules);
+        assert_ne!(h_before, h_hidden);
+        assert!(rules
+            .categories
+            .iter()
+            .find(|c| c.id == "engineering")
+            .unwrap()
+            .hidden);
+
+        // Collector-stamped `seg.cat = Some(Engineering)` must NOT resurrect a hidden category
+        let hidden_eng_seg = ActivitySegment {
+            cat: Some(Category::Engineering),
+            ..seg("UnknownTool.exe", "Unknown", "work", None, None)
+        };
+        let eng_hidden = RuleEngine::from_config(rules.clone());
+        assert_eq!(eng_hidden.classify(&hidden_eng_seg).category, Category::Uncategorized);
+
+        // Resetting a built-in category restores `hidden = false` AND syncs `user-quick-*` distraction
+        rules.rules.push(MatchRule {
+            id: "user-quick-test-comms".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["MyChat.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::CommsChat,
+            category_id: Some("comms_chat".into()),
+            assign_project: None,
+            mark_distraction: Some(false),
+        });
+        update_category(&mut rules, "comms_chat", "沟通与消息", "amber", FocusRole::Neutral);
+        assert!(reset_builtin_category(&mut rules, "comms_chat"));
+        assert_eq!(
+            rules
+                .rules
+                .iter()
+                .find(|r| r.id == "user-quick-test-comms")
+                .unwrap()
+                .mark_distraction,
+            Some(true),
+            "reset_builtin_category must resync user-quick-* distraction flags"
+        );
+        assert!(reset_builtin_category(&mut rules, "engineering"));
+        assert!(
+            !rules
+                .categories
+                .iter()
+                .find(|c| c.id == "engineering")
+                .unwrap()
+                .hidden
+        );
+
+        // 3. Disabling or deleting a built-in rule suppresses collector-stamped zombie `seg.cat`
+        let mut r2 = default_rules_config();
+        r2.rules
+            .iter_mut()
+            .find(|r| r.id == "builtin-vscode")
+            .unwrap()
+            .enabled = false;
+        r2.rules.retain(|r| r.id != "builtin-wechat");
+        r2.rules.push(MatchRule {
+            id: "user-keep-me".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["Obsidian.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::DesignWriting,
+            category_id: Some("design_writing".into()),
+            assign_project: None,
+            mark_distraction: Some(false),
+        });
+        assert!(has_deleted_or_modified_builtin_rules(&r2));
+
+        let eng2 = RuleEngine::from_config(r2.clone());
+        let vscode_zombie = ActivitySegment {
+            cat: Some(Category::Engineering),
+            ..seg("Code.exe", "VS Code", "main.rs", None, None)
+        };
+        let wechat_zombie = ActivitySegment {
+            cat: Some(Category::CommsChat),
+            ..seg("WeChat.exe", "WeChat", "chat", None, None)
+        };
+        assert_eq!(
+            eng2.classify(&vscode_zombie).category,
+            Category::Uncategorized,
+            "disabled built-in rule must suppress collector seg.cat fallback"
+        );
+        assert_eq!(
+            eng2.classify(&wechat_zombie).category,
+            Category::Uncategorized,
+            "deleted built-in rule must suppress collector seg.cat fallback"
+        );
+
+        // 3b. Narrowing an enabled built-in rule in place must also suppress collector seg.cat fallback
+        let mut r_narrow = default_rules_config();
+        let vs_narrow = r_narrow
+            .rules
+            .iter_mut()
+            .find(|r| r.id == "builtin-vscode")
+            .unwrap();
+        vs_narrow.match_app = vec!["Code - Insiders.exe".into()];
+        let eng_narrow = RuleEngine::from_config(r_narrow);
+        assert_eq!(
+            eng_narrow.classify(&vscode_zombie).category,
+            Category::Uncategorized,
+            "narrowed enabled built-in rule must suppress collector seg.cat fallback for removed app"
+        );
+        let insiders = seg("Code - Insiders.exe", "VS Code Insiders", "main.rs", None, None);
+        assert_eq!(eng_narrow.classify(&insiders).category, Category::Engineering);
+
+        // 4. `restore_default_builtin_rules` restores deleted/disabled built-ins & keeps user rules
+        let restored = restore_default_builtin_rules(&mut r2);
+        assert!(restored >= 2);
+        assert!(!has_deleted_or_modified_builtin_rules(&r2));
+        assert!(r2.rules.iter().any(|r| r.id == "user-keep-me"));
+        assert!(r2.rules.iter().any(|r| r.id == "builtin-wechat" && r.enabled));
+        assert!(r2.rules.iter().any(|r| r.id == "builtin-vscode" && r.enabled));
+
+        // 5. `update_category` role-only change on `uncategorized` preserves short_name `"其他"`
+        let mut r3 = default_rules_config();
+        update_category(&mut r3, "uncategorized", "未分类", "slate", FocusRole::Deep);
+        assert_eq!(
+            r3.categories
+                .iter()
+                .find(|c| c.id == "uncategorized")
+                .unwrap()
+                .short_name,
+            "其他"
+        );
+
+        // 6. `ensure_builtin_categories` does NOT re-inject Antigravity.exe into a disabled AI-editors rule
+        let mut r4 = default_rules_config();
+        let ai_rule = r4
+            .rules
+            .iter_mut()
+            .find(|r| r.id == "builtin-ai-editors")
+            .unwrap();
+        ai_rule.match_app = vec![
+            "Cursor.exe".into(),
+            "Windsurf.exe".into(),
+            "Zed.exe".into(),
+            "Trae.exe".into(),
+        ];
+        ai_rule.enabled = false;
+        ensure_builtin_categories(&mut r4);
+        assert!(
+            !r4.rules
+                .iter()
+                .find(|r| r.id == "builtin-ai-editors")
+                .unwrap()
+                .match_app
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("Antigravity.exe")),
+            "disabled legacy AI-editors rule must not be silently mutated"
+        );
+
+        // 7. Turning off distraction on a rule under a Distraction category (`comms_chat`)
+        //    must downgrade `focus_role` to `FocusRole::Neutral` (not keep `Distraction`).
+        let mut r5 = default_rules_config();
+        let wechat_rule = r5
+            .rules
+            .iter_mut()
+            .find(|r| r.id == "builtin-wechat")
+            .unwrap();
+        wechat_rule.mark_distraction = Some(false);
+        let eng5 = RuleEngine::from_config(r5);
+        let cls_wechat = eng5.classify(&seg("WeChat.exe", "WeChat", "work discussion", None, None));
+        assert_eq!(cls_wechat.category, Category::CommsChat);
+        assert!(!cls_wechat.is_distraction);
+        assert_eq!(
+            cls_wechat.focus_role,
+            FocusRole::Neutral,
+            "explicit non-distraction rule under distraction category must downgrade focus_role to Neutral"
+        );
+
+        // 8. Batch built-in enable/disable/clear preserve custom user rules & suppress zombie seg.cat
+        let mut r6 = default_rules_config();
+        r6.rules.push(MatchRule {
+            id: "user-batch-keep".into(),
+            enabled: true,
+            builtin: false,
+            priority: 100,
+            match_app: vec!["MyTool.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::DesignWriting,
+            category_id: Some("design_writing".into()),
+            assign_project: None,
+            mark_distraction: Some(false),
+        });
+        let off_cnt = set_all_builtin_rules_enabled(&mut r6, false);
+        assert!(off_cnt >= 20);
+        assert!(r6.rules.iter().filter(|r| r.builtin).all(|r| !r.enabled));
+        assert!(r6.rules.iter().any(|r| r.id == "user-batch-keep" && r.enabled));
+        let on_cnt = set_all_builtin_rules_enabled(&mut r6, true);
+        assert_eq!(on_cnt, off_cnt);
+        let cleared_cnt = clear_all_builtin_rules(&mut r6);
+        assert_eq!(cleared_cnt, off_cnt);
+        assert!(r6.rules.iter().all(|r| !r.builtin));
+        assert!(r6.rules.iter().any(|r| r.id == "user-batch-keep"));
+        let eng6 = RuleEngine::from_config(r6.clone());
+        assert_eq!(
+            eng6.classify(&vscode_zombie).category,
+            Category::Uncategorized,
+            "clearing all built-in rules must suppress collector-stamped seg.cat fallback"
+        );
+        assert_eq!(
+            eng6.classify(&seg("MyTool.exe", "MyTool", "doc", None, None)).category,
+            Category::DesignWriting
+        );
+        assert_eq!(restore_default_builtin_rules(&mut r6), cleared_cnt);
     }
 }

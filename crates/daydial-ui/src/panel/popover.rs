@@ -26,7 +26,8 @@ use crate::theme::Theme;
 use crate::widgets::{
     active_daemon_timer, draw_chevron, draw_daydial_brand_mark, draw_dual_bar, draw_expand_icon,
     draw_h_divider, draw_hatched_round_rect, draw_pill_badge, draw_play_icon, draw_scrollbar,
-    draw_secondary_button, draw_theme_icon, draw_tooltip_card, fmt_countdown_mmss, fmt_date_nav,
+    draw_secondary_button, draw_theme_icon, draw_tooltip_card_measured, fmt_countdown_mmss,
+    fmt_date_nav,
     fmt_duration, fmt_sod_range, tr, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry,
     PanelUiState, TooltipLine,
 };
@@ -684,7 +685,7 @@ pub fn render(
                             fmt_duration(blk.duration_secs)
                         )),
                         TooltipLine::mono(
-                            format!("{name} · {}", cat_def.display_short_name(is_en)),
+                            format!("{name} · {}", redactor.category_short_name(&cat_def)),
                             Some(if blk.is_deep_focus {
                                 theme.accent
                             } else {
@@ -991,13 +992,13 @@ pub fn render(
             FocusTimerPhase::FocusDone => tr(is_en, "✓ 完成", "✓ Done").to_string(),
             FocusTimerPhase::Idle => String::new(),
         };
-        let st_r = rect_f(PAD_X, fy, 74.0, fh);
+        let st_r = rect_f(PAD_X, fy, 66.0, fh);
         fill_round_rect(rt, st_r, 7.0, pill_bg);
         draw_text(rt, &status_txt, &fonts.mono_small_center, st_r, pill_fg);
 
-        let mut bx = st_r.right + 4.0;
+        let mut bx = st_r.right + 3.0;
         if matches!(phase, FocusTimerPhase::Focusing | FocusTimerPhase::Paused) {
-            let pw = if is_en { 46.0 } else { 38.0 };
+            let pw = if is_en { 46.0 } else { 36.0 };
             let p_r = rect_f(bx, fy, pw, fh);
             let p_hov = ui.is_hovered(&p_r);
             if p_hov {
@@ -1017,7 +1018,7 @@ pub fn render(
             hits.push(p_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::TogglePause));
             bx = p_r.right + 2.0;
 
-            let ext_r = rect_f(bx, fy, 32.0, fh);
+            let ext_r = rect_f(bx, fy, 30.0, fh);
             let ext_hov = ui.is_hovered(&ext_r);
             if ext_hov {
                 fill_round_rect(rt, ext_r, 6.0, theme.hover);
@@ -1048,7 +1049,7 @@ pub fn render(
             hits.push(brk_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartBreak(5)));
             bx = brk_r.right + 2.0;
         }
-        let sw = if is_en { 38.0 } else { 34.0 };
+        let sw = if is_en { 36.0 } else { 34.0 };
         let stop_r = rect_f(bx, fy, sw, fh);
         let stop_hov = ui.is_hovered(&stop_r);
         if stop_hov {
@@ -1066,6 +1067,60 @@ pub fn render(
             if stop_hov { theme.danger } else { theme.muted },
         );
         hits.push(stop_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::Stop));
+        let left_end_x = stop_r.right;
+
+        // Right secondary links (`节律/Rhythm`, `设置/Settings`, `完整面板 ›/Dashboard ›`)
+        let mut frx = w - PAD_X;
+        let full_w = if is_en { 76.0 } else { 68.0 };
+        let full_r = rect_f(frx - full_w, fy, full_w, fh);
+        let full_hov = ui.is_hovered(&full_r);
+        if full_hov {
+            fill_round_rect(rt, full_r, 6.0, theme.hover);
+        }
+        draw_text(
+            rt,
+            tr(is_en, "完整面板 ›", "Dashboard ›"),
+            &fonts.ui_small_center,
+            full_r,
+            if full_hov { theme.accent } else { theme.text },
+        );
+        hits.push(full_r, HitId::ExpandToFull(DashboardTab::Today));
+        frx -= full_w + 3.0;
+
+        let set_w = if is_en { 50.0 } else { 38.0 };
+        if frx - set_w >= left_end_x + 4.0 {
+            let set_r = rect_f(frx - set_w, fy, set_w, fh);
+            let set_hov = ui.is_hovered(&set_r);
+            if set_hov {
+                fill_round_rect(rt, set_r, 6.0, theme.hover);
+            }
+            draw_text(
+                rt,
+                tr(is_en, "设置", "Settings"),
+                &fonts.ui_small_center,
+                set_r,
+                if set_hov { theme.text } else { theme.sub },
+            );
+            hits.push(set_r, HitId::ExpandToFull(DashboardTab::Projects));
+            frx -= set_w + 2.0;
+
+            let rhy_w = if is_en { 46.0 } else { 38.0 };
+            if frx - rhy_w >= left_end_x + 4.0 {
+                let rhy_r = rect_f(frx - rhy_w, fy, rhy_w, fh);
+                let rhy_hov = ui.is_hovered(&rhy_r);
+                if rhy_hov {
+                    fill_round_rect(rt, rhy_r, 6.0, theme.hover);
+                }
+                draw_text(
+                    rt,
+                    tr(is_en, "节律", "Rhythm"),
+                    &fonts.ui_small_center,
+                    rhy_r,
+                    if rhy_hov { theme.text } else { theme.sub },
+                );
+                hits.push(rhy_r, HitId::ExpandToFull(DashboardTab::Rhythm));
+            }
+        }
     } else {
         let f25_w = if is_en { 92.0 } else { 88.0 };
         let f25_r = rect_f(PAD_X, fy, f25_w, fh);
@@ -1117,64 +1172,87 @@ pub fn render(
             if f60_hov { theme.text } else { theme.sub },
         );
         hits.push(f60_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(60)));
-    }
+        let left_end_x = f60_r.right;
 
-    // Right secondary links (`节律/Rhythm`, `设置/Settings`, `完整面板 ›/Dashboard ›`)
-    let mut frx = w - PAD_X;
-    let full_w = if is_en { 78.0 } else { 68.0 };
-    let full_r = rect_f(frx - full_w, fy, full_w, fh);
-    let full_hov = ui.is_hovered(&full_r);
-    if full_hov {
-        fill_round_rect(rt, full_r, 6.0, theme.hover);
-    }
-    draw_text(
-        rt,
-        tr(is_en, "完整面板 ›", "Dashboard ›"),
-        &fonts.ui_small_center,
-        full_r,
-        if full_hov { theme.accent } else { theme.text },
-    );
-    hits.push(full_r, HitId::ExpandToFull(DashboardTab::Today));
-    frx -= full_w + 4.0;
+        // Right secondary links (`节律/Rhythm`, `设置/Settings`, `完整面板 ›/Dashboard ›`)
+        let mut frx = w - PAD_X;
+        let full_w = if is_en { 76.0 } else { 68.0 };
+        let full_r = rect_f(frx - full_w, fy, full_w, fh);
+        let full_hov = ui.is_hovered(&full_r);
+        if full_hov {
+            fill_round_rect(rt, full_r, 6.0, theme.hover);
+        }
+        draw_text(
+            rt,
+            tr(is_en, "完整面板 ›", "Dashboard ›"),
+            &fonts.ui_small_center,
+            full_r,
+            if full_hov { theme.accent } else { theme.text },
+        );
+        hits.push(full_r, HitId::ExpandToFull(DashboardTab::Today));
+        frx -= full_w + 3.0;
 
-    let set_w = if is_en { 52.0 } else { 38.0 };
-    let set_r = rect_f(frx - set_w, fy, set_w, fh);
-    let set_hov = ui.is_hovered(&set_r);
-    if set_hov {
-        fill_round_rect(rt, set_r, 6.0, theme.hover);
-    }
-    draw_text(
-        rt,
-        tr(is_en, "设置", "Settings"),
-        &fonts.ui_small_center,
-        set_r,
-        if set_hov { theme.text } else { theme.sub },
-    );
-    hits.push(set_r, HitId::ExpandToFull(DashboardTab::Projects));
-    frx -= set_w + 2.0;
+        let set_w = if is_en { 50.0 } else { 38.0 };
+        if frx - set_w >= left_end_x + 4.0 {
+            let set_r = rect_f(frx - set_w, fy, set_w, fh);
+            let set_hov = ui.is_hovered(&set_r);
+            if set_hov {
+                fill_round_rect(rt, set_r, 6.0, theme.hover);
+            }
+            draw_text(
+                rt,
+                tr(is_en, "设置", "Settings"),
+                &fonts.ui_small_center,
+                set_r,
+                if set_hov { theme.text } else { theme.sub },
+            );
+            hits.push(set_r, HitId::ExpandToFull(DashboardTab::Projects));
+            frx -= set_w + 2.0;
 
-    let rhy_w = if is_en { 50.0 } else { 38.0 };
-    let rhy_r = rect_f(frx - rhy_w, fy, rhy_w, fh);
-    let rhy_hov = ui.is_hovered(&rhy_r);
-    if rhy_hov {
-        fill_round_rect(rt, rhy_r, 6.0, theme.hover);
+            let rhy_w = if is_en { 46.0 } else { 38.0 };
+            if frx - rhy_w >= left_end_x + 4.0 {
+                let rhy_r = rect_f(frx - rhy_w, fy, rhy_w, fh);
+                let rhy_hov = ui.is_hovered(&rhy_r);
+                if rhy_hov {
+                    fill_round_rect(rt, rhy_r, 6.0, theme.hover);
+                }
+                draw_text(
+                    rt,
+                    tr(is_en, "节律", "Rhythm"),
+                    &fonts.ui_small_center,
+                    rhy_r,
+                    if rhy_hov { theme.text } else { theme.sub },
+                );
+                hits.push(rhy_r, HitId::ExpandToFull(DashboardTab::Rhythm));
+            }
+        }
     }
-    draw_text(
-        rt,
-        tr(is_en, "节律", "Rhythm"),
-        &fonts.ui_small_center,
-        rhy_r,
-        if rhy_hov { theme.text } else { theme.sub },
-    );
-    hits.push(rhy_r, HitId::ExpandToFull(DashboardTab::Rhythm));
 
     // Timeline or header-icon hover tooltip (rendered above list, below category picker)
     if ui.cat_picker.is_none() {
         let bounds = rect_f(8.0, 4.0, w - 16.0, h - 12.0);
         if let Some((ax, ay, lbl)) = header_tip {
-            draw_tooltip_card(rt, fonts, theme, ax, ay, bounds, &[TooltipLine::title(lbl)]);
+            draw_tooltip_card_measured(
+                factories,
+                rt,
+                fonts,
+                theme,
+                ax,
+                ay,
+                bounds,
+                &[TooltipLine::title(lbl)],
+            );
         } else if let Some((ax, lines)) = hovered_tip {
-            draw_tooltip_card(rt, fonts, theme, ax, track_r.bottom + 8.0, bounds, &lines);
+            draw_tooltip_card_measured(
+                factories,
+                rt,
+                fonts,
+                theme,
+                ax,
+                track_r.bottom + 8.0,
+                bounds,
+                &lines,
+            );
         }
     }
 }
@@ -1318,17 +1396,17 @@ fn render_popover_apps(
             rt,
             &fmt_duration(app.usage(project).0),
             &fonts.mono_med_right,
-            rect_f(dur_x, rr.top + 4.0, dur_w, 17.0),
+            rect_f(dur_x, rr.top + 3.0, dur_w, 18.5),
             if row_dim { theme.sub.with_alpha(0.48) } else { theme.text },
         );
 
         // Hover-only (or selected-row) quick recategorize pill
         let mut pill_hit_r: Option<D2D_RECT_F> = None;
         let name_right = if is_hov || is_picker_target || is_selected {
-            let pill_lbl = format!("{} ▾", cat_def.display_short_name(is_en));
+            let pill_lbl = format!("{} ▾", redactor.category_short_name(&cat_def));
             let pill_w = (factories.measure_text_width(&pill_lbl, &fonts.ui_micro) + 12.0)
                 .clamp(42.0, 74.0);
-            let pill_r = rect_f(dur_x - pill_w - 6.0, rr.top + 3.5, pill_w, 17.0);
+            let pill_r = rect_f(dur_x - pill_w - 6.0, rr.top + 3.0, pill_w, 18.5);
             let pill_hov = mouse_in_vp && ui.is_hovered(&pill_r);
             draw_pill_badge(
                 rt,
@@ -1370,7 +1448,7 @@ fn render_popover_apps(
             rt,
             &disp_app,
             &fonts.ui_reg,
-            rect_f(name_x, rr.top + 4.0, (name_right - name_x).max(40.0), 17.0),
+            rect_f(name_x, rr.top + 3.0, (name_right - name_x).max(40.0), 18.5),
             if row_dim { theme.sub.with_alpha(0.50) } else { theme.text },
         );
 
@@ -1402,10 +1480,13 @@ fn render_popover_apps(
                 } else {
                     format!("{span_cnt} 段 · {spans_txt}")
                 }
-            } else if is_en {
-                format!("{} · {} switches", cat_def.display_name(true), app.usage(project).1)
             } else {
-                format!("{} · {} 次切入", cat_def.name, app.usage(project).1)
+                let cat_disp = redactor.category_name(&cat_def);
+                if is_en {
+                    format!("{cat_disp} · {} switches", app.usage(project).1)
+                } else {
+                    format!("{cat_disp} · {} 次切入", app.usage(project).1)
+                }
             };
             draw_text(
                 rt,

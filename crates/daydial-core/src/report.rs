@@ -123,7 +123,15 @@ pub fn generate_snapshot_report(
         }
         ReportScope::Daily => {}
     }
-    generate_markdown_report(&snapshot.day, &snapshot.rhythm, scope, verbosity, redactor, lang)
+    generate_markdown_report_styled_with_rules(
+        &snapshot.day,
+        &snapshot.rhythm,
+        Some(&snapshot.rules),
+        scope,
+        verbosity.into(),
+        redactor,
+        lang,
+    )
 }
 
 pub fn generate_markdown_report(
@@ -141,6 +149,18 @@ pub fn generate_markdown_report(
 pub fn generate_markdown_report_styled(
     day: &DaySummary,
     rhythm: &RhythmSummary,
+    scope: ReportScope,
+    style: ReportStyle,
+    redactor: &mut Redactor,
+    lang: LanguageMode,
+) -> String {
+    generate_markdown_report_styled_with_rules(day, rhythm, None, scope, style, redactor, lang)
+}
+
+fn generate_markdown_report_styled_with_rules(
+    day: &DaySummary,
+    rhythm: &RhythmSummary,
+    rules: Option<&crate::model::RulesConfig>,
     scope: ReportScope,
     style: ReportStyle,
     redactor: &mut Redactor,
@@ -164,9 +184,23 @@ pub fn generate_markdown_report_styled(
     match scope {
         ReportScope::Daily => {
             if is_en {
-                render_daily_en(&effective_day, style, global_privacy)
+                render_daily_en(
+                    &effective_day,
+                    day,
+                    style,
+                    global_privacy,
+                    rules,
+                    redactor,
+                )
             } else {
-                render_daily_zh(&effective_day, style, global_privacy)
+                render_daily_zh(
+                    &effective_day,
+                    day,
+                    style,
+                    global_privacy,
+                    rules,
+                    redactor,
+                )
             }
         }
         ReportScope::Weekly | ReportScope::Custom => {
@@ -177,12 +211,87 @@ pub fn generate_markdown_report_styled(
                 Cow::Borrowed(rhythm)
             };
             if is_en {
-                render_weekly_en(&effective_day, &effective_rhythm, style, global_privacy)
+                render_weekly_en(
+                    &effective_day,
+                    day,
+                    &effective_rhythm,
+                    style,
+                    global_privacy,
+                    rules,
+                    redactor,
+                )
             } else {
-                render_weekly_zh(&effective_day, &effective_rhythm, style, global_privacy)
+                render_weekly_zh(
+                    &effective_day,
+                    day,
+                    &effective_rhythm,
+                    style,
+                    global_privacy,
+                    rules,
+                    redactor,
+                )
             }
         }
     }
+}
+
+fn resolve_report_category_rows(
+    day: &DaySummary,
+    rules: Option<&crate::model::RulesConfig>,
+    redactor: &mut Redactor,
+    is_en: bool,
+) -> Vec<(String, u32)> {
+    if !day.category_id_secs.is_empty() {
+        let mut by_key: std::collections::BTreeMap<String, (String, u32)> =
+            std::collections::BTreeMap::new();
+        for (id, &secs) in &day.category_id_secs {
+            if id.eq_ignore_ascii_case("idle_afk") || secs == 0 {
+                continue;
+            }
+            let fallback_cat = Category::from_builtin_id(id).unwrap_or(Category::Uncategorized);
+            let (resolved_key, label) = if let Some(rcfg) = rules {
+                let def = crate::rules::resolve_category(rcfg, fallback_cat, Some(id.as_str()));
+                let lbl = redactor.category_name(&def);
+                (def.id.to_lowercase(), lbl)
+            } else {
+                let lbl = if is_en {
+                    fallback_cat.label_en().to_string()
+                } else {
+                    fallback_cat.label_zh().to_string()
+                };
+                (fallback_cat.builtin_id().to_string(), lbl)
+            };
+            by_key
+                .entry(resolved_key)
+                .and_modify(|(_, total)| *total = total.saturating_add(secs))
+                .or_insert((label, secs));
+        }
+        let mut rows: Vec<(String, u32)> = by_key.into_values().collect();
+        rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if !rows.is_empty() {
+            return rows;
+        }
+    }
+    let mut cats: Vec<(Category, u32)> = day
+        .category_secs
+        .iter()
+        .filter(|(c, secs)| !c.is_idle() && **secs > 0)
+        .map(|(&c, &s)| (c, s))
+        .collect();
+    cats.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    cats.into_iter()
+        .map(|(c, s)| {
+            let label = if let Some(rcfg) = rules {
+                let def = crate::rules::resolve_category(rcfg, c, None);
+                redactor.category_name(&def)
+            } else if is_en {
+                c.label_en().to_string()
+            } else {
+                c.label_zh().to_string()
+            };
+            (label, s)
+        })
+        .collect()
 }
 
 fn format_deep_delta_zh(current_deep: u32, prev_deep: u32, basis: &str) -> String {
@@ -209,7 +318,14 @@ fn format_deep_delta_en(current_deep: u32, prev_deep: u32, basis: &str) -> Strin
     }
 }
 
-fn render_daily_zh(day: &DaySummary, style: ReportStyle, privacy: bool) -> String {
+fn render_daily_zh(
+    day: &DaySummary,
+    raw_day: &DaySummary,
+    style: ReportStyle,
+    privacy: bool,
+    rules: Option<&crate::model::RulesConfig>,
+    redactor: &mut Redactor,
+) -> String {
     let mut out = String::with_capacity(1024);
     let badge = if privacy { " [已脱敏]" } else { "" };
     out.push_str(&format!("## {} 专注日报{badge}\n\n", day.date));
@@ -327,19 +443,12 @@ fn render_daily_zh(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
 
     // Detailed: Category & Top App Breakdown
     if matches!(style, ReportStyle::Detailed) {
-        let mut cats: Vec<(Category, u32)> = day
-            .category_secs
-            .iter()
-            .filter(|(c, secs)| !c.is_idle() && **secs > 0)
-            .map(|(&c, &s)| (c, s))
-            .collect();
-        cats.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let cats = resolve_report_category_rows(raw_day, rules, redactor, false);
         if !cats.is_empty() {
             out.push_str("\n### 分类时间分布\n");
-            for (c, secs) in cats {
+            for (label, secs) in cats {
                 out.push_str(&format!(
-                    "- {}：{}（{}%）\n",
-                    c.label_zh(),
+                    "- {label}：{}（{}%）\n",
                     format_duration(secs),
                     pct(secs, day.active_secs)
                 ));
@@ -371,7 +480,14 @@ fn render_daily_zh(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
     out
 }
 
-fn render_daily_en(day: &DaySummary, style: ReportStyle, privacy: bool) -> String {
+fn render_daily_en(
+    day: &DaySummary,
+    raw_day: &DaySummary,
+    style: ReportStyle,
+    privacy: bool,
+    rules: Option<&crate::model::RulesConfig>,
+    redactor: &mut Redactor,
+) -> String {
     let mut out = String::with_capacity(1024);
     let badge = if privacy { " [Privacy Mode]" } else { "" };
     out.push_str(&format!("## {} Daily Focus Report{badge}\n\n", day.date));
@@ -476,15 +592,38 @@ fn render_daily_en(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
         out.push_str(&format!("- Insight: {}\n", fragmentation_insight_en(day)));
     }
 
-    if matches!(style, ReportStyle::Detailed) && !day.apps.is_empty() {
-        out.push_str("\n### Top Applications\n");
-        for app in day.apps.iter().take(5) {
-            out.push_str(&format!(
-                "- {}: {} ({})\n",
-                localize_label_en(&app.display_name),
-                format_duration(app.total_secs),
-                app.category.label_en()
-            ));
+    if matches!(style, ReportStyle::Detailed) {
+        let cats = resolve_report_category_rows(raw_day, rules, redactor, true);
+        if !cats.is_empty() {
+            out.push_str("\n### Category Breakdown\n");
+            for (label, secs) in cats {
+                out.push_str(&format!(
+                    "- {label}: {} ({}%)\n",
+                    format_duration(secs),
+                    pct(secs, day.active_secs)
+                ));
+            }
+        }
+        if !day.apps.is_empty() {
+            out.push_str("\n### Top Applications\n");
+            for (idx, app) in day.apps.iter().take(5).enumerate() {
+                let raw_cat_id = raw_day
+                    .apps
+                    .get(idx)
+                    .and_then(|a| a.category_id.as_deref())
+                    .or(app.category_id.as_deref());
+                let cat_lbl = if let Some(rcfg) = rules {
+                    let def = crate::rules::resolve_category(rcfg, app.category, raw_cat_id);
+                    redactor.category_name(&def)
+                } else {
+                    app.category.label_en().to_string()
+                };
+                out.push_str(&format!(
+                    "- {}: {} ({cat_lbl})\n",
+                    localize_label_en(&app.display_name),
+                    format_duration(app.total_secs),
+                ));
+            }
         }
     }
 
@@ -493,13 +632,16 @@ fn render_daily_en(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
 
 fn render_weekly_zh(
     day: &DaySummary,
+    raw_day: &DaySummary,
     rhythm: &RhythmSummary,
     style: ReportStyle,
     privacy: bool,
+    rules: Option<&crate::model::RulesConfig>,
+    redactor: &mut Redactor,
 ) -> String {
     let recent: Vec<_> = rhythm.week_to_date().iter().collect();
     if recent.is_empty() {
-        return render_daily_zh(day, style, privacy);
+        return render_daily_zh(day, raw_day, style, privacy, rules, redactor);
     }
 
     let badge = if privacy { " [已脱敏]" } else { "" };
@@ -565,13 +707,16 @@ fn render_weekly_zh(
 
 fn render_weekly_en(
     day: &DaySummary,
+    raw_day: &DaySummary,
     rhythm: &RhythmSummary,
     style: ReportStyle,
     privacy: bool,
+    rules: Option<&crate::model::RulesConfig>,
+    redactor: &mut Redactor,
 ) -> String {
     let recent: Vec<_> = rhythm.week_to_date().iter().collect();
     if recent.is_empty() {
-        return render_daily_en(day, style, privacy);
+        return render_daily_en(day, raw_day, style, privacy, rules, redactor);
     }
 
     let badge = if privacy { " [Privacy Mode]" } else { "" };
@@ -1856,5 +2001,95 @@ mod tests {
         assert!(custom_md.contains("较上期 +1h 00m"));
         assert!(custom_md.contains("public-daydial"));
         assert!(!custom_md.to_lowercase().contains("secret-atlas"));
+    }
+
+    #[test]
+    fn detailed_daily_markdown_renders_custom_and_renamed_categories_in_zh_and_en() {
+        let mut rules = crate::rules::default_rules_config();
+        let study = crate::rules::create_custom_category(
+            &mut rules,
+            "论文精读",
+            "emerald",
+            crate::model::FocusRole::Deep,
+        );
+        crate::rules::update_category(
+            &mut rules,
+            "research_web",
+            "文献检索",
+            "violet",
+            crate::model::FocusRole::Neutral,
+        );
+
+        let mut day = DaySummary::default();
+        day.date = "2026-12-13".into();
+        day.active_secs = 7200;
+        day.deep_focus_secs = 5400;
+        day.category_id_secs.insert(study.id.clone(), 3600);
+        day.category_id_secs.insert("research_web".into(), 1800);
+        day.category_id_secs.insert("engineering".into(), 1800);
+
+        let snap = crate::model::DashboardSnapshot {
+            date: day.date.clone(),
+            day,
+            rules,
+            ..Default::default()
+        };
+
+        let mut r_zh = Redactor::new(false, LanguageMode::Zh);
+        let md_zh = generate_snapshot_report(
+            &snap,
+            ReportScope::Daily,
+            ReportVerbosity::Detailed,
+            &mut r_zh,
+            LanguageMode::Zh,
+        );
+        assert!(md_zh.contains("论文精读"), "ZH report missing custom category:\n{md_zh}");
+        assert!(md_zh.contains("文献检索"), "ZH report missing renamed category:\n{md_zh}");
+        assert!(md_zh.contains("工程与代码"));
+
+        let mut r_en = Redactor::new(false, LanguageMode::En);
+        let md_en = generate_snapshot_report(
+            &snap,
+            ReportScope::Daily,
+            ReportVerbosity::Detailed,
+            &mut r_en,
+            LanguageMode::En,
+        );
+        assert!(md_en.contains("论文精读"), "EN report missing custom category:\n{md_en}");
+        assert!(md_en.contains("Coding"), "EN report missing Coding:\n{md_en}");
+
+        // Under Privacy Mode, custom & renamed category names must be redacted
+        let mut r_priv = Redactor::new(true, LanguageMode::Zh);
+        let md_priv = generate_snapshot_report(
+            &snap,
+            ReportScope::Daily,
+            ReportVerbosity::Detailed,
+            &mut r_priv,
+            LanguageMode::Zh,
+        );
+        assert!(!md_priv.contains("论文精读"), "Privacy report leaked custom category:\n{md_priv}");
+        assert!(!md_priv.contains("文献检索"), "Privacy report leaked renamed category:\n{md_priv}");
+        assert!(md_priv.contains("分类 1"));
+
+        // Two deleted/stale custom category IDs must aggregate into ONE uncategorized bullet
+        let mut snap_stale = snap.clone();
+        snap_stale.day.category_id_secs.clear();
+        snap_stale.day.category_id_secs.insert("cat-deleted-a".into(), 1200);
+        snap_stale.day.category_id_secs.insert("cat-deleted-b".into(), 2400);
+        snap_stale.day.active_secs = 3600;
+        let mut r_stale = Redactor::new(false, LanguageMode::Zh);
+        let md_stale = generate_snapshot_report(
+            &snap_stale,
+            ReportScope::Daily,
+            ReportVerbosity::Detailed,
+            &mut r_stale,
+            LanguageMode::Zh,
+        );
+        assert_eq!(
+            md_stale.matches("- 未分类：").count(),
+            1,
+            "multiple deleted custom categories must merge into one uncategorized row:\n{md_stale}"
+        );
+        assert!(md_stale.contains("1h") || md_stale.contains("60m"));
     }
 }

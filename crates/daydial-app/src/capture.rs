@@ -55,12 +55,11 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
 
     let res = (|| -> windows::core::Result<()> {
-        let factories = D2DFactories::new()?;
-        let fonts = Fonts::new(&factories)?;
-        fonts.prewarm(&factories)?;
-
         let cap_lang = opts.lang.unwrap_or(LanguageMode::Zh);
         let is_en = cap_lang.is_en();
+        let factories = D2DFactories::new()?;
+        let fonts = Fonts::new_for_lang(&factories, is_en)?;
+        fonts.prewarm(&factories)?;
         let mut snap_light = build_demo_snapshot(anchor, ThemeMode::Paper, false);
         snap_light.config.language = cap_lang;
         let mut snap_dark = build_demo_snapshot(anchor, ThemeMode::Obsidian, false);

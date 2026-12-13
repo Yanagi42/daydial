@@ -8,9 +8,9 @@ use std::time::Instant;
 use chrono::{Datelike, NaiveDate};
 use daydial_core::analytics::period_date_range;
 use daydial_core::model::{
-    CapsuleDisplayMode, Category, DashboardSnapshot, DashboardTab, FocusCardData, FocusRole,
-    FocusTimerPhase, LanguageMode, PeriodScope, ProjectDossier, PurgePreview, ReportScope,
-    ReportVerbosity, SearchHit, ThemeMode,
+    CapsuleDisplayMode, Category, CategoryDef, DashboardSnapshot, DashboardTab, FocusCardData,
+    FocusRole, FocusTimerPhase, LanguageMode, PeriodScope, ProjectDossier, PurgePreview,
+    ReportScope, ReportVerbosity, SearchHit, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::rules::default_categories;
@@ -411,6 +411,7 @@ pub enum CategoryPickerTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineEditKind {
     Rule,
+    RuleSearch,
     Category,
     Search,
     OfflineLog,
@@ -559,6 +560,8 @@ pub enum HitId {
     SettingsStretchNudge(u32),
     SettingsToggleTempSurface,
     SettingsToggleAutostart,
+    SettingsUiScale(u16),
+    SettingsUiScaleStep(i8),
     SettingsRetentionDays(u32),
     SettingsToggleHotkeys,
     SettingsCycleHotkeyPrivacy,
@@ -575,7 +578,14 @@ pub enum HitId {
     OpenGithubIssues,
     RuleFilterCat(Option<Category>),
     RuleFilterCatId(Option<String>),
+    RuleFilterCustomOnly,
     RuleFilterDistraction,
+    RuleToggleBuiltinGroup,
+    RuleToggleAllBuiltinsEnabled(bool),
+    RuleClearAllBuiltins,
+    RuleRestoreDefaults,
+    RuleSearchToggle,
+    RuleSearchClear,
     ToggleRuleEditor,
     RuleEditorCycleCat,
     RuleEditorCycleProject,
@@ -583,12 +593,15 @@ pub enum HitId {
     RuleEditorSave,
     RuleEditorCancel,
     RuleCycleCat(usize),
+    RuleToggleEnabled(usize),
     RuleToggleDistraction(usize),
+    RuleDelete(usize),
     RuleDeleteOrReset(usize),
     ProjectsRightMode(ProjectsRightMode),
     CategoryAddNew,
     CategoryEditRow(String),
     CategoryCycleRole(String),
+    CategoryToggleHidden(String),
     CategoryDelete(String),
     CategoryReset(String),
     CategoryEditorColor(String),
@@ -747,7 +760,14 @@ pub struct PanelUiState {
     pub categories_scroll: f32,
     pub rule_cat_filter: Option<Category>,
     pub rule_cat_id_filter: Option<String>,
+    pub rule_custom_only: bool,
     pub rule_distraction_only: bool,
+    pub builtin_rules_collapsed: bool,
+    pub restore_builtin_rules_armed: bool,
+    pub clear_builtin_rules_armed: bool,
+    pub rule_search_open: bool,
+    pub rule_search_query: String,
+    pub rule_search_edit_rect: Option<D2D_RECT_F>,
     pub rule_editor_open: bool,
     pub rule_editor_edit_id: Option<String>,
     pub rule_editor_pattern: String,
@@ -890,7 +910,14 @@ impl Default for PanelUiState {
             categories_scroll: 0.0,
             rule_cat_filter: None,
             rule_cat_id_filter: None,
+            rule_custom_only: false,
             rule_distraction_only: false,
+            builtin_rules_collapsed: false,
+            restore_builtin_rules_armed: false,
+            clear_builtin_rules_armed: false,
+            rule_search_open: false,
+            rule_search_query: String::new(),
+            rule_search_edit_rect: None,
             rule_editor_open: false,
             rule_editor_edit_id: None,
             rule_editor_pattern: String::new(),
@@ -1022,6 +1049,11 @@ impl PanelUiState {
                 .rule_editor_edit_rect
                 .map(|r| (InlineEditKind::Rule, r));
         }
+        if self.rule_search_open {
+            return self
+                .rule_search_edit_rect
+                .map(|r| (InlineEditKind::RuleSearch, r));
+        }
         None
     }
 
@@ -1041,6 +1073,10 @@ impl PanelUiState {
             &self.offline_log_title
         } else if self.seg_note_open {
             &self.seg_note_text
+        } else if self.cat_editor_open || self.rule_editor_open {
+            &self.rule_editor_pattern
+        } else if self.rule_search_open {
+            &self.rule_search_query
         } else {
             &self.rule_editor_pattern
         }
@@ -1063,6 +1099,11 @@ impl PanelUiState {
             self.offline_log_title = text;
         } else if self.seg_note_open {
             self.seg_note_text = text;
+        } else if self.cat_editor_open || self.rule_editor_open {
+            self.rule_editor_pattern = text;
+        } else if self.rule_search_open {
+            self.rule_search_query = text;
+            self.rules_scroll = 0.0;
         } else {
             self.rule_editor_pattern = text;
         }
@@ -1092,6 +1133,7 @@ impl PanelUiState {
             return false;
         }
         self.rule_editor_open
+            || self.rule_search_open
             || self.cat_editor_open
             || self.proj_editor_open
             || self.search_open
@@ -1160,6 +1202,9 @@ impl PanelUiState {
         self.rule_editor_edit_id = None;
         self.rule_editor_pattern.clear();
         self.rule_editor_project.clear();
+        self.rule_search_open = false;
+        self.rule_search_query.clear();
+        self.rule_search_edit_rect = None;
         self.cat_editor_open = false;
         self.cat_editor_id = None;
         self.rule_editor_edit_rect = None;
@@ -1182,6 +1227,8 @@ impl PanelUiState {
     pub fn close_inline_editors(&mut self) {
         self.rule_editor_open = false;
         self.rule_editor_edit_id = None;
+        self.rule_search_open = false;
+        self.rule_search_edit_rect = None;
         self.cat_editor_open = false;
         self.cat_editor_id = None;
         self.rule_editor_edit_rect = None;
@@ -1239,6 +1286,12 @@ impl PanelUiState {
             self.rule_editor_open = false;
             self.rule_editor_edit_id = None;
             self.rule_editor_edit_rect = None;
+        } else if self.rule_search_open {
+            self.rule_search_open = false;
+            self.rule_search_edit_rect = None;
+        } else if !self.rule_search_query.is_empty() {
+            self.rule_search_query.clear();
+            self.rules_scroll = 0.0;
         } else {
             return false;
         }
@@ -1823,6 +1876,7 @@ pub fn draw_category_picker_popover(
     window_w: f32,
     window_h: f32,
     snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
@@ -1832,15 +1886,24 @@ pub fn draw_category_picker_popover(
     };
 
     let fallback_cats;
-    let cats = if snapshot.rules.categories.is_empty() {
+    let all_cats = if snapshot.rules.categories.is_empty() {
         fallback_cats = default_categories();
         &fallback_cats[..]
     } else {
         &snapshot.rules.categories[..]
     };
+    let cats: Vec<&CategoryDef> = all_cats
+        .iter()
+        .filter(|c| !c.hidden || c.id.eq_ignore_ascii_case(&picker.current_cat_id))
+        .collect();
 
     let is_en = snapshot.config.language.is_en();
-    let show_ignore_app = matches!(picker.target, CategoryPickerTarget::TodayApp { .. });
+    // Only offer "Ignore This App" for native app rows (`domain.is_none()`), never for
+    // browser-site rows (which would silently ignore the entire browser executable).
+    let show_ignore_app = matches!(
+        picker.target,
+        CategoryPickerTarget::TodayApp { domain: None, .. }
+    );
     let pop_w = (if is_en { 228.0_f32 } else { 216.0_f32 }).min((window_w - 24.0).max(168.0));
     let row_h = 28.0_f32;
     let pad_t = 6.0_f32;
@@ -1906,6 +1969,7 @@ pub fn draw_category_picker_popover(
         .map(|(mx, my)| hit_rect(&list_vp, mx, my))
         .unwrap_or(false);
 
+    let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
     push_clip(rt, list_vp);
     for (idx, cat) in cats.iter().enumerate() {
         let ry = list_vp.top + idx as f32 * row_h - ui.cat_picker_scroll;
@@ -1972,12 +2036,13 @@ pub fn draw_category_picker_popover(
             FocusRole::Neutral => {}
         }
 
-        // Category display name
+        // Category display name (masked in Privacy Mode for custom/renamed categories)
         let name_l = rr.left + 21.0;
         let name_w = (right_edge - name_l - 4.0).max(40.0);
+        let disp_name = redactor.category_name(cat);
         draw_text(
             rt,
-            cat.display_name(is_en),
+            &disp_name,
             &fonts.ui_small,
             rect_f(name_l, ry, name_w, row_h),
             if is_active || is_hov {
@@ -2129,7 +2194,7 @@ pub fn draw_project_picker_popover(
     let new_h = if is_merge {
         0.0
     } else if ui.proj_picker_new_mode {
-        34.0_f32
+        36.0_f32
     } else {
         26.0_f32
     };
@@ -2287,11 +2352,11 @@ pub fn draw_project_picker_popover(
 
         if ui.proj_picker_new_mode {
             let ok_w = 44.0;
-            let ok_r = rect_f(px + pop_w - 6.0 - ok_w, fy + 4.0, ok_w, 26.0);
-            let in_r = rect_f(px + 6.0, fy + 4.0, (ok_r.left - 5.0 - (px + 6.0)).max(90.0), 26.0);
+            let ok_r = rect_f(px + pop_w - 6.0 - ok_w, fy + 4.0, ok_w, 28.0);
+            let in_r = rect_f(px + 6.0, fy + 4.0, (ok_r.left - 5.0 - (px + 6.0)).max(90.0), 28.0);
             draw_inset_well(rt, in_r, 5.0, theme);
             stroke_round_rect(rt, in_r, 5.0, theme.accent.with_alpha(0.6), 1.0);
-            let edit_r = rect_f(in_r.left + 6.0, in_r.top + 3.0, (in_r.right - in_r.left - 12.0).max(50.0), 20.0);
+            let edit_r = rect_f(in_r.left + 6.0, in_r.top + 2.0, (in_r.right - in_r.left - 12.0).max(50.0), 24.0);
             ui.proj_picker_new_edit_rect = if privacy_mode { None } else { Some(edit_r) };
             let txt = if ui.proj_picker_new_text.is_empty() {
                 tr(is_en, "输入新项目名…", "New project name…")
@@ -2554,6 +2619,104 @@ impl TooltipLine {
     }
 }
 
+/// Floating T4 editorial popover card with exact DirectWrite width measurement and automatic
+/// line wrapping so long explanatory tooltips (e.g. Deep Focus Rule breakdown) never truncate.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tooltip_card_measured(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    anchor_x: f32,
+    anchor_y: f32,
+    bounds: D2D_RECT_F,
+    lines: &[TooltipLine],
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let avail_max_w = (bounds.right - bounds.left - 16.0).clamp(210.0, 384.0);
+    let max_text_w: f32 = lines
+        .iter()
+        .map(|l| {
+            let fmt = if l.is_title {
+                &fonts.ui_section
+            } else if l.is_mono {
+                &fonts.mono_small
+            } else {
+                &fonts.ui_small
+            };
+            factories.measure_text_width(&l.text, fmt)
+        })
+        .fold(0.0, f32::max);
+    let box_w = (max_text_w + 26.0).clamp(210.0, avail_max_w);
+    let inner_w = (box_w - 24.0).max(60.0);
+
+    let mut line_heights: Vec<(f32, bool)> = Vec::with_capacity(lines.len());
+    let mut total_text_h = 0.0_f32;
+    for line in lines {
+        if line.is_title {
+            let h = 19.0_f32;
+            line_heights.push((h, false));
+            total_text_h += h;
+        } else if line.is_mono {
+            let h = 17.5_f32;
+            line_heights.push((h, false));
+            total_text_h += h;
+        } else {
+            let measured = factories.measure_text_height_wrapped(&line.text, &fonts.ui_small_wrap, inner_w);
+            let wraps = measured > 20.0;
+            let h = if wraps { measured + 3.0 } else { 17.5 };
+            line_heights.push((h, wraps));
+            total_text_h += h;
+        }
+    }
+    let box_h = total_text_h + 16.0;
+
+    let tx = if anchor_x + 12.0 + box_w <= bounds.right - 6.0 {
+        anchor_x + 12.0
+    } else {
+        (anchor_x - box_w - 12.0).max(bounds.left + 6.0)
+    };
+    let ty = anchor_y.clamp(
+        bounds.top + 4.0,
+        (bounds.bottom - box_h - 6.0).max(bounds.top + 4.0),
+    );
+    let tr = rect_f(tx, ty, box_w, box_h);
+
+    fill_round_rect(
+        rt,
+        rect_f(tx + 2.0, ty + 4.0, box_w, box_h),
+        8.0,
+        ColorF::rgba(0, 0, 0, 0.28 * theme.shadow_alpha),
+    );
+    fill_round_rect(rt, tr, 8.0, theme.surface);
+    fill_round_rect(rt, tr, 8.0, theme.tooltip_bg);
+    stroke_round_rect(rt, tr, 8.0, theme.border, 1.0);
+
+    let mut y = ty + 8.0;
+    for (line, &(lh, wraps)) in lines.iter().zip(line_heights.iter()) {
+        let fmt = if line.is_title {
+            &fonts.ui_section
+        } else if line.is_mono {
+            &fonts.mono_small
+        } else if wraps {
+            &fonts.ui_small_wrap
+        } else {
+            &fonts.ui_small
+        };
+        let col = line.color.unwrap_or(if line.is_title {
+            theme.text
+        } else if line.is_muted {
+            theme.muted
+        } else {
+            theme.sub
+        });
+        draw_text(rt, &line.text, fmt, rect_f(tx + 12.0, y, inner_w, lh), col);
+        y += lh;
+    }
+}
+
 /// Floating T4 editorial popover card with ambient drop shadow, clamped cleanly within `bounds`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tooltip_card(
@@ -2568,7 +2731,7 @@ pub fn draw_tooltip_card(
     if lines.is_empty() {
         return;
     }
-    let line_h = 16.5;
+    let line_h = 17.5;
     let max_units: f32 = lines
         .iter()
         .map(|l| {
@@ -2578,8 +2741,8 @@ pub fn draw_tooltip_card(
                 .sum::<f32>()
         })
         .fold(0.0, f32::max);
-    let box_w = (max_units * 6.6 + 26.0)
-        .clamp(210.0, (bounds.right - bounds.left - 16.0).min(320.0));
+    let box_w = (max_units * 7.0 + 26.0)
+        .clamp(210.0, (bounds.right - bounds.left - 16.0).min(368.0));
     let box_h = lines.len() as f32 * line_h + 16.0;
 
     let tx = if anchor_x + 12.0 + box_w <= bounds.right - 6.0 {

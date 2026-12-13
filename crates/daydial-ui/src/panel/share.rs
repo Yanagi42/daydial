@@ -653,22 +653,25 @@ fn draw_markdown_report_studio(
     let header_h = 40.0;
 
     // Header: Title + Scope (`单日|周报|区间`) + Verbosity (`精简|详细`)
+    let verb_w = if is_en { 118.0 } else { 74.0 };
+    let verb_r = rect_f(r.right - pad - verb_w, r.top + 9.0, verb_w, 22.0);
+    let scope_w = if is_en { 126.0 } else { 102.0 };
+    let scope_r = rect_f(verb_r.left - 6.0 - scope_w, r.top + 9.0, scope_w, 22.0);
+    let title_avail = (scope_r.left - 6.0 - (r.left + pad)).max(54.0);
     draw_text(
         rt,
         if is_en {
-            if cw < 420.0 { "Markdown" } else { "Report Draft" }
-        } else if cw < 400.0 {
+            if title_avail < 92.0 { "Draft" } else { "Report Draft" }
+        } else if title_avail < 104.0 {
             "报告草稿"
         } else {
             "日报 / 区间草稿"
         },
         &fonts.ui_section,
-        rect_f(r.left + pad, r.top + 9.0, if cw < 420.0 { 80.0 } else { 112.0 }, 22.0),
+        rect_f(r.left + pad, r.top + 9.0, title_avail, 22.0),
         theme.text,
     );
 
-    let verb_w = if is_en { 112.0 } else { 68.0 };
-    let verb_r = rect_f(r.right - pad - verb_w, r.top + 9.0, verb_w, 22.0);
     let verb_idx = match ui.report_verbosity {
         ReportVerbosity::Compact => 0,
         ReportVerbosity::Detailed => 1,
@@ -691,8 +694,6 @@ fn draw_markdown_report_studio(
         hits.push(verb_segs[1], HitId::ReportVerbosityToggle(ReportVerbosity::Detailed));
     }
 
-    let scope_w = if is_en { 124.0 } else { 96.0 };
-    let scope_r = rect_f(verb_r.left - 6.0 - scope_w, r.top + 9.0, scope_w, 22.0);
     let scope_idx = match ui.report_scope {
         ReportScope::Daily => 0,
         ReportScope::Weekly => 1,

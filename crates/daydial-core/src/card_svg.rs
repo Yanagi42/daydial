@@ -1099,6 +1099,7 @@ mod tests {
             color_key: "indigo".into(),
             focus_role: FocusRole::Deep,
             builtin: false,
+            hidden: false,
         };
         assert_eq!(custom_cat.display_name(true), "论文精读");
         assert_eq!(custom_cat.display_short_name(true), "论文");

@@ -1124,10 +1124,19 @@ fn format_today_text(
         let _ = writeln!(out, "  {}", format_domain_line(info, redactor));
     }
 
+    let is_en = snap.config.language.is_en();
+
     if !d.projects.is_empty() {
         let _ = writeln!(out, "\n  Top Projects:");
-        for p in d.projects.iter().take(5) {
-            let cat_def = resolve_category(&snap.rules, p.category, p.category_id.as_deref());
+        for (idx, p) in d.projects.iter().take(5).enumerate() {
+            let raw_cat_id = snap
+                .day
+                .projects
+                .get(idx)
+                .and_then(|raw| raw.category_id.as_deref())
+                .or(p.category_id.as_deref());
+            let cat_def = resolve_category(&snap.rules, p.category, raw_cat_id);
+            let cat_label = redactor.category_name(&cat_def);
             let _ = writeln!(
                 out,
                 "    - {:<20} {:>7} ({:>2}%)  deep {:>7}  [{}]",
@@ -1135,23 +1144,40 @@ fn format_today_text(
                 fmt_duration(p.total_secs),
                 p.share_pct,
                 fmt_duration(p.deep_secs),
-                cat_def.name
+                cat_label
             );
         }
     }
 
     if !d.apps.is_empty() {
         let _ = writeln!(out, "\n  Top Apps:");
-        for a in d.apps.iter().take(6) {
-            let cat_def = resolve_category(&snap.rules, a.category, a.category_id.as_deref());
+        for (idx, a) in d.apps.iter().take(6).enumerate() {
+            let raw_cat_id = snap
+                .day
+                .apps
+                .get(idx)
+                .and_then(|raw| raw.category_id.as_deref())
+                .or(a.category_id.as_deref());
+            let cat_def = resolve_category(&snap.rules, a.category, raw_cat_id);
+            let cat_label = redactor.category_name(&cat_def);
             let tag = if a.is_distraction {
                 if a.switches > 0 {
-                    format!(" [分心切入 ×{}]", a.switches)
+                    if is_en {
+                        format!(" [Distraction ×{}]", a.switches)
+                    } else {
+                        format!(" [分心切入 ×{}]", a.switches)
+                    }
+                } else if is_en {
+                    " [Distraction]".to_string()
                 } else {
                     " [分心]".to_string()
                 }
             } else if a.is_passive_media {
-                " [影音/会议]".to_string()
+                if is_en {
+                    " [Media/Meeting]".to_string()
+                } else {
+                    " [影音/会议]".to_string()
+                }
             } else {
                 String::new()
             };
@@ -1160,7 +1186,7 @@ fn format_today_text(
                 "    - {:<20} {:>7}  {}{}",
                 a.display_name,
                 fmt_duration(a.total_secs),
-                cat_def.name,
+                cat_label,
                 tag
             );
         }
@@ -3292,5 +3318,41 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_today_english_and_privacy_localize_and_redact_categories() {
+        let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        let custom = daydial_core::rules::create_custom_category(
+            &mut snap.rules,
+            "私密课题",
+            "emerald",
+            daydial_core::model::FocusRole::Deep,
+        );
+        if let Some(p) = snap.day.projects.first_mut() {
+            p.category_id = Some(custom.id.clone());
+        }
+
+        // English output uses localized built-in category labels & tags
+        snap.config.language = LanguageMode::En;
+        let mut r_en = Redactor::new(false, LanguageMode::En);
+        let out_en = format_today_text(&snap, None, &mut r_en);
+        assert!(
+            out_en.contains("Coding") || out_en.contains("Research") || out_en.contains("Writing"),
+            "expected English category labels in:\n{out_en}"
+        );
+        assert!(!out_en.contains("工程与代码"));
+        assert!(!out_en.contains("[分心"));
+        assert!(out_en.contains("私密课题"));
+
+        // Privacy mode masks custom category names cleanly
+        snap.config.privacy_mode = true;
+        let mut r_priv = Redactor::new(true, LanguageMode::En);
+        let out_priv = format_today_text(&snap, None, &mut r_priv);
+        assert!(
+            !out_priv.contains("私密课题"),
+            "CLI today under privacy mode leaked custom category:\n{out_priv}"
+        );
+        assert!(out_priv.contains("Category "));
     }
 }

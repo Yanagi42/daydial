@@ -31,7 +31,8 @@ use crate::widgets::{
     active_daemon_timer, draw_card, draw_dual_bar, draw_h_divider, draw_hatched_round_rect,
     draw_inset_well, draw_pill_badge, draw_play_icon, draw_primary_button,
     draw_scrollbar, draw_secondary_button, draw_toggle_switch,
-    draw_tooltip_card, fmt_countdown_mmss, fmt_duration, fmt_duration_badge, fmt_sod_hhmm,
+    draw_tooltip_card_measured, fmt_countdown_mmss, fmt_duration, fmt_duration_badge,
+    fmt_sod_hhmm,
     fmt_sod_range, fmt_weekday, tr, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry,
     PanelUiState, ProjectPickerState, ProjectPickerTarget, TooltipLine,
 };
@@ -88,6 +89,14 @@ fn overlaps_recording(snapshot: &DashboardSnapshot, ui: &PanelUiState) -> bool {
             && b.start_sod < ui.offline_log_end_sod
             && b.end_sod > ui.offline_log_start_sod
     })
+}
+
+pub(super) fn has_custom_cat_filter() -> bool {
+    TIMELINE_CUSTOM_CAT_FILTER.with(|c| c.borrow().is_some())
+}
+
+pub(super) fn clear_custom_cat_filter() {
+    set_custom_cat_filter(None);
 }
 
 fn current_custom_cat_filter() -> Option<String> {
@@ -201,12 +210,22 @@ pub fn open_offline_log_sheet(
         }
     };
 
+    let default_cat = snapshot
+        .rules
+        .categories
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case("media_meeting") && !c.hidden)
+        .or_else(|| snapshot.rules.categories.iter().find(|c| !c.hidden));
+    let (offline_cat, offline_cat_id) = match default_cat {
+        Some(c) => (Category::from_id(&c.id), Some(c.id.clone())),
+        None => (Category::MediaMeeting, Some("media_meeting".to_string())),
+    };
     ui.offline_log_edit_orig = None;
     ui.offline_log_start_sod = start_sod;
     ui.offline_log_end_sod = end_sod;
     ui.offline_log_title.clear();
-    ui.offline_log_cat = Category::MediaMeeting;
-    ui.offline_log_cat_id = Some("media_meeting".to_string());
+    ui.offline_log_cat = offline_cat;
+    ui.offline_log_cat_id = offline_cat_id;
     ui.offline_log_project = ui.selected_project.clone().unwrap_or_default();
     ui.pending_overlap = None;
     ui.offline_log_open = true;
@@ -412,7 +431,16 @@ pub fn render(
             && !ui.has_blocking_modal()
         {
             if let Some(tip) = kpi_tip.or(bar_tip).or(proj_tip).or(app_tip) {
-                draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
+                draw_tooltip_card_measured(
+                    factories,
+                    rt,
+                    fonts,
+                    theme,
+                    tip.anchor_x,
+                    tip.anchor_y,
+                    body,
+                    &tip.lines,
+                );
             }
         }
         return;
@@ -559,7 +587,16 @@ pub fn render(
         && !ui.has_blocking_modal()
     {
         if let Some(tip) = drag_tip {
-            draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
+            draw_tooltip_card_measured(
+                factories,
+                rt,
+                fonts,
+                theme,
+                tip.anchor_x,
+                tip.anchor_y,
+                body,
+                &tip.lines,
+            );
         } else if let Some(ov) = scrubber {
             if let Some(blk) = snapshot.day.timeline.get(ov.block_idx) {
                 let is_pinned = ui.pinned_timeline_idx == Some(ov.block_idx);
@@ -580,7 +617,16 @@ pub fn render(
                 );
             }
         } else if let Some(tip) = kpi_tip.or(proj_tip).or(app_tip) {
-            draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
+            draw_tooltip_card_measured(
+                factories,
+                rt,
+                fonts,
+                theme,
+                tip.anchor_x,
+                tip.anchor_y,
+                body,
+                &tip.lines,
+            );
         }
     }
 }
@@ -2410,9 +2456,26 @@ fn draw_timeline_ribbon(
     ];
     for cat in core_cats {
         let def = resolve_category(rules, cat, None);
+        if def.hidden {
+            let used_today = day.timeline.iter().any(|b| {
+                !b.state.is_away()
+                    && b.category_id
+                        .as_deref()
+                        .unwrap_or_else(|| b.category.builtin_id())
+                        .eq_ignore_ascii_case(&def.id)
+            }) || day.apps.iter().any(|a| {
+                a.category_id
+                    .as_deref()
+                    .unwrap_or_else(|| a.category.builtin_id())
+                    .eq_ignore_ascii_case(&def.id)
+            });
+            if !used_today && ui.timeline_cat_filter != Some(cat) {
+                continue;
+            }
+        }
         legend_entries.push((
             def.id.clone(),
-            def.display_short_name(is_en).to_string(),
+            redactor.category_short_name(&def),
             theme.palette_color(&def.color_key),
             theme.palette_soft(&def.color_key),
             HitId::TimelineCategoryFilter(cat),
@@ -2432,7 +2495,7 @@ fn draw_timeline_ribbon(
         if used_today && legend_entries.len() < 7 {
             legend_entries.push((
                 def.id.clone(),
-                def.display_short_name(is_en).to_string(),
+                redactor.category_short_name(def),
                 theme.palette_color(&def.color_key),
                 theme.palette_soft(&def.color_key),
                 HitId::Custom(HIT_TIMELINE_CUSTOM_CAT, cat_idx),
@@ -2602,8 +2665,14 @@ fn draw_timeline_ribbon(
             let cat_dim = if let Some(ref cid) = custom_filter_id {
                 blk.category_id.as_deref() != Some(cid.as_str())
             } else {
-                ui.timeline_cat_filter
-                    .is_some_and(|c| c != blk.category)
+                ui.timeline_cat_filter.is_some_and(|c| {
+                    let blk_cid = blk
+                        .category_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| blk.category.builtin_id());
+                    !blk_cid.eq_ignore_ascii_case(c.builtin_id())
+                })
             };
             let proj_dim = ui
                 .selected_project
@@ -3053,7 +3122,7 @@ fn draw_scrubber_overlay(
     let cat_fg = theme.palette_text(&cat_def.color_key);
 
     if is_pinned {
-        let pill_lbl = format!("{} ▾", cat_def.display_short_name(is_en));
+        let pill_lbl = format!("{} ▾", redactor.category_short_name(&cat_def));
         let pill_w = (factories.measure_text_width(&pill_lbl, &fonts.ui_micro) + 14.0).clamp(48.0, 86.0);
         let pill_r = rect_f(tip_rect.right - 10.0 - pill_w, tip_rect.top + 28.0, pill_w, 17.0);
         let pill_hov = ui.is_hovered(&pill_r);
@@ -3075,7 +3144,7 @@ fn draw_scrubber_overlay(
 
         let left_lbl = match blk.project.as_deref().filter(|s| !s.is_empty()) {
             Some(p) => redactor.project(p),
-            None => cat_def.display_name(is_en).to_string(),
+            None => redactor.category_name(&cat_def),
         };
         draw_text(
             rt,
@@ -3085,9 +3154,10 @@ fn draw_scrubber_overlay(
             theme.text,
         );
     } else {
+        let cat_disp = redactor.category_name(&cat_def);
         let line2 = match blk.project.as_deref().filter(|s| !s.is_empty()) {
-            Some(p) => format!("{} · {}", redactor.project(p), cat_def.display_name(is_en)),
-            None => cat_def.display_name(is_en).to_string(),
+            Some(p) => format!("{} · {}", redactor.project(p), cat_disp),
+            None => cat_disp,
         };
         draw_text(
             rt,
@@ -3315,12 +3385,19 @@ pub fn render_offline_log_modal(
     );
     hits.push(close_r, HitId::OfflineLogCancel);
 
-    // Row 1: 4 Quick Presets
+    // Row 1: 4 Quick Presets (auto-clamped so English labels never overflow right card edge)
     let mut px = card.left + pad;
     let py = card.top + 46.0;
+    let preset_max_x = card.right - pad;
     for (idx, (lbl_zh, _, _)) in OFFLINE_PRESETS.iter().enumerate() {
         let lbl = if is_en { OFFLINE_PRESETS_EN[idx] } else { *lbl_zh };
-        let pw = (factories.measure_text_width(lbl, &fonts.ui_micro) + 16.0).max(58.0);
+        let remain = preset_max_x - px;
+        if remain < 48.0 {
+            break;
+        }
+        let pw = (factories.measure_text_width(lbl, &fonts.ui_micro) + 14.0)
+            .max(54.0)
+            .min(remain);
         let pr = rect_f(px, py, pw, 22.0);
         let act = ui.offline_log_title.trim() == lbl || ui.offline_log_title.trim() == *lbl_zh;
         let hov = ui.is_hovered(&pr);
@@ -3447,6 +3524,7 @@ pub fn render_offline_log_modal(
         rect_f(card.left + pad, cy4 + 1.0, cat_lbl_w, 22.0),
         theme.muted,
     );
+    let mut redactor = make_seeded_redactor(snapshot, PeriodScope::Day, privacy_mode);
     let cdef = resolve_category(&snapshot.rules, ui.offline_log_cat, ui.offline_log_cat_id.as_deref());
     let c_col = theme.palette_color(&cdef.color_key);
     let c_soft = theme.palette_soft(&cdef.color_key);
@@ -3456,7 +3534,7 @@ pub fn render_offline_log_modal(
         rt,
         fonts,
         cat_r,
-        &format!("{} ▾", cdef.display_name(is_en)),
+        &format!("{} ▾", redactor.category_name(&cdef)),
         c_soft,
         c_fg,
         Some(c_col.with_alpha(0.55)),
@@ -3472,7 +3550,6 @@ pub fn render_offline_log_modal(
         rect_f(proj_lbl_x, cy4 + 1.0, proj_lbl_w, 22.0),
         theme.muted,
     );
-    let mut redactor = make_seeded_redactor(snapshot, PeriodScope::Day, privacy_mode);
     let has_proj = !ui.offline_log_project.trim().is_empty();
     let proj_txt = if has_proj {
         format!("{} ▾", redactor.project(ui.offline_log_project.trim()))
@@ -3718,8 +3795,8 @@ pub fn render_focus_launcher_popover(
 ) {
     let is_en = snapshot.config.language.is_en();
     let active = active_daemon_timer(snapshot);
-    let card_w = 244.0;
-    let card_h = if active.is_some() { 196.0 } else { 154.0 };
+    let card_w = 260.0;
+    let card_h = if active.is_some() { 202.0 } else { 156.0 };
     let anchor = FOCUS_BTN_ANCHOR
         .with(|a| *a.borrow())
         .unwrap_or_else(|| rect_f(width_dip - card_w - 20.0, 108.0, 112.0, 28.0));
@@ -3795,7 +3872,7 @@ pub fn render_focus_launcher_popover(
             }
             FocusTimerPhase::Idle => String::new(),
         };
-        let box_r = rect_f(card.left + pad, y, card_w - pad * 2.0, 38.0);
+        let box_r = rect_f(card.left + pad, y, card_w - pad * 2.0, 44.0);
         fill_round_rect(
             rt,
             box_r,
@@ -3806,13 +3883,13 @@ pub fn render_focus_launcher_popover(
             rt,
             &status_txt,
             &fonts.mono_small,
-            rect_f(box_r.left + 8.0, box_r.top + 3.0, box_r.right - box_r.left - 16.0, 14.0),
+            rect_f(box_r.left + 8.0, box_r.top + 4.0, box_r.right - box_r.left - 16.0, 15.0),
             if phase == FocusTimerPhase::Paused { theme.amber_text } else { theme.accent },
         );
-        let btn_y = box_r.top + 18.0;
-        let b1 = rect_f(box_r.left + 6.0, btn_y, 64.0, 17.0);
-        let b2 = rect_f(b1.right + 4.0, btn_y, 56.0, 17.0);
-        let b3 = rect_f(box_r.right - 50.0, btn_y, 44.0, 17.0);
+        let btn_y = box_r.top + 21.0;
+        let b1 = rect_f(box_r.left + 6.0, btn_y, 74.0, 20.0);
+        let b2 = rect_f(b1.right + 4.0, btn_y, 60.0, 20.0);
+        let b3 = rect_f(box_r.right - 52.0, btn_y, 46.0, 20.0);
         let (b1_lbl, b1_cmd) = match phase {
             FocusTimerPhase::Focusing => (tr(is_en, "暂停", "Pause"), FocusTimerIpcCmd::TogglePause),
             FocusTimerPhase::Paused => (tr(is_en, "继续", "Resume"), FocusTimerIpcCmd::TogglePause),
@@ -4567,7 +4644,7 @@ fn draw_apps_card(
         }
     } else if let Some(ref cid) = custom_filter_id {
         let def = resolve_category(rules, Category::from_id(cid), Some(cid));
-        let lbl = format!("{} ×", def.display_short_name(is_en));
+        let lbl = format!("{} ×", redactor.category_short_name(&def));
         let pw = (factories.measure_text_width(&lbl, &fonts.ui_micro) + 16.0)
             .clamp(56.0, filter_max_w.max(56.0));
         if filter_max_w >= 56.0 {
@@ -4586,7 +4663,7 @@ fn draw_apps_card(
         }
     } else if let Some(cat) = ui.timeline_cat_filter {
         let def = resolve_category(rules, cat, None);
-        let lbl = format!("{} ×", def.display_short_name(is_en));
+        let lbl = format!("{} ×", redactor.category_short_name(&def));
         let pw = (factories.measure_text_width(&lbl, &fonts.ui_micro) + 16.0)
             .clamp(56.0, filter_max_w.max(56.0));
         if filter_max_w >= 56.0 {
@@ -4686,7 +4763,12 @@ fn draw_apps_card(
                     return false;
                 }
             } else if let Some(cat) = ui.timeline_cat_filter {
-                if a.category != cat {
+                let app_cid = a
+                    .category_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| a.category.builtin_id());
+                if !app_cid.eq_ignore_ascii_case(cat.builtin_id()) {
                     return false;
                 }
             }
@@ -4843,7 +4925,7 @@ fn draw_apps_card(
         let mut pill_r_opt: Option<D2D_RECT_F> = None;
         let mut pill_hov = false;
         if is_hov || is_picker_target || is_selected {
-            let pill_lbl = format!("{} ▾", cat_def.display_short_name(is_en));
+            let pill_lbl = format!("{} ▾", redactor.category_short_name(&cat_def));
             let pill_w = (factories.measure_text_width(&pill_lbl, &fonts.ui_micro) + 14.0)
                 .clamp(46.0, if row_w < 410.0 { 66.0 } else { 78.0 });
             let pill_x = dur_x - pill_w - 8.0;
@@ -4925,15 +5007,21 @@ fn draw_apps_card(
                     } else {
                         format!("{cnt} 段 · {spans}")
                     }
-                } else if is_en {
-                    format!("{} · {} switches", cat_def.display_name(is_en), app.usage(project).1)
                 } else {
-                    format!("{} · {} 次切入", cat_def.name, app.usage(project).1)
+                    let cat_disp = redactor.category_name(&cat_def);
+                    if is_en {
+                        format!("{cat_disp} · {} switches", app.usage(project).1)
+                    } else {
+                        format!("{cat_disp} · {} 次切入", app.usage(project).1)
+                    }
                 }
-            } else if is_en {
-                format!("{} · {} switches", cat_def.display_name(is_en), app.usage(project).1)
             } else {
-                format!("{} · {} 次切入", cat_def.name, app.usage(project).1)
+                let cat_disp = redactor.category_name(&cat_def);
+                if is_en {
+                    format!("{cat_disp} · {} switches", app.usage(project).1)
+                } else {
+                    format!("{cat_disp} · {} 次切入", app.usage(project).1)
+                }
             };
             draw_text(
                 rt,
@@ -4953,17 +5041,18 @@ fn draw_apps_card(
             {
                 lines.push(TooltipLine::mono(app.top_hint.clone(), Some(theme.text)));
             }
+            let cat_disp = redactor.category_name(&cat_def);
             lines.push(TooltipLine::muted(if is_en {
                 format!(
                     "{} · {} · {} switches",
-                    cat_def.display_name(is_en),
+                    cat_disp,
                     fmt_duration(app.usage(project).0),
                     app.usage(project).1
                 )
             } else {
                 format!(
                     "{} · {} · {} 次切入",
-                    cat_def.name,
+                    cat_disp,
                     fmt_duration(app.usage(project).0),
                     app.usage(project).1
                 )
@@ -5460,8 +5549,13 @@ pub fn handle_click_with_privacy(
             PanelAction::Redraw
         }
         HitId::OfflineLogCycleCat => {
-            let cats = &snapshot.rules.categories;
-            if cats.is_empty() {
+            let visible_cats: Vec<&daydial_core::model::CategoryDef> = snapshot
+                .rules
+                .categories
+                .iter()
+                .filter(|c| !c.hidden)
+                .collect();
+            if visible_cats.is_empty() {
                 ui.offline_log_cat = ui.offline_log_cat.next_assignable();
                 ui.offline_log_cat_id = Some(ui.offline_log_cat.builtin_id().to_string());
             } else {
@@ -5469,11 +5563,11 @@ pub fn handle_click_with_privacy(
                     .offline_log_cat_id
                     .as_deref()
                     .unwrap_or_else(|| ui.offline_log_cat.builtin_id());
-                let cur_idx = cats
+                let cur_idx = visible_cats
                     .iter()
                     .position(|c| c.id.eq_ignore_ascii_case(cur_id))
                     .unwrap_or(0);
-                let next = &cats[(cur_idx + 1) % cats.len()];
+                let next = visible_cats[(cur_idx + 1) % visible_cats.len()];
                 ui.offline_log_cat_id = Some(next.id.clone());
                 ui.offline_log_cat =
                     Category::from_builtin_id(&next.id).unwrap_or(Category::Uncategorized);

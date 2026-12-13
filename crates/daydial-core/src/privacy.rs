@@ -64,6 +64,7 @@ pub struct Redactor {
     lang: LanguageMode,
     project_map: HashMap<String, String>,
     domain_map: HashMap<String, String>,
+    category_index_map: HashMap<String, usize>,
     /// Lowercased canonical names and aliases of projects marked `sensitive == true`.
     sensitive_projects: HashSet<String>,
     /// Lowercased alias/name -> lowercased canonical sensitive key so aliases map identically.
@@ -79,10 +80,71 @@ impl Redactor {
             lang,
             project_map: HashMap::new(),
             domain_map: HashMap::new(),
+            category_index_map: HashMap::new(),
             sensitive_projects: HashSet::new(),
             sensitive_alias_to_canon: HashMap::new(),
             sensitive_canonicals: HashSet::new(),
         }
+    }
+
+    fn category_slot_index(&mut self, cat_id: &str) -> usize {
+        let key = cat_id.trim().to_lowercase();
+        if let Some(&idx) = self.category_index_map.get(&key) {
+            return idx;
+        }
+        let idx = self.category_index_map.len() + 1;
+        self.category_index_map.insert(key, idx);
+        idx
+    }
+
+    /// Deterministically anonymize a non-builtin custom category ID slug (e.g. `cat-secret-client`
+    /// -> `cat-1`) when Privacy Mode (`P`) is active, leaving built-in category IDs untouched.
+    pub fn category_id(&mut self, raw_id: &str) -> String {
+        let trimmed = raw_id.trim();
+        if !self.enabled || trimmed.is_empty() || Category::from_builtin_id(trimmed).is_some() {
+            return raw_id.to_string();
+        }
+        let idx = self.category_slot_index(trimmed);
+        format!("cat-{idx}")
+    }
+
+    /// Deterministically anonymize a user-created or user-renamed category name when Privacy Mode
+    /// (`P`) is active, while keeping unmodified built-in category labels readable.
+    pub fn category_name(&mut self, cat: &crate::model::CategoryDef) -> String {
+        let is_en = self.lang.is_en();
+        if !self.enabled {
+            return cat.display_name(is_en).to_string();
+        }
+        if cat.builtin {
+            if let Some(builtin_cat) = Category::from_builtin_id(&cat.id) {
+                if cat.name.trim() == builtin_cat.label_zh() {
+                    return cat.display_name(is_en).to_string();
+                }
+            }
+        }
+        let idx = self.category_slot_index(&cat.id);
+        if is_en {
+            format!("Category {idx}")
+        } else {
+            format!("分类 {idx}")
+        }
+    }
+
+    /// Compact variant of [`Self::category_name`] for chips/legend badges: keeps unmodified
+    /// built-in short labels and anonymizes custom or renamed categories in Privacy Mode.
+    pub fn category_short_name(&mut self, cat: &crate::model::CategoryDef) -> String {
+        let is_en = self.lang.is_en();
+        if !self.enabled {
+            return cat.display_short_name(is_en).to_string();
+        }
+        if cat.builtin {
+            if let Some(builtin_cat) = Category::from_builtin_id(&cat.id) {
+                if cat.name.trim() == builtin_cat.label_zh() {
+                    return cat.display_short_name(is_en).to_string();
+                }
+            }
+        }
+        self.category_name(cat)
     }
 
     /// Build an export redactor that enforces both global Privacy Mode (`global_privacy`)
@@ -393,6 +455,9 @@ impl Redactor {
         out.title = self.force_title(category);
         out.proj = out.proj.as_deref().map(|p| self.force_project(p));
         out.dom = orig_dom.as_deref().map(|d| self.force_domain(d));
+        if self.enabled {
+            out.cat_id = out.cat_id.as_deref().map(|id| self.category_id(id));
+        }
         out.note = seg
             .note
             .as_deref()
@@ -416,6 +481,7 @@ impl Redactor {
             app.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
             app.top_hint.clear();
             app.project = app.project.as_deref().map(|p| self.force_project(p));
+            app.category_id = app.category_id.as_deref().map(|id| self.category_id(id));
             return;
         }
 
@@ -483,6 +549,15 @@ impl Redactor {
 
         let mut out = day.clone();
 
+        if self.enabled && !out.category_id_secs.is_empty() {
+            let mut remapped: BTreeMap<String, u32> = BTreeMap::new();
+            for (k, v) in std::mem::take(&mut out.category_id_secs) {
+                let mapped = self.category_id(&k);
+                *remapped.entry(mapped).or_insert(0) += v;
+            }
+            out.category_id_secs = remapped;
+        }
+
         if let Some(ref mut longest) = out.longest_deep {
             longest.primary_project = longest
                 .primary_project
@@ -510,6 +585,9 @@ impl Redactor {
                 tb.project = tb.project.as_deref().map(|p| self.force_project(p));
                 tb.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
                 tb.title_sample = self.force_title(tb.category);
+                if self.enabled {
+                    tb.category_id = tb.category_id.as_deref().map(|id| self.category_id(id));
+                }
                 tb.note = tb
                     .note
                     .as_deref()
@@ -529,6 +607,9 @@ impl Redactor {
                     }
                 }
                 proj.sources = scrubbed;
+                if self.enabled {
+                    proj.category_id = proj.category_id.as_deref().map(|id| self.category_id(id));
+                }
             }
         }
 
@@ -569,6 +650,9 @@ impl Redactor {
                     }
                 }
                 proj.sources = scrubbed;
+                if self.enabled {
+                    proj.category_id = proj.category_id.as_deref().map(|id| self.category_id(id));
+                }
             }
         }
 
@@ -679,11 +763,24 @@ impl Redactor {
                 tb.project = tb.project.as_deref().map(|p| self.force_project(p));
                 tb.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
                 tb.title_sample = self.force_title(tb.category);
+                if self.enabled {
+                    tb.category_id = tb.category_id.as_deref().map(|id| self.category_id(id));
+                }
                 tb.note = tb
                     .note
                     .as_deref()
                     .filter(|n| !n.trim().is_empty())
                     .map(|n| self.force_note(n));
+            }
+            for cid in &mut out.top_project_category_ids {
+                *cid = cid.as_deref().map(|id| self.category_id(id));
+            }
+            if !out.category_colors.is_empty() {
+                let mut remapped: BTreeMap<String, String> = BTreeMap::new();
+                for (k, v) in std::mem::take(&mut out.category_colors) {
+                    remapped.insert(self.category_id(&k), v);
+                }
+                out.category_colors = remapped;
             }
         } else {
             out.privacy_mode = false;
@@ -820,10 +917,27 @@ impl Redactor {
             ignore_apps: snap.rules.ignore_apps.clone(),
         };
 
+        if self.enabled {
+            for cat in &mut rules.categories {
+                let is_unmodified_builtin = cat.builtin
+                    && Category::from_builtin_id(&cat.id)
+                        .is_some_and(|b| cat.name.trim() == b.label_zh());
+                if !is_unmodified_builtin {
+                    let masked = self.category_name(cat);
+                    cat.name = masked.clone();
+                    cat.short_name = masked;
+                }
+                cat.id = self.category_id(&cat.id);
+            }
+        }
+
         for proj in &mut rules.projects {
             if self.enabled || self.is_sensitive_project(&proj.name) {
                 proj.name = self.force_project(&proj.name);
                 proj.aliases.clear();
+            }
+            if self.enabled {
+                proj.category_id = proj.category_id.as_deref().map(|id| self.category_id(id));
             }
         }
 
@@ -838,12 +952,17 @@ impl Redactor {
         }
 
         for rule in &mut rules.rules {
+            let redact_rule_patterns = !rule.builtin
+                || crate::rules::is_builtin_rule_modified_from_factory(rule);
+            if self.enabled {
+                rule.category_id = rule.category_id.as_deref().map(|id| self.category_id(id));
+            }
             if let Some(p) = rule.assign_project.clone() {
                 if self.enabled || self.is_sensitive_project(&p) {
                     rule.assign_project = Some(self.force_project(&p));
                 }
             }
-            if self.enabled && !rule.builtin {
+            if self.enabled && redact_rule_patterns {
                 let redacted_token = match self.lang {
                     LanguageMode::En => "<redacted>",
                     LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>",
@@ -1515,5 +1634,223 @@ mod tests {
         let pub_out = r_day.redact_project_dossier(&pub_dossier);
         assert_eq!(pub_out.project_name, "open-daydial");
         assert_eq!(pub_out.recent_notes[0].note, "Confidential payroll note");
+    }
+
+    #[test]
+    fn privacy_mode_redacts_custom_and_renamed_categories_and_modified_builtin_rules() {
+        let mut rules = crate::rules::default_rules_config();
+        let custom_cat = crate::rules::create_custom_category(
+            &mut rules,
+            "客户隐私审计",
+            "emerald",
+            crate::model::FocusRole::Deep,
+        );
+        let ascii_secret_cat = crate::rules::create_custom_category(
+            &mut rules,
+            "Secret Client Alpha",
+            "teal",
+            crate::model::FocusRole::Deep,
+        );
+        assert!(
+            ascii_secret_cat.id.contains("secret"),
+            "ASCII custom category id carries slug: {}",
+            ascii_secret_cat.id
+        );
+        crate::rules::update_category(
+            &mut rules,
+            "research_web",
+            "机密竞品调研",
+            "violet",
+            crate::model::FocusRole::Neutral,
+        );
+        // Modify a built-in rule with a private internal domain
+        let dev_rule = rules
+            .rules
+            .iter_mut()
+            .find(|r| r.id == "builtin-web-code-forges")
+            .expect("builtin-web-code-forges exists");
+        dev_rule.match_domain.push("vault.secret-corp.internal".into());
+
+        let mut day = DaySummary::default();
+        day.date = "2026-12-13".into();
+        day.category_id_secs
+            .insert(ascii_secret_cat.id.clone(), 1800);
+        day.projects.push(ProjectBreakdown {
+            name: "Project X".into(),
+            category: Category::Uncategorized,
+            category_id: Some(ascii_secret_cat.id.clone()),
+            total_secs: 1800,
+            deep_secs: 1800,
+            share_pct: 100,
+            switches: 1,
+            sources: vec!["VS Code".into()],
+            sensitive: false,
+        });
+        day.apps.push(AppBreakdown {
+            app_exe: "Code.exe".into(),
+            display_name: "VS Code".into(),
+            domain: None,
+            category: Category::Uncategorized,
+            category_id: Some(ascii_secret_cat.id.clone()),
+            total_secs: 1800,
+            avg_span_secs: 1800,
+            switches: 1,
+            is_distraction: false,
+            is_passive_media: false,
+            project_usage: BTreeMap::new(),
+            top_hint: "secret.rs".into(),
+            project: Some("Project X".into()),
+        });
+        day.timeline.push(TimelineBlock {
+            start_sod: 36000,
+            end_sod: 37800,
+            start_unix: 1000,
+            end_unix: 2800,
+            duration_secs: 1800,
+            category: Category::Uncategorized,
+            category_id: Some(ascii_secret_cat.id.clone()),
+            state: SegmentState::Active,
+            app_name: "VS Code".into(),
+            app_exe: "Code.exe".into(),
+            project: Some("Project X".into()),
+            domain: None,
+            title_sample: "secret.rs".into(),
+            note: None,
+            is_manual: false,
+            is_deep_focus: true,
+            is_distraction: false,
+            switches_inside: 0,
+        });
+
+        let snap = crate::model::DashboardSnapshot {
+            date: day.date.clone(),
+            day: day.clone(),
+            rules: rules.clone(),
+            ..Default::default()
+        };
+
+        // ZH Privacy Mode
+        let mut r_zh = Redactor::new(true, LanguageMode::Zh);
+        let unchanged = rules
+            .categories
+            .iter()
+            .find(|c| c.id == "engineering")
+            .unwrap();
+        assert_eq!(r_zh.category_name(unchanged), "工程与代码");
+        let masked_custom = r_zh.category_name(&custom_cat);
+        assert!(masked_custom.starts_with("分类 "));
+        assert!(!masked_custom.contains("客户隐私审计"));
+
+        let red_snap = r_zh.redact_snapshot(&snap);
+        assert!(
+            !red_snap
+                .rules
+                .categories
+                .iter()
+                .any(|c| c.name.contains("客户隐私审计")
+                    || c.name.contains("Secret Client")
+                    || c.id.contains("secret")),
+            "redacted snapshot categories leaked custom name or ASCII slug: {:?}",
+            red_snap.rules.categories
+        );
+        assert!(
+            !red_snap
+                .day
+                .category_id_secs
+                .keys()
+                .any(|k| k.contains("secret")),
+            "redacted day category_id_secs leaked ASCII slug"
+        );
+        assert!(
+            !red_snap.day.timeline[0]
+                .category_id
+                .as_deref()
+                .unwrap_or("")
+                .contains("secret"),
+            "redacted timeline category_id leaked ASCII slug"
+        );
+        assert!(
+            !red_snap.day.apps[0]
+                .category_id
+                .as_deref()
+                .unwrap_or("")
+                .contains("secret"),
+            "redacted app category_id leaked ASCII slug"
+        );
+        let red_renamed = red_snap
+            .rules
+            .categories
+            .iter()
+            .find(|c| c.id == "research_web")
+            .unwrap();
+        assert!(!red_renamed.name.contains("机密竞品调研"));
+        let red_dev = red_snap
+            .rules
+            .rules
+            .iter()
+            .find(|r| r.id == "builtin-web-code-forges")
+            .unwrap();
+        assert!(
+            !red_dev
+                .match_domain
+                .iter()
+                .any(|d| d.contains("secret-corp")),
+            "modified built-in rule must be redacted in redact_snapshot"
+        );
+
+        // JSON & CSV exports + FocusCardData must also never leak ASCII custom category slugs
+        let mut r_json = Redactor::new(true, LanguageMode::En);
+        let json_out = crate::report::export_day_json(&day, &mut r_json);
+        assert!(
+            !json_out.to_lowercase().contains("secret"),
+            "Privacy JSON export leaked custom category slug:\n{json_out}"
+        );
+
+        let seg = ActivitySegment {
+            v: 1,
+            s: 1000,
+            e: 2800,
+            app: "Code.exe".into(),
+            name: "VS Code".into(),
+            title: "secret.rs".into(),
+            dom: None,
+            cat: Some(Category::Uncategorized),
+            cat_id: Some(ascii_secret_cat.id.clone()),
+            proj: Some("Project X".into()),
+            state: SegmentState::Active,
+            note: None,
+            manual: false,
+            src: None,
+        };
+        let mut r_csv = Redactor::new(true, LanguageMode::En);
+        let csv_out = crate::report::export_segments_csv(&[seg], &mut r_csv);
+        assert!(
+            !csv_out.to_lowercase().contains("secret"),
+            "Privacy CSV export leaked custom category slug:\n{csv_out}"
+        );
+
+        let mut card = FocusCardData::default();
+        card.timeline_blocks = day.timeline.clone();
+        card.top_project_category_ids = vec![Some(ascii_secret_cat.id.clone())];
+        card.category_colors
+            .insert(ascii_secret_cat.id.clone(), "teal".into());
+        let mut r_card = Redactor::new(true, LanguageMode::En);
+        let red_card = r_card.redact_focus_card(&card);
+        let mapped_id = red_card.top_project_category_ids[0]
+            .as_deref()
+            .expect("mapped category id");
+        assert!(!mapped_id.contains("secret"));
+        assert_eq!(
+            red_card.category_colors.get(mapped_id).map(String::as_str),
+            Some("teal"),
+            "FocusCardData category_colors must stay keyed to redacted category_id"
+        );
+        assert!(!red_card.category_colors.keys().any(|k| k.contains("secret")));
+
+        // EN Privacy Mode
+        let mut r_en = Redactor::new(true, LanguageMode::En);
+        assert_eq!(r_en.category_name(unchanged), "Coding");
+        let masked_en = r_en.category_name(&custom_cat);
+        assert!(masked_en.starts_with("Category "));
     }
 }

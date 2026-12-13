@@ -36,7 +36,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, DWRITE_FACTORY_TYPE,
@@ -574,8 +575,15 @@ unsafe impl Send for SendDWriteInit {}
 /// DirectWrite's shared font-face/CJK-fallback shaping tables on a background thread,
 /// hiding font file & fallback resolution behind `WindowSurface` creation on the UI thread.
 pub fn init_dwrite_and_fonts_bg() -> Result<SendDWriteInit> {
+    init_dwrite_and_fonts_bg_for_lang(false)
+}
+
+/// Language-aware variant of [`init_dwrite_and_fonts_bg`] selecting `Microsoft YaHei UI` first
+/// for Chinese UI (eliminating Segoe/YaHei mixed-script metric jumps) and `Segoe UI Variable Text`
+/// first for English UI.
+pub fn init_dwrite_and_fonts_bg_for_lang(is_en: bool) -> Result<SendDWriteInit> {
     let dwrite = create_dwrite_factory_dynamic()?;
-    let fonts = Fonts::new_from_dwrite(&dwrite, true)?;
+    let fonts = Fonts::new_from_dwrite_lang(&dwrite, true, is_en)?;
     fonts.prewarm_dwrite_shaping(&dwrite);
     Ok(SendDWriteInit { dwrite, fonts })
 }
@@ -726,6 +734,7 @@ impl D2DFactories {
         dwrite: &IDWriteFactory,
         coll: Option<&IDWriteFontCollection>,
         family: PCWSTR,
+        locale: PCWSTR,
         size: f32,
         weight: DWRITE_FONT_WEIGHT,
         h_align: DWRITE_TEXT_ALIGNMENT,
@@ -741,7 +750,7 @@ impl D2DFactories {
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
-                w!("zh-CN"),
+                locale,
             )?;
             fmt.SetTextAlignment(h_align)?;
             fmt.SetParagraphAlignment(v_align)?;
@@ -778,6 +787,7 @@ impl D2DFactories {
             &self.dwrite,
             None,
             family,
+            w!("zh-CN"),
             size,
             weight,
             h_align,
@@ -785,6 +795,37 @@ impl D2DFactories {
             ellipsis,
             wrap,
         )
+    }
+
+    pub fn clear_measure_cache(&self) {
+        self.measure_cache.borrow_mut().clear_and_shrink();
+    }
+
+    /// Measures exact wrapped text height (in DIPs) when laid out inside `max_w` DIPs.
+    pub fn measure_text_height_wrapped(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        max_w: f32,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let max_w = max_w.max(24.0);
+        with_utf16(text, |wide| {
+            if wide.is_empty() {
+                return 0.0;
+            }
+            unsafe {
+                if let Ok(layout) = self.dwrite.CreateTextLayout(wide, fmt, max_w, 600.0) {
+                    let mut m: DWRITE_TEXT_METRICS = zeroed();
+                    if layout.GetMetrics(&mut m).is_ok() {
+                        return m.height.ceil().max(15.0);
+                    }
+                }
+            }
+            17.0
+        })
     }
 
     pub fn measure_text_width_uncached(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
@@ -854,6 +895,7 @@ impl DashFonts {
         coll: Option<&IDWriteFontCollection>,
         ui: PCWSTR,
         mono: PCWSTR,
+        locale: PCWSTR,
     ) -> Result<Self> {
         let lead = DWRITE_TEXT_ALIGNMENT_LEADING;
         let center = DWRITE_TEXT_ALIGNMENT_CENTER;
@@ -861,33 +903,33 @@ impl DashFonts {
         let vc = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
         let vn = DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
         let mk = |fam, sz, w, ha, va, el, wr| {
-            D2DFactories::make_format_with_dwrite(dwrite, coll, fam, sz, w, ha, va, el, wr)
+            D2DFactories::make_format_with_dwrite(dwrite, coll, fam, locale, sz, w, ha, va, el, wr)
         };
 
         Ok(Self {
-            ui_brand: mk(ui, 14.5, DWRITE_FONT_WEIGHT_BOLD, lead, vc, false, false)?,
-            ui_section: mk(ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, true, false)?,
-            ui_tab: mk(ui, 12.0, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
-            ui_tab_active: mk(ui, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, vc, false, false)?,
-            ui_reg: mk(ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
-            ui_reg_semi: mk(ui, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, true, false)?,
-            ui_reg_center: mk(ui, 12.0, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
-            ui_small: mk(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
-            ui_small_wrap: mk(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vn, false, true)?,
-            ui_small_center: mk(ui, 10.5, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, true, false)?,
-            ui_small_right: mk(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
-            ui_micro: mk(ui, 9.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
-            ui_micro_wrap: mk(ui, 9.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vn, false, true)?,
-            ui_micro_center: mk(ui, 9.5, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
-            ui_micro_right: mk(ui, 9.5, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
+            ui_brand: mk(ui, 15.0, DWRITE_FONT_WEIGHT_BOLD, lead, vc, false, false)?,
+            ui_section: mk(ui, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, true, false)?,
+            ui_tab: mk(ui, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
+            ui_tab_active: mk(ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, vc, false, false)?,
+            ui_reg: mk(ui, 12.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
+            ui_reg_semi: mk(ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, true, false)?,
+            ui_reg_center: mk(ui, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
+            ui_small: mk(ui, 11.25, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
+            ui_small_wrap: mk(ui, 11.25, DWRITE_FONT_WEIGHT_NORMAL, lead, vn, false, true)?,
+            ui_small_center: mk(ui, 11.25, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, true, false)?,
+            ui_small_right: mk(ui, 11.25, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
+            ui_micro: mk(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
+            ui_micro_wrap: mk(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vn, false, true)?,
+            ui_micro_center: mk(ui, 10.5, DWRITE_FONT_WEIGHT_MEDIUM, center, vc, false, false)?,
+            ui_micro_right: mk(ui, 10.5, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
             mono_hero: mk(mono, 26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, false, false)?,
             mono_kpi_lg: mk(mono, 21.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, vc, false, false)?,
             mono_kpi_center: mk(mono, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center, vc, false, false)?,
-            mono_med: mk(mono, 12.0, DWRITE_FONT_WEIGHT_MEDIUM, lead, vc, false, false)?,
-            mono_med_right: mk(mono, 11.5, DWRITE_FONT_WEIGHT_MEDIUM, trail, vc, false, false)?,
-            mono_small: mk(mono, 10.5, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
-            mono_small_center: mk(mono, 9.5, DWRITE_FONT_WEIGHT_NORMAL, center, vc, false, false)?,
-            mono_small_right: mk(mono, 10.0, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
+            mono_med: mk(mono, 12.25, DWRITE_FONT_WEIGHT_MEDIUM, lead, vc, false, false)?,
+            mono_med_right: mk(mono, 11.75, DWRITE_FONT_WEIGHT_MEDIUM, trail, vc, false, false)?,
+            mono_small: mk(mono, 11.0, DWRITE_FONT_WEIGHT_NORMAL, lead, vc, true, false)?,
+            mono_small_center: mk(mono, 10.25, DWRITE_FONT_WEIGHT_NORMAL, center, vc, false, false)?,
+            mono_small_right: mk(mono, 10.5, DWRITE_FONT_WEIGHT_NORMAL, trail, vc, true, false)?,
         })
     }
 }
@@ -895,29 +937,61 @@ impl DashFonts {
 pub struct Fonts {
     mono_family: PCWSTR,
     ui_family: PCWSTR,
+    is_en: bool,
     dash: RefCell<Option<DashFonts>>,
 }
 
 impl Fonts {
-    fn new_from_dwrite(dwrite: &IDWriteFactory, prewarm: bool) -> Result<Self> {
+    fn pick_ui_family(coll: Option<&IDWriteFontCollection>, is_en: bool) -> PCWSTR {
+        if is_en {
+            D2DFactories::pick_from_collection(
+                coll,
+                &[
+                    w!("Segoe UI Variable Text"),
+                    w!("Segoe UI Variable"),
+                    w!("Segoe UI"),
+                    w!("Microsoft YaHei UI"),
+                ],
+                w!("Segoe UI"),
+            )
+        } else {
+            D2DFactories::pick_from_collection(
+                coll,
+                &[
+                    w!("Microsoft YaHei UI"),
+                    w!("Segoe UI Variable Text"),
+                    w!("Segoe UI Variable"),
+                    w!("Segoe UI"),
+                ],
+                w!("Microsoft YaHei UI"),
+            )
+        }
+    }
+
+    fn locale_for(is_en: bool) -> PCWSTR {
+        if is_en {
+            w!("en-US")
+        } else {
+            w!("zh-CN")
+        }
+    }
+
+    fn new_from_dwrite_lang(dwrite: &IDWriteFactory, prewarm: bool, is_en: bool) -> Result<Self> {
         let coll = D2DFactories::get_font_collection_from(dwrite);
         let mono = D2DFactories::pick_from_collection(
             coll.as_ref(),
             &[w!("Cascadia Mono"), w!("Cascadia Code"), w!("Consolas")],
             w!("Consolas"),
         );
-        let ui = D2DFactories::pick_from_collection(
-            coll.as_ref(),
-            &[
-                w!("Segoe UI Variable Text"),
-                w!("Segoe UI Variable"),
-                w!("Segoe UI"),
-                w!("Microsoft YaHei UI"),
-            ],
-            w!("Microsoft YaHei UI"),
-        );
+        let ui = Self::pick_ui_family(coll.as_ref(), is_en);
         let dash = if prewarm {
-            Some(DashFonts::new_from_dwrite(dwrite, coll.as_ref(), ui, mono)?)
+            Some(DashFonts::new_from_dwrite(
+                dwrite,
+                coll.as_ref(),
+                ui,
+                mono,
+                Self::locale_for(is_en),
+            )?)
         } else {
             None
         };
@@ -925,12 +999,31 @@ impl Fonts {
         Ok(Self {
             mono_family: mono,
             ui_family: ui,
+            is_en,
             dash: RefCell::new(dash),
         })
     }
 
     pub fn new(f: &D2DFactories) -> Result<Self> {
-        Self::new_from_dwrite(&f.dwrite, false)
+        Self::new_from_dwrite_lang(&f.dwrite, false, false)
+    }
+
+    pub fn new_for_lang(f: &D2DFactories, is_en: bool) -> Result<Self> {
+        Self::new_from_dwrite_lang(&f.dwrite, false, is_en)
+    }
+
+    /// Switches DirectWrite UI font family & locale when the user toggles Chinese/English UI,
+    /// clearing cached text widths so all layout measurements match the new font immediately.
+    pub fn sync_language(&mut self, factories: &D2DFactories, is_en: bool) -> Result<()> {
+        if self.is_en == is_en {
+            return Ok(());
+        }
+        let coll = D2DFactories::get_font_collection_from(&factories.dwrite);
+        self.is_en = is_en;
+        self.ui_family = Self::pick_ui_family(coll.as_ref(), is_en);
+        *self.dash.get_mut() = None;
+        factories.clear_measure_cache();
+        self.prewarm(factories)
     }
 
     /// Prewarms DirectWrite's shared font-face, metric, and CJK fallback tables across the
@@ -971,6 +1064,7 @@ impl Fonts {
                 coll.as_ref(),
                 self.ui_family,
                 self.mono_family,
+                Self::locale_for(self.is_en),
             )?;
             *self.dash.borrow_mut() = Some(built);
         }
@@ -1050,7 +1144,9 @@ impl WindowSurface {
             };
             let rt = d2d.CreateHwndRenderTarget(&props, &hprops)?;
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            // Opaque `D2D1_ALPHA_MODE_IGNORE` HWND target supports ClearType subpixel rendering,
+            // dramatically sharpening CJK & Latin strokes at 100%–125% LCD scaling.
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             // Bound Direct2D's internal intermediate texture cache to 8 MiB (instead of the
             // 128 MiB default) via D2D 1.1 `ID2D1DeviceContext::GetDevice` with zero extra DLLs.
             if let Ok(dc) = Interface::cast::<ID2D1DeviceContext>(&rt) {

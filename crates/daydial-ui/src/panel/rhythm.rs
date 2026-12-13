@@ -425,19 +425,20 @@ fn draw_heatmap_and_spotlight(
         let gx0 = (r.left + 38.0 + ((left_w - 54.0 - grid_w) * 0.5).max(0.0)).floor();
         let gy0 = (r.top + if bh < 224.0 { 48.0 } else { 53.0 }).floor();
 
-        // Weekday labels on left edge
+        // Weekday labels on left edge (ensure >= 15 DIP box height so labels never clip vertically)
         for (row_idx, lbl) in [
             (0usize, tr(is_en, "一", "Mon")),
             (2, tr(is_en, "三", "Wed")),
             (4, tr(is_en, "五", "Fri")),
             (6, tr(is_en, "日", "Sun")),
         ] {
-            let wy = gy0 + row_idx as f32 * step;
+            let lbl_h = cell.max(15.0);
+            let wy = gy0 + row_idx as f32 * step + (cell - lbl_h) * 0.5;
             draw_text(
                 rt,
                 lbl,
                 &fonts.ui_micro_right,
-                rect_f(gx0 - 28.0, wy, 22.0, cell),
+                rect_f(gx0 - 30.0, wy, 25.0, lbl_h),
                 theme.muted,
             );
         }

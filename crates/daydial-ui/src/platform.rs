@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, transmute, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 
 use daydial_core::model::DockAnchor;
@@ -39,15 +40,16 @@ use windows::Win32::System::ProcessStatus::{
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+    RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::Controls::Dialogs::{
     OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -60,7 +62,7 @@ use windows::Win32::UI::Shell::{
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, RegisterWindowMessageW, HICON, SW_SHOWNORMAL,
+    GetCursorPos, RegisterWindowMessageW, HICON, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -698,6 +700,35 @@ pub fn apply_win11_popover_frame(hwnd: HWND, dark: bool) {
     }
 }
 
+/// Converts desired client pixel dimensions `(client_w_px, client_h_px)` into exact outer window
+/// dimensions accounting for the Win32 titlebar and frame borders at `window_dpi`.
+pub fn outer_window_size_for_client_px(
+    style: WINDOW_STYLE,
+    ex_style: WINDOW_EX_STYLE,
+    window_dpi: f32,
+    client_w_px: i32,
+    client_h_px: i32,
+) -> (i32, i32) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: client_w_px.max(1),
+        bottom: client_h_px.max(1),
+    };
+    let dpi_u32 = window_dpi.round().max(96.0) as u32;
+    // SAFETY: `rc` is a valid initialized stack `RECT`; `AdjustWindowRectExForDpi` adjusts it in
+    // place for the given style/ex_style/DPI without holding any pointers past the call.
+    unsafe {
+        if AdjustWindowRectExForDpi(&mut rc, style, false, ex_style, dpi_u32).is_ok() {
+            return (
+                (rc.right - rc.left).max(client_w_px),
+                (rc.bottom - rc.top).max(client_h_px),
+            );
+        }
+    }
+    (client_w_px, client_h_px)
+}
+
 /// Computes the exact screen pixel rect `(x, y, w, h)` for the tray-anchored popover.
 /// Anchors near the taskbar tray edge (aligned horizontally to `cursor` when invoked from the
 /// tray corner, otherwise cleanly docked bottom-right of `work` with `12 DIP` margin).
@@ -709,7 +740,7 @@ pub fn popover_rect_near_tray(
     w_dip: f32,
     h_dip: f32,
 ) -> (i32, i32, i32, i32) {
-    let scale = (dpi / 96.0).max(1.0);
+    let scale = (dpi / 96.0).max(0.75);
     let margin = (12.0 * scale).round() as i32;
     let avail_w = (work.right - work.left - margin * 2).max(320);
     let avail_h = (work.bottom - work.top - margin * 2).max(360);
@@ -1049,10 +1080,10 @@ fn dist_sq_to_rect(px: i32, py: i32, r: RECT) -> i64 {
     dx * dx + dy * dy
 }
 
-/// Pure multi-monitor re-clamp helper returning BOTH the rescued `(x, y)` AND target monitor index.
-/// - When `dock` is `Some(anchor)`, re-docks cleanly inside that monitor's work area.
-/// - When `dock` is `None` (custom position), clamps `(x, y)` strictly inside that work area.
-pub fn reclamp_capsule_in_monitors_with_index(
+/// Pure multi-monitor re-clamp helper supporting an explicit layered-window `shadow_px` margin
+/// so top-docked custom positions (whose outer window top is `work.top + margin - shadow_px`)
+/// are not pushed downward on `WM_DISPLAYCHANGE` or capsule toggle.
+pub fn reclamp_capsule_in_monitors_with_shadow(
     monitors: &[MonitorDesc],
     x: i32,
     y: i32,
@@ -1060,6 +1091,7 @@ pub fn reclamp_capsule_in_monitors_with_index(
     h: i32,
     dock: Option<DockAnchor>,
     scale: f32,
+    shadow_px: i32,
 ) -> ((i32, i32), usize) {
     let w = w.max(1);
     let h = h.max(1);
@@ -1074,7 +1106,9 @@ pub fn reclamp_capsule_in_monitors_with_index(
     let work = desc.work;
 
     let pos = if let Some(anchor) = dock {
-        compute_dock_pos(work, anchor, w, h, 0, scale.max(0.75))
+        compute_dock_pos(work, anchor, w, h, shadow_px, scale.max(0.75))
+    } else if shadow_px > 0 {
+        clamp_pos_to_monitor_work(work, x, y, w, h, shadow_px)
     } else {
         let min_x = work.left;
         let max_x = (work.right - w).max(min_x);
@@ -1083,6 +1117,21 @@ pub fn reclamp_capsule_in_monitors_with_index(
         (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
     };
     (pos, idx)
+}
+
+/// Pure multi-monitor re-clamp helper returning BOTH the rescued `(x, y)` AND target monitor index.
+/// - When `dock` is `Some(anchor)`, re-docks cleanly inside that monitor's work area.
+/// - When `dock` is `None` (custom position), clamps `(x, y)` strictly inside that work area.
+pub fn reclamp_capsule_in_monitors_with_index(
+    monitors: &[MonitorDesc],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dock: Option<DockAnchor>,
+    scale: f32,
+) -> ((i32, i32), usize) {
+    reclamp_capsule_in_monitors_with_shadow(monitors, x, y, w, h, dock, scale, 0)
 }
 
 /// Pure multi-monitor re-clamp helper (testable without changing live OS displays).
@@ -1099,13 +1148,15 @@ pub fn reclamp_capsule_in_monitors(
 }
 
 /// Re-clamps or re-docks the floating Focus Capsule safely inside the nearest active monitor's
-/// work area after `WM_DISPLAYCHANGE`, returning `(rescued_pos, monitor_index, monitor_dpi)`.
-pub fn reclamp_capsule_to_monitor_with_index(
+/// work area after `WM_DISPLAYCHANGE`, honoring layered `shadow_dip` padding.
+pub fn reclamp_capsule_to_monitor_with_shadow(
     x: i32,
     y: i32,
     w: i32,
     h: i32,
     dock: Option<DockAnchor>,
+    shadow_dip: f32,
+    ui_scale: f32,
 ) -> ((i32, i32), usize, f32) {
     let mons = get_monitors();
     let cx = x.saturating_add(w.max(1) / 2);
@@ -1116,10 +1167,24 @@ pub fn reclamp_capsule_to_monitor_with_index(
         .map(|m| m.work)
         .unwrap_or_else(|| default_monitor_desc().work);
     let (wcx, wcy) = monitor_work_center(target_work);
-    let dpi = dpi_for_point(wcx, wcy).max(96.0);
-    let scale = (dpi / 96.0).max(1.0);
-    let (pos, idx) = reclamp_capsule_in_monitors_with_index(&mons, x, y, w, h, dock, scale);
+    let dpi = (dpi_for_point(wcx, wcy).max(96.0) * ui_scale.clamp(0.75, 2.5)).max(72.0);
+    let scale = (dpi / 96.0).max(0.75);
+    let shadow_px = (shadow_dip * scale).round().max(0.0) as i32;
+    let (pos, idx) =
+        reclamp_capsule_in_monitors_with_shadow(&mons, x, y, w, h, dock, scale, shadow_px);
     (pos, idx, dpi)
+}
+
+/// Re-clamps or re-docks the floating Focus Capsule safely inside the nearest active monitor's
+/// work area after `WM_DISPLAYCHANGE`, returning `(rescued_pos, monitor_index, monitor_dpi)`.
+pub fn reclamp_capsule_to_monitor_with_index(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dock: Option<DockAnchor>,
+) -> ((i32, i32), usize, f32) {
+    reclamp_capsule_to_monitor_with_shadow(x, y, w, h, dock, 0.0, 1.0)
 }
 
 /// Re-clamps or re-docks the floating Focus Capsule safely inside the nearest active monitor's
@@ -1440,6 +1505,75 @@ where
             }
         }
         _ => true,
+    }
+}
+
+const ACCESSIBILITY_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Accessibility");
+const TEXT_SCALE_VALUE: PCWSTR = w!("TextScaleFactor");
+static CACHED_TEXT_SCALE_PCT: AtomicU16 = AtomicU16::new(0);
+
+/// Pure validator for Windows Accessibility `TextScaleFactor` (`100..=225`, default `100`).
+#[inline]
+pub fn parse_windows_text_scale_dword(raw: u32) -> u16 {
+    if (100..=225).contains(&raw) {
+        raw as u16
+    } else {
+        100
+    }
+}
+
+/// Reads Windows "Settings -> Accessibility -> Text size" (`HKCU\Software\Microsoft\Accessibility\TextScaleFactor`).
+/// Returns `100` when unset, unreadable, or outside Windows' valid `100..=225` range.
+pub fn read_windows_text_scale_pct() -> u16 {
+    let mut raw: u32 = 100;
+    let mut sz: u32 = size_of::<u32>() as u32;
+    // SAFETY:
+    // Operation: `RegGetValueW` 4-byte `REG_DWORD` read on
+    // `HKCU\Software\Microsoft\Accessibility\TextScaleFactor`.
+    // Contract (Win32 `RegGetValueW`): static NUL-terminated subkey/value names; `pvData` points
+    // to a writable buffer of at least `*pcbData` (`4`) bytes; `RRF_RT_REG_DWORD` restricts the
+    // write to a single 32-bit integer.
+    // Premises: `ACCESSIBILITY_SUBKEY` and `TEXT_SCALE_VALUE` are `'static` UTF-16 literals;
+    // `raw` is a live initialized local `u32` exclusively borrowed for the synchronous call with
+    // `sz == size_of::<u32>() as u32`.
+    // Still holds: no aliasing or concurrent access to `raw` or `sz` during the Win32 call.
+    // Postcondition: on `Ok`, `raw` holds a valid `u32` passed through `parse_windows_text_scale_dword`.
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            ACCESSIBILITY_SUBKEY,
+            TEXT_SCALE_VALUE,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut raw as *mut u32).cast()),
+            Some(&mut sz),
+        )
+        .is_ok()
+    };
+    if ok {
+        parse_windows_text_scale_dword(raw)
+    } else {
+        100
+    }
+}
+
+/// Re-reads Windows Accessibility `TextScaleFactor` from the registry and updates the process cache.
+/// Call on startup, `WM_SETTINGCHANGE`, and `WM_DPICHANGED`.
+pub fn refresh_windows_text_scale_pct() -> u16 {
+    let pct = read_windows_text_scale_pct();
+    CACHED_TEXT_SCALE_PCT.store(pct, Ordering::Relaxed);
+    pct
+}
+
+/// Returns the cached Windows Accessibility `TextScaleFactor` percentage (`100..=225`), reading
+/// once lazily on first call so 60 Hz paint paths perform zero registry syscalls.
+#[inline]
+pub fn windows_text_scale_pct() -> u16 {
+    let cached = CACHED_TEXT_SCALE_PCT.load(Ordering::Relaxed);
+    if cached != 0 {
+        cached
+    } else {
+        refresh_windows_text_scale_pct()
     }
 }
 
@@ -2043,5 +2177,63 @@ mod tests {
         // Invalid wire encodings return None
         assert_eq!(FocusTimerIpcCmd::decode(0, 3), None);
         assert_eq!(FocusTimerIpcCmd::decode(10, 99), None);
+    }
+
+    #[test]
+    fn reclamp_capsule_in_monitors_with_shadow_preserves_negative_top_edge() {
+        let primary = MonitorDesc {
+            monitor: RECT {
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1440,
+            },
+            work: RECT {
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1400,
+            },
+        };
+        let shadow_px = 10;
+        let top_y = primary.work.top + 4 - shadow_px; // -6 px outer window top
+        let (pos, idx) = reclamp_capsule_in_monitors_with_shadow(
+            &[primary],
+            1200,
+            top_y,
+            264,
+            52,
+            None,
+            1.0,
+            shadow_px,
+        );
+        assert_eq!(idx, 0);
+        assert_eq!(
+            pos.1, top_y,
+            "shadow-aware reclamp must preserve negative outer window top for top-docked pills"
+        );
+        // Far off-screen coordinates are still rescued inside work area (with 2px margin minus shadow padding)
+        let (rescued, _) = reclamp_capsule_in_monitors_with_shadow(
+            &[primary],
+            5000,
+            -500,
+            264,
+            52,
+            None,
+            1.0,
+            shadow_px,
+        );
+        assert!(rescued.0 <= primary.work.right - 264 + shadow_px);
+        assert_eq!(rescued.1, primary.work.top + 2 - shadow_px);
+    }
+
+    #[test]
+    fn windows_text_scale_dword_parser_validates_bounds() {
+        assert_eq!(parse_windows_text_scale_dword(0), 100);
+        assert_eq!(parse_windows_text_scale_dword(75), 100);
+        assert_eq!(parse_windows_text_scale_dword(100), 100);
+        assert_eq!(parse_windows_text_scale_dword(115), 115);
+        assert_eq!(parse_windows_text_scale_dword(225), 225);
+        assert_eq!(parse_windows_text_scale_dword(500), 100);
     }
 }

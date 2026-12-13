@@ -415,7 +415,7 @@ impl CpuCapsuleSurface {
     }
 
     fn ensure_fonts(&mut self, dpi: f32) {
-        let dpi_i = dpi.round().max(96.0) as i32;
+        let dpi_i = dpi.round().max(72.0) as i32;
         if self.font_dpi_i == dpi_i && !self.font_mono_timer_2x.0.is_null() {
             return;
         }
@@ -2019,7 +2019,7 @@ impl CapsuleRenderer {
         hovered: bool,
         top_peek_collapsed: bool,
     ) -> Option<(i32, i32)> {
-        let dpi = dpi.max(96.0);
+        let dpi = dpi.max(72.0);
         let scale = dpi / 96.0;
         let theme = theme_for(theme_mode);
         self.pulse_tick = self.pulse_tick.wrapping_add(1);
@@ -2087,7 +2087,7 @@ impl CapsuleRenderer {
                 return (px_w, px_h, surf.as_bgra_vec());
             }
         }
-        let scale = dpi.max(96.0) / 96.0;
+        let scale = dpi.max(72.0) / 96.0;
         let w = (240.0 * scale).round() as i32;
         let h = (52.0 * scale).round() as i32;
         self.last_px_size = (w, h);
@@ -2109,7 +2109,7 @@ impl CapsuleRenderer {
         let Some((px_w, px_h)) =
             self.render_into_surface(state, cfg, theme_mode, dpi, hovered, top_peek_collapsed)
         else {
-            let scale = dpi.max(96.0) / 96.0;
+            let scale = dpi.max(72.0) / 96.0;
             let w = (240.0 * scale).round() as i32;
             let h = (52.0 * scale).round() as i32;
             self.last_px_size = (w, h);
@@ -2132,7 +2132,7 @@ impl CapsuleRenderer {
         theme_mode: ThemeMode,
         dpi: f32,
     ) -> Result<(i32, i32)> {
-        let dpi = dpi.max(96.0);
+        let dpi = dpi.max(72.0);
         let scale = dpi / 96.0;
         let body_w = TOOLTIP_W_DIP;
         let body_h = TOOLTIP_H_DIP;

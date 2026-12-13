@@ -42,7 +42,8 @@ use crate::widgets::{
     build_focus_card_data, draw_category_picker_popover, draw_chevron, draw_collapse_icon,
     draw_daydial_brand_mark, draw_export_icon, draw_h_divider, draw_lock_icon,
     draw_project_picker_popover, draw_search_icon, draw_settings_icon, draw_share_focus_card,
-    draw_theme_icon, draw_toast_banner, draw_tooltip_card, fmt_custom_range, fmt_period_nav,
+    draw_theme_icon, draw_toast_banner, draw_tooltip_card_measured, fmt_custom_range,
+    fmt_period_nav,
     month_short_en, tr, CategoryPickerTarget, HitId, HitRegistry, PanelUiState,
     ProjectPickerTarget, ProjectsRightMode, TooltipLine,
 };
@@ -73,10 +74,16 @@ pub enum PanelMode {
 const VK_ESCAPE: u16 = 0x1B;
 const VK_LEFT: u16 = 0x25;
 const VK_RIGHT: u16 = 0x27;
+const VK_0: u16 = b'0' as u16;
 const VK_1: u16 = b'1' as u16;
 const VK_2: u16 = b'2' as u16;
 const VK_3: u16 = b'3' as u16;
 const VK_4: u16 = b'4' as u16;
+const VK_NUMPAD0: u16 = 0x60;
+const VK_ADD: u16 = 0x6B;
+const VK_SUBTRACT: u16 = 0x6D;
+const VK_OEM_PLUS: u16 = 0xBB;
+const VK_OEM_MINUS: u16 = 0xBD;
 const VK_D: u16 = b'D' as u16;
 const VK_P: u16 = b'P' as u16;
 const VK_R: u16 = b'R' as u16;
@@ -418,7 +425,16 @@ impl PanelView {
                 {
                     if let Some((ax, ay, lbl)) = header_tip {
                         let bounds = rect_f(8.0, 4.0, width_dip - 16.0, height_dip - 8.0);
-                        draw_tooltip_card(rt, df, theme, ax, ay, bounds, &[TooltipLine::title(lbl)]);
+                        draw_tooltip_card_measured(
+                            factories,
+                            rt,
+                            df,
+                            theme,
+                            ax,
+                            ay,
+                            bounds,
+                            &[TooltipLine::title(lbl)],
+                        );
                     }
                 }
 
@@ -550,6 +566,7 @@ impl PanelView {
                     width_dip,
                     height_dip,
                     snapshot,
+                    privacy_mode,
                     &mut self.ui,
                     &mut self.hits,
                 );
@@ -1287,7 +1304,8 @@ impl PanelView {
         let fallback_cat = Category::from_builtin_id(cat_id).unwrap_or(Category::Uncategorized);
         let resolved = resolve_category(&rules, fallback_cat, Some(cat_id));
         let assign_cat = Category::from_builtin_id(&resolved.id).unwrap_or(Category::Uncategorized);
-        let cat_disp = resolved.display_name(is_en);
+        let mut toast_redactor = Redactor::new(self.privacy_mode, snapshot.config.language);
+        let cat_disp = toast_redactor.category_name(&resolved);
 
         match target {
             CategoryPickerTarget::TodayApp {
@@ -1349,7 +1367,6 @@ impl PanelView {
                 if let Some(r) = rules.rules.iter_mut().find(|r| r.id == rule_id) {
                     r.assign_category = assign_cat;
                     r.category_id = Some(resolved.id.clone());
-                    r.enabled = true;
                 }
                 self.set_toast(if is_en {
                     format!("Updated rule category to \"{cat_disp}\"")
@@ -1518,6 +1535,7 @@ impl PanelView {
                     self.ui.close_cat_picker();
                     if let CategoryPickerTarget::TodayApp {
                         app_exe,
+                        domain: None,
                         display_name,
                         ..
                     } = picker.target
@@ -2051,11 +2069,13 @@ impl PanelView {
                 return PanelAction::Redraw;
             }
             if self.ui.timeline_cat_filter.is_some()
+                || today::has_custom_cat_filter()
                 || self.ui.selected_project.is_some()
                 || self.ui.selected_app.is_some()
                 || self.ui.pinned_timeline_idx.is_some()
             {
                 self.ui.timeline_cat_filter = None;
+                today::clear_custom_cat_filter();
                 self.ui.selected_project = None;
                 self.ui.selected_app = None;
                 self.ui.pinned_timeline_idx = None;
@@ -2107,6 +2127,38 @@ impl PanelView {
         }
         if ctrl && vk == b'C' as u16 {
             return self.copy_markdown_action(snapshot);
+        }
+        if ctrl && matches!(vk, VK_OEM_PLUS | VK_ADD) {
+            let mut cfg = snapshot.config.clone();
+            let next = cfg.stepped_ui_scale_pct(
+                daydial_core::model::UI_SCALE_STEP_PCT as i16,
+                crate::platform::windows_text_scale_pct(),
+            );
+            if next != cfg.ui_scale_pct {
+                cfg.ui_scale_pct = next;
+                return PanelAction::SaveConfig(cfg);
+            }
+            return PanelAction::None;
+        }
+        if ctrl && matches!(vk, VK_OEM_MINUS | VK_SUBTRACT) {
+            let mut cfg = snapshot.config.clone();
+            let next = cfg.stepped_ui_scale_pct(
+                -(daydial_core::model::UI_SCALE_STEP_PCT as i16),
+                crate::platform::windows_text_scale_pct(),
+            );
+            if next != cfg.ui_scale_pct {
+                cfg.ui_scale_pct = next;
+                return PanelAction::SaveConfig(cfg);
+            }
+            return PanelAction::None;
+        }
+        if ctrl && matches!(vk, VK_0 | VK_NUMPAD0) {
+            if snapshot.config.ui_scale_pct != 0 {
+                let mut cfg = snapshot.config.clone();
+                cfg.ui_scale_pct = 0;
+                return PanelAction::SaveConfig(cfg);
+            }
+            return PanelAction::None;
         }
         if ctrl {
             return PanelAction::None;
@@ -2454,6 +2506,11 @@ impl PanelView {
                 return PanelAction::Redraw;
             }
             return act;
+        }
+        if self.ui.rule_search_open {
+            self.ui.rule_search_open = false;
+            self.ui.rule_search_edit_rect = None;
+            return PanelAction::Redraw;
         }
         PanelAction::None
     }

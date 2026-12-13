@@ -361,6 +361,10 @@ pub struct CategoryDef {
     pub focus_role: FocusRole,
     #[serde(default)]
     pub builtin: bool,
+    /// When `true`, hides an unused built-in category from pickers, filter bars, and empty legends
+    /// while keeping historical analytics and explicit rule lookups intact.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
 }
 
 impl CategoryDef {
@@ -1138,6 +1142,13 @@ pub struct DaemonRuntimeState {
     pub hotkey_warning: Option<String>,
 }
 
+/// Baseline visual multiplier aligning DayDial's panel DIP typography (`12.5` body / `11.25` small)
+/// with native Windows 11 Fluent UI (`14.0` body / `12.6` caption) automatically at 100% OS DPI.
+pub const PANEL_BASE_SCALE: f32 = 1.12;
+pub const UI_SCALE_MIN_PCT: u16 = 80;
+pub const UI_SCALE_MAX_PCT: u16 = 200;
+pub const UI_SCALE_STEP_PCT: u16 = 5;
+
 /// Top-level user configuration (`<data_dir>/config.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1151,6 +1162,11 @@ pub struct AppConfig {
     pub language: LanguageMode,
     #[serde(default)]
     pub hotkeys: HotkeyConfig,
+    /// Optional manual UI scale percentage relative to the auto-calibrated baseline:
+    /// `0` = Auto (follows Windows per-monitor DPI + Accessibility Text Size automatically);
+    /// `80..=200` = explicit user override (`Ctrl +` / `Ctrl -` / `Ctrl 0` or Preferences stepper).
+    #[serde(default)]
+    pub ui_scale_pct: u16,
 }
 
 impl Default for AppConfig {
@@ -1164,11 +1180,88 @@ impl Default for AppConfig {
             autostart: false,
             language: LanguageMode::Auto,
             hotkeys: HotkeyConfig::default(),
+            ui_scale_pct: 0,
         }
     }
 }
 
 impl AppConfig {
+    /// True when UI scaling follows OS DPI & Windows Accessibility Text Size automatically.
+    #[inline]
+    pub fn is_ui_scale_auto(&self) -> bool {
+        self.ui_scale_pct == 0
+    }
+
+    /// Effective percentage (`80..=200`) before the panel baseline calibration:
+    /// uses `os_text_scale_pct` (Windows Accessibility Text Size, clamped `100..=200`) in Auto
+    /// mode, or the explicit manual percentage when overridden.
+    #[inline]
+    pub fn effective_ui_scale_pct(&self, os_text_scale_pct: u16) -> u16 {
+        if self.ui_scale_pct == 0 {
+            os_text_scale_pct.clamp(100, UI_SCALE_MAX_PCT)
+        } else {
+            self.ui_scale_pct.clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT)
+        }
+    }
+
+    /// Relative scale multiplier (`0.80..=2.00`) before the panel baseline calibration.
+    #[inline]
+    pub fn effective_ui_scale_with_text_pct(&self, os_text_scale_pct: u16) -> f32 {
+        self.effective_ui_scale_pct(os_text_scale_pct) as f32 / 100.0
+    }
+
+    /// Total main-panel DPI multiplier (`PANEL_BASE_SCALE * effective_ui_scale_with_text_pct`).
+    #[inline]
+    pub fn effective_panel_scale(&self, os_text_scale_pct: u16) -> f32 {
+        PANEL_BASE_SCALE * self.effective_ui_scale_with_text_pct(os_text_scale_pct)
+    }
+
+    /// Floating-capsule DPI multiplier: keeps the top status pill sleek at 1.0× baseline while
+    /// still scaling cleanly with Windows Text Size or manual overrides (clamped `0.80..=1.60`).
+    #[inline]
+    pub fn effective_capsule_scale(&self, os_text_scale_pct: u16) -> f32 {
+        self.effective_ui_scale_with_text_pct(os_text_scale_pct)
+            .clamp(0.80, 1.60)
+    }
+
+    /// Convenience relative multiplier assuming 100% OS text scale (`0.80..=2.00`).
+    #[inline]
+    pub fn effective_ui_scale(&self) -> f32 {
+        self.effective_ui_scale_with_text_pct(100)
+    }
+
+    /// Computes the next `ui_scale_pct` when stepping by `delta` (e.g. `+5` / `-5`).
+    /// Snaps cleanly to `UI_SCALE_STEP_PCT` multiples and returns `0` (`Auto`) when stepping
+    /// lands back on `os_text_scale_pct`.
+    pub fn stepped_ui_scale_pct(&self, delta: i16, os_text_scale_pct: u16) -> u16 {
+        let os_pct = os_text_scale_pct.clamp(100, UI_SCALE_MAX_PCT);
+        let cur = self.effective_ui_scale_pct(os_pct);
+        let step = UI_SCALE_STEP_PCT;
+        let next = if delta > 0 {
+            let rem = cur % step;
+            if rem != 0 {
+                (cur + (step - rem)).min(UI_SCALE_MAX_PCT)
+            } else {
+                cur.saturating_add(delta as u16).min(UI_SCALE_MAX_PCT)
+            }
+        } else if delta < 0 {
+            let rem = cur % step;
+            if rem != 0 {
+                (cur - rem).max(UI_SCALE_MIN_PCT)
+            } else {
+                cur.saturating_sub(delta.unsigned_abs())
+                    .max(UI_SCALE_MIN_PCT)
+            }
+        } else {
+            cur
+        };
+        if next == os_pct {
+            0
+        } else {
+            next
+        }
+    }
+
     /// Reconciles the persisted `autostart` field with the authoritative OS startup
     /// registration state (e.g. Windows `HKCU\...\Run`). Returns `true` if `self.autostart`
     /// differed and was updated.
