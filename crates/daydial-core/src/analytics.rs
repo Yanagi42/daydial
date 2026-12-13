@@ -10,12 +10,13 @@ use chrono::{Datelike, Duration, NaiveDate};
 use crate::merger::local_day_start_unix;
 use crate::model::{
     ActivitySegment, AppBreakdown, Category, ChronotypeHour, CollectorConfig, DailyCache,
-    DailyCacheEntry, DailyPeriodCache, DaySummary, DeepFocusBlock, FocusCardData, FocusRole,
-    HeatmapDay, LanguageMode, PeriodBar, PeriodScope, PeriodSummary, ProjectBreakdown,
-    ReportScope, RhythmSummary, RulesConfig, SegmentState, SwitchTick, TimelineBlock,
-    WeeklyTrendPoint,
+    DailyCacheEntry, DailyPeriodCache, DayAnnotation, DaySummary, DeepFocusBlock, FocusCardData,
+    FocusRole, HeatmapDay, LanguageMode, PeriodBar, PeriodScope, PeriodSummary, ProjectBreakdown,
+    ReportScope, ReviewInsight, RhythmSummary, RulesConfig, SegmentState, SwitchTick,
+    TimelineBlock, WeeklyTrendPoint,
 };
 use crate::privacy::Redactor;
+use crate::report::{format_duration, format_duration_badge};
 use crate::rules::{RuleEngine, SegmentClassification};
 
 /// Stack-allocated `YYYY-MM-DD` buffer avoiding `chrono`'s `StrftimeItems` format parser
@@ -310,21 +311,248 @@ impl<'a> AnalyticsSeg<'a> for NormalizedSeg<'a> {
     fn is_dev_tool_hop(self) -> bool { self.is_dev_tool_hop }
 }
 
-/// Analyze a single calendar day's segments into a complete `DaySummary`.
-pub fn analyze_day(
-    date: NaiveDate,
+/// Generic directory/tool names excluded from automatic discovered-project title fallback
+/// so coarse workspace roots or generic words never steal unrelated terminal/browser titles.
+const DISCOVERED_PROJECT_STOPWORDS: &[&str] = &[
+    "app",
+    "web",
+    "dev",
+    "src",
+    "doc",
+    "docs",
+    "tab",
+    "new",
+    "tmp",
+    "temp",
+    "main",
+    "home",
+    "user",
+    "users",
+    "agent-home",
+    "desktop",
+    "documents",
+    "downloads",
+    "projects",
+    "repos",
+    "workspace",
+    "work",
+    "test",
+    "tests",
+    "code",
+    "file",
+    "files",
+    "page",
+    "site",
+    "blog",
+    "note",
+    "notes",
+    "chat",
+    "mail",
+    "inbox",
+    "settings",
+    "config",
+    "build",
+    "dist",
+    "target",
+    "node",
+    "rust",
+    "python",
+    "java",
+    "windows",
+    "system",
+    "admin",
+    "local",
+    "localhost",
+    "github",
+    "gitlab",
+    "google",
+    "chrome",
+    "edge",
+    "brave",
+    "firefox",
+    "terminal",
+    "powershell",
+    "explorer",
+];
+
+#[inline]
+fn is_discovered_project_candidate(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.chars().count() < 4 || trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    !DISCOVERED_PROJECT_STOPWORDS
+        .iter()
+        .any(|stop| trimmed.eq_ignore_ascii_case(stop))
+}
+
+#[inline]
+fn is_discovered_title_fallback_app(app_exe: &str, is_distraction: bool) -> bool {
+    if DEV_TERMINAL_EXES
+        .iter()
+        .any(|e| app_exe.eq_ignore_ascii_case(e))
+        || is_browser_exe_ci(app_exe)
+        || app_exe.eq_ignore_ascii_case("explorer.exe")
+    {
+        return true;
+    }
+    if is_distraction {
+        return false;
+    }
+    const EXTRA_WORK_EXES: [&str; 16] = [
+        "code.exe",
+        "code - insiders.exe",
+        "vscodium.exe",
+        "cursor.exe",
+        "windsurf.exe",
+        "zed.exe",
+        "trae.exe",
+        "antigravity.exe",
+        "obsidian.exe",
+        "typora.exe",
+        "notion.exe",
+        "notepad++.exe",
+        "sublime_text.exe",
+        "gemini.exe",
+        "claude.exe",
+        "chatgpt.exe",
+    ];
+    EXTRA_WORK_EXES
+        .iter()
+        .any(|e| app_exe.eq_ignore_ascii_case(e))
+}
+
+/// Pre-scan the day's already-attributed segments (`seg.proj` or rule-assigned projects) to build
+/// a weak-priority cross-app title fallback table `(alias_lower, canonical_name, is_ascii)` sorted
+/// longest-first without mutating `rules.json` or historical JSONL files.
+fn build_discovered_title_aliases(
     segments: &[ActivitySegment],
     rules: &RuleEngine,
-    cfg: &CollectorConfig,
-) -> DaySummary {
-    let mut summary = DaySummary {
-        date: format_ymd(date),
-        ..DaySummary::default()
-    };
-    if segments.is_empty() {
-        return summary;
+) -> Vec<(String, String, bool)> {
+    let mut totals: HashMap<String, (String, u32)> = HashMap::new();
+    for seg in segments {
+        if seg.e <= seg.s || seg.state.is_away() || rules.is_ignored_app(&seg.app) {
+            continue;
+        }
+        if seg.proj.as_deref() == Some("") {
+            continue;
+        }
+        let raw_proj = seg
+            .proj
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let canon = match raw_proj {
+            Some(p) => rules.resolve_project_alias_ref(p),
+            None => continue,
+        };
+        if !is_discovered_project_candidate(canon) {
+            continue;
+        }
+        let lower = canon.to_lowercase();
+        let dur = seg.duration_secs();
+        totals
+            .entry(lower)
+            .and_modify(|(best_name, best_secs)| {
+                if dur > *best_secs {
+                    *best_name = canon.to_string();
+                }
+                *best_secs = best_secs.saturating_add(dur);
+            })
+            .or_insert_with(|| (canon.to_string(), dur));
     }
 
+    let mut out: Vec<(String, String, bool)> = totals
+        .into_iter()
+        .map(|(lower, (canon, _))| {
+            let is_ascii = lower.is_ascii();
+            (lower, canon, is_ascii)
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// Extract effective last-write-wins per-span project overrides from `annotations`.
+/// Returns `(start_unix, end_unix, Some(project) | None_for_explicit_clear)`.
+fn extract_project_override_spans(
+    annotations: &[DayAnnotation],
+) -> Vec<(i64, i64, Option<String>)> {
+    if annotations.is_empty() {
+        return Vec::new();
+    }
+    let resolved;
+    let active = if annotations
+        .iter()
+        .any(|a| matches!(a, DayAnnotation::UndoOffline { .. }))
+    {
+        resolved = crate::storage::resolve_offline_undos(annotations);
+        resolved.as_slice()
+    } else {
+        annotations
+    };
+
+    let mut spans: Vec<(i64, i64, Option<String>)> = Vec::new();
+    for ann in active {
+        match ann {
+            DayAnnotation::OfflineActivity { s, e, .. } if *e > *s => {
+                // Offline segments carry their own `manual: true` project and supersede earlier overrides.
+                let mut next = Vec::with_capacity(spans.len() + 1);
+                for (os, oe, proj) in spans {
+                    if oe <= *s || os >= *e {
+                        next.push((os, oe, proj));
+                    } else {
+                        if os < *s {
+                            next.push((os, *s, proj.clone()));
+                        }
+                        if oe > *e {
+                            next.push((*e, oe, proj));
+                        }
+                    }
+                }
+                spans = next;
+            }
+            DayAnnotation::SegmentOverride {
+                s,
+                e,
+                project: Some(raw),
+                ..
+            } if *e > *s => {
+                let mut next = Vec::with_capacity(spans.len() + 2);
+                for (os, oe, proj) in spans {
+                    if oe <= *s || os >= *e {
+                        next.push((os, oe, proj));
+                    } else {
+                        if os < *s {
+                            next.push((os, *s, proj.clone()));
+                        }
+                        if oe > *e {
+                            next.push((*e, oe, proj));
+                        }
+                    }
+                }
+                let trimmed = raw.trim();
+                let target = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                next.push((*s, *e, target));
+                spans = next;
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+fn normalize_day_inner<'a>(
+    date: NaiveDate,
+    segments: &'a [ActivitySegment],
+    rules: &'a RuleEngine,
+    extra_aliases: &'a [(String, String, bool)],
+    project_overrides: &'a [(i64, i64, Option<String>)],
+) -> Vec<NormalizedSeg<'a>> {
     let day_start_ts = local_day_start_unix(date);
     let day_end_ts = day_start_ts + 86_400;
 
@@ -346,7 +574,7 @@ pub fn analyze_day(
         raw_sorted.sort_by_key(|s| (s.s, s.e));
     }
 
-    let mut norm: Vec<NormalizedSeg<'_>> = Vec::with_capacity(raw_sorted.len());
+    let mut norm: Vec<NormalizedSeg<'a>> = Vec::with_capacity(raw_sorted.len());
     let mut prev_end_ts = i64::MIN;
 
     for raw in raw_sorted {
@@ -372,6 +600,34 @@ pub fn analyze_day(
             continue;
         }
         let cls = rules.classify_borrowed(raw);
+        let explicitly_cleared = raw.proj.as_deref() == Some("");
+
+        // Precedence for project:
+        // (1) Explicit per-segment `SegmentOverride.project` (beats `MatchRule.assign_project`;
+        //     `Some("")` clears ownership completely)
+        // (2) RuleEngine classification (`assign_project` > `seg.proj` > configured `title_aliases`)
+        // (3) Weak fallback: discovered project cross-app title scan for terminal/browser/explorer
+        let project: Option<&'a str> = if raw.state.is_away() {
+            None
+        } else if let Some((_, _, ov_proj)) = project_overrides
+            .iter()
+            .rev()
+            .find(|&&(os, oe, _)| os < e && oe > s)
+        {
+            ov_proj
+                .as_deref()
+                .map(|p| rules.resolve_project_alias_ref(p))
+        } else if let Some(p) = cls.project {
+            Some(p)
+        } else if !explicitly_cleared
+            && !extra_aliases.is_empty()
+            && is_discovered_title_fallback_app(&raw.app, cls.is_distraction)
+        {
+            rules.infer_project_from_title_with_extra(&raw.title, extra_aliases)
+        } else {
+            None
+        };
+
         let is_neutral_companion = is_neutral_companion_tool(raw);
         let is_dev_hop = is_neutral_companion || is_dev_tool_hop(raw);
         let browser_domain = normalized_browser_domain(raw);
@@ -381,7 +637,7 @@ pub fn analyze_day(
             category: cls.category,
             category_id: cls.category_id,
             focus_role: cls.focus_role,
-            project: cls.project,
+            project,
             browser_domain,
             is_distraction: cls.is_distraction,
             is_neutral_companion,
@@ -395,6 +651,121 @@ pub fn analyze_day(
         });
     }
 
+    norm
+}
+
+/// Materialize the same intervals and classifications used by the dashboard (with annotations).
+pub fn effective_segments_with_overrides(
+    date: NaiveDate,
+    segments: &[ActivitySegment],
+    annotations: &[DayAnnotation],
+    rules: &RuleEngine,
+) -> Vec<ActivitySegment> {
+    let has_seg_anns = annotations.iter().any(|a| {
+        matches!(
+            a,
+            DayAnnotation::OfflineActivity { .. }
+                | DayAnnotation::UndoOffline { .. }
+                | DayAnnotation::SegmentOverride { .. }
+        )
+    });
+    let owned_segs: Vec<ActivitySegment>;
+    let eff_slice: &[ActivitySegment] = if has_seg_anns {
+        owned_segs = crate::storage::apply_day_annotations(segments.to_vec(), annotations);
+        &owned_segs
+    } else {
+        segments
+    };
+    let extra_aliases = build_discovered_title_aliases(eff_slice, rules);
+    let project_overrides = extract_project_override_spans(annotations);
+    normalize_day_inner(date, eff_slice, rules, &extra_aliases, &project_overrides)
+        .into_iter()
+        .map(|item| {
+            let explicitly_cleared = item.seg.proj.as_deref() == Some("")
+                || project_overrides
+                    .iter()
+                    .rev()
+                    .find(|&&(os, oe, _)| os < item.end_ts && oe > item.start_ts)
+                    .is_some_and(|(_, _, ov)| ov.is_none());
+            let mut seg = item.seg.clone();
+            seg.s = item.start_ts;
+            seg.e = item.end_ts;
+            seg.proj = match item.project {
+                Some(p) => Some(p.to_owned()),
+                None if explicitly_cleared => Some(String::new()),
+                None => None,
+            };
+            seg.cat = Some(item.category);
+            seg.cat_id = Some(item.effective_category_id().to_owned());
+            seg.dom = item.browser_domain.map(str::to_owned);
+            seg
+        })
+        .collect()
+}
+
+/// Materialize the same intervals and classifications used by the dashboard.
+pub fn effective_segments(
+    date: NaiveDate,
+    segments: &[ActivitySegment],
+    rules: &RuleEngine,
+) -> Vec<ActivitySegment> {
+    effective_segments_with_overrides(date, segments, &[], rules)
+}
+
+/// Analyze a single calendar day's segments into a complete `DaySummary`.
+/// Thin wrapper around `analyze_day_with_overrides` passing `&[]` annotations.
+pub fn analyze_day(
+    date: NaiveDate,
+    segments: &[ActivitySegment],
+    rules: &RuleEngine,
+    cfg: &CollectorConfig,
+) -> DaySummary {
+    analyze_day_with_overrides(date, segments, &[], rules, cfg)
+}
+
+/// Analyze a single calendar day's segments together with `annotations/YYYY-MM-DD.jsonl`
+/// records: honors `SegmentOverride.project` top priority (beating `MatchRule.assign_project`),
+/// `Some("")` explicit project clear, discovered-project cross-app title fallback, and
+/// `FocusSession` aggregation (without double-counting active screen time).
+pub fn analyze_day_with_overrides(
+    date: NaiveDate,
+    segments: &[ActivitySegment],
+    annotations: &[DayAnnotation],
+    rules: &RuleEngine,
+    cfg: &CollectorConfig,
+) -> DaySummary {
+    let mut summary = DaySummary {
+        date: format_ymd(date),
+        focus_sessions: crate::storage::extract_focus_sessions(annotations),
+        ..DaySummary::default()
+    };
+
+    let has_seg_anns = annotations.iter().any(|a| {
+        matches!(
+            a,
+            DayAnnotation::OfflineActivity { .. }
+                | DayAnnotation::UndoOffline { .. }
+                | DayAnnotation::SegmentOverride { .. }
+        )
+    });
+    if segments.is_empty() && !has_seg_anns {
+        return summary;
+    }
+
+    let owned_segs: Vec<ActivitySegment>;
+    let eff_slice: &[ActivitySegment] = if has_seg_anns {
+        owned_segs = crate::storage::apply_day_annotations(segments.to_vec(), annotations);
+        &owned_segs
+    } else {
+        segments
+    };
+    if eff_slice.is_empty() {
+        return summary;
+    }
+
+    let extra_aliases = build_discovered_title_aliases(eff_slice, rules);
+    let project_overrides = extract_project_override_spans(annotations);
+    let mut norm = normalize_day_inner(date, eff_slice, rules, &extra_aliases, &project_overrides);
     if norm.is_empty() {
         return summary;
     }
@@ -443,6 +814,7 @@ pub fn analyze_day(
     //    (single-bucket grace & cross-project boundaries aligned with Deep Focus block detection).
     let mut project_switches: HashMap<&str, u32> = HashMap::new();
     let mut app_switches: HashMap<String, u32> = HashMap::new();
+    let mut project_entries = vec![false; norm.len()];
     let trans = scan_transitions_generic(
         norm.len(),
         |idx| norm[idx],
@@ -466,6 +838,7 @@ pub fn analyze_day(
                     *project_switches.entry(p).or_insert(0) += 1;
                 }
             }
+            project_entries[curr_idx] = true;
             let app_key = app_group_key_cow(item.seg);
             if let Some(slot) = app_switches.get_mut(app_key.as_ref()) {
                 *slot += 1;
@@ -584,7 +957,7 @@ pub fn analyze_day(
         build_project_breakdowns(&norm, &project_switches, summary.active_secs, rules);
 
     // 8. App & Activity Breakdown.
-    summary.apps = build_app_breakdowns(&norm, &app_switches);
+    summary.apps = build_app_breakdowns(&norm, &app_switches, &project_entries);
 
     summary
 }
@@ -1624,13 +1997,14 @@ fn build_timeline_blocks(
         let can_merge = out.last().is_some_and(|last| {
             let gap = item.start_sod.saturating_sub(last.end_sod);
             gap <= merge_gap
+                && !last.is_manual
+                && !item.seg.manual
                 && last.category == item.category
                 && last.category_id.as_deref() == Some(item.category_id)
                 && last.state == item.seg.state
                 && last.project.as_deref() == item.project
                 && last.app_exe.eq_ignore_ascii_case(&item.seg.app)
                 && last.is_deep_focus == is_deep
-                && last.is_manual == item.seg.manual
                 && last.note.as_deref() == item.seg.note.as_deref()
         });
 
@@ -1772,9 +2146,15 @@ fn build_project_breakdowns(
     rows
 }
 
+fn dominant_project(usage: &BTreeMap<String, (u32, u32)>) -> Option<String> {
+    usage.iter().max_by(|(a, x), (b, y)| x.0.cmp(&y.0).then_with(|| b.cmp(a)))
+        .map(|(name, _)| name.clone())
+}
+
 fn build_app_breakdowns(
     norm: &[NormalizedSeg<'_>],
     app_switches: &HashMap<String, u32>,
+    project_entries: &[bool],
 ) -> Vec<AppBreakdown> {
     struct Acc<'a> {
         app_exe: &'a str,
@@ -1788,13 +2168,13 @@ fn build_app_breakdowns(
         passive_secs: u32,
         best_hint_secs: u32,
         best_hint_seg: Option<&'a ActivitySegment>,
-        proj_secs: HashMap<&'a str, u32>,
+        proj_secs: HashMap<&'a str, (u32, u32)>,
     }
 
     let mut map: HashMap<String, Acc<'_>> = HashMap::new();
     let mut prev_key: Option<Cow<'_, str>> = None;
 
-    for item in norm {
+    for (item, &entered) in norm.iter().zip(project_entries) {
         if !item.is_counted_active() {
             prev_key = None;
             continue;
@@ -1850,7 +2230,9 @@ fn build_app_breakdowns(
             acc.best_hint_seg = Some(item.seg);
         }
         if let Some(p) = item.project {
-            *acc.proj_secs.entry(p).or_insert(0) += item.dur;
+            let usage = acc.proj_secs.entry(p).or_default();
+            usage.0 += item.dur;
+            usage.1 += u32::from(entered);
         }
 
         prev_key = Some(key);
@@ -1883,11 +2265,7 @@ fn build_app_breakdowns(
                 .get(&key)
                 .copied()
                 .unwrap_or_else(|| acc.run_count.saturating_sub(1));
-            let project = acc
-                .proj_secs
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
-                .map(|(p, _)| p.to_string());
+            let project_usage = acc.proj_secs.into_iter().map(|(p, v)| (p.to_owned(), v)).collect();
             let top_hint = acc
                 .best_hint_seg
                 .map(extract_concise_hint)
@@ -1905,7 +2283,8 @@ fn build_app_breakdowns(
                 is_distraction: acc.distraction_secs * 2 >= acc.total_secs.max(1),
                 is_passive_media: acc.passive_secs * 2 >= acc.total_secs.max(1),
                 top_hint,
-                project,
+                project: dominant_project(&project_usage),
+                project_usage,
             }
         })
         .collect();
@@ -2126,7 +2505,6 @@ pub(crate) fn summarize_for_cache_inner(
     let top_projects = day
         .projects
         .iter()
-        .take(5)
         .map(|p| (p.name.clone(), p.total_secs))
         .collect();
 
@@ -2687,8 +3065,7 @@ where
         cat_secs: HashMap<(Category, Option<&'a str>), u32>,
         best_hint_secs: u32,
         best_hint: &'a str,
-        best_proj_secs: u32,
-        project: Option<&'a str>,
+        project_usage: BTreeMap<String, (u32, u32)>,
     }
 
     let mut proj_map: HashMap<String, ProjAcc<'a>> = HashMap::new();
@@ -2809,8 +3186,7 @@ where
                             cat_secs: HashMap::new(),
                             best_hint_secs: 0,
                             best_hint: "",
-                            best_proj_secs: 0,
-                            project: None,
+                            project_usage: BTreeMap::new(),
                         })
                     };
                     entry.total_secs = entry.total_secs.saturating_add(a.total_secs);
@@ -2832,11 +3208,10 @@ where
                         entry.best_hint_secs = a.total_secs;
                         entry.best_hint = a.top_hint.as_str();
                     }
-                    if let Some(proj) = a.project.as_deref() {
-                        if a.total_secs >= entry.best_proj_secs {
-                            entry.best_proj_secs = a.total_secs;
-                            entry.project = Some(proj);
-                        }
+                    for (name, &(secs, switches)) in &a.project_usage {
+                        let u = entry.project_usage.entry(name.clone()).or_default();
+                        u.0 += secs;
+                        u.1 += switches;
                     }
                 }
             }
@@ -2923,7 +3298,8 @@ where
                 is_distraction: acc.distraction_secs * 2 >= acc.total_secs.max(1),
                 is_passive_media: acc.passive_secs * 2 >= acc.total_secs.max(1),
                 top_hint: acc.best_hint.to_string(),
-                project: acc.project.map(str::to_string),
+                project: dominant_project(&acc.project_usage),
+                project_usage: acc.project_usage,
             }
         })
         .collect();
@@ -2949,6 +3325,185 @@ where
         daily_bars,
         projects,
         apps,
+        prev_period_deep_secs: None,
+    }
+}
+
+/// Build a concise, factual one-line review insight for View 1 (`Today`), including
+/// deep-focus comparison against yesterday (or prior week when available). Every project
+/// name passes through `redactor` so Privacy Mode (`P`) and Sensitive Project Locks never leak.
+pub fn build_today_insight(
+    day: &DaySummary,
+    rhythm: &RhythmSummary,
+    period_week: Option<&PeriodSummary>,
+    lang: LanguageMode,
+    redactor: &mut Redactor,
+) -> ReviewInsight {
+    let is_en = matches!(lang, LanguageMode::En);
+
+    // Seed project order so aliases stay consistent with the dashboard
+    if redactor.has_active_redaction() {
+        let names: Vec<&str> = day.projects.iter().map(|p| p.name.as_str()).collect();
+        redactor.seed_projects(names);
+    }
+
+    let (deep_delta_label, delta_positive): (Option<String>, Option<bool>) =
+        if let Some(prev_deep) = day.prev_day_deep_secs {
+            let delta = day.deep_focus_secs as i64 - prev_deep as i64;
+            let abs_secs = delta.unsigned_abs().min(u32::MAX as u64) as u32;
+            if abs_secs < 60 {
+                (
+                    Some(if is_en {
+                        "flat vs yesterday".into()
+                    } else {
+                        "较昨日持平".into()
+                    }),
+                    Some(true),
+                )
+            } else if delta > 0 {
+                (
+                    Some(if is_en {
+                        format!("+{} vs yesterday", format_duration(abs_secs))
+                    } else {
+                        format!("较昨日 +{}", format_duration(abs_secs))
+                    }),
+                    Some(true),
+                )
+            } else {
+                (
+                    Some(if is_en {
+                        format!("-{} vs yesterday", format_duration(abs_secs))
+                    } else {
+                        format!("较昨日 -{}", format_duration(abs_secs))
+                    }),
+                    Some(false),
+                )
+            }
+        } else if let Some((wk_deep, prev_wk_deep)) =
+            period_week.and_then(|w| w.prev_period_deep_secs.map(|p| (w.deep_focus_secs, p)))
+        {
+            let delta = wk_deep as i64 - prev_wk_deep as i64;
+            let abs_secs = delta.unsigned_abs().min(u32::MAX as u64) as u32;
+            if abs_secs < 60 {
+                (
+                    Some(if is_en {
+                        "flat vs last week".into()
+                    } else {
+                        "较上周持平".into()
+                    }),
+                    Some(true),
+                )
+            } else if delta > 0 {
+                (
+                    Some(if is_en {
+                        format!("+{} vs last week", format_duration(abs_secs))
+                    } else {
+                        format!("较上周 +{}", format_duration(abs_secs))
+                    }),
+                    Some(true),
+                )
+            } else {
+                (
+                    Some(if is_en {
+                        format!("-{} vs last week", format_duration(abs_secs))
+                    } else {
+                        format!("较上周 -{}", format_duration(abs_secs))
+                    }),
+                    Some(false),
+                )
+            }
+        } else {
+            (None, None)
+        };
+
+    if day.active_secs == 0 {
+        return ReviewInsight {
+            headline: if is_en {
+                "No tracked activity yet — keep tracking or log an offline session to review your day.".into()
+            } else {
+                "今日暂无活跃记录，保持后台追踪或补录离线活动即可生成复盘。".into()
+            },
+            deep_delta_label,
+            is_positive: false,
+        };
+    }
+
+    let deep_pct = deep_ratio_pct(day.deep_focus_secs, day.active_secs);
+    let top_proj = day.projects.first().map(|p| redactor.project(&p.name));
+    let rounds = day.focus_sessions.completed_rounds;
+
+    let headline = if day.deep_focus_secs > 0 {
+        let deep_s = format_duration(day.deep_focus_secs);
+        let longest_s = day
+            .longest_deep
+            .as_ref()
+            .map(|b| format_duration_badge(b.focus_secs));
+
+        if is_en {
+            let mut parts = vec![format!("{deep_s} deep focus ({deep_pct}%)")];
+            if let Some(ref p) = top_proj {
+                parts.push(format!("led by {p}"));
+            }
+            if let Some(ref l) = longest_s {
+                parts.push(format!("longest {l}"));
+            }
+            if rounds > 0 {
+                parts.push(format!("{rounds} focus sprints"));
+            }
+            parts.join(" · ")
+        } else {
+            let mut parts = vec![format!("今日深度专注 {deep_s}（占 {deep_pct}%）")];
+            if let Some(ref p) = top_proj {
+                parts.push(format!("主投入 {p}"));
+            }
+            if let Some(ref l) = longest_s {
+                parts.push(format!("最长连续 {l}"));
+            }
+            if rounds > 0 {
+                parts.push(format!("完成 {rounds} 轮冲刺"));
+            }
+            parts.join(" · ")
+        }
+    } else if day.focus_interruptions >= 3 {
+        let act_s = format_duration(day.active_secs);
+        if is_en {
+            format!(
+                "{act_s} active with no 25m+ deep block yet ({} interruptions) — try a focus sprint.",
+                day.focus_interruptions
+            )
+        } else {
+            format!(
+                "今日活跃 {act_s} 暂未形成 ≥25m 深度块（分心打断 {} 次），可尝试开启专注冲刺。",
+                day.focus_interruptions
+            )
+        }
+    } else if rhythm.golden_window_focus_pct > 0 {
+        let act_s = format_duration(day.active_secs);
+        if is_en {
+            format!(
+                "{act_s} active so far; your peak deep-focus window is {:02}:00–{:02}:00.",
+                rhythm.golden_window_start_hour, rhythm.golden_window_end_hour
+            )
+        } else {
+            format!(
+                "今日活跃 {act_s} 暂未形成连续深度块，历史高效时段 {:02}:00–{:02}:00。",
+                rhythm.golden_window_start_hour, rhythm.golden_window_end_hour
+            )
+        }
+    } else {
+        let act_s = format_duration(day.active_secs);
+        if is_en {
+            format!("{act_s} active today; sustain 25m+ uninterrupted work to log a deep block.")
+        } else {
+            format!("今日活跃 {act_s}，持续 25 分钟无打断即可形成首个深度专注块。")
+        }
+    };
+
+    let is_positive = delta_positive.unwrap_or(day.deep_focus_secs > 0 && deep_pct >= 40);
+    ReviewInsight {
+        headline,
+        deep_delta_label,
+        is_positive,
     }
 }
 
@@ -2958,6 +3513,33 @@ pub fn build_focus_card_data(
     rhythm: &RhythmSummary,
     scope: ReportScope,
     privacy_mode: bool,
+) -> FocusCardData {
+    build_focus_card_data_in_lang(day, rhythm, scope, privacy_mode, LanguageMode::Auto)
+}
+
+/// Language-aware variant of `build_focus_card_data` so `--lang en` / English mode
+/// emits `Project Alpha` aliases on SVG/PNG focus cards instead of defaulting to Chinese.
+pub fn build_focus_card_data_in_lang(
+    day: &DaySummary,
+    rhythm: &RhythmSummary,
+    scope: ReportScope,
+    privacy_mode: bool,
+    lang: LanguageMode,
+) -> FocusCardData {
+    let mut raw_card = build_unredacted_focus_card_data(day, rhythm, scope);
+    if privacy_mode {
+        let mut redactor = Redactor::new(true, lang);
+        let names: Vec<&str> = day.projects.iter().map(|p| p.name.as_str()).collect();
+        redactor.seed_projects(names);
+        redactor.redact_focus_card_in_place(&mut raw_card);
+    }
+    raw_card
+}
+
+fn build_unredacted_focus_card_data(
+    day: &DaySummary,
+    rhythm: &RhythmSummary,
+    scope: ReportScope,
 ) -> FocusCardData {
     let mut default_colors = BTreeMap::new();
     for (id, color) in [
@@ -2971,7 +3553,7 @@ pub fn build_focus_card_data(
         default_colors.insert(id.to_string(), color.to_string());
     }
 
-    let mut raw_card = match scope {
+    match scope {
         ReportScope::Daily => {
             let date_label = format_date_with_weekday_zh(&day.date);
             let deep_pct = deep_ratio_pct(day.deep_focus_secs, day.active_secs);
@@ -3002,7 +3584,11 @@ pub fn build_focus_card_data(
                 longest_deep_window,
                 focus_score: day.focus_score,
                 context_switches: day.context_switches,
-                privacy_mode,
+                privacy_mode: false,
+                sensitive_redacted_count: 0,
+                redacted: false,
+                period_bars: Vec::new(),
+                is_custom_range: false,
                 timeline_blocks: day.timeline.clone(),
                 deep_blocks: day.deep_blocks.clone(),
                 top_projects,
@@ -3010,25 +3596,19 @@ pub fn build_focus_card_data(
                 category_colors: default_colors,
             }
         }
-        ReportScope::Weekly => {
-            let recent: &[HeatmapDay] = if rhythm.heatmap.len() >= 7 {
-                &rhythm.heatmap[rhythm.heatmap.len() - 7..]
-            } else {
-                &rhythm.heatmap
-            };
+        ReportScope::Weekly | ReportScope::Custom => {
+            let recent = rhythm.week_to_date();
 
             if recent.is_empty() {
-                let mut fallback = build_focus_card_data(day, rhythm, ReportScope::Daily, false);
-                fallback.scope = ReportScope::Weekly;
+                let mut fallback =
+                    build_unredacted_focus_card_data(day, rhythm, ReportScope::Daily);
+                fallback.scope = scope;
+                fallback.is_custom_range = scope == ReportScope::Custom;
                 fallback
             } else {
                 let first_date = &recent[0].date;
                 let last_date = &recent[recent.len() - 1].date;
-                let date_label = format!(
-                    "近 7 日 · {}–{}",
-                    short_mmdd(first_date),
-                    short_mmdd(last_date)
-                );
+                let date_label = format!("{}–{}", short_mmdd(first_date), short_mmdd(last_date));
 
                 let active_secs: u32 = recent
                     .iter()
@@ -3107,24 +3687,80 @@ pub fn build_focus_card_data(
                     longest_deep_window,
                     focus_score,
                     context_switches,
-                    privacy_mode,
-                    timeline_blocks: day.timeline.clone(),
-                    deep_blocks: day.deep_blocks.clone(),
+                    privacy_mode: false,
+                    sensitive_redacted_count: 0,
+                    redacted: false,
+                    is_custom_range: scope == ReportScope::Custom,
+                    period_bars: recent
+                        .iter()
+                        .map(|d| PeriodBar {
+                            date: d.date.clone(),
+                            label: short_mmdd(&d.date),
+                            active_secs: d.active_secs,
+                            deep_secs: d.deep_focus_secs,
+                            distraction_secs: 0,
+                            is_today: d.date == day.date,
+                        })
+                        .collect(),
+                    timeline_blocks: Vec::new(),
+                    deep_blocks: Vec::new(),
                     top_projects,
                     top_project_category_ids,
                     category_colors: default_colors,
                 }
             }
         }
-    };
-
-    if privacy_mode {
-        let mut redactor = Redactor::new(true, LanguageMode::Auto);
-        let names: Vec<&str> = day.projects.iter().map(|p| p.name.as_str()).collect();
-        redactor.seed_projects(names);
-        redactor.redact_focus_card_in_place(&mut raw_card);
     }
-    raw_card
+}
+
+/// Use all projects in the selected calendar period, including the long tail
+/// that never appeared in any individual day's top five.
+pub fn build_period_card(
+    period: &PeriodSummary,
+    rules: &RulesConfig,
+    privacy_mode: bool,
+) -> FocusCardData {
+    build_period_card_in_lang(period, rules, privacy_mode, LanguageMode::Auto)
+}
+
+/// Language-aware variant of `build_period_card`.
+pub fn build_period_card_in_lang(
+    period: &PeriodSummary,
+    rules: &RulesConfig,
+    privacy_mode: bool,
+    lang: LanguageMode,
+) -> FocusCardData {
+    let day = DaySummary {
+        active_secs: period.active_secs,
+        deep_focus_secs: period.deep_focus_secs,
+        longest_deep: period.longest_deep_block.clone(),
+        context_switches: period.context_switches,
+        projects: period.projects.clone(),
+        ..DaySummary::default()
+    };
+    let mut card = build_focus_card_data_with_rules_in_lang(
+        &day,
+        &RhythmSummary::default(),
+        rules,
+        ReportScope::Daily,
+        privacy_mode,
+        lang,
+    );
+    card.scope = if period.scope == PeriodScope::Custom {
+        ReportScope::Custom
+    } else {
+        ReportScope::Weekly
+    };
+    card.is_custom_range = period.scope == PeriodScope::Custom;
+    if let Some(d) = &period.longest_deep_date {
+        card.longest_deep_window = format!("{} {}", short_mmdd(d), card.longest_deep_window);
+    }
+    card.date_label = format!("{} – {}", period.start_date, period.end_date);
+    card.period_bars = period.daily_bars.iter()
+        .filter(|bar| bar.date <= period.end_date)
+        .cloned()
+        .collect();
+    card
 }
 
 /// Populate `card.category_colors` from a live `RulesConfig` (including custom categories)
@@ -3144,8 +3780,36 @@ pub fn build_focus_card_data_with_rules(
     scope: ReportScope,
     privacy_mode: bool,
 ) -> FocusCardData {
-    let mut card = build_focus_card_data(day, rhythm, scope, privacy_mode);
+    build_focus_card_data_with_rules_in_lang(
+        day,
+        rhythm,
+        rules,
+        scope,
+        privacy_mode,
+        LanguageMode::Auto,
+    )
+}
+
+/// Language-aware variant of `build_focus_card_data_with_rules`.
+/// Uses `Redactor::for_export` so projects marked `sensitive == true` in `rules` are
+/// automatically anonymized even when global `privacy_mode == false`, recording the
+/// exact count in `FocusCardData.sensitive_redacted_count`.
+pub fn build_focus_card_data_with_rules_in_lang(
+    day: &DaySummary,
+    rhythm: &RhythmSummary,
+    rules: &RulesConfig,
+    scope: ReportScope,
+    privacy_mode: bool,
+    lang: LanguageMode,
+) -> FocusCardData {
+    let mut card = build_unredacted_focus_card_data(day, rhythm, scope);
     apply_card_category_colors(&mut card, rules);
+    let mut redactor = Redactor::for_export(privacy_mode, lang, rules);
+    if redactor.has_active_redaction() {
+        let names: Vec<&str> = day.projects.iter().map(|p| p.name.as_str()).collect();
+        redactor.seed_projects(names);
+        redactor.redact_focus_card_in_place(&mut card);
+    }
     card
 }
 
@@ -3218,6 +3882,24 @@ mod tests {
             note: None,
             manual: false,
             state,
+        }
+    }
+
+    #[test]
+    fn project_usage_keeps_both_projects_in_one_app_across_rollups() {
+        let d = test_date();
+        let t = local_day_start_unix(d);
+        let rules = RuleEngine::from_config(Default::default());
+        let day = analyze_day(d, &[
+            mk_seg(t, 540, 600, "Code.exe", "VS Code", Some("Alpha"), None, SegmentState::Active),
+            mk_seg(t, 660, 690, "Code.exe", "VS Code", Some("Beta"), None, SegmentState::Active)
+        ], &rules, &Default::default());
+        assert_eq!(day.apps[0].usage(Some("Alpha")).0, 3600);
+        let days = BTreeMap::from([(d, day)]);
+        for scope in [PeriodScope::Week, PeriodScope::Month] {
+            let p = compute_period_summary(scope, d, d, &days, &rules);
+            assert_eq!(p.apps[0].usage(Some("Beta")).0, 1800);
+            assert_eq!(p.apps[0].usage(None).0, 5400);
         }
     }
 
@@ -4358,6 +5040,503 @@ mod tests {
             total_block_switches,
             s_b.switch_ticks.len() as u32,
             "boundary switch ticks must be counted exactly once across timeline blocks"
+        );
+    }
+
+    #[test]
+    fn adjacent_manual_offline_entries_stay_separate_so_each_can_be_undone() {
+        let dir = std::env::temp_dir().join(format!(
+            "daydial-analytics-manual-sep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::storage::DataStore::open(crate::storage::DataDir::resolve(
+            Some(dir.clone()),
+            false,
+        ));
+        let date = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let d0 = local_day_start_unix(date);
+
+        let a1 = crate::model::DayAnnotation::OfflineActivity {
+            v: 1,
+            id: "off-a".into(),
+            s: d0 + 36_000,
+            e: d0 + 37_800,
+            title: "白板讨论".into(),
+            category: Category::MediaMeeting,
+            category_id: Some("media_meeting".into()),
+            project: Some("daydial".into()),
+            note: None,
+            created_at: d0 + 37_801,
+        };
+        let a2 = crate::model::DayAnnotation::OfflineActivity {
+            v: 1,
+            id: "off-b".into(),
+            s: d0 + 37_800,
+            e: d0 + 39_600,
+            title: "客户电话".into(),
+            category: Category::MediaMeeting,
+            category_id: Some("media_meeting".into()),
+            project: Some("daydial".into()),
+            note: None,
+            created_at: d0 + 39_601,
+        };
+        store.append_day_annotation(date, &a1).unwrap();
+        store.append_day_annotation(date, &a2).unwrap();
+
+        let segs = store.read_day_segments_effective(date).unwrap();
+        let summary = analyze_day(date, &segs, &RuleEngine::with_builtins(), &CollectorConfig::default());
+        let manual_blocks: Vec<_> = summary.timeline.iter().filter(|b| b.is_manual).collect();
+        assert_eq!(manual_blocks.len(), 2, "adjacent manual offline entries must not merge");
+        assert_eq!(manual_blocks[0].title_sample, "白板讨论");
+        assert_eq!(manual_blocks[1].title_sample, "客户电话");
+
+        // Undoing the second timeline block succeeds and preserves the first intact
+        store
+            .undo_offline(date, manual_blocks[1].start_unix, manual_blocks[1].end_unix)
+            .expect("second manual block must undo cleanly");
+        let after = store.read_day_segments_effective(date).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].title, "白板讨论");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_card_in_en_lang_emits_english_aliases_and_preserves_them_in_svg() {
+        let day = DaySummary {
+            date: "2026-12-12".into(),
+            active_secs: 3600,
+            deep_focus_secs: 2400,
+            projects: vec![ProjectBreakdown {
+                name: "secret-client".into(),
+                category: Category::Engineering,
+                category_id: Some("engineering".into()),
+                total_secs: 3600,
+                deep_secs: 2400,
+                share_pct: 100,
+                switches: 0,
+                sources: vec!["VS Code".into()],
+                sensitive: false,
+            }],
+            ..DaySummary::default()
+        };
+        let card = build_focus_card_data_in_lang(
+            &day,
+            &RhythmSummary::default(),
+            ReportScope::Daily,
+            true,
+            LanguageMode::En,
+        );
+        assert!(card.redacted);
+        assert_eq!(card.top_projects[0].0, "Project Alpha");
+        let svg = crate::card_svg::render_focus_card_svg(&card, crate::model::ThemeMode::Obsidian);
+        assert!(svg.contains("Project Alpha"));
+        assert!(!svg.contains("secret-client"));
+        assert!(!svg.contains("项目 A"));
+    }
+
+    #[test]
+    fn discovered_project_cross_app_title_fallback_recovers_2026_12_12_daydial_scenario() {
+        // Reproduces the 2026-12-12 root cause: `rules.json` has empty `projects`/`project_aliases`,
+        // Brave discovered `daydial` from GitHub, while Windows Terminal / Brave forum / Explorer
+        // had `proj: None` with titles containing `DayDial`.
+        let date = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let d0 = local_day_start_unix(date);
+        let engine = RuleEngine::with_builtins(); // empty projects & project_aliases!
+        let cfg = CollectorConfig::default();
+
+        let segs = vec![
+            ActivitySegment {
+                v: 1,
+                s: d0 + 9 * 3600,
+                e: d0 + 9 * 3600 + 656, // 10m56s from GitHub
+                app: "brave.exe".into(),
+                name: "Brave".into(),
+                title: "Yanagi42/daydial - GitHub".into(),
+                proj: Some("daydial".into()),
+                dom: Some("github.com".into()),
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+            ActivitySegment {
+                v: 1,
+                s: d0 + 10 * 3600,
+                e: d0 + 10 * 3600 + 2572, // 42m52s terminal CJK+ASCII title
+                app: "windowsterminal.exe".into(),
+                name: "Windows Terminal".into(),
+                title: "DayDial专注时间统计复盘".into(),
+                proj: None,
+                dom: None,
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+            ActivitySegment {
+                v: 1,
+                s: d0 + 11 * 3600,
+                e: d0 + 11 * 3600 + 239, // 3m59s terminal with Braille spinner + workspace
+                app: "windowsterminal.exe".into(),
+                name: "Windows Terminal".into(),
+                title: "⠋ 检查 daydial 项目缺陷 | agent-home".into(),
+                proj: None,
+                dom: None,
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+            ActivitySegment {
+                v: 1,
+                s: d0 + 12 * 3600,
+                e: d0 + 12 * 3600 + 323, // 5m23s Brave forum post
+                app: "brave.exe".into(),
+                name: "Brave".into(),
+                title: "【开源】DayDial: 轻量本地专注统计 - LINUX DO".into(),
+                proj: None,
+                dom: Some("linux.do".into()),
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+            ActivitySegment {
+                v: 1,
+                s: d0 + 13 * 3600,
+                e: d0 + 13 * 3600 + 6, // 6s Explorer folder
+                app: "explorer.exe".into(),
+                name: "Explorer".into(),
+                title: "daydial-launch-posts - 文件资源管理器".into(),
+                proj: None,
+                dom: None,
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+            // Stopword/unrelated segment must NOT steal attribution
+            ActivitySegment {
+                v: 1,
+                s: d0 + 14 * 3600,
+                e: d0 + 14 * 3600 + 600,
+                app: "windowsterminal.exe".into(),
+                name: "Windows Terminal".into(),
+                title: "PowerShell — agent-home".into(),
+                proj: None,
+                dom: None,
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+        ];
+
+        let summary = analyze_day(date, &segs, &engine, &cfg);
+        let daydial = summary
+            .projects
+            .iter()
+            .find(|p| p.name == "daydial")
+            .expect("daydial project must be present");
+        // 656 + 2572 + 239 + 323 + 6 = 3796s (1h 03m 16s!)
+        assert_eq!(daydial.total_secs, 3796);
+    }
+
+    #[test]
+    fn segment_override_project_beats_match_rule_and_focus_session_never_double_counts() {
+        let date = test_date();
+        let d0 = local_day_start_unix(date);
+        let mut rules_cfg = crate::rules::default_rules_config();
+        rules_cfg.rules.push(crate::model::MatchRule {
+            id: "usr-force-proj".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["Code.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec!["override-me".into()],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some("rule-proj".into()),
+            mark_distraction: Some(false),
+        });
+        let engine = RuleEngine::from_config(rules_cfg);
+        let cfg = CollectorConfig::default();
+
+        let segs = vec![
+            ActivitySegment {
+                v: 1,
+                s: d0 + 3600,
+                e: d0 + 5400, // 30m
+                app: "Code.exe".into(),
+                name: "VS Code".into(),
+                title: "override-me.rs".into(),
+                proj: None,
+                dom: None,
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+            ActivitySegment {
+                v: 1,
+                s: d0 + 5400,
+                e: d0 + 7200, // 30m
+                app: "Code.exe".into(),
+                name: "VS Code".into(),
+                title: "override-me.rs".into(),
+                proj: None,
+                dom: None,
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+        ];
+
+        let anns = vec![
+            // First 30m: override project to `manual-proj` (must beat MatchRule.assign_project!)
+            DayAnnotation::SegmentOverride {
+                v: 1,
+                s: d0 + 3600,
+                e: d0 + 5400,
+                category: None,
+                category_id: None,
+                project: Some("manual-proj".into()),
+                note: None,
+                updated_at: d0 + 7300,
+            },
+            // Second 30m: explicit clear `Some("")` (must remove `rule-proj` completely!)
+            DayAnnotation::SegmentOverride {
+                v: 1,
+                s: d0 + 5400,
+                e: d0 + 7200,
+                category: None,
+                category_id: None,
+                project: Some(String::new()),
+                note: None,
+                updated_at: d0 + 7301,
+            },
+            // Focus session overlapping the active work: must NOT add to `active_secs`!
+            DayAnnotation::FocusSession {
+                v: 1,
+                id: "fs-1".into(),
+                s: d0 + 3600,
+                e: d0 + 5100,
+                planned_secs: 1500,
+                actual_secs: 1500,
+                distractions: 1,
+                completed: true,
+                project: Some("manual-proj".into()),
+            },
+        ];
+
+        let summary = analyze_day_with_overrides(date, &segs, &anns, &engine, &cfg);
+        assert_eq!(summary.active_secs, 3600, "FocusSession must never double-count active_secs");
+        assert_eq!(summary.projects.len(), 1);
+        assert_eq!(summary.projects[0].name, "manual-proj");
+        assert_eq!(summary.projects[0].total_secs, 1800);
+        assert_eq!(summary.focus_sessions.completed_rounds, 1);
+        assert_eq!(summary.focus_sessions.total_planned_secs, 1500);
+        assert_eq!(summary.focus_sessions.total_distractions, 1);
+    }
+
+    #[test]
+    fn build_today_insight_computes_deltas_and_respects_redactor() {
+        let day = DaySummary {
+            date: "2026-12-12".into(),
+            active_secs: 20_000,
+            deep_focus_secs: 12_000,
+            prev_day_deep_secs: Some(10_200), // +30m vs yesterday
+            longest_deep: Some(DeepFocusBlock {
+                start_ts: 0,
+                end_ts: 4200,
+                start_sod: 36_000,
+                end_sod: 40_200,
+                focus_secs: 4200,
+                total_span_secs: 4200,
+                primary_project: Some("top-secret-proj".into()),
+                primary_category: Category::Engineering,
+                interruption_count: 0,
+            }),
+            projects: vec![ProjectBreakdown {
+                name: "top-secret-proj".into(),
+                category: Category::Engineering,
+                category_id: Some("engineering".into()),
+                total_secs: 14_000,
+                deep_secs: 12_000,
+                share_pct: 70,
+                switches: 2,
+                sources: vec!["VS Code".into()],
+                sensitive: true,
+            }],
+            ..DaySummary::default()
+        };
+
+        let mut r_open = Redactor::new(false, LanguageMode::Zh);
+        let ins_open = build_today_insight(&day, &RhythmSummary::default(), None, LanguageMode::Zh, &mut r_open);
+        assert!(ins_open.is_positive);
+        assert_eq!(ins_open.deep_delta_label.as_deref(), Some("较昨日 +30m"));
+        assert!(ins_open.headline.contains("top-secret-proj"));
+
+        let mut r_priv = Redactor::new(true, LanguageMode::En);
+        let ins_priv = build_today_insight(&day, &RhythmSummary::default(), None, LanguageMode::En, &mut r_priv);
+        assert!(ins_priv.is_positive);
+        assert_eq!(ins_priv.deep_delta_label.as_deref(), Some("+30m vs yesterday"));
+        assert!(ins_priv.headline.contains("Project Alpha"));
+        assert!(!ins_priv.headline.contains("top-secret-proj"));
+    }
+
+    #[test]
+    fn effective_segments_with_overrides_preserves_sensitive_override_and_clear_over_rules_in_csv() {
+        use crate::model::{MatchRule, ProjectMeta};
+        use crate::report::export_segments_csv_with_rules;
+        use crate::rules::default_rules_config;
+
+        let date = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let d0 = local_day_start_unix(date);
+
+        let mut rules_cfg = default_rules_config();
+        rules_cfg.projects.push(ProjectMeta {
+            name: "PublicWorkspace".into(),
+            category: Category::Engineering,
+            category_id: None,
+            sensitive: false,
+            aliases: vec!["public-ws".into()],
+        });
+        rules_cfg.projects.push(ProjectMeta {
+            name: "SecretAcquisition".into(),
+            category: Category::Engineering,
+            category_id: None,
+            sensitive: true,
+            aliases: vec!["secret-acq".into()],
+        });
+        // High-priority rule assigning all Code.exe activity to non-sensitive `PublicWorkspace`
+        rules_cfg.rules.push(MatchRule {
+            id: "usr-code-public".into(),
+            priority: 500,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["Code.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::Engineering,
+            category_id: None,
+            assign_project: Some("PublicWorkspace".into()),
+            mark_distraction: Some(false),
+        });
+        let engine = RuleEngine::from_config(rules_cfg.clone());
+
+        let raw = vec![
+            ActivitySegment {
+                v: 1,
+                s: d0 + 3600,
+                e: d0 + 5400,
+                app: "Code.exe".into(),
+                name: "VS Code".into(),
+                title: "TermSheet_Confidential.md - PublicWorkspace - Visual Studio Code".into(),
+                proj: Some("PublicWorkspace".into()),
+                dom: Some("dealroom.secret-corp.internal".into()),
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+            ActivitySegment {
+                v: 1,
+                s: d0 + 5400,
+                e: d0 + 7200,
+                app: "Code.exe".into(),
+                name: "VS Code".into(),
+                title: "notes - public-ws - Visual Studio Code".into(),
+                proj: Some("PublicWorkspace".into()),
+                dom: None,
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+        ];
+
+        let anns = vec![
+            // Reassign first segment to sensitive project (alias) + confidential note WITHOUT category override
+            DayAnnotation::SegmentOverride {
+                v: 1,
+                s: d0 + 3600,
+                e: d0 + 5400,
+                category: None,
+                category_id: None,
+                project: Some("secret-acq".into()),
+                note: Some("Signed NDA valuation table".into()),
+                updated_at: d0 + 8000,
+            },
+            // Explicitly clear project on second segment (must not resurrect rule or title alias)
+            DayAnnotation::SegmentOverride {
+                v: 1,
+                s: d0 + 5400,
+                e: d0 + 7200,
+                category: None,
+                category_id: None,
+                project: Some(String::new()),
+                note: None,
+                updated_at: d0 + 8001,
+            },
+        ];
+
+        let eff = effective_segments_with_overrides(date, &raw, &anns, &engine);
+        assert_eq!(eff.len(), 2);
+        assert_eq!(eff[0].proj.as_deref(), Some("SecretAcquisition"));
+        assert_eq!(eff[1].proj.as_deref(), Some(""));
+
+        let mut redactor = Redactor::for_export(false, LanguageMode::En, &rules_cfg);
+        let csv = export_segments_csv_with_rules(&eff, &engine, &mut redactor);
+        assert!(csv.contains("Project Alpha"), "expected redacted sensitive project label:\n{csv}");
+        for secret in [
+            "SecretAcquisition",
+            "secret-acq",
+            "TermSheet_Confidential",
+            "dealroom.secret-corp.internal",
+            "Signed NDA valuation table",
+        ] {
+            assert!(
+                !csv.to_lowercase().contains(&secret.to_lowercase()),
+                "CSV leaked sensitive token `{secret}`:\n{csv}"
+            );
+        }
+        // Second row had project explicitly cleared -> empty project column, not PublicWorkspace
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            !lines[2].contains(",PublicWorkspace,"),
+            "explicitly cleared project must not resurrect rule/alias project: {}",
+            lines[2]
         );
     }
 }

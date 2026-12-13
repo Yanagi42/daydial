@@ -5,10 +5,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Local, NaiveDate, Timelike};
+use daydial_core::analytics::build_today_insight;
 use daydial_core::merger::local_day_start_unix;
 use daydial_core::model::{
-    AppBreakdown, Category, DashboardSnapshot, DaySummary, PeriodScope, PeriodSummary,
-    ProjectBreakdown, RulesConfig, TimelineBlock,
+    AppBreakdown, Category, DashboardSnapshot, DaySummary, FocusTimerPhase, PeriodScope,
+    PeriodSummary, ProjectBreakdown, RulesConfig, TimelineBlock,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::rules::resolve_category;
@@ -24,13 +25,15 @@ use crate::panel::popover::{
     block_matches_selected_app, should_show_browser_uia_tip, summarize_app_spans,
 };
 use crate::panel::PanelAction;
+use crate::platform::FocusTimerIpcCmd;
 use crate::theme::{ColorF, Theme};
 use crate::widgets::{
-    draw_card, draw_dual_bar, draw_h_divider, draw_hatched_round_rect, draw_inset_well,
-    draw_pill_badge, draw_play_icon, draw_primary_button, draw_scrollbar, draw_secondary_button,
-    draw_toggle_switch, draw_tooltip_card, fmt_duration, fmt_duration_badge, fmt_sod_hhmm,
+    active_daemon_timer, draw_card, draw_dual_bar, draw_h_divider, draw_hatched_round_rect,
+    draw_inset_well, draw_pill_badge, draw_play_icon, draw_primary_button,
+    draw_scrollbar, draw_secondary_button, draw_toggle_switch,
+    draw_tooltip_card, fmt_countdown_mmss, fmt_duration, fmt_duration_badge, fmt_sod_hhmm,
     fmt_sod_range, fmt_weekday_zh, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry,
-    PanelUiState, TooltipLine,
+    PanelUiState, ProjectPickerState, ProjectPickerTarget, TooltipLine,
 };
 
 const GUTTER: f32 = 14.0;
@@ -46,10 +49,45 @@ thread_local! {
     static POPOVER_CAT_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
     /// Anchor rect of the per-segment override button inside a pinned timeline scrubber popover.
     static POPOVER_SEG_CAT_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
+    /// Anchor rect of the per-segment project button inside a pinned timeline scrubber popover.
+    static POPOVER_SEG_PROJ_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
+    /// Anchor rect of the project selector pill inside the Offline Activity Sheet.
+    static OFFLINE_PROJ_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
+    /// Anchor rect of the hero Focus Sprint button for positioning the custom Focus Launcher Popover.
+    static FOCUS_BTN_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
     /// Last ribbon drag selection `[start_sod, end_sod]` so `+ 补录` auto-prefills the dragged span.
     static LAST_DRAG_SPAN_SOD: RefCell<Option<(u32, u32)>> = const { RefCell::new(None) };
     /// Dates corresponding to `HIT_PERIOD_BAR` indices for 1-click drilldown from Week/Month bars to Day.
     static PERIOD_BAR_DATES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn reset_day_filters(ui: &mut PanelUiState) {
+    ui.selected_project = None;
+    ui.selected_app = None;
+    ui.timeline_cat_filter = None;
+    ui.pinned_timeline_idx = None;
+    ui.hovered_timeline_idx = None;
+    ui.pending_offline_undo = None;
+    ui.pending_overlap = None;
+    ui.project_scroll = 0.0;
+    ui.app_scroll = 0.0;
+    ui.popover_scroll = 0.0;
+    ui.clear_timeline_drag();
+    set_custom_cat_filter(None);
+    LAST_DRAG_SPAN_SOD.with(|span| *span.borrow_mut() = None);
+}
+
+fn overlaps_recording(snapshot: &DashboardSnapshot, ui: &PanelUiState) -> bool {
+    snapshot.day.timeline.iter().any(|b| {
+        if let Some((os, oe)) = ui.offline_log_edit_orig {
+            if b.is_manual && b.start_unix == os && b.end_unix == oe {
+                return false;
+            }
+        }
+        !b.state.is_away()
+            && b.start_sod < ui.offline_log_end_sod
+            && b.end_sod > ui.offline_log_start_sod
+    })
 }
 
 fn current_custom_cat_filter() -> Option<String> {
@@ -66,7 +104,8 @@ struct ScrubberOverlay {
     anchor_x: f32,
     crosshair_top: f32,
     crosshair_bottom: f32,
-    popover_y: f32,
+    track_top: f32,
+    track_bottom: f32,
 }
 
 struct RowTooltip {
@@ -77,9 +116,13 @@ struct RowTooltip {
 
 fn active_period(snapshot: &DashboardSnapshot, scope: PeriodScope) -> Option<&PeriodSummary> {
     match scope {
-        PeriodScope::Day | PeriodScope::Custom => None,
+        PeriodScope::Day => None,
         PeriodScope::Week => snapshot.period_week.as_ref(),
         PeriodScope::Month => snapshot.period_month.as_ref(),
+        PeriodScope::Custom => snapshot
+            .period_custom
+            .as_ref()
+            .or(snapshot.period_week.as_ref()),
     }
 }
 
@@ -158,12 +201,37 @@ pub fn open_offline_log_sheet(
         }
     };
 
+    ui.offline_log_edit_orig = None;
     ui.offline_log_start_sod = start_sod;
     ui.offline_log_end_sod = end_sod;
     ui.offline_log_title.clear();
     ui.offline_log_cat = Category::MediaMeeting;
     ui.offline_log_cat_id = Some("media_meeting".to_string());
     ui.offline_log_project = ui.selected_project.clone().unwrap_or_default();
+    ui.pending_overlap = None;
+    ui.offline_log_open = true;
+}
+
+/// Opens the Offline Activity Sheet prefilled in edit mode for an existing manual offline segment.
+pub fn open_offline_log_edit_sheet(blk: &TimelineBlock, ui: &mut PanelUiState) {
+    ui.close_cat_picker();
+    ui.close_inline_editors();
+    ui.pinned_timeline_idx = None;
+    ui.offline_log_edit_orig = Some((blk.start_unix, blk.end_unix));
+    ui.offline_log_start_sod = blk.start_sod.min(86_100);
+    ui.offline_log_end_sod = blk.end_sod.clamp(ui.offline_log_start_sod + 300, 86_400);
+    ui.offline_log_title = if !blk.title_sample.trim().is_empty() {
+        blk.title_sample.clone()
+    } else {
+        blk.app_name.clone()
+    };
+    ui.offline_log_cat = blk.category;
+    ui.offline_log_cat_id = blk
+        .category_id
+        .clone()
+        .or_else(|| Some(blk.category.builtin_id().to_string()));
+    ui.offline_log_project = blk.project.clone().unwrap_or_default();
+    ui.pending_overlap = None;
     ui.offline_log_open = true;
 }
 
@@ -243,19 +311,18 @@ pub fn render(
     let bw = (body.right - body.left).max(320.0);
     let bh = (body.bottom - body.top).max(260.0);
 
-    let kpi_h = 74.0;
-    let ribbon_h = if bh < 520.0 { 114.0 } else { 122.0 };
+    let kpi_h = if bh < 500.0 { 70.0 } else { 74.0 };
+    let ribbon_h = if bh < 500.0 { 108.0 } else { 118.0 };
     let kpi_rect = rect_f(body.left, body.top, bw, kpi_h);
-    let ribbon_rect = rect_f(body.left, kpi_rect.bottom + 10.0, bw, ribbon_h);
-    let bottom_y = ribbon_rect.bottom + GUTTER;
-    let bottom_h = (body.bottom - bottom_y).max(160.0);
 
     let mut redactor = make_seeded_redactor(snapshot, ui.period_scope, privacy_mode);
 
-    // --- Week / Month Aggregated Rollup Mode (`日 · 周 · 月` toggle in open hero strip) ---
+    // --- Week / Month / Custom Aggregated Rollup Mode (`日 · 周 · 月 · 区间` toggle) ---
     if ui.period_scope != PeriodScope::Day {
         ui.timeline_ribbon_rect = None;
         POPOVER_CAT_ANCHOR.with(|a| *a.borrow_mut() = None);
+        POPOVER_SEG_CAT_ANCHOR.with(|a| *a.borrow_mut() = None);
+        POPOVER_SEG_PROJ_ANCHOR.with(|a| *a.borrow_mut() = None);
 
         let empty_period = PeriodSummary {
             scope: ui.period_scope,
@@ -270,6 +337,7 @@ pub fn render(
             fonts,
             theme,
             kpi_rect,
+            snapshot,
             period,
             snapshot.config.collector.deep_focus_min_secs,
             &mut redactor,
@@ -277,7 +345,18 @@ pub fn render(
             hits,
         );
 
-        // Band B: 7-Day (Week) or Calendar-Month Stacked Daily Bars (click any bar -> JumpToDate!)
+        let mut next_y = kpi_rect.bottom + 8.0;
+        if ui.period_scope == PeriodScope::Custom {
+            let ctrl_r = rect_f(body.left, next_y, bw, 28.0);
+            draw_custom_range_controls(factories, rt, fonts, theme, ctrl_r, snapshot, ui, hits);
+            next_y = ctrl_r.bottom + 8.0;
+        }
+
+        let ribbon_rect = rect_f(body.left, next_y, bw, ribbon_h);
+        let bottom_y = ribbon_rect.bottom + GUTTER;
+        let bottom_h = (body.bottom - bottom_y).max(150.0);
+
+        // Band B: Daily Stacked Bars (click any bar -> JumpToDate!)
         let bar_tip = draw_period_bars_card(
             rt,
             fonts,
@@ -288,7 +367,7 @@ pub fn render(
             hits,
         );
 
-        // Band C: Dual-Column Project & App Breakdown Cards (complete with icons & 1-click `[分类 ▾]`)
+        // Band C: Dual-Column Project & App Breakdown Cards
         let left_w = ((bw - GUTTER) * 0.5).floor();
         let right_w = bw - GUTTER - left_w;
         let proj_rect = rect_f(body.left, bottom_y, left_w, bottom_h);
@@ -324,7 +403,11 @@ pub fn render(
             hits,
         );
 
-        if ui.cat_picker.is_none() {
+        if ui.cat_picker.is_none()
+            && ui.proj_picker.is_none()
+            && !ui.focus_popover_open
+            && !ui.has_blocking_modal()
+        {
             if let Some(tip) = bar_tip.or(proj_tip).or(app_tip) {
                 draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
             }
@@ -335,25 +418,16 @@ pub fn render(
     // --- Single-Day Precision View ---
     POPOVER_CAT_ANCHOR.with(|a| *a.borrow_mut() = None);
     POPOVER_SEG_CAT_ANCHOR.with(|a| *a.borrow_mut() = None);
+    POPOVER_SEG_PROJ_ANCHOR.with(|a| *a.borrow_mut() = None);
 
-    // Optional whisper-quiet single-line AFK return backfill prompt (0 px when absent)
-    let afk_span = active_afk_return_span(snapshot, ui);
-    let afk_bar_h = if afk_span.is_some() { 30.0 } else { 0.0 };
-    let ribbon_rect = if afk_span.is_some() {
-        rect_f(body.left, kpi_rect.bottom + 8.0 + afk_bar_h + 6.0, bw, ribbon_h)
-    } else {
-        ribbon_rect
-    };
-    let bottom_y = ribbon_rect.bottom + GUTTER;
-    let bottom_h = (body.bottom - bottom_y).max(140.0);
-
-    // Band A: Open-Canvas Editorial Hero Strip (borderless typography + inline `日 · 周 · 月` & Focus CTA)
+    // Band A: Open-Canvas Editorial Hero Strip
     draw_kpi_strip(
         factories,
         rt,
         fonts,
         theme,
         kpi_rect,
+        snapshot,
         &snapshot.day,
         snapshot.config.collector.deep_focus_min_secs,
         &mut redactor,
@@ -361,8 +435,19 @@ pub fn render(
         hits,
     );
 
+    let mut cur_y = kpi_rect.bottom + 6.0;
+
+    // Band A2: Compact Single-Line Review Insight & Focus Sessions Strip
+    if snapshot.day.active_secs > 0 || snapshot.day.focus_sessions.completed_rounds > 0 {
+        let insight_r = rect_f(body.left, cur_y, bw, 24.0);
+        draw_today_insight_strip(factories, rt, fonts, theme, insight_r, snapshot, &mut redactor);
+        cur_y = insight_r.bottom + 6.0;
+    }
+
+    // Optional whisper-quiet single-line AFK return backfill prompt (0 px when absent)
+    let afk_span = active_afk_return_span(snapshot, ui);
     if let Some((s_unix, e_unix, s_sod, e_sod)) = afk_span {
-        let bar_r = rect_f(body.left, kpi_rect.bottom + 8.0, bw, afk_bar_h);
+        let bar_r = rect_f(body.left, cur_y, bw, 28.0);
         draw_afk_return_banner(
             factories,
             rt,
@@ -375,7 +460,12 @@ pub fn render(
             ui,
             hits,
         );
+        cur_y = bar_r.bottom + 6.0;
     }
+
+    let ribbon_rect = rect_f(body.left, cur_y, bw, ribbon_h);
+    let bottom_y = ribbon_rect.bottom + GUTTER;
+    let bottom_h = (body.bottom - bottom_y).max(140.0);
 
     // Band B: Full-Day Precision Timeline Ribbon (+ drag-to-measure drafting calipers!)
     let (scrubber, drag_tip) = draw_timeline_ribbon(
@@ -390,9 +480,11 @@ pub fn render(
         hits,
     );
 
-    // Band C: Serene First-Minute "仪器就绪" Status Card when live & empty, else Dual Project/App Cards
-    let is_live_empty =
-        snapshot.day.active_secs == 0 && snapshot.day.timeline.is_empty() && !snapshot.is_demo;
+    // Band C: Live Empty Ready Card | Historical Empty Guidance Card | Dual Project/App Cards
+    let is_empty_day = snapshot.day.active_secs == 0 && snapshot.day.timeline.is_empty();
+    let is_live_empty = is_empty_day
+        && !snapshot.is_demo
+        && snapshot.date == Local::now().date_naive().to_string();
     let mut proj_tip = None;
     let mut app_tip = None;
     if is_live_empty {
@@ -405,6 +497,16 @@ pub fn render(
             snapshot,
             privacy_mode,
             &mut redactor,
+            ui,
+            hits,
+        );
+    } else if is_empty_day {
+        draw_historical_empty_card(
+            rt,
+            fonts,
+            theme,
+            rect_f(body.left, bottom_y, bw, bottom_h),
+            snapshot,
             ui,
             hits,
         );
@@ -445,8 +547,12 @@ pub fn render(
         );
     }
 
-    // Topmost Floating Popovers (suppressed while modal Category Picker or sheet is open)
-    if ui.cat_picker.is_none() && !ui.has_blocking_modal() {
+    // Topmost Floating Popovers (suppressed while modal Category/Project Picker, Focus Popover, or sheet is open)
+    if ui.cat_picker.is_none()
+        && ui.proj_picker.is_none()
+        && !ui.focus_popover_open
+        && !ui.has_blocking_modal()
+    {
         if let Some(tip) = drag_tip {
             draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
         } else if let Some(ov) = scrubber {
@@ -470,6 +576,219 @@ pub fn render(
         } else if let Some(tip) = proj_tip.or(app_tip) {
             draw_tooltip_card(rt, fonts, theme, tip.anchor_x, tip.anchor_y, body, &tip.lines);
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_today_insight_strip(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
+    redactor: &mut Redactor,
+) {
+    let insight = build_today_insight(
+        &snapshot.day,
+        &snapshot.rhythm,
+        snapshot.period_week.as_ref(),
+        snapshot.config.language,
+        redactor,
+    );
+    fill_round_rect(rt, r, 6.0, theme.surface_subtle);
+    stroke_round_rect(rt, r, 6.0, theme.border.with_alpha(0.75), 0.8);
+
+    let cy = r.top + (r.bottom - r.top) * 0.5;
+    let dot_col = if insight.is_positive {
+        theme.accent
+    } else {
+        theme.amber
+    };
+    fill_circle(rt, r.left + 11.0, cy, 3.0, dot_col);
+
+    let mut right_limit = r.right - 10.0;
+    let fs = &snapshot.day.focus_sessions;
+    if fs.completed_rounds > 0 {
+        let badge_txt = if fs.total_distractions > 0 {
+            format!(
+                "专注 {} 轮 · 分心 {} 次",
+                fs.completed_rounds, fs.total_distractions
+            )
+        } else {
+            format!("专注 {} 轮 · 零分心", fs.completed_rounds)
+        };
+        let bw = (factories.measure_text_width(&badge_txt, &fonts.ui_micro) + 14.0).clamp(88.0, 148.0);
+        let br = rect_f(right_limit - bw, r.top + 3.0, bw, 18.0);
+        draw_pill_badge(
+            rt,
+            fonts,
+            br,
+            &badge_txt,
+            theme.accent_soft,
+            theme.accent,
+            Some(theme.accent.with_alpha(0.4)),
+        );
+        right_limit = br.left - 8.0;
+    }
+
+    let text_x = r.left + 20.0;
+    let text_w = (right_limit - text_x).max(120.0);
+    draw_text(
+        rt,
+        &insight.headline,
+        &fonts.ui_small,
+        rect_f(text_x, r.top, text_w, r.bottom - r.top),
+        theme.sub,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_custom_range_controls(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
+    ui: &PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    fill_round_rect(rt, r, 7.0, theme.surface_subtle);
+    stroke_round_rect(rt, r, 7.0, theme.border, 0.8);
+
+    let start_s = ui
+        .custom_range_start
+        .as_deref()
+        .or_else(|| snapshot.period_custom.as_ref().map(|p| p.start_date.as_str()))
+        .unwrap_or(&snapshot.date);
+    let end_s = ui
+        .custom_range_end
+        .as_deref()
+        .or_else(|| snapshot.period_custom.as_ref().map(|p| p.end_date.as_str()))
+        .unwrap_or(&snapshot.date);
+    let span_days = match (
+        NaiveDate::parse_from_str(start_s, "%Y-%m-%d"),
+        NaiveDate::parse_from_str(end_s, "%Y-%m-%d"),
+    ) {
+        (Ok(s), Ok(e)) => (e.signed_duration_since(s).num_days().max(0) + 1) as u32,
+        _ => 14,
+    };
+
+    // Left quick presets: `近 7 天 | 近 14 天 | 近 30 天`
+    let mut px = r.left + 8.0;
+    let py = r.top + 3.0;
+    for (days, lbl) in [(7u32, "近 7 天"), (14, "近 14 天"), (30, "近 30 天")] {
+        let pw = (factories.measure_text_width(lbl, &fonts.ui_micro) + 14.0).max(52.0);
+        let pr = rect_f(px, py, pw, 22.0);
+        let act = span_days == days;
+        let hov = ui.is_hovered(&pr);
+        draw_pill_badge(
+            rt,
+            fonts,
+            pr,
+            lbl,
+            if act {
+                theme.accent_soft
+            } else if hov {
+                theme.hover
+            } else {
+                theme.surface
+            },
+            if act { theme.accent } else { theme.sub },
+            Some(if act {
+                theme.accent.with_alpha(0.5)
+            } else {
+                theme.border
+            }),
+        );
+        hits.push(pr, HitId::CustomRangePreset(days));
+        px += pw + 6.0;
+    }
+
+    // Right start/end date steppers: `< YYYY-MM-DD >  –  < YYYY-MM-DD >`
+    let step_btn = |rt: &ID2D1RenderTarget, br: D2D_RECT_F, txt: &str, hov: bool| {
+        fill_round_rect(rt, br, 4.0, if hov { theme.hover } else { theme.surface });
+        stroke_round_rect(rt, br, 4.0, theme.border, 0.8);
+        draw_text(rt, txt, &fonts.mono_small_center, br, if hov { theme.text } else { theme.sub });
+    };
+    let mut rx = r.right - 8.0;
+    let e_next = rect_f(rx - 20.0, py, 20.0, 22.0);
+    rx = e_next.left - 2.0;
+    let e_lbl = rect_f(rx - 76.0, py, 76.0, 22.0);
+    rx = e_lbl.left - 2.0;
+    let e_prev = rect_f(rx - 20.0, py, 20.0, 22.0);
+    rx = e_prev.left - 14.0;
+    let dash_r = rect_f(rx, py, 12.0, 22.0);
+    rx = dash_r.left - 2.0;
+    let s_next = rect_f(rx - 20.0, py, 20.0, 22.0);
+    rx = s_next.left - 2.0;
+    let s_lbl = rect_f(rx - 76.0, py, 76.0, 22.0);
+    rx = s_lbl.left - 2.0;
+    let s_prev = rect_f(rx - 20.0, py, 20.0, 22.0);
+
+    step_btn(rt, s_prev, "‹", ui.is_hovered(&s_prev));
+    draw_text(rt, start_s, &fonts.mono_small_center, s_lbl, theme.text);
+    step_btn(rt, s_next, "›", ui.is_hovered(&s_next));
+    draw_text(rt, "–", &fonts.mono_small_center, dash_r, theme.muted);
+    step_btn(rt, e_prev, "‹", ui.is_hovered(&e_prev));
+    draw_text(rt, end_s, &fonts.mono_small_center, e_lbl, theme.text);
+    step_btn(rt, e_next, "›", ui.is_hovered(&e_next));
+
+    hits.push(s_prev, HitId::CustomRangeStartDelta(-1));
+    hits.push(s_next, HitId::CustomRangeStartDelta(1));
+    hits.push(e_prev, HitId::CustomRangeEndDelta(-1));
+    hits.push(e_next, HitId::CustomRangeEndDelta(1));
+}
+
+/// Calm single-card empty state for historical dates with zero tracked activity (#5.#11).
+fn draw_historical_empty_card(
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
+    ui: &PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    draw_card(rt, r, 10.0, theme);
+    let cw = r.right - r.left;
+    let ch = r.bottom - r.top;
+    let mid_y = r.top + (ch - 96.0).max(20.0) * 0.44;
+
+    let wd = fmt_weekday_zh(&snapshot.date);
+    let title = if wd.is_empty() {
+        format!("{} 暂无活动记录", snapshot.date)
+    } else {
+        format!("{} · {wd} 暂无活动记录", snapshot.date)
+    };
+    draw_text(
+        rt,
+        &title,
+        &fonts.ui_section,
+        rect_f(r.left + 24.0, mid_y, cw - 48.0, 24.0),
+        theme.text,
+    );
+    draw_text(
+        rt,
+        "该日未运行后台记录，或主要为线下会议、纸质阅读等脱离屏幕的工作。",
+        &fonts.ui_small,
+        rect_f(r.left + 24.0, mid_y + 28.0, cw - 48.0, 20.0),
+        theme.muted,
+    );
+
+    let btn_y = mid_y + 62.0;
+    let log_r = rect_f(r.left + 24.0, btn_y, 126.0, 30.0);
+    let today_r = rect_f(log_r.right + 10.0, btn_y, 112.0, 30.0);
+    draw_primary_button(rt, fonts, theme, log_r, "+ 补录离线活动", ui.is_hovered(&log_r));
+    draw_secondary_button(rt, fonts, theme, today_r, "回到今日 (T)", ui.is_hovered(&today_r));
+    hits.push(log_r, HitId::ToggleOfflineLog);
+    hits.push(today_r, HitId::EmptyJumpToday);
+
+    if !snapshot.is_demo {
+        let demo_r = rect_f(today_r.right + 10.0, btn_y, 116.0, 30.0);
+        draw_secondary_button(rt, fonts, theme, demo_r, "查看演示数据 ›", ui.is_hovered(&demo_r));
+        hits.push(demo_r, HitId::EmptyOpenDemo);
     }
 }
 
@@ -537,30 +856,31 @@ fn draw_afk_return_banner(
     hits.push(close_r, HitId::AfkReturnDismiss);
 }
 
-/// Shared right-aligned quiet controls on the open hero strip: borderless `日 · 周 · 月`
-/// scope selector + subtle `▶ 专注 25m` quick-start pill.
+/// Shared right-aligned quiet controls on the open hero strip: borderless `日 · 周 · 月 · 区间`
+/// scope selector + live daemon countdown controls or `▶ 专注 {m}m ▾` quick-start split pill.
 fn draw_hero_right_controls(
     factories: &D2DFactories,
     rt: &ID2D1RenderTarget,
     fonts: &DashFonts,
     theme: &Theme,
     r: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
     ui: &PanelUiState,
     hits: &mut HitRegistry,
 ) {
-    // Top row: borderless `日   周   月` text selector right-aligned
+    // Top row: borderless `日  周  月  区间` text selector right-aligned
     let scopes = [
-        (PeriodScope::Day, "日"),
-        (PeriodScope::Week, "周"),
-        (PeriodScope::Month, "月"),
+        (PeriodScope::Day, "日", 24.0_f32),
+        (PeriodScope::Week, "周", 24.0_f32),
+        (PeriodScope::Month, "月", 24.0_f32),
+        (PeriodScope::Custom, "区间", 34.0_f32),
     ];
-    let item_w = 28.0;
-    let gap = 4.0;
-    let total_w = item_w * 3.0 + gap * 2.0;
+    let gap = 3.0;
+    let total_w: f32 = scopes.iter().map(|s| s.2).sum::<f32>() + gap * (scopes.len() - 1) as f32;
     let mut sx = r.right - total_w;
-    let sy = r.top + 4.0;
-    for (scope, lbl) in scopes {
-        let sr = rect_f(sx, sy, item_w, 24.0);
+    let sy = r.top + 3.0;
+    for (scope, lbl, item_w) in scopes {
+        let sr = rect_f(sx, sy, item_w, 23.0);
         let act = ui.period_scope == scope;
         let hov = ui.is_hovered(&sr);
         if hov && !act {
@@ -580,36 +900,129 @@ fn draw_hero_right_controls(
             },
         );
         if act {
-            fill_round_rect(rt, rect_f(sx + 6.0, sr.bottom - 2.0, 16.0, 2.0), 1.0, theme.accent);
+            let line_w = (item_w - 8.0).max(12.0);
+            fill_round_rect(
+                rt,
+                rect_f(sx + (item_w - line_w) * 0.5, sr.bottom - 2.0, line_w, 2.0),
+                1.0,
+                theme.accent,
+            );
         }
         hits.push(sr, HitId::PeriodScope(scope));
         sx += item_w + gap;
     }
 
-    // Bottom row: subtle quick Focus Sprint pill (`▶ 专注 25m`)
-    let btn_w = 96.0;
+    // Bottom row: live daemon countdown controller OR split `▶ 专注 {mins}m | ▾` launcher
+    let btn_y = r.top + 36.0;
     let btn_h = 28.0;
-    let btn_r = rect_f(r.right - btn_w, r.top + 38.0, btn_w, btn_h);
-    let hov = ui.is_hovered(&btn_r);
-    fill_round_rect(
-        rt,
-        btn_r,
-        7.0,
-        if hov {
-            theme.accent.with_alpha(if theme.is_dark { 0.28 } else { 0.20 })
-        } else {
-            theme.accent_soft
-        },
-    );
-    draw_play_icon(factories, rt, btn_r.left + 15.0, btn_r.top + btn_h * 0.5, theme.accent);
-    draw_text(
-        rt,
-        "专注 25m",
-        &fonts.ui_small_center,
-        rect_f(btn_r.left + 22.0, btn_r.top, 66.0, btn_h),
-        theme.accent,
-    );
-    hits.push(btn_r, HitId::StartFocusTimer(25));
+    if let Some((phase, rem_secs, _tot_secs, _dist)) = active_daemon_timer(snapshot) {
+        let stop_r = rect_f(r.right - 22.0, btn_y, 22.0, btn_h);
+        let stop_hov = ui.is_hovered(&stop_r);
+        fill_round_rect(
+            rt,
+            stop_r,
+            6.0,
+            if stop_hov { theme.danger_soft } else { theme.surface_subtle },
+        );
+        stroke_round_rect(rt, stop_r, 6.0, theme.border, 0.8);
+        draw_text(
+            rt,
+            "×",
+            &fonts.ui_small_center,
+            stop_r,
+            if stop_hov { theme.danger } else { theme.sub },
+        );
+        hits.push(stop_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::Stop));
+
+        let (mid_lbl, mid_cmd) = match phase {
+            FocusTimerPhase::Focusing => (Some("暂停"), Some(FocusTimerIpcCmd::TogglePause)),
+            FocusTimerPhase::Paused => (Some("继续"), Some(FocusTimerIpcCmd::TogglePause)),
+            FocusTimerPhase::FocusDone => (Some("+5m"), Some(FocusTimerIpcCmd::ExtendFocus(5))),
+            FocusTimerPhase::Breaking | FocusTimerPhase::Idle => (None, None),
+        };
+        let mut right_edge = stop_r.left - 4.0;
+        if let (Some(lbl), Some(cmd)) = (mid_lbl, mid_cmd) {
+            let mw = 38.0;
+            let mid_r = rect_f(right_edge - mw, btn_y, mw, btn_h);
+            let hov = ui.is_hovered(&mid_r);
+            fill_round_rect(rt, mid_r, 6.0, if hov { theme.hover } else { theme.surface_subtle });
+            stroke_round_rect(rt, mid_r, 6.0, theme.border, 0.8);
+            draw_text(rt, lbl, &fonts.ui_micro_center, mid_r, theme.text);
+            hits.push(mid_r, HitId::FocusTimerCmd(cmd));
+            right_edge = mid_r.left - 4.0;
+        }
+
+        let (pill_txt, pill_bg, pill_fg) = match phase {
+            FocusTimerPhase::Focusing => (
+                fmt_countdown_mmss(rem_secs),
+                theme.accent_soft,
+                theme.accent,
+            ),
+            FocusTimerPhase::Paused => (
+                format!("暂停 {}", fmt_countdown_mmss(rem_secs)),
+                theme.amber_soft,
+                theme.amber_text,
+            ),
+            FocusTimerPhase::Breaking => (
+                format!("休息 {}", fmt_countdown_mmss(rem_secs)),
+                theme.accent_soft,
+                theme.accent,
+            ),
+            FocusTimerPhase::FocusDone => ("专注完成".to_string(), theme.accent_soft, theme.accent),
+            FocusTimerPhase::Idle => (String::new(), theme.accent_soft, theme.accent),
+        };
+        let pw = (factories.measure_text_width(&pill_txt, &fonts.mono_small) + 18.0).clamp(58.0, 92.0);
+        let pill_r = rect_f(right_edge - pw, btn_y, pw, btn_h);
+        fill_round_rect(rt, pill_r, 6.0, pill_bg);
+        stroke_round_rect(rt, pill_r, 6.0, pill_fg.with_alpha(0.45), 0.9);
+        draw_text(rt, &pill_txt, &fonts.mono_small_center, pill_r, pill_fg);
+        FOCUS_BTN_ANCHOR.with(|a| *a.borrow_mut() = Some(rect_f(pill_r.left, btn_y, r.right - pill_r.left, btn_h)));
+        hits.push(pill_r, HitId::ToggleFocusPopover);
+    } else {
+        let quick_mins = snapshot.config.hotkeys.quick_focus_mins.clamp(1, 180);
+        let caret_w = 22.0;
+        let main_w = 90.0;
+        let total_btn_w = main_w + caret_w;
+        let full_r = rect_f(r.right - total_btn_w, btn_y, total_btn_w, btn_h);
+        let main_r = rect_f(full_r.left, btn_y, main_w, btn_h);
+        let caret_r = rect_f(main_r.right, btn_y, caret_w, btn_h);
+        let main_hov = ui.is_hovered(&main_r);
+        let caret_hov = ui.is_hovered(&caret_r) || ui.focus_popover_open;
+
+        fill_round_rect(
+            rt,
+            full_r,
+            7.0,
+            if main_hov || caret_hov {
+                theme.accent.with_alpha(if theme.is_dark { 0.26 } else { 0.18 })
+            } else {
+                theme.accent_soft
+            },
+        );
+        stroke_round_rect(rt, full_r, 7.0, theme.accent.with_alpha(0.32), 0.8);
+        draw_line(
+            rt,
+            snap_half(main_r.right),
+            btn_y + 5.0,
+            snap_half(main_r.right),
+            btn_y + btn_h - 5.0,
+            theme.accent.with_alpha(0.30),
+            1.0,
+        );
+        draw_play_icon(factories, rt, main_r.left + 13.0, btn_y + btn_h * 0.5, theme.accent);
+        draw_text(
+            rt,
+            &format!("专注 {quick_mins}m"),
+            &fonts.ui_small_center,
+            rect_f(main_r.left + 20.0, btn_y, main_w - 22.0, btn_h),
+            theme.accent,
+        );
+        draw_text(rt, "▾", &fonts.ui_micro_center, caret_r, theme.accent);
+
+        FOCUS_BTN_ANCHOR.with(|a| *a.borrow_mut() = Some(full_r));
+        hits.push(main_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(quick_mins)));
+        hits.push(caret_r, HitId::ToggleFocusPopover);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -619,6 +1032,7 @@ fn draw_period_kpi_strip(
     fonts: &DashFonts,
     theme: &Theme,
     r: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
     period: &PeriodSummary,
     deep_focus_min_secs: u32,
     redactor: &mut Redactor,
@@ -627,8 +1041,9 @@ fn draw_period_kpi_strip(
 ) {
     let deep_min_mins = deep_focus_min_secs.max(60).div_ceil(60);
     // Open-canvas borderless editorial typography (NO boxed card walls or vertical dividers)
+    let right_reserve = 160.0;
     let x0 = r.left + 2.0;
-    let col_step = (((r.right - r.left) - 130.0) / 3.0).clamp(170.0, 250.0);
+    let col_step = (((r.right - r.left) - right_reserve) / 3.0).clamp(155.0, 244.0);
     let x1 = x0 + col_step;
     let x2 = x1 + col_step;
 
@@ -638,16 +1053,17 @@ fn draw_period_kpi_strip(
 
     // Metric 1: Period Active Total
     let lbl1 = match period.scope {
-        PeriodScope::Week => "本周活跃",
-        PeriodScope::Month => "本月活跃",
-        PeriodScope::Day | PeriodScope::Custom => "周期活跃",
+        PeriodScope::Week => "该周活跃",
+        PeriodScope::Month => "该月活跃",
+        PeriodScope::Custom => "区间活跃",
+        PeriodScope::Day => "周期活跃",
     };
-    draw_text(rt, lbl1, &fonts.ui_small, rect_f(x0, lbl_y, col_step - 16.0, 16.0), theme.muted);
+    draw_text(rt, lbl1, &fonts.ui_small, rect_f(x0, lbl_y, col_step - 14.0, 16.0), theme.muted);
     draw_text(
         rt,
         &fmt_duration(period.active_secs),
         &fonts.mono_hero,
-        rect_f(x0, val_y, col_step - 16.0, 32.0),
+        rect_f(x0, val_y, col_step - 14.0, 32.0),
         if period.active_secs > 0 { theme.text } else { theme.muted },
     );
     let sub1 = if period.days_count > 0 {
@@ -655,28 +1071,38 @@ fn draw_period_kpi_strip(
     } else {
         "暂无记录".to_string()
     };
-    draw_text(rt, &sub1, &fonts.ui_small, rect_f(x0, sub_y, col_step - 16.0, 16.0), theme.sub);
+    draw_text(rt, &sub1, &fonts.ui_small, rect_f(x0, sub_y, col_step - 14.0, 16.0), theme.sub);
 
-    // Metric 2: Period Deep Focus (emerald)
-    draw_text(rt, "深度专注", &fonts.ui_small, rect_f(x1, lbl_y, col_step - 16.0, 16.0), theme.muted);
+    // Metric 2: Period Deep Focus (emerald + delta vs previous equivalent period)
+    draw_text(rt, "深度专注", &fonts.ui_small, rect_f(x1, lbl_y, col_step - 14.0, 16.0), theme.muted);
     draw_text(
         rt,
         &fmt_duration(period.deep_focus_secs),
         &fonts.mono_hero,
-        rect_f(x1, val_y, col_step - 16.0, 32.0),
+        rect_f(x1, val_y, col_step - 14.0, 32.0),
         if period.deep_focus_secs > 0 { theme.accent } else { theme.muted },
     );
     let deep_pct = pct_u8(period.deep_focus_secs, period.active_secs);
     let avg_deep = period.deep_focus_secs / period.active_days.max(1);
     let sub2 = if period.active_secs > 0 {
-        format!("占活跃 {}% · 日均 {}", deep_pct, fmt_duration(avg_deep))
+        if let Some(prev_deep) = period.prev_period_deep_secs {
+            let diff = period.deep_focus_secs as i64 - prev_deep as i64;
+            if diff == 0 {
+                format!("占活跃 {deep_pct}% · 持平上期")
+            } else {
+                let sign = if diff > 0 { "+" } else { "-" };
+                format!("占活跃 {deep_pct}% · 较上期 {sign}{}", fmt_duration(diff.unsigned_abs() as u32))
+            }
+        } else {
+            format!("占活跃 {}% · 日均 {}", deep_pct, fmt_duration(avg_deep))
+        }
     } else {
         format!("单段 ≥{deep_min_mins}m 计入深度")
     };
-    draw_text(rt, &sub2, &fonts.ui_small, rect_f(x1, sub_y, col_step - 16.0, 16.0), theme.sub);
+    draw_text(rt, &sub2, &fonts.ui_small, rect_f(x1, sub_y, col_step - 14.0, 16.0), theme.sub);
 
     // Metric 3: Longest Continuous Deep Block
-    let c3_w = (r.right - 120.0 - x2).max(140.0);
+    let c3_w = (r.right - right_reserve - x2).max(120.0);
     draw_text(rt, "最长连续", &fonts.ui_small, rect_f(x2, lbl_y, c3_w, 16.0), theme.muted);
     let (longest_secs, longest_sub) = match &period.longest_deep_block {
         Some(b) => {
@@ -709,7 +1135,7 @@ fn draw_period_kpi_strip(
     );
     draw_text(rt, &longest_sub, &fonts.mono_small, rect_f(x2, sub_y, c3_w, 16.0), theme.sub);
 
-    draw_hero_right_controls(factories, rt, fonts, theme, r, ui, hits);
+    draw_hero_right_controls(factories, rt, fonts, theme, r, snapshot, ui, hits);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -734,8 +1160,8 @@ fn draw_period_bars_card(
     let cw = r.right - r.left;
     let hy = r.top + 9.0;
     let title = match period.scope {
-        PeriodScope::Week => "本周每日专注分布",
-        PeriodScope::Month => "本月每日专注分布",
+        PeriodScope::Week => "该周每日专注分布",
+        PeriodScope::Month => "该月每日专注分布",
         PeriodScope::Day | PeriodScope::Custom => "每日专注分布",
     };
     draw_text(rt, title, &fonts.ui_section, rect_f(r.left + 16.0, hy, 130.0, 22.0), theme.text);
@@ -782,8 +1208,8 @@ fn draw_period_bars_card(
     if period.daily_bars.is_empty() || period.active_secs == 0 {
         draw_inset_well(rt, plot, 6.0, theme);
         let empty_msg = match period.scope {
-            PeriodScope::Week => "本周暂无活动记录",
-            PeriodScope::Month => "本月暂无活动记录",
+            PeriodScope::Week => "该周暂无活动记录",
+            PeriodScope::Month => "该月暂无活动记录",
             PeriodScope::Day | PeriodScope::Custom => "暂无活动记录",
         };
         draw_text(rt, empty_msg, &fonts.ui_small_center, plot, theme.muted);
@@ -982,12 +1408,15 @@ fn draw_ready_empty_card(
         .as_ref()
         .map(|l| l.tracking_paused)
         .unwrap_or(false);
-    let dot_col = if is_paused { theme.amber } else { theme.accent };
+    let connected = snapshot.live.as_ref().is_some_and(|l| l.date == snapshot.date);
+    let dot_col = if is_paused || !connected { theme.amber } else { theme.accent };
     fill_circle(rt, r.left + pad + 4.0, r.top + 22.0, 4.0, dot_col);
     draw_text(
         rt,
-        if is_paused {
-            "仪器已暂停"
+        if !connected {
+            "暂无后台采集状态"
+        } else if is_paused {
+            "已暂停记录"
         } else {
             "仪器就绪 · 无感记录中"
         },
@@ -1021,6 +1450,8 @@ fn draw_ready_empty_card(
         .as_ref()
         .and_then(|l| l.current_segment.as_ref())
     {
+        _ if !connected => "请检查 DayDial 托盘图标，确认后台正在运行".to_owned(),
+        _ if is_paused => "从托盘菜单恢复记录后，时间轴会继续更新".to_owned(),
         Some(seg) if !seg.name.is_empty() => {
             let shown = if privacy_mode {
                 redactor.app_display_name(&seg.name, seg.dom.as_deref())
@@ -1133,6 +1564,7 @@ fn draw_kpi_strip(
     fonts: &DashFonts,
     theme: &Theme,
     r: D2D_RECT_F,
+    snapshot: &DashboardSnapshot,
     day: &DaySummary,
     deep_focus_min_secs: u32,
     redactor: &mut Redactor,
@@ -1141,8 +1573,9 @@ fn draw_kpi_strip(
 ) {
     let deep_min_mins = deep_focus_min_secs.max(60).div_ceil(60);
     // Open-canvas editorial hero metrics (zero box walls, generous horizontal rhythm)
+    let right_reserve = 160.0;
     let x0 = r.left + 2.0;
-    let col_step = (((r.right - r.left) - 130.0) / 3.0).clamp(170.0, 250.0);
+    let col_step = (((r.right - r.left) - right_reserve) / 3.0).clamp(155.0, 244.0);
     let x1 = x0 + col_step;
     let x2 = x1 + col_step;
 
@@ -1151,18 +1584,18 @@ fn draw_kpi_strip(
     let sub_y = r.top + 53.0;
 
     // Metric 1: Active Time
-    draw_text(rt, "活跃时长", &fonts.ui_small, rect_f(x0, lbl_y, col_step - 16.0, 16.0), theme.muted);
+    draw_text(rt, "活跃时长", &fonts.ui_small, rect_f(x0, lbl_y, col_step - 14.0, 16.0), theme.muted);
     draw_text(
         rt,
         &fmt_duration(day.active_secs),
         &fonts.mono_hero,
-        rect_f(x0, val_y, col_step - 16.0, 32.0),
+        rect_f(x0, val_y, col_step - 14.0, 32.0),
         if day.active_secs > 0 { theme.text } else { theme.muted },
     );
     let sub1 = if let Some(delta) = day.prev_day_delta_secs {
         let abs_s = delta.unsigned_abs();
         let sign = if delta >= 0 { "+" } else { "-" };
-        format!("较昨日 {sign}{}", fmt_duration(abs_s))
+        format!("较前日 {sign}{}", fmt_duration(abs_s))
     } else if day.away_secs > 0 {
         format!("离开 {}", fmt_duration(day.away_secs))
     } else if day.active_secs > 0 {
@@ -1170,10 +1603,10 @@ fn draw_kpi_strip(
     } else {
         "暂无记录".to_string()
     };
-    draw_text(rt, &sub1, &fonts.ui_small, rect_f(x0, sub_y, col_step - 16.0, 16.0), theme.sub);
+    draw_text(rt, &sub1, &fonts.ui_small, rect_f(x0, sub_y, col_step - 14.0, 16.0), theme.sub);
 
-    // Metric 2: Deep Focus (Chronometer Emerald)
-    draw_text(rt, "深度专注", &fonts.ui_small, rect_f(x1, lbl_y, col_step - 16.0, 16.0), theme.muted);
+    // Metric 2: Deep Focus (Chronometer Emerald + vs yesterday delta)
+    draw_text(rt, "深度专注", &fonts.ui_small, rect_f(x1, lbl_y, col_step - 14.0, 16.0), theme.muted);
     let deep_val = if day.deep_focus_secs > 0 {
         fmt_duration(day.deep_focus_secs)
     } else {
@@ -1183,19 +1616,29 @@ fn draw_kpi_strip(
         rt,
         &deep_val,
         &fonts.mono_hero,
-        rect_f(x1, val_y, col_step - 16.0, 32.0),
+        rect_f(x1, val_y, col_step - 14.0, 32.0),
         if day.deep_focus_secs > 0 { theme.accent } else { theme.muted },
     );
     let deep_pct = pct_u8(day.deep_focus_secs, day.active_secs);
     let sub2 = if day.active_secs > 0 {
-        format!("占活跃 {}% · {} 段", deep_pct, day.deep_blocks.len())
+        if let Some(prev_deep) = day.prev_day_deep_secs {
+            let diff = day.deep_focus_secs as i64 - prev_deep as i64;
+            if diff == 0 {
+                format!("占活跃 {deep_pct}% · 持平前日")
+            } else {
+                let sign = if diff > 0 { "+" } else { "-" };
+                format!("占活跃 {deep_pct}% · 较前日 {sign}{}", fmt_duration(diff.unsigned_abs() as u32))
+            }
+        } else {
+            format!("占活跃 {}% · {} 段", deep_pct, day.deep_blocks.len())
+        }
     } else {
         format!("单段 ≥{deep_min_mins}m 计入深度")
     };
-    draw_text(rt, &sub2, &fonts.ui_small, rect_f(x1, sub_y, col_step - 16.0, 16.0), theme.sub);
+    draw_text(rt, &sub2, &fonts.ui_small, rect_f(x1, sub_y, col_step - 14.0, 16.0), theme.sub);
 
     // Metric 3: Longest Continuous Deep Block
-    let c3_w = (r.right - 120.0 - x2).max(140.0);
+    let c3_w = (r.right - right_reserve - x2).max(120.0);
     draw_text(rt, "最长连续", &fonts.ui_small, rect_f(x2, lbl_y, c3_w, 16.0), theme.muted);
     let (longest_secs, longest_sub) = match &day.longest_deep {
         Some(b) => {
@@ -1224,7 +1667,7 @@ fn draw_kpi_strip(
     );
     draw_text(rt, &longest_sub, &fonts.mono_small, rect_f(x2, sub_y, c3_w, 16.0), theme.sub);
 
-    draw_hero_right_controls(factories, rt, fonts, theme, r, ui, hits);
+    draw_hero_right_controls(factories, rt, fonts, theme, r, snapshot, ui, hits);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1421,19 +1864,6 @@ fn draw_timeline_ribbon(
             rect_f(track_r.left + 16.0, track_r.top + 4.0, tw - 32.0, track_h - 8.0),
             theme.sub,
         );
-
-        if !is_today {
-            let btn_w = 112.0;
-            let btn_r = rect_f(
-                r.left + (cw - btn_w) * 0.5,
-                track_r.bottom + 8.0,
-                btn_w,
-                24.0,
-            );
-            let btn_hov = ui.is_hovered(&btn_r);
-            draw_secondary_button(rt, fonts, theme, btn_r, "回到今日 (T)", btn_hov);
-            hits.push(btn_r, HitId::EmptyJumpToday);
-        }
         return (None, None);
     }
 
@@ -1489,7 +1919,9 @@ fn draw_timeline_ribbon(
     );
 
     // --- 3. Activity Segments ---
-    let active_scrubber_idx = ui.hovered_timeline_idx.or(ui.pinned_timeline_idx);
+    // Pinned block always takes priority over hover so moving the cursor toward pinned popover
+    // action buttons never steals focus to an adjacent segment.
+    let active_scrubber_idx = ui.pinned_timeline_idx.or(ui.hovered_timeline_idx);
     let mut overlay: Option<ScrubberOverlay> = None;
 
     for (idx, blk) in day.timeline.iter().enumerate() {
@@ -1548,7 +1980,10 @@ fn draw_timeline_ribbon(
 
         if active_scrubber_idx == Some(idx) {
             stroke_round_rect(rt, seg_r, 2.5, theme.text, 1.4);
-            let ax = if let Some((mx, my)) = ui.mouse_dip {
+            let is_pinned_blk = ui.pinned_timeline_idx == Some(idx);
+            let ax = if is_pinned_blk {
+                bx0 + bw_seg * 0.5
+            } else if let Some((mx, my)) = ui.mouse_dip {
                 if ui.hovered_timeline_idx == Some(idx) && hit_rect(&track_r, mx, my) {
                     mx.clamp(bx0, bx0 + bw_seg)
                 } else {
@@ -1562,7 +1997,8 @@ fn draw_timeline_ribbon(
                 anchor_x: ax,
                 crosshair_top: track_r.top - 2.0,
                 crosshair_bottom: seis_y + 9.0,
-                popover_y: track_r.bottom + 8.0,
+                track_top: track_r.top,
+                track_bottom: track_r.bottom,
             });
         }
 
@@ -1774,18 +2210,23 @@ fn draw_scrubber_overlay(
         .map(|n| redactor.note(n));
     let has_note = note_disp.is_some();
 
-    let box_w = 276.0_f32.min((body.right - body.left - 24.0).max(220.0));
+    let box_w = if is_pinned { 342.0_f32 } else { 276.0_f32 }
+        .min((body.right - body.left - 16.0).max(240.0));
     let box_h = 70.0
         + if has_note { 17.0 } else { 0.0 }
-        + if is_pinned { 27.0 } else { 0.0 };
-    let tx = if ov.anchor_x + 12.0 + box_w <= body.right - 8.0 {
-        ov.anchor_x + 12.0
+        + if is_pinned { 28.0 } else { 0.0 };
+
+    // Prefer laying out ABOVE the timeline track so we never occlude the Projects/Apps card
+    // headers or first rows beneath the ribbon.
+    let above_y = ov.track_top - box_h - 6.0;
+    let ty = if above_y >= body.top + 2.0 {
+        above_y
     } else {
-        (ov.anchor_x - box_w - 12.0).max(body.left + 8.0)
+        (ov.track_bottom + 8.0)
+            .clamp(body.top + 4.0, (body.bottom - box_h - 6.0).max(body.top + 4.0))
     };
-    let ty = ov
-        .popover_y
-        .clamp(body.top + 8.0, (body.bottom - box_h - 8.0).max(body.top + 8.0));
+    let tx = (ov.anchor_x - box_w * 0.5)
+        .clamp(body.left + 8.0, (body.right - box_w - 8.0).max(body.left + 8.0));
     let tr = rect_f(tx, ty, box_w, box_h);
 
     // Ambient shadow + opaque crisp T4 floating card (zero underlying text bleed-through)
@@ -1797,7 +2238,39 @@ fn draw_scrubber_overlay(
     );
     fill_round_rect(rt, tr, 8.0, theme.surface);
     fill_round_rect(rt, tr, 8.0, theme.tooltip_bg);
-    stroke_round_rect(rt, tr, 8.0, theme.border, 1.0);
+    stroke_round_rect(
+        rt,
+        tr,
+        8.0,
+        if is_pinned { theme.accent.with_alpha(0.45) } else { theme.border },
+        1.0,
+    );
+
+    // Hit-shield FIRST when pinned so clicks on whitespace inside the floating card never
+    // fall through to underlying timeline/KPI/card controls.
+    if is_pinned {
+        hits.push(tr, HitId::ScrubberShield);
+    }
+
+    // Close button on pinned popover
+    let close_reserve = if is_pinned {
+        let close_r = rect_f(tr.right - 24.0, tr.top + 7.0, 18.0, 18.0);
+        let close_hov = ui.is_hovered(&close_r);
+        if close_hov {
+            fill_round_rect(rt, close_r, 4.0, theme.hover);
+        }
+        draw_text(
+            rt,
+            "×",
+            &fonts.ui_small_center,
+            close_r,
+            if close_hov { theme.text } else { theme.muted },
+        );
+        hits.push(close_r, HitId::ScrubberClose);
+        22.0
+    } else {
+        0.0
+    };
 
     // Line 1: Time range + duration + semantic status badge
     let line1 = format!(
@@ -1821,7 +2294,7 @@ fn draw_scrubber_overlay(
         draw_pill_badge(
             rt,
             fonts,
-            rect_f(tr.right - 10.0 - bw, tr.top + 9.0, bw, 16.0),
+            rect_f(tr.right - 10.0 - close_reserve - bw, tr.top + 9.0, bw, 16.0),
             btxt,
             bg,
             fg,
@@ -1835,7 +2308,12 @@ fn draw_scrubber_overlay(
         rt,
         &line1,
         &fonts.ui_section,
-        rect_f(tr.left + 12.0, tr.top + 8.0, box_w - 24.0 - badge_reserve, 18.0),
+        rect_f(
+            tr.left + 12.0,
+            tr.top + 8.0,
+            (box_w - 24.0 - badge_reserve - close_reserve).max(90.0),
+            18.0,
+        ),
         theme.text,
     );
 
@@ -1920,27 +2398,47 @@ fn draw_scrubber_overlay(
         cur_y += 17.0;
     }
 
-    // Pinned Footer Actions: Per-Segment Category Override (`仅改此段 ▾`) + Text Note (`+ 备注` / `编辑备注`)
+    // Pinned Footer Actions: Per-Segment Category (`改分类 ▾`), Project (`改项目 ▾`), Manual Edit/Undo, Note
     if is_pinned {
         draw_h_divider(rt, tr.left + 10.0, tr.right - 10.0, cur_y + 1.0, theme.border.with_alpha(0.75));
         let fy = cur_y + 5.0;
-        let seg_cat_r = rect_f(tr.left + 10.0, fy, 88.0, 19.0);
+
+        let mut fx = tr.left + 8.0;
+        let seg_cat_r = rect_f(fx, fy, 68.0, 20.0);
         let seg_cat_hov = ui.is_hovered(&seg_cat_r);
         if seg_cat_hov {
             fill_round_rect(rt, seg_cat_r, 4.0, theme.hover);
         }
         draw_text(
             rt,
-            "仅改此段分类 ▾",
+            "仅改分类 ▾",
             &fonts.ui_micro_center,
             seg_cat_r,
             if seg_cat_hov { theme.text } else { theme.sub },
         );
         POPOVER_SEG_CAT_ANCHOR.with(|a| *a.borrow_mut() = Some(seg_cat_r));
         hits.push(seg_cat_r, HitId::TodayPopoverSegmentCat);
+        fx = seg_cat_r.right + 3.0;
 
-        let note_lbl = if has_note { "编辑备注" } else { "+ 添加备注" };
-        let note_r = rect_f(tr.right - 10.0 - 72.0, fy, 72.0, 19.0);
+        let seg_proj_r = rect_f(fx, fy, 58.0, 20.0);
+        let seg_proj_hov = ui.is_hovered(&seg_proj_r);
+        if seg_proj_hov {
+            fill_round_rect(rt, seg_proj_r, 4.0, theme.hover);
+        }
+        draw_text(
+            rt,
+            "改项目 ▾",
+            &fonts.ui_micro_center,
+            seg_proj_r,
+            if seg_proj_hov { theme.text } else { theme.sub },
+        );
+        POPOVER_SEG_PROJ_ANCHOR.with(|a| *a.borrow_mut() = Some(seg_proj_r));
+        hits.push(seg_proj_r, HitId::TodayPopoverSegmentProject);
+        fx = seg_proj_r.right + 3.0;
+
+        let note_lbl = if has_note { "改备注" } else { "+ 备注" };
+        let note_w = 48.0;
+        let note_r = rect_f(tr.right - 8.0 - note_w, fy, note_w, 20.0);
         let note_hov = ui.is_hovered(&note_r);
         if note_hov {
             fill_round_rect(rt, note_r, 4.0, theme.accent_soft);
@@ -1953,6 +2451,41 @@ fn draw_scrubber_overlay(
             if note_hov { theme.accent } else { theme.sub },
         );
         hits.push(note_r, HitId::TodayPopoverSegmentNote);
+
+        if blk.is_manual && !redactor.is_enabled() {
+            let edit_r = rect_f(fx, fy, 36.0, 20.0);
+            if edit_r.right + 44.0 <= note_r.left {
+                let edit_hov = ui.is_hovered(&edit_r);
+                if edit_hov {
+                    fill_round_rect(rt, edit_r, 4.0, theme.accent_soft);
+                }
+                draw_text(
+                    rt,
+                    "编辑",
+                    &fonts.ui_micro_center,
+                    edit_r,
+                    if edit_hov { theme.accent } else { theme.sub },
+                );
+                hits.push(edit_r, HitId::EditOffline);
+                fx = edit_r.right + 3.0;
+            }
+
+            let pending = ui.pending_offline_undo == Some((blk.start_unix, blk.end_unix));
+            let undo_w: f32 = if pending { 54.0 } else { 40.0 };
+            let undo = rect_f(fx, fy, undo_w.min((note_r.left - 3.0 - fx).max(34.0)), 20.0);
+            let undo_hov = ui.is_hovered(&undo);
+            if undo_hov || pending {
+                fill_round_rect(rt, undo, 4.0, theme.danger_soft);
+            }
+            draw_text(
+                rt,
+                if pending { "确认撤销" } else { "撤销" },
+                &fonts.ui_micro_center,
+                undo,
+                if pending || undo_hov { theme.danger } else { theme.sub },
+            );
+            hits.push(undo, HitId::UndoOffline);
+        }
     }
 }
 
@@ -1980,8 +2513,9 @@ pub fn render_offline_log_modal(
     let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.50 } else { 0.22 });
     fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
 
-    let card_w = (width_dip - 64.0).clamp(390.0, 464.0);
-    let card_h = 278.0;
+    let is_edit = ui.offline_log_edit_orig.is_some();
+    let card_w = (width_dip - 64.0).clamp(414.0, 492.0);
+    let card_h = 304.0;
     let cx = ((width_dip - card_w) * 0.5).floor();
     let cy = ((height_dip - card_h) * 0.40).max(40.0).floor();
     let card = rect_f(cx, cy, card_w, card_h);
@@ -2000,7 +2534,7 @@ pub fn render_offline_log_modal(
     // Header
     draw_text(
         rt,
-        "补录离线活动",
+        if is_edit { "编辑离线活动" } else { "补录离线活动" },
         &fonts.ui_section,
         rect_f(card.left + pad, card.top + 14.0, 120.0, 22.0),
         theme.text,
@@ -2075,41 +2609,53 @@ pub fn render_offline_log_modal(
         draw_text(rt, &ui.offline_log_title, &fonts.ui_reg, edit_r, theme.text);
     }
 
-    // Row 3: Start / End Time Steppers (`-15` HH:MM `+15`  –  `-15` HH:MM `+15`) + Quick Durations
-    let ty = card.top + 122.0;
+    // Row 3: Fine Start / End Time Steppers (`-15` `-5` HH:MM `+5` `+15`  –  `-15` `-5` HH:MM `+5` `+15`)
+    let ty = card.top + 120.0;
     let step_btn = |rt: &ID2D1RenderTarget, r: D2D_RECT_F, txt: &str, hov: bool| {
         fill_round_rect(rt, r, 5.0, if hov { theme.hover } else { theme.surface_subtle });
         stroke_round_rect(rt, r, 5.0, theme.border, 0.8);
-        draw_text(rt, txt, &fonts.mono_small_center, r, if hov { theme.text } else { theme.sub });
+        draw_text(rt, txt, &fonts.ui_micro_center, r, if hov { theme.text } else { theme.sub });
     };
-    let s_minus = rect_f(card.left + pad, ty, 24.0, 24.0);
-    let s_txt = rect_f(s_minus.right + 2.0, ty, 46.0, 24.0);
-    let s_plus = rect_f(s_txt.right + 2.0, ty, 24.0, 24.0);
-    let dash_r = rect_f(s_plus.right + 2.0, ty, 14.0, 24.0);
-    let e_minus = rect_f(dash_r.right + 2.0, ty, 24.0, 24.0);
-    let e_txt = rect_f(e_minus.right + 2.0, ty, 46.0, 24.0);
-    let e_plus = rect_f(e_txt.right + 2.0, ty, 24.0, 24.0);
+    let s_m15 = rect_f(card.left + pad, ty, 30.0, 24.0);
+    let s_m5 = rect_f(s_m15.right + 2.0, ty, 24.0, 24.0);
+    let s_txt = rect_f(s_m5.right + 2.0, ty, 44.0, 24.0);
+    let s_p5 = rect_f(s_txt.right + 2.0, ty, 24.0, 24.0);
+    let s_p15 = rect_f(s_p5.right + 2.0, ty, 30.0, 24.0);
+    let dash_r = rect_f(s_p15.right + 2.0, ty, 12.0, 24.0);
+    let e_m15 = rect_f(dash_r.right + 2.0, ty, 30.0, 24.0);
+    let e_m5 = rect_f(e_m15.right + 2.0, ty, 24.0, 24.0);
+    let e_txt = rect_f(e_m5.right + 2.0, ty, 44.0, 24.0);
+    let e_p5 = rect_f(e_txt.right + 2.0, ty, 24.0, 24.0);
+    let e_p15 = rect_f(e_p5.right + 2.0, ty, 30.0, 24.0);
 
-    step_btn(rt, s_minus, "-", ui.is_hovered(&s_minus));
+    step_btn(rt, s_m15, "-15", ui.is_hovered(&s_m15));
+    step_btn(rt, s_m5, "-5", ui.is_hovered(&s_m5));
     draw_text(rt, &fmt_sod_hhmm(ui.offline_log_start_sod), &fonts.mono_small_center, s_txt, theme.text);
-    step_btn(rt, s_plus, "+", ui.is_hovered(&s_plus));
+    step_btn(rt, s_p5, "+5", ui.is_hovered(&s_p5));
+    step_btn(rt, s_p15, "+15", ui.is_hovered(&s_p15));
     draw_text(rt, "–", &fonts.mono_small_center, dash_r, theme.muted);
-    step_btn(rt, e_minus, "-", ui.is_hovered(&e_minus));
+    step_btn(rt, e_m15, "-15", ui.is_hovered(&e_m15));
+    step_btn(rt, e_m5, "-5", ui.is_hovered(&e_m5));
     draw_text(rt, &fmt_sod_hhmm(ui.offline_log_end_sod), &fonts.mono_small_center, e_txt, theme.text);
-    step_btn(rt, e_plus, "+", ui.is_hovered(&e_plus));
+    step_btn(rt, e_p5, "+5", ui.is_hovered(&e_p5));
+    step_btn(rt, e_p15, "+15", ui.is_hovered(&e_p15));
 
-    hits.push(s_minus, HitId::OfflineLogStartDelta(-15));
-    hits.push(s_plus, HitId::OfflineLogStartDelta(15));
-    hits.push(e_minus, HitId::OfflineLogEndDelta(-15));
-    hits.push(e_plus, HitId::OfflineLogEndDelta(15));
+    hits.push(s_m15, HitId::OfflineLogStartDelta(-15));
+    hits.push(s_m5, HitId::OfflineLogStartDelta(-5));
+    hits.push(s_p5, HitId::OfflineLogStartDelta(5));
+    hits.push(s_p15, HitId::OfflineLogStartDelta(15));
+    hits.push(e_m15, HitId::OfflineLogEndDelta(-15));
+    hits.push(e_m5, HitId::OfflineLogEndDelta(-5));
+    hits.push(e_p5, HitId::OfflineLogEndDelta(5));
+    hits.push(e_p15, HitId::OfflineLogEndDelta(15));
 
+    // Row 3b: Quick Duration Chips (`15m | 30m | 45m | 60m`)
     let cur_dur = ui.offline_log_end_sod.saturating_sub(ui.offline_log_start_sod);
-    let mut dx = e_plus.right + 12.0;
-    for mins in [15u32, 30, 60] {
-        let dr = rect_f(dx, ty + 1.0, 36.0, 22.0);
-        if dr.right > card.right - pad {
-            break;
-        }
+    let dur_y = card.top + 150.0;
+    draw_text(rt, "快速时长", &fonts.ui_micro, rect_f(card.left + pad, dur_y + 1.0, 52.0, 20.0), theme.muted);
+    let mut dx = card.left + pad + 56.0;
+    for mins in [15u32, 30, 45, 60] {
+        let dr = rect_f(dx, dur_y, 38.0, 22.0);
         let act = cur_dur == mins * 60;
         let hov = ui.is_hovered(&dr);
         draw_pill_badge(
@@ -2122,17 +2668,17 @@ pub fn render_offline_log_modal(
             Some(if act { theme.accent.with_alpha(0.55) } else { theme.border }),
         );
         hits.push(dr, HitId::OfflineLogDur(mins));
-        dx += 40.0;
+        dx += 44.0;
     }
 
     // Row 4: Category & Project Pills
-    let cy4 = card.top + 162.0;
+    let cy4 = card.top + 184.0;
     draw_text(rt, "分类", &fonts.ui_micro, rect_f(card.left + pad, cy4 + 1.0, 30.0, 22.0), theme.muted);
     let cdef = resolve_category(&snapshot.rules, ui.offline_log_cat, ui.offline_log_cat_id.as_deref());
     let c_col = theme.palette_color(&cdef.color_key);
     let c_soft = theme.palette_soft(&cdef.color_key);
     let c_fg = theme.palette_text(&cdef.color_key);
-    let cat_r = rect_f(card.left + pad + 34.0, cy4, 112.0, 24.0);
+    let cat_r = rect_f(card.left + pad + 34.0, cy4, 118.0, 24.0);
     draw_pill_badge(
         rt,
         fonts,
@@ -2153,7 +2699,7 @@ pub fn render_offline_log_modal(
     } else {
         "未关联项目 ▾".to_string()
     };
-    let proj_r = rect_f(proj_lbl_x + 34.0, cy4, (card.right - pad - (proj_lbl_x + 34.0)).max(96.0), 24.0);
+    let proj_r = rect_f(proj_lbl_x + 34.0, cy4, (card.right - pad - (proj_lbl_x + 34.0)).max(110.0), 24.0);
     let proj_hov = ui.is_hovered(&proj_r);
     draw_pill_badge(
         rt,
@@ -2164,22 +2710,38 @@ pub fn render_offline_log_modal(
         if has_proj { theme.accent } else { theme.sub },
         Some(if has_proj { theme.accent.with_alpha(0.50) } else { theme.border }),
     );
+    OFFLINE_PROJ_ANCHOR.with(|a| *a.borrow_mut() = Some(proj_r));
     hits.push(proj_r, HitId::OfflineLogCycleProject);
 
-    // Hint + Footer CTA
+    let overlaps = overlaps_recording(snapshot, ui);
+    let hint = if overlaps {
+        format!("时长 {} · 与已有活动重叠，保存将覆盖该时段的统计，可撤销", fmt_duration(cur_dur))
+    } else if is_edit {
+        format!("时长 {} · 保存后原离线补录段将被替换为新内容", fmt_duration(cur_dur))
+    } else {
+        format!("时长 {} · 保存后可在时间轴中点选编辑或撤销", fmt_duration(cur_dur))
+    };
     draw_text(
         rt,
-        &format!("时长 {} · 追加写入 annotations/，原采集日志保持只读", fmt_duration(cur_dur)),
+        &hint,
         &fonts.ui_micro,
-        rect_f(card.left + pad, card.top + 198.0, card_w - pad * 2.0, 18.0),
-        theme.muted,
+        rect_f(card.left + pad, card.top + 220.0, card_w - pad * 2.0, 18.0),
+        if overlaps { theme.amber_text } else { theme.muted },
     );
     draw_h_divider(rt, card.left + 1.0, card.right - 1.0, card.bottom - 50.0, theme.border);
 
     let save_r = rect_f(card.right - pad - 92.0, card.bottom - 38.0, 92.0, 28.0);
     let cancel_r = rect_f(save_r.left - 8.0 - 60.0, card.bottom - 38.0, 60.0, 28.0);
     draw_secondary_button(rt, fonts, theme, cancel_r, "取消", ui.is_hovered(&cancel_r));
-    draw_primary_button(rt, fonts, theme, save_r, "保存补录", ui.is_hovered(&save_r));
+    let confirmed = ui.pending_overlap == Some((ui.offline_log_start_sod as i64, ui.offline_log_end_sod as i64));
+    let save_text = if overlaps && confirmed {
+        "确认覆盖"
+    } else if is_edit {
+        "保存修改"
+    } else {
+        "保存补录"
+    };
+    draw_primary_button(rt, fonts, theme, save_r, save_text, ui.is_hovered(&save_r));
     hits.push(cancel_r, HitId::OfflineLogCancel);
     hits.push(save_r, HitId::OfflineLogSave);
 }
@@ -2300,6 +2862,355 @@ pub fn render_segment_note_modal(
         draw_primary_button(rt, fonts, theme, save_r, "保存备注", ui.is_hovered(&save_r));
         hits.push(cancel_r, HitId::SegmentNoteCancel);
         hits.push(save_r, HitId::SegmentNoteSave);
+    }
+}
+
+/// Anchored popover for starting custom-duration focus sprints, breaks, or controlling an active timer.
+#[allow(clippy::too_many_arguments)]
+pub fn render_focus_launcher_popover(
+    _factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    width_dip: f32,
+    height_dip: f32,
+    snapshot: &DashboardSnapshot,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let active = active_daemon_timer(snapshot);
+    let card_w = 236.0;
+    let card_h = if active.is_some() { 196.0 } else { 154.0 };
+    let anchor = FOCUS_BTN_ANCHOR
+        .with(|a| *a.borrow())
+        .unwrap_or_else(|| rect_f(width_dip - card_w - 20.0, 108.0, 112.0, 28.0));
+    let cx = (anchor.right - card_w).clamp(12.0, (width_dip - card_w - 12.0).max(12.0));
+    let cy = (anchor.bottom + 6.0).clamp(48.0, (height_dip - card_h - 12.0).max(48.0));
+    let card = rect_f(cx, cy, card_w, card_h);
+    ui.focus_popover_bounds = Some(card);
+
+    fill_round_rect(
+        rt,
+        rect_f(cx + 2.0, cy + 6.0, card_w, card_h),
+        10.0,
+        ColorF::rgba(0, 0, 0, 0.30 * theme.shadow_alpha),
+    );
+    fill_round_rect(rt, card, 10.0, theme.surface);
+    stroke_round_rect(rt, card, 10.0, theme.border, 1.0);
+
+    let pad = 12.0;
+    let mut y = card.top + 10.0;
+    draw_text(
+        rt,
+        "专注倒计时",
+        &fonts.ui_reg_semi,
+        rect_f(card.left + pad, y, 120.0, 18.0),
+        theme.text,
+    );
+    let fs = &snapshot.day.focus_sessions;
+    if fs.completed_rounds > 0 {
+        draw_text(
+            rt,
+            &format!("今日 {} 轮", fs.completed_rounds),
+            &fonts.mono_small_right,
+            rect_f(card.right - pad - 80.0, y + 1.0, 80.0, 16.0),
+            theme.accent,
+        );
+    }
+    y += 26.0;
+
+    if let Some((phase, rem_secs, _tot, dist)) = active {
+        let status_txt = match phase {
+            FocusTimerPhase::Focusing => format!("专注中 · {} · 分心 {} 次", fmt_countdown_mmss(rem_secs), dist),
+            FocusTimerPhase::Paused => format!("已暂停 · 剩余 {}", fmt_countdown_mmss(rem_secs)),
+            FocusTimerPhase::Breaking => format!("休息中 · 剩余 {}", fmt_countdown_mmss(rem_secs)),
+            FocusTimerPhase::FocusDone => format!("本轮完成 · 分心 {} 次", dist),
+            FocusTimerPhase::Idle => String::new(),
+        };
+        let box_r = rect_f(card.left + pad, y, card_w - pad * 2.0, 38.0);
+        fill_round_rect(
+            rt,
+            box_r,
+            6.0,
+            if phase == FocusTimerPhase::Paused { theme.amber_soft } else { theme.accent_soft },
+        );
+        draw_text(
+            rt,
+            &status_txt,
+            &fonts.mono_small,
+            rect_f(box_r.left + 8.0, box_r.top + 3.0, box_r.right - box_r.left - 16.0, 14.0),
+            if phase == FocusTimerPhase::Paused { theme.amber_text } else { theme.accent },
+        );
+        let btn_y = box_r.top + 18.0;
+        let b1 = rect_f(box_r.left + 6.0, btn_y, 58.0, 17.0);
+        let b2 = rect_f(b1.right + 4.0, btn_y, 58.0, 17.0);
+        let b3 = rect_f(box_r.right - 50.0, btn_y, 44.0, 17.0);
+        let (b1_lbl, b1_cmd) = match phase {
+            FocusTimerPhase::Focusing => ("暂停", FocusTimerIpcCmd::TogglePause),
+            FocusTimerPhase::Paused => ("继续", FocusTimerIpcCmd::TogglePause),
+            FocusTimerPhase::FocusDone => ("休息 5m", FocusTimerIpcCmd::StartBreak(5)),
+            FocusTimerPhase::Breaking | FocusTimerPhase::Idle => ("重开 25m", FocusTimerIpcCmd::StartFocus(25)),
+        };
+        draw_secondary_button(rt, fonts, theme, b1, b1_lbl, ui.is_hovered(&b1));
+        hits.push(b1, HitId::FocusTimerCmd(b1_cmd));
+        draw_secondary_button(rt, fonts, theme, b2, "+5 分钟", ui.is_hovered(&b2));
+        hits.push(b2, HitId::FocusTimerCmd(FocusTimerIpcCmd::ExtendFocus(5)));
+        draw_secondary_button(rt, fonts, theme, b3, "结束", ui.is_hovered(&b3));
+        hits.push(b3, HitId::FocusTimerCmd(FocusTimerIpcCmd::Stop));
+        y = box_r.bottom + 8.0;
+    }
+
+    // Preset row: 25m / 45m / 60m
+    let btn_w = ((card_w - pad * 2.0 - 12.0) / 3.0).floor();
+    let mut px = card.left + pad;
+    for mins in [25u32, 45, 60] {
+        let br = rect_f(px, y, btn_w, 26.0);
+        draw_secondary_button(rt, fonts, theme, br, &format!("{mins} 分钟"), ui.is_hovered(&br));
+        hits.push(br, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(mins)));
+        px += btn_w + 6.0;
+    }
+    y += 34.0;
+
+    // Custom duration stepper: `-5` [35m] `+5` [开始]
+    draw_text(rt, "自定义", &fonts.ui_micro, rect_f(card.left + pad, y + 3.0, 38.0, 20.0), theme.muted);
+    let m_r = rect_f(card.left + pad + 40.0, y, 26.0, 24.0);
+    let val_r = rect_f(m_r.right + 3.0, y, 42.0, 24.0);
+    let p_r = rect_f(val_r.right + 3.0, y, 26.0, 24.0);
+    let go_r = rect_f(p_r.right + 6.0, y, (card.right - pad - (p_r.right + 6.0)).max(44.0), 24.0);
+    draw_secondary_button(rt, fonts, theme, m_r, "-5", ui.is_hovered(&m_r));
+    draw_text(rt, &format!("{}m", ui.focus_custom_mins), &fonts.mono_small_center, val_r, theme.text);
+    draw_secondary_button(rt, fonts, theme, p_r, "+5", ui.is_hovered(&p_r));
+    draw_primary_button(rt, fonts, theme, go_r, "开始", ui.is_hovered(&go_r));
+    hits.push(m_r, HitId::FocusCustomMinsDelta(-5));
+    hits.push(p_r, HitId::FocusCustomMinsDelta(5));
+    hits.push(go_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(ui.focus_custom_mins)));
+    y += 32.0;
+
+    // Quick break row
+    let brk_r = rect_f(card.left + pad, y, card_w - pad * 2.0, 24.0);
+    draw_secondary_button(rt, fonts, theme, brk_r, "发起 5 分钟短暂休息", ui.is_hovered(&brk_r));
+    hits.push(brk_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartBreak(5)));
+}
+
+/// Modal drawer showing multi-day per-project trend, app shares, and historical notes (`ProjectDossier`).
+/// Under Privacy Mode (`P`), all project names, browser site suffixes, and notes are scrubbed via
+/// `Redactor::redact_project_dossier`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_project_dossier_modal(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    width_dip: f32,
+    height_dip: f32,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let Some(ref raw_dossier) = ui.dossier_data else {
+        return;
+    };
+    let mut redactor = make_seeded_redactor(snapshot, PeriodScope::Day, privacy_mode);
+    let dossier = redactor.redact_project_dossier(raw_dossier);
+
+    let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.52 } else { 0.24 });
+    fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
+
+    let card_w = (width_dip - 64.0).clamp(540.0, 720.0);
+    let card_h = (height_dip - 56.0).clamp(390.0, 520.0);
+    let cx = ((width_dip - card_w) * 0.5).floor();
+    let cy = ((height_dip - card_h) * 0.5).floor();
+    let card = rect_f(cx, cy, card_w, card_h);
+    ui.dossier_card_bounds = Some(card);
+
+    fill_round_rect(
+        rt,
+        rect_f(cx + 3.0, cy + 8.0, card_w, card_h),
+        12.0,
+        ColorF::rgba(0, 0, 0, 0.34 * theme.shadow_alpha),
+    );
+    fill_round_rect(rt, card, 12.0, theme.surface);
+    stroke_round_rect(rt, card, 12.0, theme.border, 1.0);
+
+    let pad = 20.0;
+    // Header: Project Name + Sensitive Lock Pill + Window Days Toggle (`14天 | 30天 | 90天`) + Close
+    let close_r = rect_f(card.right - pad - 24.0, card.top + 14.0, 24.0, 24.0);
+    let close_hov = ui.is_hovered(&close_r);
+    if close_hov {
+        fill_round_rect(rt, close_r, 6.0, theme.hover);
+    }
+    draw_text(rt, "×", &fonts.ui_section, rect_f(close_r.left + 6.0, close_r.top + 1.0, 14.0, 20.0), theme.sub);
+    hits.push(close_r, HitId::DossierClose);
+
+    let mut wx = close_r.left - 8.0;
+    for days in [90u32, 30, 14] {
+        let wr = rect_f(wx - 44.0, card.top + 15.0, 44.0, 22.0);
+        let act = ui.dossier_window_days == days;
+        let hov = ui.is_hovered(&wr);
+        draw_pill_badge(
+            rt,
+            fonts,
+            wr,
+            &format!("{days}天"),
+            if act { theme.accent_soft } else if hov { theme.hover } else { theme.surface_subtle },
+            if act { theme.accent } else { theme.sub },
+            Some(if act { theme.accent.with_alpha(0.55) } else { theme.border }),
+        );
+        hits.push(wr, HitId::DossierWindowDays(days));
+        wx = wr.left - 5.0;
+    }
+
+    let title_max_w = (wx - 12.0 - (card.left + pad)).max(120.0);
+    let title_txt = format!("{} · 投入档案", dossier.project_name);
+    let title_w = factories.measure_text_width(&title_txt, &fonts.ui_brand).min(title_max_w);
+    draw_text(
+        rt,
+        &title_txt,
+        &fonts.ui_brand,
+        rect_f(card.left + pad, card.top + 13.0, title_w + 4.0, 24.0),
+        theme.text,
+    );
+    if dossier.sensitive && card.left + pad + title_w + 136.0 < wx {
+        draw_pill_badge(
+            rt,
+            fonts,
+            rect_f(card.left + pad + title_w + 10.0, card.top + 16.0, 122.0, 18.0),
+            "敏感 · 导出自动匿名",
+            theme.amber_soft,
+            theme.amber_text,
+            Some(theme.amber.with_alpha(0.45)),
+        );
+    }
+    draw_text(
+        rt,
+        &format!("{} 至 {} · 近 {} 天汇总", dossier.start_date, dossier.end_date, dossier.window_days),
+        &fonts.mono_small,
+        rect_f(card.left + pad, card.top + 38.0, card_w - pad * 2.0, 16.0),
+        theme.muted,
+    );
+    draw_h_divider(rt, card.left + 1.0, card.right - 1.0, card.top + 60.0, theme.border);
+
+    // KPI Summary Strip (4 open metrics)
+    let kpi_y = card.top + 70.0;
+    let col_w = ((card_w - pad * 2.0) / 4.0).floor();
+    let deep_pct = pct_u8(dossier.deep_secs, dossier.total_secs);
+    let metrics = [
+        ("累计投入", fmt_duration(dossier.total_secs), theme.text),
+        ("深度专注", format!("{} ({deep_pct}%)", fmt_duration(dossier.deep_secs)), theme.accent),
+        ("活跃天数", format!("{} / {} 天", dossier.active_days, dossier.window_days), theme.text),
+        ("活跃日均", fmt_duration(dossier.avg_active_day_secs), theme.text),
+    ];
+    for (i, (lbl, val, col)) in metrics.iter().enumerate() {
+        let mx = card.left + pad + i as f32 * col_w;
+        draw_text(rt, lbl, &fonts.ui_micro, rect_f(mx, kpi_y, col_w - 8.0, 14.0), theme.muted);
+        draw_text(rt, val, &fonts.mono_med, rect_f(mx, kpi_y + 16.0, col_w - 8.0, 22.0), *col);
+    }
+
+    // Daily Trend Bar Chart
+    let chart_top = kpi_y + 46.0;
+    let chart_h = 84.0;
+    let chart_r = rect_f(card.left + pad, chart_top, card_w - pad * 2.0, chart_h);
+    draw_inset_well(rt, chart_r, 8.0, theme);
+    if dossier.daily_series.is_empty() || dossier.total_secs == 0 {
+        draw_text(rt, "该窗口内暂无投入记录", &fonts.ui_small_center, chart_r, theme.muted);
+    } else {
+        let max_s = dossier.daily_series.iter().map(|d| d.total_secs).max().unwrap_or(1).max(1) as f32;
+        let plot = rect_f(chart_r.left + 12.0, chart_r.top + 10.0, chart_r.right - chart_r.left - 24.0, chart_h - 28.0);
+        let n = dossier.daily_series.len().max(1);
+        let slot_w = (plot.right - plot.left) / n as f32;
+        let bar_w = (slot_w * 0.65).clamp(2.5, 16.0);
+        for (idx, pt) in dossier.daily_series.iter().enumerate() {
+            let bx = plot.left + idx as f32 * slot_w + (slot_w - bar_w) * 0.5;
+            let th = (pt.total_secs as f32 / max_s * (plot.bottom - plot.top)).min(plot.bottom - plot.top);
+            let dh = (pt.deep_secs as f32 / max_s * (plot.bottom - plot.top)).min(th);
+            if th >= 1.0 {
+                fill_round_rect(rt, rect_f(bx, plot.bottom - th, bar_w, th), 1.5, theme.cat_engineering.with_alpha(0.35));
+            }
+            if dh >= 1.0 {
+                fill_round_rect(rt, rect_f(bx, plot.bottom - dh, bar_w, dh), 1.5, theme.accent);
+            }
+            if idx == 0 || idx + 1 == n || idx == n / 2 {
+                let md = pt.date.get(5..).unwrap_or(&pt.date);
+                draw_text(rt, md, &fonts.mono_small_center, rect_f(bx - 16.0, plot.bottom + 3.0, 36.0, 12.0), theme.muted);
+            }
+        }
+    }
+
+    // Bottom 2 Columns: Left = App Breakdown Shares | Right = Scrollable Recent Notes
+    let body_top = chart_r.bottom + 14.0;
+    let body_h = (card.bottom - pad - body_top).max(110.0);
+    let col_gap = 16.0;
+    let left_w = ((card_w - pad * 2.0 - col_gap) * 0.48).floor();
+    let right_w = card_w - pad * 2.0 - col_gap - left_w;
+    let apps_r = rect_f(card.left + pad, body_top, left_w, body_h);
+    let notes_r = rect_f(apps_r.right + col_gap, body_top, right_w, body_h);
+
+    draw_text(rt, "主要使用软件", &fonts.ui_reg_semi, rect_f(apps_r.left, apps_r.top, left_w, 18.0), theme.text);
+    let mut ay = apps_r.top + 24.0;
+    if dossier.apps.is_empty() {
+        draw_text(rt, "暂无软件分布", &fonts.ui_small, rect_f(apps_r.left, ay, left_w, 20.0), theme.muted);
+    } else {
+        for app in dossier.apps.iter().take(6) {
+            if ay + 24.0 > apps_r.bottom {
+                break;
+            }
+            draw_text(rt, &app.display_name, &fonts.ui_small, rect_f(apps_r.left, ay, left_w - 86.0, 16.0), theme.text);
+            draw_text(
+                rt,
+                &format!("{} ({}%)", fmt_duration(app.total_secs), app.share_pct),
+                &fonts.mono_small_right,
+                rect_f(apps_r.right - 84.0, ay, 84.0, 16.0),
+                theme.sub,
+            );
+            let frac = (app.share_pct as f32 / 100.0).clamp(0.02, 1.0);
+            fill_round_rect(rt, rect_f(apps_r.left, ay + 18.0, left_w, 3.5), 1.75, theme.grid);
+            fill_round_rect(rt, rect_f(apps_r.left, ay + 18.0, left_w * frac, 3.5), 1.75, theme.accent);
+            ay += 27.0;
+        }
+    }
+
+    draw_text(
+        rt,
+        &format!("历史备注 ({})", dossier.recent_notes.len()),
+        &fonts.ui_reg_semi,
+        rect_f(notes_r.left, notes_r.top, right_w, 18.0),
+        theme.text,
+    );
+    let notes_vp = rect_f(notes_r.left, notes_r.top + 24.0, right_w, (body_h - 24.0).max(40.0));
+    if dossier.recent_notes.is_empty() {
+        draw_inset_well(rt, notes_vp, 7.0, theme);
+        draw_text(rt, "暂无时段备注 · 可在时间轴点选片段添加", &fonts.ui_micro_center, notes_vp, theme.muted);
+    } else {
+        let item_h = 38.0;
+        let content_h = dossier.recent_notes.len() as f32 * item_h;
+        let view_h = notes_vp.bottom - notes_vp.top;
+        ui.dossier_scroll = ui.dossier_scroll.clamp(0.0, (content_h - view_h).max(0.0));
+        push_clip(rt, notes_vp);
+        for (i, n) in dossier.recent_notes.iter().enumerate() {
+            let ny = notes_vp.top + i as f32 * item_h - ui.dossier_scroll;
+            if ny + item_h < notes_vp.top || ny > notes_vp.bottom {
+                continue;
+            }
+            let nr = rect_f(notes_vp.left, ny, right_w - 8.0, item_h - 4.0);
+            fill_round_rect(rt, nr, 6.0, theme.surface_subtle);
+            draw_text(
+                rt,
+                &format!("{} · {}", n.date, fmt_sod_range(n.start_sod, n.end_sod)),
+                &fonts.mono_small,
+                rect_f(nr.left + 8.0, nr.top + 3.0, nr.right - nr.left - 16.0, 14.0),
+                theme.muted,
+            );
+            draw_text(
+                rt,
+                &n.note,
+                &fonts.ui_micro,
+                rect_f(nr.left + 8.0, nr.top + 17.0, nr.right - nr.left - 16.0, 15.0),
+                theme.text,
+            );
+        }
+        pop_clip(rt);
+        draw_scrollbar(rt, rect_f(notes_vp.right - 5.0, notes_vp.top, 5.0, view_h), content_h, view_h, ui.dossier_scroll, theme);
     }
 }
 
@@ -2428,26 +3339,51 @@ fn draw_projects_card(
         let dur_str = fmt_duration(proj.total_secs);
         let pct_str = format!("{}%", proj.share_pct);
 
-        let pct_w = 32.0;
-        let dur_w = 54.0;
+        let pct_w = 30.0;
+        let dur_w = 50.0;
+        let dossier_w = 34.0;
         let right_edge = rr.right - 8.0;
+        let dossier_r = rect_f(right_edge - dossier_w, rr.top + 5.0, dossier_w, 18.0);
+        let dossier_hov = mouse_in_vp && ui.is_hovered(&dossier_r);
+        if dossier_hov || is_selected || is_hov {
+            fill_round_rect(
+                rt,
+                dossier_r,
+                4.0,
+                if dossier_hov { theme.accent_soft } else { theme.surface_subtle },
+            );
+        }
+        draw_text(
+            rt,
+            "档案",
+            &fonts.ui_micro_center,
+            dossier_r,
+            if dossier_hov {
+                theme.accent
+            } else if is_hov || is_selected {
+                theme.sub
+            } else {
+                theme.muted.with_alpha(0.75)
+            },
+        );
+        let metrics_right = dossier_r.left - 4.0;
         draw_text(
             rt,
             &pct_str,
             &fonts.mono_small_right,
-            rect_f(right_edge - pct_w, rr.top + 5.0, pct_w, 18.0),
+            rect_f(metrics_right - pct_w, rr.top + 5.0, pct_w, 18.0),
             theme.sub,
         );
         draw_text(
             rt,
             &dur_str,
             &fonts.mono_med_right,
-            rect_f(right_edge - pct_w - dur_w - 4.0, rr.top + 5.0, dur_w, 18.0),
+            rect_f(metrics_right - pct_w - dur_w - 4.0, rr.top + 5.0, dur_w, 18.0),
             theme.text,
         );
 
         let name_x = rr.left + 21.0;
-        let name_zone_right = right_edge - pct_w - dur_w - 10.0;
+        let name_zone_right = metrics_right - pct_w - dur_w - 10.0;
         let name_avail = (name_zone_right - name_x).max(40.0);
         let measured_name = factories
             .measure_text_width(&disp_name, &fonts.ui_reg_semi)
@@ -2530,6 +3466,15 @@ fn draw_projects_card(
         };
         if hit_r.bottom > hit_r.top {
             hits.push(hit_r, HitId::ProjectRow(*orig_idx));
+            let d_hit = D2D_RECT_F {
+                left: dossier_r.left,
+                top: dossier_r.top.max(vp.top),
+                right: dossier_r.right,
+                bottom: dossier_r.bottom.min(vp.bottom),
+            };
+            if d_hit.bottom > d_hit.top {
+                hits.push(d_hit, HitId::OpenProjectDossier(proj.name.clone()));
+            }
         }
     }
     pop_clip(rt);
@@ -2727,14 +3672,13 @@ fn draw_apps_card(
     let vp = rect_f(r.left + 10.0, vp_top, cw - 20.0, fitted_h);
     let view_h = vp.bottom - vp.top;
 
+    let project = ui.selected_project.as_deref();
     let mut filtered: Vec<(usize, &AppBreakdown)> = apps
         .iter()
         .enumerate()
         .filter(|(_, a)| {
-            if let Some(ref p) = ui.selected_project {
-                if a.project.as_deref() != Some(p.as_str()) {
-                    return false;
-                }
+            if a.usage(project).0 == 0 {
+                return false;
             }
             if let Some(ref cid) = custom_filter_id {
                 if a.category_id.as_deref() != Some(cid.as_str()) {
@@ -2753,11 +3697,11 @@ fn draw_apps_card(
         filtered.sort_by(|a, b| {
             b.1.is_distraction
                 .cmp(&a.1.is_distraction)
-                .then_with(|| b.1.switches.cmp(&a.1.switches))
-                .then_with(|| b.1.total_secs.cmp(&a.1.total_secs))
+                .then_with(|| b.1.usage(project).1.cmp(&a.1.usage(project).1))
+                .then_with(|| b.1.usage(project).0.cmp(&a.1.usage(project).0))
         });
     } else {
-        filtered.sort_by(|a, b| b.1.total_secs.cmp(&a.1.total_secs));
+        filtered.sort_by(|a, b| b.1.usage(project).0.cmp(&a.1.usage(project).0));
     }
 
     if filtered.is_empty() {
@@ -2807,7 +3751,7 @@ fn draw_apps_card(
 
     let max_app_secs = filtered
         .iter()
-        .map(|(_, a)| a.total_secs)
+        .map(|(_, a)| a.usage(project).0)
         .max()
         .unwrap_or(1)
         .max(1) as f32;
@@ -2876,7 +3820,7 @@ fn draw_apps_card(
         let dur_x = right_edge - dur_w;
         draw_text(
             rt,
-            &fmt_duration(app.total_secs),
+            &fmt_duration(app.usage(project).0),
             &fonts.mono_med_right,
             rect_f(dur_x, rr.top + 5.0, dur_w, 18.0),
             theme.text,
@@ -2915,8 +3859,8 @@ fn draw_apps_card(
             });
             pill_r_opt = Some(pill_r);
             left_limit = pill_x - 8.0;
-        } else if ui.app_sort_interrupts && app.is_distraction && app.switches >= 3 {
-            let sw_lbl = format!("×{}", app.switches);
+        } else if ui.app_sort_interrupts && app.is_distraction && app.usage(project).1 >= 3 {
+            let sw_lbl = format!("×{}", app.usage(project).1);
             let sw_w = 28.0;
             if left_limit - sw_w - (rr.left + 36.0) >= 72.0 {
                 draw_text(
@@ -2943,7 +3887,7 @@ fn draw_apps_card(
 
         // Element 4: Sleek 3.5 DIP proportional duration bar in category color (Trace/ScreenTime style)
         let bar_w = (right_edge - name_x).max(48.0);
-        let frac = (app.total_secs as f32 / max_app_secs).clamp(0.02, 1.0);
+        let frac = (app.usage(project).0 as f32 / max_app_secs).clamp(0.02, 1.0);
         let bar_r = rect_f(name_x, rr.top + 27.5, bar_w, 3.5);
         fill_round_rect(rt, bar_r, 1.75, theme.grid);
         fill_round_rect(
@@ -2956,14 +3900,14 @@ fn draw_apps_card(
         // In-place App Drilldown Drawer when row is clicked (shows exact spans + title hint!)
         if is_selected {
             let detail = if let Some(day) = day_for_drilldown {
-                let (cnt, spans) = summarize_app_spans(day, &app.app_exe, app.domain.as_deref(), 3);
+                let (cnt, spans) = summarize_app_spans(day, &app.app_exe, app.domain.as_deref(), project, 3);
                 if !spans.is_empty() {
                     format!("{cnt} 段 · {spans}")
                 } else {
-                    format!("{} · {} 次切入", cat_def.name, app.switches)
+                    format!("{} · {} 次切入", cat_def.name, app.usage(project).1)
                 }
             } else {
-                format!("{} · {} 次切入", cat_def.name, app.switches)
+                format!("{} · {} 次切入", cat_def.name, app.usage(project).1)
             };
             draw_text(
                 rt,
@@ -2977,7 +3921,7 @@ fn draw_apps_card(
         // Hover tooltip reveals full window title (when P OFF) + category + switch count
         if is_hov && !pill_hov {
             let mut lines = vec![TooltipLine::title(disp_app.clone())];
-            if !privacy_mode
+            if !privacy_mode && project.is_none()
                 && !app.top_hint.is_empty()
                 && !app.top_hint.eq_ignore_ascii_case(&app.display_name)
             {
@@ -2986,8 +3930,8 @@ fn draw_apps_card(
             lines.push(TooltipLine::muted(format!(
                 "{} · {} · {} 次切入",
                 cat_def.name,
-                fmt_duration(app.total_secs),
-                app.switches
+                fmt_duration(app.usage(project).0),
+                app.usage(project).1
             )));
             let (mx, my) = ui.mouse_dip.unwrap_or((rr.left + 120.0, rr.top + 16.0));
             hover_tip = Some(RowTooltip {
@@ -3065,7 +4009,125 @@ pub fn handle_click_with_privacy(
     ui: &mut PanelUiState,
 ) -> PanelAction {
     match hit {
-        HitId::StartFocusTimer(mins) => PanelAction::StartFocusTimer(*mins),
+        HitId::FocusTimerCmd(cmd) => {
+            ui.close_focus_popover();
+            PanelAction::FocusTimerCmd(*cmd)
+        }
+        HitId::ToggleFocusPopover => {
+            if ui.focus_popover_open {
+                ui.close_focus_popover();
+            } else {
+                ui.close_cat_picker();
+                ui.close_proj_picker();
+                ui.focus_popover_open = true;
+            }
+            PanelAction::Redraw
+        }
+        HitId::FocusCustomMinsDelta(delta) => {
+            let next = (ui.focus_custom_mins as i32 + *delta).clamp(5, 180) as u32;
+            ui.focus_custom_mins = next;
+            PanelAction::Redraw
+        }
+        HitId::ScrubberShield => PanelAction::None,
+        HitId::ScrubberClose => {
+            ui.pinned_timeline_idx = None;
+            ui.pending_offline_undo = None;
+            ui.close_cat_picker();
+            ui.close_proj_picker();
+            PanelAction::Redraw
+        }
+        HitId::CustomRangePreset(days) => {
+            let end = NaiveDate::parse_from_str(&snapshot.date, "%Y-%m-%d")
+                .unwrap_or_else(|_| Local::now().date_naive());
+            let span = (*days).clamp(1, 90) as i64 - 1;
+            let start = end - chrono::Duration::days(span);
+            let s_str = start.format("%Y-%m-%d").to_string();
+            let e_str = end.format("%Y-%m-%d").to_string();
+            ui.custom_range_start = Some(s_str.clone());
+            ui.custom_range_end = Some(e_str.clone());
+            ui.period_scope = PeriodScope::Custom;
+            PanelAction::LoadCustomRange { start: s_str, end: e_str }
+        }
+        HitId::CustomRangeStartDelta(delta) => {
+            let today = NaiveDate::parse_from_str(&snapshot.date, "%Y-%m-%d")
+                .unwrap_or_else(|_| Local::now().date_naive());
+            let mut end = ui
+                .custom_range_end
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .unwrap_or(today);
+            let cur_s = ui
+                .custom_range_start
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .unwrap_or_else(|| end - chrono::Duration::days(6));
+            let mut start = cur_s + chrono::Duration::days(*delta as i64);
+            if start > end {
+                start = end;
+            }
+            if (end - start).num_days() > 89 {
+                end = start + chrono::Duration::days(89);
+            }
+            let s_str = start.format("%Y-%m-%d").to_string();
+            let e_str = end.format("%Y-%m-%d").to_string();
+            ui.custom_range_start = Some(s_str.clone());
+            ui.custom_range_end = Some(e_str.clone());
+            PanelAction::LoadCustomRange { start: s_str, end: e_str }
+        }
+        HitId::CustomRangeEndDelta(delta) => {
+            let today = NaiveDate::parse_from_str(&snapshot.date, "%Y-%m-%d")
+                .unwrap_or_else(|_| Local::now().date_naive());
+            let mut start = ui
+                .custom_range_start
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .unwrap_or_else(|| today - chrono::Duration::days(6));
+            let cur_e = ui
+                .custom_range_end
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .unwrap_or(today);
+            let mut end = cur_e + chrono::Duration::days(*delta as i64);
+            if end < start {
+                end = start;
+            }
+            if (end - start).num_days() > 89 {
+                start = end - chrono::Duration::days(89);
+            }
+            let s_str = start.format("%Y-%m-%d").to_string();
+            let e_str = end.format("%Y-%m-%d").to_string();
+            ui.custom_range_start = Some(s_str.clone());
+            ui.custom_range_end = Some(e_str.clone());
+            PanelAction::LoadCustomRange { start: s_str, end: e_str }
+        }
+        HitId::OpenProjectDossier(project) => {
+            ui.close_cat_picker();
+            ui.close_proj_picker();
+            ui.close_focus_popover();
+            ui.dossier_open = true;
+            ui.dossier_project = project.clone();
+            ui.dossier_scroll = 0.0;
+            PanelAction::OpenProjectDossier {
+                project: project.clone(),
+                window_days: ui.dossier_window_days,
+            }
+        }
+        HitId::DossierWindowDays(days) => {
+            ui.dossier_window_days = *days;
+            ui.dossier_scroll = 0.0;
+            if !ui.dossier_project.is_empty() {
+                PanelAction::OpenProjectDossier {
+                    project: ui.dossier_project.clone(),
+                    window_days: *days,
+                }
+            } else {
+                PanelAction::Redraw
+            }
+        }
+        HitId::DossierClose => {
+            ui.close_dossier();
+            PanelAction::Redraw
+        }
         HitId::TimelineRangeToggle => {
             ui.timeline_24h = !ui.timeline_24h;
             ui.clear_timeline_drag();
@@ -3182,6 +4244,49 @@ pub fn handle_click_with_privacy(
             }
             PanelAction::None
         }
+        HitId::TodayPopoverSegmentProject => {
+            if privacy_mode {
+                return PanelAction::ShowToast("隐私模式下不可修改归属项目，请先按 P 关闭脱敏".into());
+            }
+            if let Some(idx) = ui.pinned_timeline_idx {
+                if let Some(blk) = snapshot.day.timeline.get(idx) {
+                    let anchor = POPOVER_SEG_PROJ_ANCHOR
+                        .with(|a| *a.borrow())
+                        .unwrap_or_else(|| {
+                            let (mx, my) = ui.mouse_dip.unwrap_or((420.0, 240.0));
+                            rect_f(mx - 28.0, my - 9.0, 62.0, 20.0)
+                        });
+                    ui.close_cat_picker();
+                    ui.proj_picker_scroll = 0.0;
+                    ui.proj_picker_new_text.clear();
+                    ui.proj_picker = Some(ProjectPickerState {
+                        target: ProjectPickerTarget::Segment {
+                            date: snapshot.date.clone(),
+                            start_unix: blk.start_unix,
+                            end_unix: blk.end_unix,
+                        },
+                        anchor,
+                        current_project: blk.project.clone().unwrap_or_default(),
+                    });
+                    return PanelAction::Redraw;
+                }
+            }
+            PanelAction::None
+        }
+        HitId::EditOffline => {
+            if privacy_mode {
+                return PanelAction::ShowToast("请先关闭脱敏再编辑离线活动".into());
+            }
+            if let Some(blk) = ui
+                .pinned_timeline_idx
+                .and_then(|i| snapshot.day.timeline.get(i))
+                .filter(|b| b.is_manual)
+            {
+                open_offline_log_edit_sheet(blk, ui);
+                return PanelAction::Redraw;
+            }
+            PanelAction::None
+        }
         HitId::TodayPopoverSegmentNote => {
             if privacy_mode {
                 ui.seg_note_open = false;
@@ -3209,6 +4314,21 @@ pub fn handle_click_with_privacy(
                 }
             }
             PanelAction::None
+        }
+        HitId::UndoOffline if !privacy_mode => {
+            let Some(blk) = ui.pinned_timeline_idx.and_then(|i| snapshot.day.timeline.get(i))
+                .filter(|b| b.is_manual) else { return PanelAction::None };
+            let span = (blk.start_unix, blk.end_unix);
+            if ui.pending_offline_undo == Some(span) {
+                ui.pending_offline_undo = None;
+                PanelAction::UndoOffline { start: span.0, end: span.1 }
+            } else {
+                ui.pending_offline_undo = Some(span);
+                PanelAction::ShowToast("再次点击确认撤销本段补录，恢复原时段".into())
+            }
+        }
+        HitId::ToggleOfflineLog | HitId::AfkReturnLog | HitId::OfflineLogSave if privacy_mode => {
+            PanelAction::ShowToast("请先关闭脱敏再补录".into())
         }
         HitId::ToggleOfflineLog => {
             open_offline_log_sheet(snapshot, ui, None);
@@ -3280,45 +4400,37 @@ pub fn handle_click_with_privacy(
             PanelAction::Redraw
         }
         HitId::OfflineLogCycleProject => {
-            let mut projects: Vec<String> = Vec::new();
-            for p in &snapshot.day.projects {
-                if !projects.iter().any(|x| x.eq_ignore_ascii_case(&p.name)) {
-                    projects.push(p.name.clone());
-                }
+            if privacy_mode {
+                return PanelAction::ShowToast("请先关闭脱敏再关联项目".into());
             }
-            for p in &snapshot.rules.projects {
-                if !projects.iter().any(|x| x.eq_ignore_ascii_case(&p.name)) {
-                    projects.push(p.name.clone());
-                }
-            }
-            if projects.is_empty() {
-                ui.offline_log_project.clear();
-            } else {
-                let cur = ui.offline_log_project.trim();
-                if cur.is_empty() {
-                    ui.offline_log_project = projects[0].clone();
-                } else if let Some(pos) = projects.iter().position(|p| p.eq_ignore_ascii_case(cur))
-                {
-                    if pos + 1 < projects.len() {
-                        ui.offline_log_project = projects[pos + 1].clone();
-                    } else {
-                        ui.offline_log_project.clear();
-                    }
-                } else {
-                    ui.offline_log_project = projects[0].clone();
-                }
-            }
+            let anchor = OFFLINE_PROJ_ANCHOR
+                .with(|a| *a.borrow())
+                .unwrap_or_else(|| {
+                    let (mx, my) = ui.mouse_dip.unwrap_or((540.0, 380.0));
+                    rect_f(mx - 48.0, my - 12.0, 120.0, 24.0)
+                });
+            ui.proj_picker_scroll = 0.0;
+            ui.proj_picker_new_text.clear();
+            ui.proj_picker = Some(ProjectPickerState {
+                target: ProjectPickerTarget::OfflineLog,
+                anchor,
+                current_project: ui.offline_log_project.clone(),
+            });
             PanelAction::Redraw
         }
         HitId::OfflineLogCancel => {
             ui.offline_log_open = false;
+            ui.offline_log_edit_orig = None;
+            ui.pending_overlap = None;
             ui.offline_log_edit_rect = None;
             ui.offline_log_card_bounds = None;
+            ui.close_proj_picker();
             PanelAction::Redraw
         }
         HitId::OfflineLogSave => {
             let Ok(d) = NaiveDate::parse_from_str(&snapshot.date, "%Y-%m-%d") else {
                 ui.offline_log_open = false;
+                ui.offline_log_edit_orig = None;
                 return PanelAction::Redraw;
             };
             let d0 = local_day_start_unix(d);
@@ -3327,6 +4439,12 @@ pub fn handle_click_with_privacy(
             if end_unix <= start_unix {
                 return PanelAction::ShowToast("结束时间必须晚于开始时间".into());
             }
+            let span = (ui.offline_log_start_sod as i64, ui.offline_log_end_sod as i64);
+            if overlaps_recording(snapshot, ui) && ui.pending_overlap != Some(span) {
+                ui.pending_overlap = Some(span);
+                return PanelAction::ShowToast("与已有活动重叠，请再次确认覆盖".into());
+            }
+            ui.pending_overlap = None;
             let title = {
                 let t = ui.offline_log_title.trim();
                 if t.is_empty() {
@@ -3345,17 +4463,33 @@ pub fn handle_click_with_privacy(
                 let p = ui.offline_log_project.trim();
                 if p.is_empty() { None } else { Some(p.to_string()) }
             };
+            let edit_orig = ui.offline_log_edit_orig.take();
             ui.offline_log_open = false;
             ui.offline_log_edit_rect = None;
             ui.offline_log_card_bounds = None;
-            PanelAction::AddOfflineActivity {
-                date: snapshot.date.clone(),
-                start_unix,
-                end_unix,
-                title,
-                category,
-                category_id: Some(def.id),
-                project,
+            ui.close_proj_picker();
+            if let Some((orig_start, orig_end)) = edit_orig {
+                PanelAction::EditOfflineActivity {
+                    date: snapshot.date.clone(),
+                    orig_start,
+                    orig_end,
+                    start_unix,
+                    end_unix,
+                    title,
+                    category,
+                    category_id: Some(def.id),
+                    project,
+                }
+            } else {
+                PanelAction::AddOfflineActivity {
+                    date: snapshot.date.clone(),
+                    start_unix,
+                    end_unix,
+                    title,
+                    category,
+                    category_id: Some(def.id),
+                    project,
+                }
             }
         }
         HitId::SegmentNoteCancel => {
@@ -3389,6 +4523,7 @@ pub fn handle_click_with_privacy(
                 end_unix,
                 category: None,
                 category_id: None,
+                project: None,
                 note: Some(note),
             }
         }
@@ -3419,11 +4554,14 @@ pub fn handle_click_with_privacy(
             PanelAction::None
         }
         HitId::TimelineBlock(idx) => {
+            ui.pending_offline_undo = None;
             if ui.pinned_timeline_idx == Some(*idx) {
                 ui.pinned_timeline_idx = None;
                 ui.selected_project = None;
             } else {
                 ui.pinned_timeline_idx = Some(*idx);
+                ui.selected_project = None;
+                ui.selected_app = None;
                 if let Some(blk) = snapshot.day.timeline.get(*idx) {
                     if let Some(ref p) = blk.project {
                         ui.selected_project = Some(p.clone());
@@ -3440,6 +4578,8 @@ pub fn handle_click_with_privacy(
         }
         HitId::ProjectRow(idx) => {
             if let Some(proj) = active_projects(snapshot, ui.period_scope).get(*idx) {
+                ui.selected_app = None;
+                ui.pinned_timeline_idx = None;
                 if ui.selected_project.as_deref() == Some(proj.name.as_str()) {
                     ui.selected_project = None;
                 } else {
@@ -3455,12 +4595,7 @@ pub fn handle_click_with_privacy(
             PanelAction::Redraw
         }
         HitId::AppClearFilter => {
-            ui.selected_project = None;
-            ui.selected_app = None;
-            ui.timeline_cat_filter = None;
-            set_custom_cat_filter(None);
-            ui.pinned_timeline_idx = None;
-            ui.app_scroll = 0.0;
+            reset_day_filters(ui);
             PanelAction::Redraw
         }
         HitId::AppRow(idx) => {
@@ -3475,7 +4610,6 @@ pub fn handle_click_with_privacy(
             PanelAction::Redraw
         }
         HitId::EmptyJumpToday => PanelAction::JumpToday,
-        HitId::EmptySwitchDemo => PanelAction::SwitchToDemo,
         _ => PanelAction::None,
     }
 }
@@ -3900,5 +5034,114 @@ mod tests {
         render_shot(&factories, &fonts, &mut vrd, &snap_ready, 1040.0, 680.0, 144.0, "v1-ready-empty-dark.png");
         let mut vr_min = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
         render_shot(&factories, &fonts, &mut vr_min, &snap_ready, 880.0, 580.0, 96.0, "min-880-ready-empty.png");
+    }
+
+    #[test]
+    fn wave2_scrubber_shield_project_override_offline_edit_custom_range_and_dossier() {
+        use daydial_core::demo::{build_demo_project_dossier_with_rules, build_demo_range_summary};
+        use daydial_core::model::{DaemonRuntimeState, FocusTimerPhase, PeriodScope, SegmentState, TimelineBlock};
+
+        let factories = D2DFactories::new().expect("d2d init");
+        let fonts = Fonts::new(&factories).expect("fonts init");
+        let anchor = default_demo_date();
+        let mut snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        // Add a synthetic manual offline block so EditOffline can be tested end-to-end
+        let d0 = daydial_core::merger::local_day_start_unix(anchor);
+        let manual_idx = snap.day.timeline.len();
+        snap.day.timeline.push(TimelineBlock {
+            start_sod: 12 * 3600 + 1800,
+            end_sod: 13 * 3600,
+            start_unix: d0 + 12 * 3600 + 1800,
+            end_unix: d0 + 13 * 3600,
+            duration_secs: 1800,
+            category: Category::MediaMeeting,
+            category_id: Some("media_meeting".into()),
+            project: Some("daydial-rs".into()),
+            app_exe: "offline".into(),
+            app_name: "白板讨论".into(),
+            domain: None,
+            title_sample: "白板讨论".into(),
+            note: None,
+            is_manual: true,
+            state: SegmentState::Active,
+            is_deep_focus: false,
+            is_distraction: false,
+            switches_inside: 0,
+        });
+        snap.daemon_runtime = Some(DaemonRuntimeState {
+            timer_phase: FocusTimerPhase::Focusing,
+            timer_remaining_secs: 1125,
+            timer_total_secs: 1500,
+            timer_distractions: 1,
+            updated_at: chrono::Local::now().timestamp(),
+            ..DaemonRuntimeState::default()
+        });
+        snap.period_custom = Some(build_demo_range_summary(
+            anchor - chrono::Duration::days(6),
+            anchor,
+            &snap.rules,
+        ));
+
+        // 1. Pinned scrubber takes priority over hover, places shield above track, and supports project override
+        let mut v = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+        v.ui.pinned_timeline_idx = Some(manual_idx);
+        v.ui.hovered_timeline_idx = Some(0);
+        render_shot(&factories, &fonts, &mut v, &snap, 1040.0, 680.0, 144.0, "w2-pinned-scrubber.png");
+        assert!(
+            v.hits.has_hit(|h| matches!(h, HitId::ScrubberShield)),
+            "pinned scrubber must register ScrubberShield to block click-through"
+        );
+        assert!(
+            v.hits.has_hit(|h| matches!(h, HitId::TodayPopoverSegmentProject)),
+            "pinned scrubber must expose project override button"
+        );
+        assert_eq!(
+            super::handle_click(&HitId::ScrubberShield, &snap, &mut v.ui),
+            PanelAction::None
+        );
+
+        // Open project picker on pinned block and select clear sentinel `""`
+        assert_eq!(
+            super::handle_click(&HitId::TodayPopoverSegmentProject, &snap, &mut v.ui),
+            PanelAction::Redraw
+        );
+        assert!(v.ui.proj_picker.is_some());
+        render_shot(&factories, &fonts, &mut v, &snap, 1040.0, 680.0, 144.0, "w2-proj-picker.png");
+        let target = v.ui.proj_picker.take().unwrap().target;
+        let clear_act = v.apply_proj_picker_selection(target, None);
+        assert!(
+            matches!(clear_act, PanelAction::SaveSegmentOverride { project: Some(ref p), .. } if p.is_empty()),
+            "ProjPickerClear must emit Some(\"\") sentinel, got {clear_act:?}"
+        );
+
+        // 2. Edit offline activity pre-fills existing manual block and emits EditOfflineActivity
+        v.ui.pinned_timeline_idx = Some(manual_idx);
+        assert_eq!(
+            super::handle_click(&HitId::EditOffline, &snap, &mut v.ui),
+            PanelAction::Redraw
+        );
+        assert!(v.ui.offline_log_open);
+        assert_eq!(v.ui.offline_log_edit_orig, Some((d0 + 12 * 3600 + 1800, d0 + 13 * 3600)));
+        v.ui.offline_log_title = "架构白板评审".into();
+        let save_act = super::handle_click(&HitId::OfflineLogSave, &snap, &mut v.ui);
+        assert!(
+            matches!(save_act, PanelAction::EditOfflineActivity { ref title, .. } if title == "架构白板评审"),
+            "saving edited manual block must emit EditOfflineActivity, got {save_act:?}"
+        );
+
+        // 3. Custom range preset emits LoadCustomRange and renders cleanly
+        let cr_act = super::handle_click(&HitId::CustomRangePreset(14), &snap, &mut v.ui);
+        assert!(matches!(cr_act, PanelAction::LoadCustomRange { .. }));
+        assert_eq!(v.ui.period_scope, PeriodScope::Custom);
+        render_shot(&factories, &fonts, &mut v, &snap, 1040.0, 680.0, 144.0, "w2-custom-range.png");
+
+        // 4. Project Dossier modal renders cleanly under normal and privacy modes
+        let dossier = build_demo_project_dossier_with_rules("Q4-架构设计", anchor, 30, &snap.rules);
+        v.ui.dossier_open = true;
+        v.ui.dossier_project = "Q4-架构设计".into();
+        v.ui.dossier_data = Some(dossier);
+        render_shot(&factories, &fonts, &mut v, &snap, 880.0, 580.0, 96.0, "w2-dossier-min.png");
+        v.privacy_mode = true;
+        render_shot(&factories, &fonts, &mut v, &snap, 1040.0, 680.0, 144.0, "w2-dossier-priv.png");
     }
 }

@@ -127,7 +127,7 @@ pub fn render(
             theme.muted,
         );
     } else {
-        draw_text(rt, &ui.search_query, &fonts.ui_reg, edit_r, theme.text);
+        draw_text(rt, if privacy_mode { "••••••" } else { &ui.search_query }, &fonts.ui_reg, edit_r, theme.text);
     }
 
     // --- Row 2: Scope Chips (`30天` | `90天` | `全部`) + Hit Summary ---

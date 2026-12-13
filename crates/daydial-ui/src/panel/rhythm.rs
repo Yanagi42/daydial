@@ -83,7 +83,7 @@ pub fn render(
     let kpi_rect = rect_f(body.left, body.top, bw, kpi_h);
     let hm_rect = rect_f(body.left, kpi_rect.bottom + GUTTER, bw, hm_h);
     let bottom_y = hm_rect.bottom + GUTTER;
-    let bottom_h = (body.bottom - bottom_y).max(160.0);
+    let bottom_h = (body.bottom - bottom_y).max(138.0);
 
     let mut redactor = make_seeded_redactor(snapshot, privacy_mode);
 
@@ -675,13 +675,18 @@ fn draw_heatmap_and_spotlight(
             .collect();
         joined.join(" · ")
     };
+    let proj_r = rect_f(sp_x, foot_y + 1.0, proj_w, 18.0);
+    let proj_hov = !spot.top_projects.is_empty() && ui.is_hovered(&proj_r);
     draw_text(
         rt,
         &proj_line,
         &fonts.ui_small,
-        rect_f(sp_x, foot_y + 1.0, proj_w, 18.0),
-        theme.sub,
+        proj_r,
+        if proj_hov { theme.accent } else { theme.sub },
     );
+    if let Some((top_name, _)) = spot.top_projects.first() {
+        hits.push(proj_r, HitId::OpenProjectDossier(top_name.clone()));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1088,10 +1093,10 @@ pub fn handle_click(
             }
         }
         HitId::SpotlightOpenDay(date) => PanelAction::JumpToDate(date.clone()),
-        HitId::WeeklyModeToggle(show_score) => {
-            ui.weekly_show_score = *show_score;
-            PanelAction::Redraw
-        }
+        HitId::OpenProjectDossier(project) => PanelAction::OpenProjectDossier {
+            project: project.clone(),
+            window_days: ui.dossier_window_days,
+        },
         _ => PanelAction::None,
     }
 }

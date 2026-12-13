@@ -8,15 +8,16 @@ use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use daydial_collector::{CollectorHandle, CollectorOptions};
+use daydial_core::demo::{build_demo_snapshot, default_demo_date};
 use daydial_core::model::{
-    AppConfig, CapsuleConfig, CapsuleStatus, DashboardTab, DockAnchor, FocusTimerPhase,
-    LiveCapsuleState, ReportScope, ReportVerbosity,
+    AppConfig, CapsuleConfig, CapsuleStatus, DaemonRuntimeState, DashboardTab, DockAnchor,
+    FocusSessionRecord, FocusTimerPhase, LiveCapsuleState, ReportScope, ReportVerbosity,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::generate_markdown_report;
-use daydial_core::storage::{DataDir, DataStore};
+use daydial_core::storage::{purge_before_days, DataDir, DataStore};
 use daydial_ui::capsule::{
     CapsuleAction, CapsuleDragTracker, CapsuleRenderer, ContextMenuState, DragReleaseOutcome,
     PILL_H_MINI_DIP, PILL_H_STD_DIP, PILL_W_MAX_DIP, PILL_W_MIN_DIP, SHADOW_PAD_DIP,
@@ -28,8 +29,9 @@ use daydial_ui::platform::{
     get_monitors, is_autostart_enabled, is_packaged_msix, is_pill_top_docked,
     monitor_index_and_desc_for_point, monitor_index_and_desc_for_point_in_list,
     monitor_work_center, open_external_url, open_folder_in_explorer,
-    reclamp_capsule_to_monitor_with_index, register_taskbar_created_msg, set_autostart_enabled,
-    to_wide_null, MonitorDesc, TrayIcon, GITHUB_REPO_URL, WINDOWS_STARTUP_APPS_URI,
+    reclamp_capsule_to_monitor_with_index, register_global_hotkey, register_taskbar_created_msg,
+    set_autostart_enabled, to_wide_null, unregister_global_hotkey, MonitorDesc, TrayIcon,
+    GITHUB_REPO_URL, HOTKEY_ID_PRIVACY, HOTKEY_ID_QUICK_FOCUS, WINDOWS_STARTUP_APPS_URI,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -49,20 +51,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE, HICON, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG,
     SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::cli::AppOptions;
 use crate::ipc::{
     acquire_daemon_guard, activate_existing_daemon, broadcast_config_sync, load_res_icon,
     notify_panel_data_updated, open_or_focus_panel, open_or_focus_panel_offline_log, toggle_panel,
-    PanelSpawnArgs, CLASS_CAPSULE,
-    RES_ICON_ACTIVE, RES_ICON_IDLE, RES_ICON_PRIVACY, WM_APP_ACTIVATE_INSTANCE,
-    WM_APP_COLLECTOR_EVENT, WM_APP_DATA_UPDATED, WM_APP_FLUSH_LIVE, WM_APP_FOCUS_TIMER,
-    WM_APP_PANEL_STATE, WM_APP_SHUTDOWN, WM_APP_SYNC_CONFIG, WM_APP_SYNC_RULES,
-    WM_APP_TOGGLE_PAUSE, WM_APP_TRAY,
+    FocusTimerIpcCmd, PanelSpawnArgs, CLASS_CAPSULE, RES_ICON_ACTIVE, RES_ICON_IDLE,
+    RES_ICON_PRIVACY, WM_APP_ACTIVATE_INSTANCE, WM_APP_COLLECTOR_EVENT, WM_APP_DATA_PURGED,
+    WM_APP_DATA_UPDATED, WM_APP_FLUSH_LIVE, WM_APP_FOCUS_TIMER, WM_APP_PANEL_STATE,
+    WM_APP_SHUTDOWN, WM_APP_SYNC_CONFIG, WM_APP_SYNC_RULES, WM_APP_TOGGLE_PAUSE, WM_APP_TRAY,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -82,6 +83,8 @@ const TOP_AUTO_HIDE_COLLAPSED_POLL_MS: u32 = 120;
 const TOP_AUTO_HIDE_COLLAPSE_GRACE: Duration = Duration::from_millis(320);
 const PANEL_LIVE_NOTIFY_MIN_GAP: Duration = Duration::from_millis(1500);
 const NUDGE_SNOOZE_DURATION: Duration = Duration::from_secs(20 * 60);
+const FOCUS_DONE_AUTO_DISMISS_SECS: u64 = 30;
+const ABORTED_FOCUS_MIN_SECS: u32 = 60;
 
 #[link(name = "user32")]
 extern "system" {
@@ -271,6 +274,10 @@ fn format_tray_tip_into(
         FocusTimerPhase::Focusing => {
             let rem = focus_timer.remaining_secs(now);
             let _ = write!(buf, "专注剩余 {:02}:{:02}", rem / 60, rem % 60);
+        }
+        FocusTimerPhase::Paused => {
+            let rem = focus_timer.remaining_secs(now);
+            let _ = write!(buf, "专注已暂停 {:02}:{:02}", rem / 60, rem % 60);
         }
         FocusTimerPhase::FocusDone => buf.push_str("本轮专注已达成"),
         FocusTimerPhase::Breaking => {
@@ -550,6 +557,7 @@ impl TopAutoHideState {
 enum TimerTickOutcome {
     None,
     FocusCompleted,
+    FocusDoneDismissed,
     BreakCompleted,
 }
 
@@ -558,42 +566,144 @@ enum TimerTickOutcome {
 struct FocusTimerState {
     phase: FocusTimerPhase,
     total_secs: u32,
+    segment_planned_secs: u32,
     ends_at: Option<Instant>,
+    paused_remaining_secs: u32,
+    done_auto_dismiss_at: Option<Instant>,
+    started_unix: Option<i64>,
+    started_mono: Option<Instant>,
+    paused_since_mono: Option<Instant>,
+    accumulated_paused_secs: u32,
     distraction_switches: u32,
     in_distraction: bool,
+    session_recorded: bool,
+    anchor_project: Option<String>,
 }
 
 impl FocusTimerState {
+    #[cfg(test)]
     fn start_focus(&mut self, mins: u32, now: Instant) {
-        let secs = mins.clamp(1, 240).saturating_mul(60);
+        self.start_focus_at(mins, now, Local::now().timestamp(), None);
+    }
+
+    fn start_focus_at(
+        &mut self,
+        mins: u32,
+        now: Instant,
+        now_unix: i64,
+        project: Option<String>,
+    ) {
+        let secs = mins.clamp(1, 180).saturating_mul(60);
         self.phase = FocusTimerPhase::Focusing;
         self.total_secs = secs;
+        self.segment_planned_secs = secs;
         self.ends_at = Some(now + Duration::from_secs(u64::from(secs)));
+        self.paused_remaining_secs = 0;
+        self.done_auto_dismiss_at = None;
+        self.started_unix = Some(now_unix);
+        self.started_mono = Some(now);
+        self.paused_since_mono = None;
+        self.accumulated_paused_secs = 0;
         self.distraction_switches = 0;
         self.in_distraction = false;
+        self.session_recorded = false;
+        self.anchor_project = project.and_then(|p| {
+            let t = p.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        });
     }
 
     fn start_break(&mut self, mins: u32, now: Instant) {
         let secs = mins.clamp(1, 60).saturating_mul(60);
         self.phase = FocusTimerPhase::Breaking;
         self.total_secs = secs;
+        self.segment_planned_secs = secs;
         self.ends_at = Some(now + Duration::from_secs(u64::from(secs)));
+        self.paused_remaining_secs = 0;
+        self.done_auto_dismiss_at = None;
+        self.started_unix = None;
+        self.started_mono = None;
+        self.paused_since_mono = None;
+        self.accumulated_paused_secs = 0;
         self.in_distraction = false;
+        self.session_recorded = true;
     }
 
+    fn toggle_pause(&mut self, now: Instant) -> bool {
+        match self.phase {
+            FocusTimerPhase::Focusing => {
+                let rem = self.remaining_secs(now).max(1);
+                self.paused_remaining_secs = rem;
+                self.ends_at = None;
+                self.paused_since_mono = Some(now);
+                self.in_distraction = false;
+                self.phase = FocusTimerPhase::Paused;
+                true
+            }
+            FocusTimerPhase::Paused => {
+                if let Some(ps) = self.paused_since_mono.take() {
+                    let paused_delta = now
+                        .saturating_duration_since(ps)
+                        .as_secs()
+                        .min(u32::MAX as u64) as u32;
+                    self.accumulated_paused_secs =
+                        self.accumulated_paused_secs.saturating_add(paused_delta);
+                }
+                let rem = self.paused_remaining_secs.max(1);
+                self.ends_at = Some(now + Duration::from_secs(u64::from(rem)));
+                self.paused_remaining_secs = 0;
+                self.phase = FocusTimerPhase::Focusing;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
     fn extend_minutes(&mut self, mins: u32, now: Instant) {
-        let add_secs = mins.clamp(1, 120).saturating_mul(60);
+        self.extend_minutes_at(mins, now, Local::now().timestamp(), None);
+    }
+
+    fn extend_minutes_at(
+        &mut self,
+        mins: u32,
+        now: Instant,
+        now_unix: i64,
+        project: Option<String>,
+    ) {
+        let add_secs = mins.clamp(1, 60).saturating_mul(60);
         match self.phase {
             FocusTimerPhase::Focusing => {
                 let rem = self.remaining_secs(now);
                 let next_rem = rem.saturating_add(add_secs);
                 self.total_secs = self.total_secs.saturating_add(add_secs);
+                self.segment_planned_secs = self.segment_planned_secs.saturating_add(add_secs);
                 self.ends_at = Some(now + Duration::from_secs(u64::from(next_rem)));
+            }
+            FocusTimerPhase::Paused => {
+                self.total_secs = self.total_secs.saturating_add(add_secs);
+                self.segment_planned_secs = self.segment_planned_secs.saturating_add(add_secs);
+                self.paused_remaining_secs = self.paused_remaining_secs.saturating_add(add_secs);
             }
             FocusTimerPhase::FocusDone => {
                 self.phase = FocusTimerPhase::Focusing;
                 self.total_secs = self.total_secs.saturating_add(add_secs);
+                self.segment_planned_secs = add_secs;
                 self.ends_at = Some(now + Duration::from_secs(u64::from(add_secs)));
+                self.done_auto_dismiss_at = None;
+                self.started_unix = Some(now_unix);
+                self.started_mono = Some(now);
+                self.paused_since_mono = None;
+                self.accumulated_paused_secs = 0;
+                self.distraction_switches = 0;
+                self.in_distraction = false;
+                self.session_recorded = false;
+                if self.anchor_project.is_none() {
+                    self.anchor_project = project.and_then(|p| {
+                        let t = p.trim();
+                        if t.is_empty() { None } else { Some(t.to_string()) }
+                    });
+                }
             }
             FocusTimerPhase::Breaking => {
                 let rem = self.remaining_secs(now);
@@ -602,23 +712,95 @@ impl FocusTimerState {
                 self.ends_at = Some(now + Duration::from_secs(u64::from(next_rem)));
             }
             FocusTimerPhase::Idle => {
-                self.start_focus(mins, now);
+                self.start_focus_at(mins, now, now_unix, project);
             }
         }
+    }
+
+    fn actual_focused_secs(&self, now: Instant) -> u32 {
+        let Some(start) = self.started_mono else {
+            return 0;
+        };
+        let wall = now
+            .saturating_duration_since(start)
+            .as_secs()
+            .min(u32::MAX as u64) as u32;
+        let current_pause = self.paused_since_mono.map_or(0, |ps| {
+            now.saturating_duration_since(ps)
+                .as_secs()
+                .min(u32::MAX as u64) as u32
+        });
+        wall.saturating_sub(self.accumulated_paused_secs.saturating_add(current_pause))
+    }
+
+    fn take_session_record(
+        &mut self,
+        now: Instant,
+        now_unix: i64,
+        completed: bool,
+    ) -> Option<FocusSessionRecord> {
+        if self.session_recorded {
+            return None;
+        }
+        let start_unix = self.started_unix?;
+        let actual = self.actual_focused_secs(now);
+        let effective_actual = if completed {
+            actual.max(self.segment_planned_secs.min(self.total_secs)).max(1)
+        } else {
+            if actual < ABORTED_FOCUS_MIN_SECS {
+                return None;
+            }
+            actual
+        };
+        self.session_recorded = true;
+        let end_unix = now_unix.max(start_unix + 1);
+        Some(FocusSessionRecord {
+            id: format!("fs-{start_unix}-{end_unix}"),
+            start_unix,
+            end_unix,
+            planned_secs: self.segment_planned_secs.max(60),
+            actual_secs: effective_actual,
+            distractions: self.distraction_switches,
+            completed,
+            project: self.anchor_project.clone(),
+        })
+    }
+
+    fn stop_and_take_aborted_record(
+        &mut self,
+        now: Instant,
+        now_unix: i64,
+    ) -> Option<FocusSessionRecord> {
+        let rec = if matches!(self.phase, FocusTimerPhase::Focusing | FocusTimerPhase::Paused) {
+            self.take_session_record(now, now_unix, false)
+        } else {
+            None
+        };
+        self.stop();
+        rec
     }
 
     fn stop(&mut self) {
         self.phase = FocusTimerPhase::Idle;
         self.total_secs = 0;
+        self.segment_planned_secs = 0;
         self.ends_at = None;
+        self.paused_remaining_secs = 0;
+        self.done_auto_dismiss_at = None;
+        self.started_unix = None;
+        self.started_mono = None;
+        self.paused_since_mono = None;
+        self.accumulated_paused_secs = 0;
         self.distraction_switches = 0;
         self.in_distraction = false;
+        self.session_recorded = false;
+        self.anchor_project = None;
     }
 
     fn needs_second_tick(&self) -> bool {
         matches!(
             self.phase,
-            FocusTimerPhase::Focusing | FocusTimerPhase::Breaking
+            FocusTimerPhase::Focusing | FocusTimerPhase::FocusDone | FocusTimerPhase::Breaking
         )
     }
 
@@ -635,42 +817,151 @@ impl FocusTimerState {
                     }
                 })
                 .unwrap_or(0),
-            FocusTimerPhase::FocusDone | FocusTimerPhase::Idle => 0,
+            FocusTimerPhase::Paused => self.paused_remaining_secs,
+            FocusTimerPhase::FocusDone => self
+                .done_auto_dismiss_at
+                .map(|end| {
+                    let rem = end.saturating_duration_since(now);
+                    if rem.is_zero() {
+                        0
+                    } else {
+                        ((rem.as_millis() + 999) / 1000).min(u32::MAX as u128) as u32
+                    }
+                })
+                .unwrap_or(0),
+            FocusTimerPhase::Idle => 0,
         }
     }
 
-    fn observe_distraction(&mut self, is_distracting: bool) {
+    fn ends_at_unix(&self, now: Instant, now_unix: i64) -> Option<i64> {
+        match self.phase {
+            FocusTimerPhase::Focusing | FocusTimerPhase::Breaking => {
+                Some(now_unix.saturating_add(i64::from(self.remaining_secs(now))))
+            }
+            FocusTimerPhase::Paused | FocusTimerPhase::FocusDone | FocusTimerPhase::Idle => None,
+        }
+    }
+
+    fn to_runtime_state(
+        &self,
+        now: Instant,
+        now_unix: i64,
+        hotkey_warning: Option<&str>,
+    ) -> DaemonRuntimeState {
+        DaemonRuntimeState {
+            pid: std::process::id(),
+            updated_at: now_unix,
+            timer_phase: self.phase,
+            timer_ends_at_unix: self.ends_at_unix(now, now_unix),
+            timer_remaining_secs: self.remaining_secs(now),
+            timer_total_secs: self.total_secs,
+            timer_distractions: self.distraction_switches,
+            hotkey_warning: hotkey_warning.map(str::to_string),
+        }
+    }
+
+    /// Returns `true` iff `distraction_switches` incremented (for transition-only persistence).
+    fn observe_distraction(&mut self, is_distracting: bool) -> bool {
         if self.phase != FocusTimerPhase::Focusing {
             self.in_distraction = false;
-            return;
+            return false;
         }
+        let mut incremented = false;
         if is_distracting && !self.in_distraction {
             self.distraction_switches = self.distraction_switches.saturating_add(1);
+            incremented = true;
         }
         self.in_distraction = is_distracting;
+        incremented
     }
 
+    #[cfg(test)]
     fn tick(&mut self, now: Instant) -> TimerTickOutcome {
-        let Some(end) = self.ends_at else {
-            return TimerTickOutcome::None;
-        };
-        if now < end {
-            return TimerTickOutcome::None;
-        }
+        self.tick_with_hover(now, false)
+    }
+
+    fn tick_with_hover(&mut self, now: Instant, hovered_or_menu: bool) -> TimerTickOutcome {
         match self.phase {
             FocusTimerPhase::Focusing => {
+                let Some(end) = self.ends_at else {
+                    return TimerTickOutcome::None;
+                };
+                if now < end {
+                    return TimerTickOutcome::None;
+                }
                 self.phase = FocusTimerPhase::FocusDone;
                 self.ends_at = None;
+                self.done_auto_dismiss_at =
+                    Some(now + Duration::from_secs(FOCUS_DONE_AUTO_DISMISS_SECS));
                 self.in_distraction = false;
                 TimerTickOutcome::FocusCompleted
             }
+            FocusTimerPhase::FocusDone => {
+                if hovered_or_menu {
+                    // Hover/menu protection: keep FocusDone visible while user interacts
+                    self.done_auto_dismiss_at =
+                        Some(now + Duration::from_secs(FOCUS_DONE_AUTO_DISMISS_SECS));
+                    return TimerTickOutcome::None;
+                }
+                if self.done_auto_dismiss_at.is_some_and(|end| now >= end) {
+                    self.stop();
+                    return TimerTickOutcome::FocusDoneDismissed;
+                }
+                TimerTickOutcome::None
+            }
             FocusTimerPhase::Breaking => {
+                let Some(end) = self.ends_at else {
+                    return TimerTickOutcome::None;
+                };
+                if now < end {
+                    return TimerTickOutcome::None;
+                }
                 self.stop();
                 TimerTickOutcome::BreakCompleted
             }
-            FocusTimerPhase::FocusDone | FocusTimerPhase::Idle => TimerTickOutcome::None,
+            FocusTimerPhase::Paused | FocusTimerPhase::Idle => TimerTickOutcome::None,
         }
     }
+}
+
+/// Runs automatic retention cleanup at most once per calendar day when `retention_days > 0`
+/// and not in `--demo` mode.
+fn maybe_run_retention_purge(
+    demo: bool,
+    store: &DataStore,
+    retention_days: u32,
+    today: NaiveDate,
+    last_retention_date: &mut Option<NaiveDate>,
+) -> usize {
+    if demo || retention_days == 0 || *last_retention_date == Some(today) {
+        return 0;
+    }
+    *last_retention_date = Some(today);
+    purge_before_days(store, retention_days).unwrap_or(0)
+}
+
+/// Builds today's Markdown report for the tray "Copy Today's Markdown" action, strictly isolating
+/// `--demo` from the user's real `DataStore` and enforcing `Redactor::for_export` (sensitive lock).
+fn build_tray_daily_markdown(
+    demo: bool,
+    store: &DataStore,
+    config: &AppConfig,
+    today: NaiveDate,
+) -> String {
+    let snap = if demo {
+        build_demo_snapshot(default_demo_date(), config.theme, config.privacy_mode)
+    } else {
+        store.load_dashboard_snapshot(today, false)
+    };
+    let mut redactor = Redactor::for_export(config.privacy_mode, config.language, &snap.rules);
+    generate_markdown_report(
+        &snap.day,
+        &snap.rhythm,
+        ReportScope::Daily,
+        ReportVerbosity::Compact,
+        &mut redactor,
+        config.language,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -800,6 +1091,7 @@ struct DaemonState {
     icon_privacy: HICON,
     icon_idle: HICON,
     last_tray_tip: String,
+    config_save_failed: bool,
     tray_tip_scratch: String,
     monitors: Vec<MonitorDesc>,
     startup_trimmed: bool,
@@ -821,6 +1113,8 @@ struct DaemonState {
     last_panel_notify: Option<Instant>,
     fullscreen_hidden: bool,
     dpi: f32,
+    hotkey_warning: Option<String>,
+    last_retention_date: Option<NaiveDate>,
 }
 
 impl Drop for DaemonState {
@@ -880,8 +1174,7 @@ fn persist_daemon_config_if_allowed(
         return false;
     }
     config.autostart = read_autostart();
-    let _ = store.save_config(config);
-    true
+    store.save_config(config).is_ok()
 }
 
 /// Toggles autostart state: in `--demo` mode updates only in-memory preview state with zero
@@ -1045,7 +1338,9 @@ impl DaemonState {
         match self.active_surface_reason(now) {
             Some(AutoSurfaceReason::FocusTimer) => {
                 st.status = match self.focus_timer.phase {
-                    FocusTimerPhase::Focusing => CapsuleStatus::FocusTimer,
+                    FocusTimerPhase::Focusing | FocusTimerPhase::Paused => {
+                        CapsuleStatus::FocusTimer
+                    }
                     FocusTimerPhase::FocusDone | FocusTimerPhase::Breaking => {
                         CapsuleStatus::FocusBreak
                     }
@@ -1060,7 +1355,109 @@ impl DaemonState {
             }
             _ => {}
         }
+        if st.privacy_mode {
+            let mut redactor = Redactor::new(true, self.config.language);
+            st = redactor.redact_capsule_state(&st);
+        }
         st
+    }
+
+    fn current_focus_project_hint(&self) -> Option<String> {
+        if !self.demo {
+            if let Some(proj) = self
+                .store
+                .load_live_state()
+                .and_then(|l| l.current_segment)
+                .and_then(|s| s.proj)
+                .filter(|p| !p.trim().is_empty())
+            {
+                return Some(proj);
+            }
+        }
+        if !self.capsule.privacy_mode
+            && !self.capsule.label.is_empty()
+            && self.capsule.label != self.capsule.app_name
+        {
+            Some(self.capsule.label.clone())
+        } else {
+            None
+        }
+    }
+
+    fn persist_daemon_runtime(&self, now: Instant) {
+        if self.demo {
+            return;
+        }
+        let state = self.focus_timer.to_runtime_state(
+            now,
+            Local::now().timestamp(),
+            self.hotkey_warning.as_deref(),
+        );
+        let _ = self.store.save_daemon_runtime(&state);
+    }
+
+    fn persist_focus_session_record(&self, rec: &FocusSessionRecord) {
+        if self.demo {
+            return;
+        }
+        let today = Local::now().date_naive();
+        let _ = self.store.append_focus_session(today, rec);
+    }
+
+    fn sync_global_hotkeys(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        unregister_global_hotkey(self.hwnd, HOTKEY_ID_PRIVACY);
+        unregister_global_hotkey(self.hwnd, HOTKEY_ID_QUICK_FOCUS);
+
+        let prev_warning = self.hotkey_warning.clone();
+        if self.no_ui || !self.config.hotkeys.enabled {
+            self.hotkey_warning = None;
+        } else {
+            let mut warnings = Vec::new();
+            let priv_spec = self.config.hotkeys.toggle_privacy.trim();
+            if !priv_spec.is_empty() {
+                if let Err(e) = register_global_hotkey(self.hwnd, HOTKEY_ID_PRIVACY, priv_spec) {
+                    warnings.push(e);
+                }
+            }
+            let focus_spec = self.config.hotkeys.quick_focus.trim();
+            if !focus_spec.is_empty() {
+                if let Err(e) =
+                    register_global_hotkey(self.hwnd, HOTKEY_ID_QUICK_FOCUS, focus_spec)
+                {
+                    warnings.push(e);
+                }
+            }
+            self.hotkey_warning = if warnings.is_empty() {
+                None
+            } else {
+                Some(warnings.join("；"))
+            };
+        }
+
+        if self.hotkey_warning != prev_warning {
+            self.persist_daemon_runtime(Instant::now());
+            let _ = notify_panel_data_updated();
+        }
+    }
+
+    fn check_retention_if_needed(&mut self) {
+        let today = Local::now().date_naive();
+        let removed = maybe_run_retention_purge(
+            self.demo,
+            &self.store,
+            self.config.collector.retention_days,
+            today,
+            &mut self.last_retention_date,
+        );
+        if removed > 0 {
+            if let Some(c) = &self.collector {
+                c.sync_after_purge();
+            }
+            let _ = notify_panel_data_updated();
+        }
     }
 
     fn sync_focus_timer_tick(&self) {
@@ -1078,33 +1475,77 @@ impl DaemonState {
 
     fn start_focus_timer(&mut self, mins: u32) {
         let now = Instant::now();
-        self.focus_timer.start_focus(mins, now);
+        let now_unix = Local::now().timestamp();
+        if let Some(aborted) = self.focus_timer.stop_and_take_aborted_record(now, now_unix) {
+            self.persist_focus_session_record(&aborted);
+        }
+        let proj = self.current_focus_project_hint();
+        self.focus_timer.start_focus_at(mins, now, now_unix, proj);
         self.sync_focus_timer_tick();
+        self.persist_daemon_runtime(now);
         self.sync_tray_icon_and_tip();
         self.sync_visibility_and_topmost();
+        let _ = notify_panel_data_updated();
     }
 
     fn start_break_timer(&mut self, mins: u32) {
         let now = Instant::now();
+        let now_unix = Local::now().timestamp();
+        if let Some(aborted) = self.focus_timer.stop_and_take_aborted_record(now, now_unix) {
+            self.persist_focus_session_record(&aborted);
+        }
         self.focus_timer.start_break(mins, now);
         self.sync_focus_timer_tick();
+        self.persist_daemon_runtime(now);
         self.sync_tray_icon_and_tip();
         self.sync_visibility_and_topmost();
+        let _ = notify_panel_data_updated();
+    }
+
+    fn toggle_pause_focus_timer(&mut self) {
+        let now = Instant::now();
+        if self.focus_timer.toggle_pause(now) {
+            self.sync_focus_timer_tick();
+            self.persist_daemon_runtime(now);
+            self.sync_tray_icon_and_tip();
+            self.sync_visibility_and_topmost();
+            let _ = notify_panel_data_updated();
+        }
     }
 
     fn extend_focus_timer(&mut self, mins: u32) {
         let now = Instant::now();
-        self.focus_timer.extend_minutes(mins, now);
+        let now_unix = Local::now().timestamp();
+        let proj = self.current_focus_project_hint();
+        self.focus_timer.extend_minutes_at(mins, now, now_unix, proj);
         self.sync_focus_timer_tick();
+        self.persist_daemon_runtime(now);
         self.sync_tray_icon_and_tip();
         self.sync_visibility_and_topmost();
+        let _ = notify_panel_data_updated();
     }
 
     fn stop_focus_timer(&mut self) {
-        self.focus_timer.stop();
+        let now = Instant::now();
+        let now_unix = Local::now().timestamp();
+        if let Some(aborted) = self.focus_timer.stop_and_take_aborted_record(now, now_unix) {
+            self.persist_focus_session_record(&aborted);
+        }
         self.sync_focus_timer_tick();
+        self.persist_daemon_runtime(now);
         self.sync_tray_icon_and_tip();
         self.sync_visibility_and_topmost();
+        let _ = notify_panel_data_updated();
+    }
+
+    fn apply_focus_timer_cmd(&mut self, cmd: FocusTimerIpcCmd) {
+        match cmd {
+            FocusTimerIpcCmd::StartFocus(mins) => self.start_focus_timer(mins),
+            FocusTimerIpcCmd::StartBreak(mins) => self.start_break_timer(mins),
+            FocusTimerIpcCmd::TogglePause => self.toggle_pause_focus_timer(),
+            FocusTimerIpcCmd::ExtendFocus(mins) => self.extend_focus_timer(mins),
+            FocusTimerIpcCmd::Stop => self.stop_focus_timer(),
+        }
     }
 
     fn is_top_auto_hide_active(&self) -> bool {
@@ -1475,7 +1916,11 @@ impl DaemonState {
             return;
         }
         let now = Instant::now();
-        let desired_kind = if self.config.privacy_mode {
+        let recording_failed = !self.demo
+            && self.collector.as_ref().is_none_or(CollectorHandle::recording_failed);
+        let desired_kind = if recording_failed || self.config_save_failed {
+            TrayIconKind::Idle
+        } else if self.config.privacy_mode {
             TrayIconKind::Privacy
         } else if self.capsule.tracking_paused
             || matches!(self.capsule.status, CapsuleStatus::Idle | CapsuleStatus::Paused)
@@ -1492,6 +1937,13 @@ impl DaemonState {
             self.config.privacy_mode,
             now,
         );
+        if recording_failed {
+            self.tray_tip_scratch.clear();
+            self.tray_tip_scratch.push_str("DayDial · 采集或写入异常，记录可能不完整。请检查数据目录并重启。");
+        } else if self.config_save_failed {
+            self.tray_tip_scratch.clear();
+            self.tray_tip_scratch.push_str("DayDial · 设置未保存。请检查数据目录权限和可用空间。");
+        }
         let tip_changed = self.tray_tip_scratch != self.last_tray_tip;
         if let Some(tray) = &mut self.tray {
             if !desired_icon.0.is_null() {
@@ -1559,8 +2011,12 @@ impl DaemonState {
             &mut self.config,
             is_autostart_enabled,
         ) {
+            self.config_save_failed = false;
             broadcast_config_sync(self.hwnd);
+        } else if !self.demo {
+            self.config_save_failed = true;
         }
+        self.sync_tray_icon_and_tip();
     }
 
     fn handle_menu_action(&mut self, action: CapsuleAction) {
@@ -1576,19 +2032,24 @@ impl DaemonState {
                 let _ = open_or_focus_panel_offline_log(&args);
             }
             CapsuleAction::CopyDailyMarkdown => {
-                {
+                let copied = {
                     let today = Local::now().date_naive();
-                    let snap = self.store.load_dashboard_snapshot(today, false);
-                    let mut redactor = Redactor::new(self.config.privacy_mode, self.config.language);
-                    let md = generate_markdown_report(
-                        &snap.day,
-                        &snap.rhythm,
-                        ReportScope::Daily,
-                        ReportVerbosity::Compact,
-                        &mut redactor,
-                        self.config.language,
-                    );
-                    let _ = copy_text_to_clipboard(&md);
+                    let md = build_tray_daily_markdown(self.demo, &self.store, &self.config, today);
+                    copy_text_to_clipboard(&md)
+                };
+                if let Some(tray) = &self.tray {
+                    if copied {
+                        let body = if self.demo {
+                            "已复制演示数据今日 Markdown 日报到剪贴板"
+                        } else if self.config.privacy_mode {
+                            "已复制脱敏版今日 Markdown 日报到剪贴板"
+                        } else {
+                            "已复制今日 Markdown 日报到剪贴板（敏感项目已自动匿名）"
+                        };
+                        tray.show_balloon("DayDial · 已复制日报", body);
+                    } else {
+                        tray.show_balloon("DayDial", "复制到剪贴板失败，请稍后重试");
+                    }
                 }
                 compact_heap_and_trim_working_set();
             }
@@ -1768,6 +2229,9 @@ impl DaemonState {
             CapsuleAction::StartBreakTimer(mins) => {
                 self.start_break_timer(mins);
             }
+            CapsuleAction::TogglePauseFocusTimer => {
+                self.toggle_pause_focus_timer();
+            }
             CapsuleAction::ExtendFocusTimer(mins) => {
                 self.extend_focus_timer(mins);
             }
@@ -1927,8 +2391,12 @@ unsafe extern "system" fn capsule_wndproc(
                     d.capsule.distraction_streak_secs,
                     d.capsule.continuous_screen_secs,
                 );
-                d.focus_timer
-                    .observe_distraction(d.capsule.is_distracting);
+                if d.focus_timer
+                    .observe_distraction(d.capsule.is_distracting)
+                {
+                    d.persist_daemon_runtime(now);
+                }
+                d.check_retention_if_needed();
                 d.sync_tray_icon_and_tip();
                 let want_show = d.should_show_capsule(now);
                 if want_show != d.capsule_shown {
@@ -1981,6 +2449,8 @@ unsafe extern "system" fn capsule_wndproc(
                     d.stop_top_auto_hide_timer();
                 }
                 d.capsule.privacy_mode = d.config.privacy_mode;
+                d.sync_global_hotkeys();
+                d.check_retention_if_needed();
                 d.sync_tray_icon_and_tip();
                 d.sync_visibility_and_topmost();
             });
@@ -1995,6 +2465,17 @@ unsafe extern "system" fn capsule_wndproc(
                 d.sync_tray_icon_and_tip();
                 d.redraw_capsule();
             });
+            LRESULT(0)
+        }
+        WM_APP_DATA_PURGED => {
+            with_daemon(|d| {
+                if let Some(c) = &d.collector {
+                    c.sync_after_purge();
+                }
+                d.sync_tray_icon_and_tip();
+                d.redraw_capsule();
+            });
+            let _ = notify_panel_data_updated();
             LRESULT(0)
         }
         WM_APP_PANEL_STATE => {
@@ -2022,15 +2503,31 @@ unsafe extern "system" fn capsule_wndproc(
             LRESULT(0)
         }
         WM_APP_FOCUS_TIMER => {
-            let mins = wparam.0 as u32;
-            let is_break = lparam.0 != 0;
+            if let Some(cmd) = FocusTimerIpcCmd::decode(wparam.0, lparam.0) {
+                with_daemon(|d| d.apply_focus_timer_cmd(cmd));
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            let hotkey_id = wparam.0 as i32;
             with_daemon(|d| {
-                if mins == 0 {
-                    d.stop_focus_timer();
-                } else if is_break {
-                    d.start_break_timer(mins);
-                } else {
-                    d.start_focus_timer(mins);
+                if !d.config.hotkeys.enabled {
+                    return;
+                }
+                if hotkey_id == HOTKEY_ID_PRIVACY {
+                    d.handle_menu_action(CapsuleAction::TogglePrivacy);
+                } else if hotkey_id == HOTKEY_ID_QUICK_FOCUS {
+                    match d.focus_timer.phase {
+                        FocusTimerPhase::Focusing | FocusTimerPhase::Paused => {
+                            d.toggle_pause_focus_timer();
+                        }
+                        FocusTimerPhase::Idle
+                        | FocusTimerPhase::FocusDone
+                        | FocusTimerPhase::Breaking => {
+                            let mins = d.config.hotkeys.effective_quick_focus_mins();
+                            d.start_focus_timer(mins);
+                        }
+                    }
                 }
             });
             LRESULT(0)
@@ -2099,19 +2596,32 @@ unsafe extern "system" fn capsule_wndproc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_FOCUS_TICK => {
-            let chime = with_daemon(|d| {
+            let (chime, notify_panel) = with_daemon(|d| {
                 let now = Instant::now();
-                let outcome = d.focus_timer.tick(now);
+                let outcome = d
+                    .focus_timer
+                    .tick_with_hover(now, d.hovered || d.menu_open);
                 d.sync_focus_timer_tick();
                 d.sync_tray_icon_and_tip();
                 match outcome {
                     TimerTickOutcome::FocusCompleted => {
+                        let now_unix = Local::now().timestamp();
+                        if let Some(rec) = d.focus_timer.take_session_record(now, now_unix, true) {
+                            d.persist_focus_session_record(&rec);
+                        }
+                        d.persist_daemon_runtime(now);
                         d.sync_visibility_and_topmost();
-                        true
+                        (true, true)
+                    }
+                    TimerTickOutcome::FocusDoneDismissed => {
+                        d.persist_daemon_runtime(now);
+                        d.sync_visibility_and_topmost();
+                        (false, true)
                     }
                     TimerTickOutcome::BreakCompleted => {
+                        d.persist_daemon_runtime(now);
                         d.sync_visibility_and_topmost();
-                        true
+                        (true, true)
                     }
                     TimerTickOutcome::None => {
                         if d.should_show_capsule(now) {
@@ -2120,11 +2630,14 @@ unsafe extern "system" fn capsule_wndproc(
                                 d.show_tooltip_now();
                             }
                         }
-                        false
+                        (false, false)
                     }
                 }
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
+            if notify_panel {
+                let _ = notify_panel_data_updated();
+            }
             if chime {
                 play_gentle_chime();
             }
@@ -2143,6 +2656,7 @@ unsafe extern "system" fn capsule_wndproc(
                     d.capsule.distraction_streak_secs,
                     d.capsule.continuous_screen_secs,
                 );
+                d.check_retention_if_needed();
                 let want_show = d.should_show_capsule(now);
                 if !want_show {
                     d.sync_visibility_and_topmost();
@@ -2457,12 +2971,21 @@ unsafe extern "system" fn capsule_wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            unregister_global_hotkey(hwnd, HOTKEY_ID_PRIVACY);
+            unregister_global_hotkey(hwnd, HOTKEY_ID_QUICK_FOCUS);
             let _ = KillTimer(hwnd, TIMER_CAPSULE_TICK);
             let _ = KillTimer(hwnd, TIMER_HOVER_TOOLTIP);
             let _ = KillTimer(hwnd, TIMER_TOP_AUTO_HIDE);
             let _ = KillTimer(hwnd, TIMER_FOCUS_TICK);
             let _ = KillTimer(hwnd, TIMER_STARTUP_TRIM);
             let (collector, should_unreg) = with_daemon(|d| {
+                let now = Instant::now();
+                let now_unix = Local::now().timestamp();
+                if let Some(aborted) = d.focus_timer.stop_and_take_aborted_record(now, now_unix) {
+                    d.persist_focus_session_record(&aborted);
+                }
+                d.hotkey_warning = None;
+                d.persist_daemon_runtime(now);
                 d.destroy_tooltip_hwnd();
                 d.renderer.release_surfaces();
                 if let Some(mut t) = d.tray.take() {
@@ -2636,8 +3159,13 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
                 notify_msg: WM_APP_COLLECTOR_EVENT,
                 panel_data_msg: WM_APP_DATA_UPDATED,
             })
+            .map_err(|e| eprintln!("DayDial: failed to start collector: {e}"))
             .ok()
         };
+        if opts.no_ui && !opts.demo && collector.is_none() {
+            let _ = DestroyWindow(hwnd);
+            return 1;
+        }
 
         let restart_args = build_restart_command_line(opts);
         if let Some(args) = &restart_args {
@@ -2662,6 +3190,7 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             icon_privacy,
             icon_idle,
             last_tray_tip: String::new(),
+            config_save_failed: false,
             tray_tip_scratch: String::new(),
             monitors: Vec::new(),
             startup_trimmed: false,
@@ -2683,10 +3212,15 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             last_panel_notify: None,
             fullscreen_hidden: false,
             dpi: sys_dpi as f32,
+            hotkey_warning: None,
+            last_retention_date: None,
         };
 
         DAEMON.with(|cell| *cell.borrow_mut() = Some(state));
         let launch_panel_args = with_daemon(|d| {
+            d.check_retention_if_needed();
+            d.sync_global_hotkeys();
+            d.persist_daemon_runtime(Instant::now());
             d.sync_tray_icon_and_tip();
             d.sync_visibility_and_topmost();
             if open_panel_on_launch {
@@ -2942,13 +3476,14 @@ mod tests {
         );
         assert_eq!(timer.remaining_secs(t0 + Duration::from_secs(600)), 900);
 
-        // Reaching deadline transitions to FocusDone
+        // Reaching deadline transitions to FocusDone (30s auto-dismiss countdown needs second tick)
         assert_eq!(
             timer.tick(t0 + Duration::from_secs(1500)),
             TimerTickOutcome::FocusCompleted
         );
         assert_eq!(timer.phase, FocusTimerPhase::FocusDone);
-        assert!(!timer.needs_second_tick());
+        assert!(timer.needs_second_tick());
+        assert_eq!(timer.remaining_secs(t0 + Duration::from_secs(1500)), 30);
 
         // Extend by 10m from FocusDone resumes Focusing
         let t_done = t0 + Duration::from_secs(1505);
@@ -2966,6 +3501,97 @@ mod tests {
         );
         assert_eq!(timer.phase, FocusTimerPhase::Idle);
         assert!(!timer.needs_second_tick());
+    }
+
+    #[test]
+    fn focus_timer_pause_resume_hover_protected_auto_dismiss_and_session_records() {
+        let t0 = Instant::now();
+        let unix0 = 1_765_500_000i64;
+        let mut timer = FocusTimerState::default();
+
+        // 1. Start 25m focus, pause after 5m for 2m, resume, complete -> actual excludes paused 2m
+        timer.start_focus_at(25, t0, unix0, Some("daydial".into()));
+        assert!(timer.toggle_pause(t0 + Duration::from_secs(300)));
+        assert_eq!(timer.phase, FocusTimerPhase::Paused);
+        assert!(!timer.needs_second_tick());
+        assert_eq!(timer.remaining_secs(t0 + Duration::from_secs(360)), 1200);
+
+        // Resume at t0 + 420s (paused 120s)
+        assert!(timer.toggle_pause(t0 + Duration::from_secs(420)));
+        assert_eq!(timer.phase, FocusTimerPhase::Focusing);
+        assert_eq!(timer.remaining_secs(t0 + Duration::from_secs(420)), 1200);
+
+        // Complete at t0 + 1620s
+        let t_end = t0 + Duration::from_secs(1620);
+        assert_eq!(timer.tick_with_hover(t_end, false), TimerTickOutcome::FocusCompleted);
+        let rec = timer
+            .take_session_record(t_end, unix0 + 1620, true)
+            .expect("completed session record");
+        assert!(rec.completed);
+        assert_eq!(rec.planned_secs, 1500);
+        assert_eq!(rec.actual_secs, 1500);
+        assert_eq!(rec.project.as_deref(), Some("daydial"));
+        // Second call must not duplicate the recorded session
+        assert!(timer.take_session_record(t_end, unix0 + 1620, true).is_none());
+
+        // Hovering during FocusDone protects against premature auto-dismiss
+        assert_eq!(
+            timer.tick_with_hover(t_end + Duration::from_secs(29), true),
+            TimerTickOutcome::None
+        );
+        assert_eq!(timer.phase, FocusTimerPhase::FocusDone);
+        // Moving pointer away lets it auto-dismiss cleanly 30s later back to Idle!
+        assert_eq!(
+            timer.tick_with_hover(t_end + Duration::from_secs(59), false),
+            TimerTickOutcome::FocusDoneDismissed
+        );
+        assert_eq!(timer.phase, FocusTimerPhase::Idle);
+
+        // 2. Manual stop after <60s produces no record; >=60s produces completed=false record
+        timer.start_focus_at(25, t_end, unix0 + 2000, None);
+        assert!(timer
+            .stop_and_take_aborted_record(t_end + Duration::from_secs(40), unix0 + 2040)
+            .is_none());
+        timer.start_focus_at(25, t_end, unix0 + 3000, Some("daydial".into()));
+        let aborted = timer
+            .stop_and_take_aborted_record(t_end + Duration::from_secs(180), unix0 + 3180)
+            .expect(">=60s aborted focus session must persist");
+        assert!(!aborted.completed);
+        assert_eq!(aborted.actual_secs, 180);
+        assert_eq!(aborted.planned_secs, 1500);
+    }
+
+    #[test]
+    fn tray_markdown_respects_demo_isolation_and_sensitive_project_lock() {
+        let tmp = std::env::temp_dir().join(format!(
+            "daydial-daemon-tray-md-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = DataStore::new(DataDir::resolve(Some(tmp.clone()), false));
+        store.ensure_dirs().unwrap();
+        let cfg = AppConfig::default(); // privacy_mode == false
+
+        // 1. Demo mode must read demo snapshot (NOT empty real store) and mask demo sensitive project
+        let demo_md = build_tray_daily_markdown(true, &store, &cfg, Local::now().date_naive());
+        assert!(demo_md.contains("daydial-rs"), "non-sensitive demo project stays visible");
+        assert!(
+            !demo_md.contains("Q4-架构设计"),
+            "sensitive demo project must be auto-redacted even when global P=false"
+        );
+
+        // 2. Auto-retention purge skips demo mode and runs at most once per day when enabled
+        let mut last_date = None;
+        assert_eq!(
+            maybe_run_retention_purge(true, &store, 90, Local::now().date_naive(), &mut last_date),
+            0
+        );
+        assert!(last_date.is_none());
+        let today = Local::now().date_naive();
+        assert_eq!(maybe_run_retention_purge(false, &store, 90, today, &mut last_date), 0);
+        assert_eq!(last_date, Some(today));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -3480,6 +4106,15 @@ mod tests {
         });
 
         drop(guard);
+    }
+
+    #[test]
+    fn config_write_failure_does_not_signal_success() {
+        let file = std::env::temp_dir().join(format!("daydial-config-blocked-{}", std::process::id()));
+        std::fs::write(&file, b"test").unwrap();
+        let store = DataStore::new(DataDir::resolve(Some(file.clone()), false));
+        assert!(!persist_daemon_config_if_allowed(false, &store, &mut AppConfig::default(), || false));
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

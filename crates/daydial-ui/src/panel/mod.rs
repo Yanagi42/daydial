@@ -22,13 +22,12 @@ use daydial_core::model::{
     RulesConfig, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
-use daydial_core::report::generate_markdown_report;
+use daydial_core::report::generate_snapshot_report;
 use daydial_core::rules::{
     add_ignored_app, ensure_builtin_categories, quick_assign_app_category, resolve_category,
 };
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -37,13 +36,15 @@ use crate::d2d::{
     render_offscreen_png, stroke_round_rect, AppIconCache, D2DFactories, DashFonts, Fonts,
     WindowSurface,
 };
-use crate::theme::{theme_for, ColorF, Theme};
+use crate::platform::FocusTimerIpcCmd;
+use crate::theme::{theme_for, Theme};
 use crate::widgets::{
     build_focus_card_data, draw_category_picker_popover, draw_chevron, draw_collapse_icon,
-    draw_daydial_brand_mark, draw_export_icon, draw_h_divider, draw_lock_icon, draw_search_icon,
-    draw_settings_icon, draw_share_focus_card, draw_theme_icon, draw_toast_banner,
-    draw_tooltip_card, fmt_period_nav_zh, CategoryPickerTarget, HitId, HitRegistry, PanelUiState,
-    ProjectsRightMode, TooltipLine,
+    draw_daydial_brand_mark, draw_export_icon, draw_h_divider, draw_lock_icon,
+    draw_project_picker_popover, draw_search_icon, draw_settings_icon, draw_share_focus_card,
+    draw_theme_icon, draw_toast_banner, draw_tooltip_card, fmt_custom_range_zh, fmt_period_nav_zh,
+    CategoryPickerTarget, HitId, HitRegistry, PanelUiState, ProjectPickerTarget, ProjectsRightMode,
+    TooltipLine,
 };
 
 // ============================================================================
@@ -97,15 +98,47 @@ pub enum PanelAction {
     SaveMarkdown(String),
     ExportCardPng { scope: ReportScope, theme: ThemeMode },
     ExportCardSvg { scope: ReportScope, theme: ThemeMode },
-    ExportDayJson,
+    ExportDayJson(ReportScope),
+    ExportCsv(ReportScope),
+    BackupLocalData,
+    PreviewPurgeApp(String),
+    ConfirmPurgeApp(String),
+    PreviewPurgeRetention(u32),
+    ConfirmPurgeRetention(u32),
+    LoadCustomRange { start: String, end: String },
+    OpenProjectDossier { project: String, window_days: u32 },
     SaveConfig(AppConfig),
     SaveRules(RulesConfig),
+    UpsertProject {
+        orig_name: Option<String>,
+        name: String,
+        category: Category,
+        category_id: Option<String>,
+        sensitive: bool,
+        aliases: Vec<String>,
+    },
+    MergeProjects {
+        source: String,
+        target: String,
+    },
     SearchQuery {
         query: String,
         days: u32,
     },
+    UndoOffline { start: i64, end: i64 },
     AddOfflineActivity {
         date: String,
+        start_unix: i64,
+        end_unix: i64,
+        title: String,
+        category: Category,
+        category_id: Option<String>,
+        project: Option<String>,
+    },
+    EditOfflineActivity {
+        date: String,
+        orig_start: i64,
+        orig_end: i64,
         start_unix: i64,
         end_unix: i64,
         title: String,
@@ -119,15 +152,16 @@ pub enum PanelAction {
         end_unix: i64,
         category: Option<Category>,
         category_id: Option<String>,
+        project: Option<String>,
         note: Option<String>,
     },
     ShowToast(String),
-    StartFocusTimer(u32),
+    FocusTimerCmd(FocusTimerIpcCmd),
     OpenDataDir,
     OpenGithubRepo,
     OpenGithubIssues,
-    SwitchToDemo,
     ToggleAutostart,
+    SetAutostart(bool),
     OpenDemo,
     ExpandToFull(DashboardTab),
     CollapseToPopover,
@@ -147,7 +181,6 @@ pub struct PanelView {
     pub ui: PanelUiState,
     pub hits: HitRegistry,
     pub icon_cache: AppIconCache,
-    last_export_btn_rect: Option<D2D_RECT_F>,
     last_size_dip: (f32, f32),
 }
 
@@ -170,7 +203,6 @@ impl PanelView {
             ui: PanelUiState::default(),
             hits: HitRegistry::default(),
             icon_cache: AppIconCache::new(),
-            last_export_btn_rect: None,
             last_size_dip: (DEFAULT_W_DIP, DEFAULT_H_DIP),
         }
     }
@@ -186,7 +218,6 @@ impl PanelView {
         if self.mode != mode {
             let preserve_search = mode == PanelMode::Expanded && self.ui.search_open;
             self.mode = mode;
-            self.ui.export_menu_open = false;
             self.ui.close_cat_picker();
             self.ui.close_inline_editors();
             if preserve_search {
@@ -199,7 +230,22 @@ impl PanelView {
         }
     }
 
+    pub fn reset_day_filters(&mut self) {
+        self.hovered_timeline_idx = None;
+        today::reset_day_filters(&mut self.ui);
+    }
+
     pub fn set_tab(&mut self, tab: DashboardTab) {
+        if tab == DashboardTab::Share && self.active_tab == DashboardTab::Today {
+            let scope = match self.ui.period_scope {
+                PeriodScope::Week => ReportScope::Weekly,
+                PeriodScope::Custom => ReportScope::Custom,
+                PeriodScope::Day | PeriodScope::Month => ReportScope::Daily,
+            };
+            self.ui.report_scope = scope;
+            self.ui.card_scope = scope;
+            self.ui.report_scroll = 0.0;
+        }
         if self.active_tab != tab {
             self.ui.close_inline_editors();
             self.ui.clear_timeline_drag();
@@ -208,7 +254,6 @@ impl PanelView {
             self.last_primary_tab = tab;
         }
         self.active_tab = tab;
-        self.ui.export_menu_open = false;
         self.ui.close_cat_picker();
     }
 
@@ -231,7 +276,10 @@ impl PanelView {
 
     /// True if the current cursor position hovers an interactive control (`IDC_HAND`).
     pub fn cursor_is_hand(&self) -> bool {
-        self.ui.hover_hit.is_some()
+        self.ui
+            .hover_hit
+            .as_ref()
+            .is_some_and(|h| !matches!(h, HitId::ScrubberShield))
     }
 
     fn sync_hover_in(&mut self) {
@@ -358,14 +406,10 @@ impl PanelView {
                     ),
                 }
 
-                // 3. Export dropdown overlay (if open)
-                if self.ui.export_menu_open {
-                    self.draw_export_menu(rt, df, theme, width_dip);
-                }
-
                 // 3b. Header icon hover tooltip (rendered above body, below modal pickers)
                 if self.ui.cat_picker.is_none()
-                    && !self.ui.export_menu_open
+                    && self.ui.proj_picker.is_none()
+                    && !self.ui.focus_popover_open
                     && !self.ui.has_blocking_modal()
                 {
                     if let Some((ax, ay, lbl)) = header_tip {
@@ -374,7 +418,24 @@ impl PanelView {
                     }
                 }
 
-                // 3c. Floating modal sheets (Search Overlay / Offline Activity / Segment Note)
+                // 3c. Compact Focus Launcher Popover (anchored under Today hero CTA)
+                if self.ui.focus_popover_open && !self.ui.has_blocking_modal() {
+                    today::render_focus_launcher_popover(
+                        factories,
+                        rt,
+                        df,
+                        theme,
+                        width_dip,
+                        height_dip,
+                        snapshot,
+                        &mut self.ui,
+                        &mut self.hits,
+                    );
+                } else {
+                    self.ui.focus_popover_bounds = None;
+                }
+
+                // 3d. Floating modal sheets (Search / Offline / Segment Note / Dossier / Project Editor / Data Purge)
                 if self.ui.search_open {
                     search::render(
                         factories,
@@ -423,9 +484,57 @@ impl PanelView {
                     self.ui.seg_note_edit_rect = None;
                     self.ui.seg_note_card_bounds = None;
                 }
+                if self.ui.dossier_open {
+                    today::render_project_dossier_modal(
+                        factories,
+                        rt,
+                        df,
+                        theme,
+                        width_dip,
+                        height_dip,
+                        snapshot,
+                        privacy_mode,
+                        &mut self.ui,
+                        &mut self.hits,
+                    );
+                } else {
+                    self.ui.dossier_card_bounds = None;
+                }
+                if self.ui.proj_editor_open {
+                    projects::render_project_editor_modal(
+                        rt,
+                        df,
+                        theme,
+                        width_dip,
+                        height_dip,
+                        snapshot,
+                        privacy_mode,
+                        &mut self.ui,
+                        &mut self.hits,
+                    );
+                } else {
+                    self.ui.proj_editor_name_rect = None;
+                    self.ui.proj_editor_aliases_rect = None;
+                    self.ui.proj_editor_card_bounds = None;
+                }
+                if self.ui.purge_modal_open {
+                    projects::render_purge_modal(
+                        rt,
+                        df,
+                        theme,
+                        width_dip,
+                        height_dip,
+                        snapshot,
+                        privacy_mode,
+                        &mut self.ui,
+                        &mut self.hits,
+                    );
+                } else {
+                    self.ui.purge_modal_card_bounds = None;
+                }
             }
 
-            // 4. Unified Floating Category Picker Popover (top Z-layer above all views & clips)
+            // 4. Unified Floating Category & Project Picker Popovers (top Z-layer above all modals & clips)
             if self.ui.cat_picker.is_some() {
                 draw_category_picker_popover(
                     factories,
@@ -440,6 +549,23 @@ impl PanelView {
                 );
             } else {
                 self.ui.cat_picker_bounds = None;
+            }
+            if self.ui.proj_picker.is_some() {
+                draw_project_picker_popover(
+                    factories,
+                    rt,
+                    df,
+                    theme,
+                    width_dip,
+                    height_dip,
+                    snapshot,
+                    privacy_mode,
+                    &mut self.ui,
+                    &mut self.hits,
+                );
+            } else {
+                self.ui.proj_picker_bounds = None;
+                self.ui.proj_picker_new_edit_rect = None;
             }
 
             // 5. Floating bottom toast banner (always topmost)
@@ -506,7 +632,7 @@ impl PanelView {
         // Secondary surfaces (`报告与分享`, `规则与设置`) live quietly as icons on the right!
         let mut tx = PAD_X_DIP + 108.0;
         for (tab, lbl, tw) in [
-            (DashboardTab::Today, "今日", 44.0_f32),
+            (DashboardTab::Today, "记录", 44.0_f32),
             (DashboardTab::Rhythm, "节律", 44.0),
         ] {
             let tr = rect_f(tx, 10.0, tw, 28.0);
@@ -580,7 +706,7 @@ impl PanelView {
             tip = Some((
                 set_r.left + icon_sz * 0.5,
                 h + 4.0,
-                if set_act { "返回上一页" } else { "偏好设置与规则" },
+                if set_act { "返回上一页" } else { "偏好设置与规则 (3)" },
             ));
         }
         let set_cutout = if set_act {
@@ -620,7 +746,7 @@ impl PanelView {
             tip = Some((
                 exp_r.left + icon_sz * 0.5,
                 h + 4.0,
-                if exp_act { "返回上一页" } else { "报告与分享" },
+                if exp_act { "返回上一页" } else { "报告与分享 (4)" },
             ));
         }
         draw_export_icon(
@@ -636,7 +762,6 @@ impl PanelView {
                 theme.sub
             },
         );
-        self.last_export_btn_rect = Some(exp_r);
         self.hits.push(exp_r, HitId::Tab(DashboardTab::Share));
         rx -= icon_sz + 4.0;
 
@@ -662,15 +787,15 @@ impl PanelView {
         self.hits.push(th_r, HitId::ToggleTheme);
         rx -= icon_sz + 6.0;
 
-        // 5. Privacy Toggle (`P` subtle icon when off; unmistakable Amber pill when active)
-        let priv_w = if self.privacy_mode { 84.0 } else { icon_sz };
+        // 5. Privacy toggle (P).
+        let priv_w = if self.privacy_mode { 84.0 } else { 38.0 };
         let priv_r = rect_f(rx - priv_w, btn_y, priv_w, btn_h);
         let priv_hov = self.ui.is_hovered(&priv_r);
         if priv_hov {
             tip = Some((
                 priv_r.left + priv_w * 0.5,
                 h + 4.0,
-                if self.privacy_mode { "关闭脱敏 (P)" } else { "一键脱敏 (P)" },
+                if self.privacy_mode { "关闭脱敏 (P)" } else { "开启脱敏 (P) · 不改变采集内容" },
             ));
         }
         if self.privacy_mode {
@@ -697,8 +822,8 @@ impl PanelView {
             }
             draw_text(
                 rt,
-                "P",
-                &fonts.mono_small_center,
+                "脱敏",
+                &fonts.ui_micro_center,
                 priv_r,
                 if priv_hov { theme.text } else { theme.sub },
             );
@@ -737,7 +862,7 @@ impl PanelView {
         // --- Centered Borderless Date Navigator (zero grey box clutter!) ---
         let avail_left = tx + 12.0;
         let avail_right = right_zone_left - 12.0;
-        if avail_right > avail_left + 120.0 {
+        if avail_right >= avail_left + 192.0 {
             let center_x = (w * 0.5).clamp(avail_left + 96.0, avail_right - 96.0);
             if self.active_tab == DashboardTab::Rhythm {
                 let anchor = if snapshot.rhythm.anchor_date.is_empty() {
@@ -795,8 +920,23 @@ impl PanelView {
                 if mid_hov {
                     fill_round_rect(rt, mid_r, 6.0, theme.hover);
                 }
-                let date_lbl =
-                    fmt_period_nav_zh(eff_scope, &snapshot.date, &today_str, nav_w < 156.0);
+                let date_lbl = if eff_scope == PeriodScope::Custom {
+                    let s = self
+                        .ui
+                        .custom_range_start
+                        .as_deref()
+                        .or_else(|| snapshot.period_custom.as_ref().map(|p| p.start_date.as_str()))
+                        .unwrap_or(snapshot.date.as_str());
+                    let e = self
+                        .ui
+                        .custom_range_end
+                        .as_deref()
+                        .or_else(|| snapshot.period_custom.as_ref().map(|p| p.end_date.as_str()))
+                        .unwrap_or(snapshot.date.as_str());
+                    fmt_custom_range_zh(s, e, nav_w < 156.0)
+                } else {
+                    fmt_period_nav_zh(eff_scope, &snapshot.date, &today_str, nav_w < 156.0)
+                };
                 draw_text(
                     rt,
                     &date_lbl,
@@ -832,57 +972,6 @@ impl PanelView {
             }
         }
         tip
-    }
-
-    fn draw_export_menu(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        fonts: &DashFonts,
-        theme: &Theme,
-        w: f32,
-    ) {
-        let menu_w = 172.0;
-        let row_h = 28.0;
-        let items = [
-            ("复制今日 Markdown 日报", HitId::ExportMenuMarkdown),
-            ("保存分享卡 PNG (3×)", HitId::ExportMenuPng),
-            ("保存分享卡 SVG", HitId::ExportMenuSvg),
-            ("导出当日 JSON 数据", HitId::ExportMenuJson),
-        ];
-        let menu_h = items.len() as f32 * row_h + 10.0;
-        let mx = self
-            .last_export_btn_rect
-            .map(|r| (r.right - menu_w).max(16.0))
-            .unwrap_or((w - PAD_X_DIP - menu_w).max(16.0));
-        let my = HEADER_H_DIP + 4.0;
-        let mr = rect_f(mx, my, menu_w, menu_h);
-
-        fill_round_rect(
-            rt,
-            rect_f(mx + 2.0, my + 4.0, menu_w, menu_h),
-            8.0,
-            ColorF::rgba(0, 0, 0, 0.28 * theme.shadow_alpha),
-        );
-        // Opaque surface undercoat prevents underlying content from bleeding through `tooltip_bg`
-        fill_round_rect(rt, mr, 8.0, theme.surface);
-        fill_round_rect(rt, mr, 8.0, theme.tooltip_bg);
-        stroke_round_rect(rt, mr, 8.0, theme.border, 1.0);
-
-        for (i, (label, id)) in items.into_iter().enumerate() {
-            let rr = rect_f(mx + 5.0, my + 5.0 + i as f32 * row_h, menu_w - 10.0, row_h);
-            let hov = self.ui.is_hovered(&rr);
-            if hov {
-                fill_round_rect(rt, rr, 5.0, theme.hover);
-            }
-            draw_text(
-                rt,
-                label,
-                &fonts.ui_small,
-                rect_f(rr.left + 8.0, rr.top, rr.right - rr.left - 12.0, row_h),
-                if hov { theme.text } else { theme.sub },
-            );
-            self.hits.push(rr, id);
-        }
     }
 
     pub fn render_to_hwnd(
@@ -936,7 +1025,8 @@ impl PanelView {
             && self.active_tab == DashboardTab::Today
             && self.ui.period_scope == PeriodScope::Day
             && self.ui.cat_picker.is_none()
-            && !self.ui.export_menu_open
+            && self.ui.proj_picker.is_none()
+            && !self.ui.focus_popover_open
             && !self.ui.has_blocking_modal()
         {
             if let Some(rib) = self.ui.timeline_ribbon_rect {
@@ -993,7 +1083,19 @@ impl PanelView {
         let next_hit = self.hits.hit_test(x_dip, y_dip).cloned();
         let hit_changed = next_hit != self.ui.hover_hit;
 
-        // While the modal category picker is open, suppress underlying chart/timeline hover jitter
+        // While the modal category or project picker is open, suppress underlying hover jitter
+        if self.ui.proj_picker.is_some() {
+            let picker_hit = match &next_hit {
+                Some(HitId::ProjPickerSelect(_))
+                | Some(HitId::ProjPickerClear)
+                | Some(HitId::ProjPickerToggleNew)
+                | Some(HitId::ProjPickerConfirmNew) => next_hit,
+                _ => None,
+            };
+            let changed = picker_hit != self.ui.hover_hit;
+            self.ui.hover_hit = picker_hit;
+            return changed;
+        }
         if self.ui.cat_picker.is_some() {
             let picker_hit = match &next_hit {
                 Some(HitId::CatPickerSelect(_))
@@ -1003,6 +1105,17 @@ impl PanelView {
             };
             let changed = picker_hit != self.ui.hover_hit;
             self.ui.hover_hit = picker_hit;
+            return changed;
+        }
+        if self.ui.focus_popover_open {
+            let pop_hit = match &next_hit {
+                Some(HitId::FocusCustomMinsDelta(_))
+                | Some(HitId::FocusTimerCmd(_))
+                | Some(HitId::ToggleFocusPopover) => next_hit,
+                _ => None,
+            };
+            let changed = pop_hit != self.ui.hover_hit;
+            self.ui.hover_hit = pop_hit;
             return changed;
         }
 
@@ -1021,7 +1134,17 @@ impl PanelView {
                 | Some(HitId::OfflineLogSave)
                 | Some(HitId::OfflineLogCancel)
                 | Some(HitId::SegmentNoteSave)
-                | Some(HitId::SegmentNoteCancel) => next_hit,
+                | Some(HitId::SegmentNoteCancel)
+                | Some(HitId::DossierWindowDays(_))
+                | Some(HitId::DossierClose)
+                | Some(HitId::ProjectEditorFocus(_))
+                | Some(HitId::ProjectEditorCycleCat)
+                | Some(HitId::ProjectEditorToggleSensitive)
+                | Some(HitId::ProjectEditorSave)
+                | Some(HitId::ProjectEditorCancel)
+                | Some(HitId::PurgeSelectApp(_))
+                | Some(HitId::PurgeConfirm)
+                | Some(HitId::PurgeClose) => next_hit,
                 _ => None,
             };
             let changed = modal_hit != self.ui.hover_hit;
@@ -1031,7 +1154,6 @@ impl PanelView {
 
         let prev_tl = self.ui.hovered_timeline_idx;
         let prev_hm = self.ui.hovered_heatmap_date.clone();
-        let prev_score = self.ui.hovered_kpi_score;
         let prev_chrono = self.ui.hovered_chrono_hour;
         let prev_wk = self.ui.hovered_week_idx;
 
@@ -1044,7 +1166,6 @@ impl PanelView {
         } else if self.active_tab == DashboardTab::Rhythm {
             self.ui.hovered_heatmap_date = None;
         }
-        self.ui.hovered_kpi_score = matches!(next_hit, Some(HitId::KpiScoreCard));
         self.ui.hovered_chrono_hour = match &next_hit {
             Some(HitId::ChronoHour(h)) => Some(*h),
             _ => None,
@@ -1060,7 +1181,6 @@ impl PanelView {
         hit_changed
             || prev_tl != self.ui.hovered_timeline_idx
             || prev_hm != self.ui.hovered_heatmap_date
-            || prev_score != self.ui.hovered_kpi_score
             || prev_chrono != self.ui.hovered_chrono_hour
             || prev_wk != self.ui.hovered_week_idx
     }
@@ -1070,7 +1190,6 @@ impl PanelView {
         self.ui.mouse_dip = None;
         self.ui.hover_hit = None;
         self.ui.hovered_timeline_idx = None;
-        self.ui.hovered_kpi_score = false;
         self.ui.hovered_chrono_hour = None;
         self.ui.hovered_week_idx = None;
         self.sync_hover_out();
@@ -1157,6 +1276,7 @@ impl PanelView {
                     end_unix,
                     category: Some(assign_cat),
                     category_id: Some(resolved.id),
+                    project: None,
                     note: None,
                 };
             }
@@ -1166,12 +1286,108 @@ impl PanelView {
         PanelAction::SaveRules(rules)
     }
 
+    /// Applies a selected or cleared project from the Floating Project Picker Popover.
+    fn apply_proj_picker_selection(
+        &mut self,
+        target: ProjectPickerTarget,
+        project_opt: Option<String>,
+    ) -> PanelAction {
+        self.ui.close_proj_picker();
+        match target {
+            ProjectPickerTarget::Segment {
+                date,
+                start_unix,
+                end_unix,
+            } => {
+                self.ui.pinned_timeline_idx = None;
+                let sentinel = match project_opt {
+                    Some(p) if !p.trim().is_empty() => {
+                        let clean = p.trim().to_string();
+                        if self.privacy_mode {
+                            self.set_toast("已更新此段归属项目");
+                        } else {
+                            self.set_toast(format!("已仅将此段归属到「{clean}」"));
+                        }
+                        clean
+                    }
+                    _ => {
+                        self.set_toast("已清除此段项目归属");
+                        String::new()
+                    }
+                };
+                PanelAction::SaveSegmentOverride {
+                    date,
+                    start_unix,
+                    end_unix,
+                    category: None,
+                    category_id: None,
+                    project: Some(sentinel),
+                    note: None,
+                }
+            }
+            ProjectPickerTarget::OfflineLog => {
+                self.ui.offline_log_project = project_opt.unwrap_or_default();
+                PanelAction::Redraw
+            }
+            ProjectPickerTarget::RuleEditor => {
+                self.ui.rule_editor_project = project_opt.unwrap_or_default();
+                PanelAction::Redraw
+            }
+            ProjectPickerTarget::MergeSource(source) => {
+                let Some(target_proj) = project_opt.filter(|s| !s.trim().is_empty()) else {
+                    return PanelAction::Redraw;
+                };
+                PanelAction::MergeProjects {
+                    source,
+                    target: target_proj,
+                }
+            }
+        }
+    }
+
     pub fn on_click(&mut self, x_dip: f32, y_dip: f32, snapshot: &DashboardSnapshot) -> PanelAction {
         let hit_opt = self.hits.hit_test(x_dip, y_dip).cloned();
 
+        // Topmost modal intercept: Floating Project Picker Popover
+        if let Some(picker) = self.ui.proj_picker.clone() {
+            match hit_opt {
+                Some(HitId::ProjPickerSelect(proj)) => {
+                    return self.apply_proj_picker_selection(picker.target, Some(proj));
+                }
+                Some(HitId::ProjPickerClear) => {
+                    return self.apply_proj_picker_selection(picker.target, None);
+                }
+                Some(HitId::ProjPickerToggleNew) => {
+                    if self.privacy_mode {
+                        self.set_toast("隐私模式下不可新建项目名，请先按 P 关闭脱敏");
+                        return PanelAction::Redraw;
+                    }
+                    self.ui.proj_picker_new_mode = true;
+                    self.ui.proj_picker_new_text.clear();
+                    return PanelAction::Redraw;
+                }
+                Some(HitId::ProjPickerConfirmNew) => {
+                    let name = self.ui.proj_picker_new_text.trim().to_string();
+                    if name.is_empty() {
+                        self.set_toast("请输入项目名称");
+                        return PanelAction::Redraw;
+                    }
+                    return self.apply_proj_picker_selection(picker.target, Some(name));
+                }
+                _ => {
+                    let inside = self
+                        .ui
+                        .proj_picker_bounds
+                        .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
+                    if !inside {
+                        self.ui.close_proj_picker();
+                    }
+                    return PanelAction::Redraw;
+                }
+            }
+        }
+
         // Modal intercept when the Floating Category Picker Popover is open:
-        // clicks either apply a selection, jump to category manager, ignore the app, or dismiss cleanly
-        // without accidentally triggering underlying view buttons/rows.
         if let Some(picker) = self.ui.cat_picker.clone() {
             match hit_opt {
                 Some(HitId::CatPickerSelect(cat_id)) => {
@@ -1179,7 +1395,6 @@ impl PanelView {
                 }
                 Some(HitId::CatPickerManage) => {
                     self.ui.close_cat_picker();
-                    self.ui.export_menu_open = false;
                     self.ui.rule_editor_open = false;
                     self.ui.rule_editor_edit_rect = None;
                     self.active_tab = DashboardTab::Projects;
@@ -1217,7 +1432,36 @@ impl PanelView {
             }
         }
 
-        // Modal intercepts for Search Overlay, Offline Activity Sheet, and Segment Note Popover
+        // Compact Focus Launcher Popover intercept
+        if self.ui.focus_popover_open {
+            match hit_opt {
+                Some(HitId::FocusCustomMinsDelta(delta)) => {
+                    let next = (self.ui.focus_custom_mins as i32 + delta).clamp(1, 180) as u32;
+                    self.ui.focus_custom_mins = next;
+                    return PanelAction::Redraw;
+                }
+                Some(HitId::FocusTimerCmd(cmd)) => {
+                    self.ui.close_focus_popover();
+                    return PanelAction::FocusTimerCmd(cmd);
+                }
+                Some(HitId::ToggleFocusPopover) => {
+                    self.ui.close_focus_popover();
+                    return PanelAction::Redraw;
+                }
+                _ => {
+                    let inside = self
+                        .ui
+                        .focus_popover_bounds
+                        .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
+                    if !inside {
+                        self.ui.close_focus_popover();
+                    }
+                    return PanelAction::Redraw;
+                }
+            }
+        }
+
+        // Modal intercepts for Search, Offline Activity, Segment Note, Dossier, Project Editor, Data Purge
         if self.ui.search_open {
             match hit_opt {
                 Some(ref h @ (HitId::SearchClose | HitId::SearchDays(_) | HitId::SearchResultClick(_))) => {
@@ -1269,6 +1513,7 @@ impl PanelView {
                         .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
                     if !inside {
                         self.ui.offline_log_open = false;
+                        self.ui.offline_log_edit_orig = None;
                         self.ui.offline_log_edit_rect = None;
                         self.ui.offline_log_card_bounds = None;
                     }
@@ -1300,6 +1545,92 @@ impl PanelView {
                 }
             }
         }
+        if self.ui.dossier_open {
+            match hit_opt {
+                Some(HitId::DossierClose) => {
+                    self.ui.close_dossier();
+                    return PanelAction::Redraw;
+                }
+                Some(HitId::DossierWindowDays(days)) => {
+                    self.ui.dossier_window_days = days;
+                    self.ui.dossier_scroll = 0.0;
+                    return PanelAction::OpenProjectDossier {
+                        project: self.ui.dossier_project.clone(),
+                        window_days: days,
+                    };
+                }
+                _ => {
+                    let inside = self
+                        .ui
+                        .dossier_card_bounds
+                        .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
+                    if !inside {
+                        self.ui.close_dossier();
+                    }
+                    return PanelAction::Redraw;
+                }
+            }
+        }
+        if self.ui.proj_editor_open {
+            match hit_opt {
+                Some(
+                    ref h @ (HitId::ProjectEditorFocus(_)
+                    | HitId::ProjectEditorCycleCat
+                    | HitId::ProjectEditorToggleSensitive
+                    | HitId::ProjectEditorSave
+                    | HitId::ProjectEditorCancel),
+                ) => {
+                    let act = projects::handle_click_with_privacy(
+                        h,
+                        snapshot,
+                        self.privacy_mode,
+                        &mut self.ui,
+                    );
+                    if let PanelAction::ShowToast(msg) = act {
+                        self.set_toast(msg);
+                        return PanelAction::Redraw;
+                    }
+                    return act;
+                }
+                _ => {
+                    let inside = self
+                        .ui
+                        .proj_editor_card_bounds
+                        .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
+                    if !inside {
+                        self.ui.close_proj_editor();
+                    }
+                    return PanelAction::Redraw;
+                }
+            }
+        }
+        if self.ui.purge_modal_open {
+            match hit_opt {
+                Some(ref h @ (HitId::PurgeSelectApp(_) | HitId::PurgeConfirm | HitId::PurgeClose)) => {
+                    let act = projects::handle_click_with_privacy(
+                        h,
+                        snapshot,
+                        self.privacy_mode,
+                        &mut self.ui,
+                    );
+                    if let PanelAction::ShowToast(msg) = act {
+                        self.set_toast(msg);
+                        return PanelAction::Redraw;
+                    }
+                    return act;
+                }
+                _ => {
+                    let inside = self
+                        .ui
+                        .purge_modal_card_bounds
+                        .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
+                    if !inside {
+                        self.ui.close_purge_modal();
+                    }
+                    return PanelAction::Redraw;
+                }
+            }
+        }
 
         // Clicking anywhere while a ribbon drag selection is latched dismisses the selection cleanly
         let had_drag_span = self.ui.timeline_drag_span_x().is_some();
@@ -1308,10 +1639,6 @@ impl PanelView {
         }
 
         let Some(hit) = hit_opt else {
-            if self.ui.export_menu_open {
-                self.ui.export_menu_open = false;
-                return PanelAction::Redraw;
-            }
             return if had_drag_span {
                 PanelAction::Redraw
             } else {
@@ -1351,33 +1678,51 @@ impl PanelView {
                 return PanelAction::Redraw;
             }
             HitId::PeriodScope(scope) => {
-                self.ui.export_menu_open = false;
                 self.ui.close_cat_picker();
+                self.ui.close_proj_picker();
+                self.ui.close_focus_popover();
                 self.ui.clear_timeline_drag();
                 if self.ui.period_scope != *scope {
                     self.ui.period_scope = *scope;
-                    self.ui.selected_project = None;
-                    self.ui.pinned_timeline_idx = None;
-                    self.ui.project_scroll = 0.0;
-                    self.ui.app_scroll = 0.0;
+                    self.reset_day_filters();
+                }
+                if *scope == PeriodScope::Custom {
+                    let end = self
+                        .ui
+                        .custom_range_end
+                        .clone()
+                        .unwrap_or_else(|| snapshot.date.clone());
+                    let start = self.ui.custom_range_start.clone().unwrap_or_else(|| {
+                        NaiveDate::parse_from_str(&end, "%Y-%m-%d")
+                            .ok()
+                            .and_then(|d| d.checked_sub_days(Days::new(13)))
+                            .map(|d| d.format("%Y-%m-%d").to_string())
+                            .unwrap_or_else(|| end.clone())
+                    });
+                    self.ui.custom_range_start = Some(start.clone());
+                    self.ui.custom_range_end = Some(end.clone());
+                    return PanelAction::LoadCustomRange { start, end };
                 }
                 return PanelAction::Redraw;
             }
             HitId::DatePrev => {
-                self.ui.export_menu_open = false;
                 self.ui.close_cat_picker();
+                self.ui.close_proj_picker();
+                self.ui.close_focus_popover();
                 self.ui.clear_timeline_drag();
                 return self.step_period_action(snapshot, false);
             }
             HitId::DateNext => {
-                self.ui.export_menu_open = false;
                 self.ui.close_cat_picker();
+                self.ui.close_proj_picker();
+                self.ui.close_focus_popover();
                 self.ui.clear_timeline_drag();
                 return self.step_period_action(snapshot, true);
             }
             HitId::DateJumpToday => {
-                self.ui.export_menu_open = false;
                 self.ui.close_cat_picker();
+                self.ui.close_proj_picker();
+                self.ui.close_focus_popover();
                 self.ui.clear_timeline_drag();
                 return PanelAction::JumpToday;
             }
@@ -1388,18 +1733,19 @@ impl PanelView {
                 return PanelAction::OpenDemo;
             }
             HitId::TogglePrivacy => {
-                self.ui.export_menu_open = false;
                 self.ui.close_cat_picker();
+                self.ui.close_proj_picker();
+                self.ui.close_focus_popover();
                 return self.toggle_privacy_action();
             }
             HitId::ToggleTheme => {
-                self.ui.export_menu_open = false;
                 self.theme_mode = self.theme_mode.toggle();
                 return PanelAction::ToggleTheme;
             }
             HitId::ToggleSearch => {
-                self.ui.export_menu_open = false;
                 self.ui.close_cat_picker();
+                self.ui.close_proj_picker();
+                self.ui.close_focus_popover();
                 if self.ui.search_open {
                     self.ui.search_open = false;
                     self.ui.search_edit_rect = None;
@@ -1417,37 +1763,7 @@ impl PanelView {
                 }
                 return PanelAction::Redraw;
             }
-            HitId::ExportQuick => {
-                self.ui.export_menu_open = !self.ui.export_menu_open;
-                return PanelAction::Redraw;
-            }
-            HitId::ExportMenuMarkdown => {
-                self.ui.export_menu_open = false;
-                return self.copy_markdown_action(snapshot);
-            }
-            HitId::ExportMenuPng => {
-                self.ui.export_menu_open = false;
-                let theme = self.ui.card_theme_override.unwrap_or(self.theme_mode);
-                return PanelAction::ExportCardPng {
-                    scope: self.ui.card_scope,
-                    theme,
-                };
-            }
-            HitId::ExportMenuSvg => {
-                self.ui.export_menu_open = false;
-                let theme = self.ui.card_theme_override.unwrap_or(self.theme_mode);
-                return PanelAction::ExportCardSvg {
-                    scope: self.ui.card_scope,
-                    theme,
-                };
-            }
-            HitId::ExportMenuJson => {
-                self.ui.export_menu_open = false;
-                return PanelAction::ExportDayJson;
-            }
-            _ => {
-                self.ui.export_menu_open = false;
-            }
+            _ => {}
         }
 
         // Route to active view handler
@@ -1488,6 +1804,7 @@ impl PanelView {
                 PanelAction::CopyMarkdown(md)
             }
             PanelAction::JumpToDate(date) => {
+                self.ui.period_scope = PeriodScope::Day;
                 self.set_tab(DashboardTab::Today);
                 PanelAction::JumpToDate(date)
             }
@@ -1500,15 +1817,28 @@ impl PanelView {
     }
 
     pub fn on_wheel(&mut self, delta: i16) -> bool {
-        if self.ui.cat_picker.is_some() {
-            return false;
-        }
         let step = -(delta as f32 / 120.0) * 38.0;
+        if self.ui.proj_picker.is_some() {
+            self.ui.proj_picker_scroll = (self.ui.proj_picker_scroll + step).max(0.0);
+            return true;
+        }
+        if self.ui.cat_picker.is_some() {
+            self.ui.cat_picker_scroll = (self.ui.cat_picker_scroll + step).max(0.0);
+            return true;
+        }
         if self.ui.search_open {
             self.ui.search_scroll = (self.ui.search_scroll + step).max(0.0);
             return true;
         }
-        if self.ui.offline_log_open || self.ui.seg_note_open {
+        if self.ui.dossier_open {
+            self.ui.dossier_scroll = (self.ui.dossier_scroll + step).max(0.0);
+            return true;
+        }
+        if self.ui.purge_modal_open {
+            self.ui.purge_modal_scroll = (self.ui.purge_modal_scroll + step).max(0.0);
+            return true;
+        }
+        if self.ui.offline_log_open || self.ui.seg_note_open || self.ui.proj_editor_open {
             return false;
         }
         if self.mode == PanelMode::Popover {
@@ -1527,7 +1857,11 @@ impl PanelView {
                 true
             }
             DashboardTab::Projects => {
-                if mx < 445.0 {
+                if !self.ui.settings_advanced_open {
+                    self.ui.preferences_scroll = (self.ui.preferences_scroll + step).max(0.0);
+                    return true;
+                }
+                if mx < self.ui.projects_split_x {
                     self.ui.project_list_scroll = (self.ui.project_list_scroll + step).max(0.0);
                 } else if self.ui.projects_right_mode == ProjectsRightMode::Categories {
                     self.ui.categories_scroll = (self.ui.categories_scroll + step).max(0.0);
@@ -1545,9 +1879,56 @@ impl PanelView {
     }
 
     pub fn on_key_down(&mut self, vk: u16, ctrl: bool, snapshot: &DashboardSnapshot) -> PanelAction {
+        // Esc always peels off ONLY the single topmost popover/modal/editor layer so underlying
+        // unsaved forms (e.g. OfflineLog beneath ProjectPicker) are never destroyed.
+        if !ctrl && vk == VK_ESCAPE {
+            if self.ui.peel_topmost_overlay() {
+                return PanelAction::Redraw;
+            }
+            if self.ui.timeline_dragging || self.ui.timeline_drag_span_x().is_some() {
+                self.ui.clear_timeline_drag();
+                return PanelAction::Redraw;
+            }
+            if self.ui.timeline_cat_filter.is_some()
+                || self.ui.selected_project.is_some()
+                || self.ui.selected_app.is_some()
+                || self.ui.pinned_timeline_idx.is_some()
+            {
+                self.ui.timeline_cat_filter = None;
+                self.ui.selected_project = None;
+                self.ui.selected_app = None;
+                self.ui.pinned_timeline_idx = None;
+                return PanelAction::Redraw;
+            }
+            if self.active_tab == DashboardTab::Projects && self.ui.settings_advanced_open {
+                self.ui.settings_advanced_open = false;
+                return PanelAction::Redraw;
+            }
+            if self.mode == PanelMode::Expanded
+                && matches!(self.active_tab, DashboardTab::Share | DashboardTab::Projects)
+            {
+                let back = self.last_primary_tab;
+                self.set_tab(back);
+                return PanelAction::Redraw;
+            }
+            return PanelAction::ClosePanel;
+        }
+
+        // Modal / inline-editor hotkey guard (#5.#8): prevent 1-4 / P / D / T / R / Left / Right / Ctrl+C
+        // from leaking through to the underlying dashboard while a modal or picker is open.
+        if self.ui.has_blocking_modal()
+            || self.ui.active_text_editor_open()
+            || self.ui.cat_picker.is_some()
+            || self.ui.proj_picker.is_some()
+            || self.ui.focus_popover_open
+        {
+            return PanelAction::None;
+        }
+
         if ctrl && vk == b'F' as u16 {
-            self.ui.export_menu_open = false;
             self.ui.close_cat_picker();
+            self.ui.close_proj_picker();
+            self.ui.close_focus_popover();
             self.ui.close_inline_editors();
             self.ui.search_open = true;
             self.ui.search_scroll = 0.0;
@@ -1609,7 +1990,6 @@ impl PanelView {
                 PanelAction::ToggleTheme
             }
             VK_T => {
-                self.ui.export_menu_open = false;
                 self.ui.close_cat_picker();
                 PanelAction::JumpToday
             }
@@ -1629,47 +2009,6 @@ impl PanelView {
                 self.ui.close_cat_picker();
                 self.ui.clear_timeline_drag();
                 self.step_period_action(snapshot, true)
-            }
-            VK_ESCAPE => {
-                if self.ui.cat_picker.is_some() {
-                    self.ui.close_cat_picker();
-                    return PanelAction::Redraw;
-                }
-                if self.ui.export_menu_open {
-                    self.ui.export_menu_open = false;
-                    return PanelAction::Redraw;
-                }
-                if self.ui.active_text_editor_open() {
-                    self.ui.close_inline_editors();
-                    return PanelAction::Redraw;
-                }
-                if self.ui.timeline_dragging || self.ui.timeline_drag_span_x().is_some() {
-                    self.ui.clear_timeline_drag();
-                    return PanelAction::Redraw;
-                }
-                if self.ui.timeline_cat_filter.is_some()
-                    || self.ui.selected_project.is_some()
-                    || self.ui.selected_app.is_some()
-                    || self.ui.pinned_timeline_idx.is_some()
-                {
-                    self.ui.timeline_cat_filter = None;
-                    self.ui.selected_project = None;
-                    self.ui.selected_app = None;
-                    self.ui.pinned_timeline_idx = None;
-                    return PanelAction::Redraw;
-                }
-                if self.active_tab == DashboardTab::Projects && self.ui.settings_advanced_open {
-                    self.ui.settings_advanced_open = false;
-                    return PanelAction::Redraw;
-                }
-                if self.mode == PanelMode::Expanded
-                    && matches!(self.active_tab, DashboardTab::Share | DashboardTab::Projects)
-                {
-                    let back = self.last_primary_tab;
-                    self.set_tab(back);
-                    return PanelAction::Redraw;
-                }
-                PanelAction::ClosePanel
             }
             _ => PanelAction::None,
         }
@@ -1716,7 +2055,7 @@ impl PanelView {
         NaiveDate::from_ymd_opt(y, m, d.day().min(max_day)).unwrap_or(d)
     }
 
-    fn step_period_action(&self, snapshot: &DashboardSnapshot, forward: bool) -> PanelAction {
+    fn step_period_action(&mut self, snapshot: &DashboardSnapshot, forward: bool) -> PanelAction {
         let eff_scope = if self.active_tab == DashboardTab::Today {
             self.ui.period_scope
         } else {
@@ -1728,6 +2067,44 @@ impl PanelView {
             } else {
                 PanelAction::NavigatePrevDay
             };
+        }
+        if eff_scope == PeriodScope::Custom {
+            let today_str = Self::reference_today_str(snapshot);
+            let today = NaiveDate::parse_from_str(&today_str, "%Y-%m-%d")
+                .unwrap_or_else(|_| Local::now().date_naive());
+            let end_s = self
+                .ui
+                .custom_range_end
+                .as_deref()
+                .or_else(|| snapshot.period_custom.as_ref().map(|p| p.end_date.as_str()))
+                .unwrap_or(&snapshot.date);
+            let start_s = self
+                .ui
+                .custom_range_start
+                .as_deref()
+                .or_else(|| snapshot.period_custom.as_ref().map(|p| p.start_date.as_str()))
+                .unwrap_or(end_s);
+            let (Ok(s), Ok(e)) = (
+                NaiveDate::parse_from_str(start_s, "%Y-%m-%d"),
+                NaiveDate::parse_from_str(end_s, "%Y-%m-%d"),
+            ) else {
+                return PanelAction::Redraw;
+            };
+            let span_days = (e.signed_duration_since(s).num_days().max(0) + 1) as u64;
+            let (ns, ne) = if forward {
+                let ne = e.checked_add_days(Days::new(span_days)).unwrap_or(today).min(today);
+                let ns = ne.checked_sub_days(Days::new(span_days.saturating_sub(1))).unwrap_or(ne);
+                (ns, ne)
+            } else {
+                let ne = s.checked_sub_days(Days::new(1)).unwrap_or(s);
+                let ns = ne.checked_sub_days(Days::new(span_days.saturating_sub(1))).unwrap_or(ne);
+                (ns, ne)
+            };
+            let start = ns.format("%Y-%m-%d").to_string();
+            let end = ne.format("%Y-%m-%d").to_string();
+            self.ui.custom_range_start = Some(start.clone());
+            self.ui.custom_range_end = Some(end.clone());
+            return PanelAction::LoadCustomRange { start, end };
         }
         let Ok(cur) = NaiveDate::parse_from_str(&snapshot.date, "%Y-%m-%d") else {
             return if forward {
@@ -1772,20 +2149,39 @@ impl PanelView {
     }
 
     fn copy_markdown_action(&mut self, snapshot: &DashboardSnapshot) -> PanelAction {
-        let mut redactor = Redactor::new(self.privacy_mode, snapshot.config.language);
-        let md = generate_markdown_report(
-            &snapshot.day,
-            &snapshot.rhythm,
-            self.ui.report_scope,
-            self.ui.report_verbosity,
-            &mut redactor,
-            snapshot.config.language,
-        );
+        let mut redactor =
+            Redactor::for_export(self.privacy_mode, snapshot.config.language, &snapshot.rules);
+        let scope = if self.active_tab == DashboardTab::Today {
+            match self.ui.period_scope {
+                PeriodScope::Week => ReportScope::Weekly,
+                PeriodScope::Custom => ReportScope::Custom,
+                PeriodScope::Day | PeriodScope::Month => ReportScope::Daily,
+            }
+        } else {
+            self.ui.report_scope
+        };
+        let month = snapshot.period_month.as_ref().filter(|_| {
+            self.active_tab == DashboardTab::Today && self.ui.period_scope == PeriodScope::Month
+        });
+        let md = if let Some(month) = month {
+            daydial_core::report::generate_range_markdown_report(
+                month,
+                self.ui.report_verbosity.into(),
+                &mut redactor,
+                snapshot.config.language,
+            )
+        } else {
+            generate_snapshot_report(
+                snapshot, scope, self.ui.report_verbosity, &mut redactor, snapshot.config.language,
+            )
+        };
         self.ui.copied_flash_until = Some(Instant::now() + Duration::from_millis(2200));
         let msg = if self.privacy_mode {
-            "已复制 Markdown 日报（已脱敏）"
+            "已复制 Markdown 报告（已脱敏）"
+        } else if redactor.sensitive_count() > 0 {
+            "已复制 Markdown 报告（敏感项目已自动匿名）"
         } else {
-            "已复制 Markdown 日报"
+            "已复制 Markdown 报告"
         };
         self.set_toast_styled(msg, self.privacy_mode);
         PanelAction::CopyMarkdown(md)
@@ -1794,6 +2190,16 @@ impl PanelView {
     /// Commits the currently open inline/modal text editor when the user presses Enter
     /// inside `panel_host`'s native Win32 `EDIT` control.
     pub fn on_inline_edit_enter(&mut self, snapshot: &DashboardSnapshot) -> PanelAction {
+        if let Some(picker) = self.ui.proj_picker.clone() {
+            if self.ui.proj_picker_new_mode {
+                let name = self.ui.proj_picker_new_text.trim().to_string();
+                if name.is_empty() {
+                    self.set_toast("请输入项目名称");
+                    return PanelAction::Redraw;
+                }
+                return self.apply_proj_picker_selection(picker.target, Some(name));
+            }
+        }
         if self.ui.search_open {
             if let Some(first) = self.ui.search_hits.first().cloned() {
                 self.ui.search_open = false;
@@ -1808,6 +2214,19 @@ impl PanelView {
                 query: self.ui.search_query.clone(),
                 days: self.ui.search_days,
             };
+        }
+        if self.ui.proj_editor_open {
+            let act = projects::handle_click_with_privacy(
+                &HitId::ProjectEditorSave,
+                snapshot,
+                self.privacy_mode,
+                &mut self.ui,
+            );
+            if let PanelAction::ShowToast(msg) = act {
+                self.set_toast(msg);
+                return PanelAction::Redraw;
+            }
+            return act;
         }
         if self.ui.offline_log_open {
             let act = today::handle_click_with_privacy(
@@ -1831,12 +2250,17 @@ impl PanelView {
             );
         }
         if self.ui.cat_editor_open {
-            return projects::handle_click_with_privacy(
+            let act = projects::handle_click_with_privacy(
                 &HitId::CategoryEditorSave,
                 snapshot,
                 self.privacy_mode,
                 &mut self.ui,
             );
+            if let PanelAction::ShowToast(msg) = act {
+                self.set_toast(msg);
+                return PanelAction::Redraw;
+            }
+            return act;
         }
         if self.ui.rule_editor_open {
             let act = projects::handle_click_with_privacy(
@@ -1919,6 +2343,11 @@ mod tests {
         );
 
         view.ui.period_scope = PeriodScope::Month;
+        let PanelAction::CopyMarkdown(md) = view.copy_markdown_action(&snap) else {
+            panic!("month clipboard action must return Markdown");
+        };
+        let month = snap.period_month.as_ref().unwrap();
+        assert!(md.contains(&month.start_date) && md.contains(&month.end_date));
         assert_eq!(
             view.step_period_action(&snap, false),
             PanelAction::JumpToDate("2026-11-01".to_string())
@@ -2031,6 +2460,11 @@ mod tests {
         assert!(view.ui.offline_log_open);
         let _ = today::handle_click(&HitId::OfflineLogPreset(0), &snap, &mut view.ui);
         assert_eq!(view.ui.offline_log_title, "线下会议");
+        let covered = snap.day.timeline.iter().find(|b| !b.state.is_away()).unwrap();
+        view.ui.offline_log_start_sod = covered.start_sod;
+        view.ui.offline_log_end_sod = covered.end_sod;
+        assert_eq!(view.on_inline_edit_enter(&snap), PanelAction::Redraw);
+        assert!(view.ui.offline_log_open && view.ui.pending_overlap.is_some());
         match view.on_inline_edit_enter(&snap) {
             PanelAction::AddOfflineActivity { title, category, .. } => {
                 assert_eq!(title, "线下会议");
@@ -2157,7 +2591,8 @@ mod tests {
             "native EDIT rect must be suppressed under Privacy Mode"
         );
 
-        // 3. Toggling Privacy Mode ON via `P` closes & clears open note + rule editors while preserving search_open
+        // 3. Modal hotkey guard blocks 1-4/P/D/T/R/Left/Right/Ctrl+C while modal is open (#5.#8),
+        //    and explicit TogglePrivacy closes & clears sensitive editors while preserving search_open.
         let mut live_view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
         live_view.ui.seg_note_open = true;
         live_view.ui.seg_note_text = "绝密合同评审结论".into();
@@ -2166,7 +2601,15 @@ mod tests {
         live_view.ui.rule_editor_pattern = "internal.secret.corp".into();
         live_view.ui.search_open = true;
 
-        assert_eq!(live_view.on_key_down(b'P' as u16, false, &snap), PanelAction::TogglePrivacy);
+        // While blocking modal is open, single-key hotkeys & Ctrl+C must NOT bleed through!
+        for vk in [VK_1, VK_2, VK_3, VK_4, VK_P, VK_D, VK_T, VK_R, VK_LEFT, VK_RIGHT] {
+            assert_eq!(live_view.on_key_down(vk, false, &snap), PanelAction::None);
+        }
+        assert_eq!(live_view.on_key_down(b'C' as u16, true, &snap), PanelAction::None);
+        assert_eq!(live_view.active_tab, DashboardTab::Today);
+
+        // Privacy toggle via button/IPC closes & clears all sensitive editors while preserving search_open
+        assert_eq!(live_view.toggle_privacy_action(), PanelAction::TogglePrivacy);
         assert!(live_view.privacy_mode);
         assert!(!live_view.ui.seg_note_open);
         assert!(live_view.ui.seg_note_text.is_empty());
@@ -2177,5 +2620,32 @@ mod tests {
             live_view.ui.search_open,
             "search overlay stays open so panel_host can refresh redacted results"
         );
+    }
+
+    #[test]
+    fn wheel_routing_uses_dynamic_projects_split_and_scrolls_cat_picker() {
+        let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+        view.ui.settings_advanced_open = true;
+        view.ui.projects_split_x = 370.0; // as computed at 840x540
+
+        // Hovering at x=400 (left edge of rules table in 840px width!) must scroll rules, NOT projects!
+        view.ui.mouse_dip = Some((400.0, 260.0));
+        assert!(view.on_wheel(-120));
+        assert_eq!(view.ui.project_list_scroll, 0.0);
+        assert!(view.ui.rules_scroll > 0.0);
+
+        // Hovering at x=200 scrolls projects list
+        view.ui.mouse_dip = Some((200.0, 200.0));
+        assert!(view.on_wheel(-120));
+        assert!(view.ui.project_list_scroll > 0.0);
+
+        // When CategoryPickerPopover is open, wheel scrolls cat_picker_scroll cleanly
+        view.ui.cat_picker = Some(CategoryPickerState {
+            target: CategoryPickerTarget::Project("demo".into()),
+            anchor: rect_f(100.0, 100.0, 60.0, 20.0),
+            current_cat_id: "engineering".into(),
+        });
+        assert!(view.on_wheel(-120));
+        assert!(view.ui.cat_picker_scroll > 0.0);
     }
 }

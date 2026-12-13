@@ -330,7 +330,11 @@ impl AfkMachine {
         }
 
         // 5. Signal C: Context-gated WASAPI + QUNS passive media/meeting guard
-        if self.cfg.media_afk_guard {
+        // Anti-background-music & multi-monitor QUNS_BUSY policy:
+        // Only a media/meeting foreground window (`current_is_media_or_meeting == true`) may enter
+        // `PassiveMedia`. Background audio or secondary-monitor fullscreen (`QUNS_BUSY`) while
+        // focused on a terminal/IDE/browser doc MUST NEVER downgrade active work into `PassiveMedia`.
+        if self.cfg.media_afk_guard && current_is_media_or_meeting {
             let within_cap = match self.passive_entered_mono {
                 Some(entered) => {
                     now_mono.saturating_sub(entered).as_secs()
@@ -345,11 +349,8 @@ impl AfkMachine {
                 let notif = probe.notification_state();
                 let fs_or_pres = notif.is_fullscreen_or_presenting();
 
-                // Anti-background-music policy:
-                // Audio alone on a non-media app (e.g. VS Code + background Spotify) does NOT extend AFK!
-                let passive_ok = (audio_active && current_is_media_or_meeting)
-                    || (fs_or_pres
-                        && (audio_active || notif == NotificationState::PresentationMode));
+                let passive_ok =
+                    audio_active || (fs_or_pres && notif == NotificationState::PresentationMode);
 
                 if passive_ok {
                     self.last_passive_unix = Some(now_unix);
@@ -841,5 +842,41 @@ mod tests {
                 cutoff_unix_secs: 1_700_000_000
             }
         );
+    }
+
+    #[test]
+    fn non_media_foreground_with_audio_and_quns_busy_never_enters_passive_media() {
+        for notif in [
+            NotificationState::Busy,
+            NotificationState::D3dFullscreen,
+            NotificationState::PresentationMode,
+        ] {
+            let cfg = CollectorConfig::default(); // soft=60, timeout=300
+            let mut afk = AfkMachine::new(cfg);
+            let mut clock = FakeClock::new(1_700_000_000, 10_000);
+            let mut probe = FakeProbe::new(10_000);
+            probe.peak = 0.45;
+            probe.notif = notif;
+
+            // Terminal/IDE foreground (`current_is_media_or_meeting = false`) waiting 90s while
+            // background video plays on another display (`QUNS_BUSY` + audio) -> MUST stay Active!
+            clock.advance_secs(90);
+            assert_eq!(
+                afk.evaluate(&clock, &mut probe, false, Some(1_700_000_000)),
+                AfkAction::None,
+                "notif={notif:?} must not trigger EnterPassiveMedia for non-media foreground"
+            );
+            assert_eq!(afk.state(), AfkState::Active);
+
+            // Reaching idle timeout transitions cleanly to Idle backfilled to last input
+            clock.advance_secs(210);
+            assert_eq!(
+                afk.evaluate(&clock, &mut probe, false, Some(1_700_000_000)),
+                AfkAction::EnterIdle {
+                    cutoff_unix_secs: 1_700_000_000
+                }
+            );
+            assert_eq!(afk.state(), AfkState::Idle);
+        }
     }
 }

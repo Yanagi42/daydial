@@ -5,14 +5,14 @@
 <h1>DayDial</h1>
 
 <p>
-  <strong>Windows 原生屏幕时间与专注复盘工具，纯 Rust + Direct2D 编写的 1.74 MiB 单文件。</strong><br />
+  <strong>Windows 原生屏幕时间与专注复盘工具，纯 Rust + Direct2D 编写的 2.07 MiB 单文件。</strong><br />
   平时只占 <strong>2.3 MB</strong> 内存待在系统托盘，替代动辄几百 MB 的 Electron 后台和云端订阅；纯本地落盘，免浏览器插件就能把编辑器、终端和浏览器按项目归并在一起。
 </p>
 
 <p>
   <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download_v0.3.1-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial v0.3.1 for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
-  <img src="https://img.shields.io/badge/Single%20Exe-1.74%20MiB-2F343D?style=flat-square" alt="1.74 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Single%20Exe-2.07%20MiB-2F343D?style=flat-square" alt="2.07 MiB Single Exe" />
   <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
@@ -60,7 +60,7 @@ daydial --panel --demo --allow-multiple
 
 | 单文件体积 | 后台常驻内存 | 关窗内存回收 | 静态导入隔离 |
 | :---: | :---: | :---: | :---: |
-| **`1.74 MiB`** | **`2.3 MB`** | **100% 归还图形内存** | **0 图形 / 0 网络 DLL** |
+| **`2.07 MiB`** | **`2.3 MB`** | **100% 归还图形内存** | **0 D2D 图形栈 / 0 网络 DLL** |
 
 <br />
 
@@ -68,7 +68,7 @@ daydial --panel --demo --allow-multiple
 
 ### 平时安静留在托盘，点开就是 416px 轻浮窗
 
-日常看一眼今天的专注进度，没必要切出一个全屏大窗口。左键系统托盘图标，任务栏上方会直接弹出 `416×544` 无边框轻浮窗，失焦或按 `Esc` 立刻关闭并把图形内存全部还给系统。浮窗里能直接看「今日活跃 / 深度专注」、悬停扫读彩色时间轴、点击任意应用行下钻具体时段，或者顺手开一轮 `25m / 45m` 专注倒计时，需要细看时再展开完整复盘窗。
+日常看一眼今天的专注进度，没必要切出一个全屏大窗口。左键系统托盘图标，任务栏上方会直接弹出 `416×544` 无边框轻浮窗，失焦或按 `Esc` 立刻关闭并把图形内存全部还给系统。浮窗里能直接看「今日活跃 / 深度专注」、悬停扫读彩色时间轴、点击任意应用行下钻具体时段，也可以启动 `25 / 45 / 60m` 或自定义分钟（`1–180m`）专注倒计时、中途暂停或继续，需要细看时再展开完整复盘窗。
 
 <table>
   <tr>
@@ -83,13 +83,15 @@ daydial --panel --demo --allow-multiple
   </tr>
 </table>
 
-### 跨应用项目归并、跨天检索与离线补录
+### 跨应用项目归并、项目档案与历史纠偏
 
 只看软件时长排行，往往还是说不清一天到底推进了哪件事。DayDial 会从 VS Code、Cursor、Zed、JetBrains、Visual Studio、Obsidian 窗口标题、Windows Terminal 路径和常见浏览器站点里提取项目名，把同一个项目的编辑器、终端和文档聚成一条记录。在同一个项目内切去跑测试或查文档，不会打断正在计时的深度专注段。
 
-在「今日」视图顶部可以切 `日 | 周 | 月` 汇总，也可以直接在时间轴上拖拽框选任意区间测距。要找几天前看过的页面或代码仓库，按 `Ctrl+F` 就能跨天全文检索历史标题、项目、域名和备注，点一下结果直接跳到那天（在托盘轻浮窗下按 `Ctrl+F` 也会自动展开并聚焦搜索框）。线下评审、白板讨论这类离开电脑的活动，点时间轴旁的 `+ 补录` 或离开回归后的轻量提示就能追加记录，也可以给任意历史片段覆写分类或写文字备注，数据单独保存在 `annotations/` 里，原始日志永远不会被改写。
+在「记录」视图顶部有一句带较昨日/较上周深度对比的复盘摘要，并支持切换 `日 | 周 | 月 | 区间` 汇总（`区间` 提供近 `7 / 14 / 30` 天快捷档位与起止日期步进），也可以直接在时间轴上拖拽框选任意区间测距。点击项目行的「档案」还能打开 `14 / 30 / 90` 天单项目跨天档案，集中查看该项目的每日活跃/深度柱图、各软件占比与历史备注。要找几天前看过的页面或代码仓库，按 `Ctrl+F` 就能跨天全文检索历史标题、项目、域名和备注，点一下结果直接跳到那天（在托盘轻浮窗下按 `Ctrl+F` 也会自动展开并聚焦搜索框）。
 
-规则引擎支持通配符、内置线性时间防 ReDoS 正则（`re:...`）和排除条件（`!关键词` / `!re:...`），并提供 8 组双主题自定义分类色板；改完规则对全部历史记录实时重算。切到「节律」视图（快捷键 `2`），还能查看 20 周专注热力图、24 小时昼夜曲线和近 8 周走势，找出每天精力最稳的时段。
+遇到自动归类不准或离开电脑的白板讨论、线下评审，点击时间轴任意片段即可钉选浮层，单独改分类、改归属项目（`改项目 ▾`，支持选已有项目、行内新建或清除项目）和写备注；点 `+ 补录` 或离开回归后的轻量提示可追加离线活动，已有补录段也支持再次「编辑」或确认「撤销补录」恢复原时段（重叠时会提示二次确认，所有覆写与补录都单独追加在 `annotations/`，不会改写原始 `events/` 日志）。
+
+在「偏好设置」（快捷键 `3`）中可以直接管理开机自启、可选全局快捷键（默认关闭，基于系统 `RegisterHotKey`，发生占用时给出明确提示）、忽略应用列表、历史自动保留期（`永不 / 90 / 180 / 365 天`）、按应用预览影响范围后清理，以及一键打包本地 ZIP 备份。展开分类与规则管理后，支持新建/编辑项目与别名、把重复项目「合并」到目标项目，或编写通配符、线性时间防 ReDoS 正则（`re:...`）与排除规则（`!关键词` / `!re:...`），搭配 8 组双主题自定义分类色板，改完对全部历史记录实时重算。切到「节律」视图（快捷键 `2`），还能查看 20 周专注热力图、24 小时昼夜曲线和近 8 周走势，找出每天精力最稳的时段。
 
 <p align="center">
   <picture>
@@ -104,21 +106,23 @@ daydial --panel --demo --allow-multiple
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
-      <img src="docs/screenshots/week-light.png" alt="周/月汇总视图：7 天堆叠柱图与跨日项目排行" width="100%" />
-      <br /><sub><b>日 / 周 / 月汇总</b> · 深度、常规与分心堆叠柱图，支持跨日项目排行</sub>
+      <img src="docs/screenshots/week-light.png" alt="周/月/区间汇总视图：堆叠柱图与跨日项目排行" width="100%" />
+      <br /><sub><b>日 / 周 / 月 / 区间汇总</b> · 深度、常规与分心堆叠柱图，支持跨日项目排行与单项目档案</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <img src="docs/screenshots/projects-light.png" alt="偏好设置与分类规则入口" width="100%" />
-      <br /><sub><b>偏好设置与规则（<code>3</code>）</b> · 控制域名识别、无标题落盘、浮条阈值与正则分类规则</sub>
+      <br /><sub><b>偏好设置与规则（<code>3</code>）</b> · 自启、热键、保留期、按应用清理、ZIP 备份与项目合并/正则规则</sub>
     </td>
   </tr>
 </table>
 
-### 一键脱敏、3:2 分享卡与中英双语日报
+### 一键脱敏、敏感项目锁与 3:2 分享卡
 
-想把今天的工作节奏发给团队、写进周报，或者录屏演示时不想露出客户和仓库名称，按 `P` 就能打开脱敏模式：项目名、窗口标题、域名、备注和本机路径会统一替换成稳定代号（`项目 A`、`site-01`），同步覆盖所有面板、桌面浮条、分享卡和 CLI 输出，同时自动关闭并清空敏感编辑框，避免明文残留。
+想把今天的工作节奏发给团队、写进周报，或者录屏演示时不想露出客户和仓库名称，按 `P` 就能打开全局脱敏模式：项目名、窗口标题、域名、备注和本机路径会统一替换成稳定代号（`项目 A`、`site-01`），同步覆盖所有面板、桌面浮条、分享卡和 CLI 输出，同时自动关闭并清空敏感编辑框，避免明文残留。如果平时只想保护个别涉密客户或私有仓，也可以在项目管理里给它打开**敏感项目锁**：即使未按 `P`，导出分享卡、Markdown 报告、CSV、JSON 以及终端 `today` 摘要时也会自动把该敏感项目（连同关联标题、域名与备注）匿名化，其余公开项目保持原名可读。
 
-在「报告与分享」视图（快捷键 `4`）可以直接复制精简或详细 Markdown 日报/周报（CLI 支持任意 `--since` / `--until` 日期区间与 `--lang zh|en` 双语输出），也能导出 `720×480` 矢量 SVG 或 `1440×960`（3×）高清脱敏 PNG 分享卡。
+周报和周卡从所选日期所在周的周一开始，最晚统计到本周日或今天；切换到自定义区间时则按所选起止日期汇总。CSV 按面板规则过滤应用、合并当前活动、裁剪重叠时段并应用补录与敏感项目锁，离开时段单独标记；历史演示数据只有汇总，CSV 用 `Demo daily total` 标注这些日期的合计行。
+
+在「报告与分享」视图（快捷键 `4`）可以直接按单日、周报或自定义区间复制精简/详细 Markdown 复盘（CLI 同样支持 `--since` / `--until` 与 `--lang zh|en` 双语输出），也能一键导出 `720×480` 矢量 SVG、`1440×960`（3×）高清 PNG 分享卡、JSON 汇总与 CSV 明细。
 
 <table>
   <tr>
@@ -143,7 +147,7 @@ daydial --panel --demo --allow-multiple
 
 桌面浮条默认隐藏，不挡住日常工作区。只有在需要节奏提示时，纯 CPU-SDF 绘制的轻浮条才会浮出来：
 
-- 启动 `25 / 45 / 60m` 专注冲刺或 `5m` 休息倒计时，按秒更新并记录本轮分心次数，结束后自动收回托盘。
+- 启动 `25 / 45 / 60m` 或自定义分钟（`1–180m`）专注冲刺与 `5m` 休息倒计时，支持中途暂停/继续与 `+5m` 延长，按秒更新并记录本轮分心次数；冲刺记录会落盘写入 `annotations/` 供首页与日报回看，倒计时达成后浮条停留 30 秒（悬停或打开菜单期间不抢收）便自动收回托盘。
 - 在分心应用停留超过阈值（默认 `15m`）或连续用屏超过阈值（默认 `60m`）时轻柔提醒，切回工作、离开电脑或右键暂缓 20 分钟即收起。
 - 定时暂停记录（`30m / 1h`）或处于脱敏模式（`P`）时显性提示当前状态，恢复后自动隐藏。
 - 如果习惯常驻屏幕，可以在托盘或设置里手动开启，支持「今日深度目标进度（如 `1h 42m/2h`）」与顶边自动隐藏细条。
@@ -160,7 +164,7 @@ daydial --panel --demo --allow-multiple
 
 DayDial 面向希望安静后台记录、按需打开复盘或写周报的 Windows 开发者、写作者和独立工作者。为了保持小体积与低内存，这个项目有几条明确的取舍：不做账号和云同步，不做后台屏幕截图，不做强制锁软件或团队监控，短期也只专注于 Windows 原生客户端。
 
-离线边界直接由代码和构建门禁兜底：`Cargo.lock` 和 PE 静态导入表都不含任何网络库（无 `ws2_32.dll`、`winhttp.dll`、`wininet.dll`），每次单元测试、GitHub Actions CI 和 `--self-test` 都会自动核查。所有数据以纯文本按天存在 `%LOCALAPPDATA%\DayDial`（便携模式在 `./data`）：原始活动追加在 `events/YYYY-MM-DD.jsonl`，离线补录与单段备注追加在 `annotations/YYYY-MM-DD.jsonl`，崩溃诊断本地滚动写在 `crash.log`（上限 `64 KiB`）。关闭「记录窗口标题」后，标题只在内存里做项目识别，落盘自动置空。
+离线边界直接由代码和构建门禁兜底：`Cargo.lock` 和 PE 静态导入表都不含任何网络库（无 `ws2_32.dll`、`winhttp.dll`、`wininet.dll`），可选全局热键也仅调用系统 `RegisterHotKey` 而绝不安装全局键盘钩子，每次单元测试、GitHub Actions CI 和 `--self-test` 都会自动核查。所有数据以纯文本按天存在 `%LOCALAPPDATA%\DayDial`（便携模式在 `./data`）：原始活动追加在 `events/YYYY-MM-DD.jsonl`，离线补录、单段覆写与专注冲刺轮次追加在 `annotations/YYYY-MM-DD.jsonl`，守护与面板间同步态保存在 `live_state.json` 与 `daemon_runtime.json`，崩溃诊断本地滚动写在 `crash.log`（上限 `64 KiB`）。关闭「记录窗口标题」后，标题只在内存里做项目识别，落盘自动置空；随时可通过面板或 `daydial backup` 一键导出纯本地 ZIP 备份。
 
 每个官方 Release 都附带 `SHA256SUMS.txt` 与 GitHub 构建溯源证明（`gh attestation verify`），隐私边界见 [PRIVACY.md](PRIVACY.md)，校验步骤与漏洞上报渠道见 [SECURITY.md](SECURITY.md)。
 
@@ -179,29 +183,29 @@ Windows 桌面时间统计有四个很现实的坑，DayDial 在采集层逐一�
 
 ## 架构与实测
 
-`daydial.exe` 使用单文件双进程架构。`D2D1CreateFactory`、`DWriteCreateFactory`、`GetSaveFileNameW` 和 `DwmSetWindowAttribute` 全部通过 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 按需动态加载，常驻守护进程的静态导入表中不引入任何图形、对话框、UIA 或网络 DLL：
+`daydial.exe` 使用单文件双进程架构。`D2D1CreateFactory`、`DWriteCreateFactory`、`GetSaveFileNameW` 和 `DwmSetWindowAttribute` 全部通过 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 按需动态加载，常驻守护进程零加载 Direct2D / DirectWrite / WIC / WARP 图形栈、通用对话框、UIA 或网络 DLL（PE 静态导入保持 15 个核心 Win32 系统 DLL，0 网络/禁止项）：
 
 ```mermaid
 flowchart LR
   Hooks["Win32 Hook + WTS/Power<br/>(64 KiB 独立泵线程)"] --> Worker["Collector Worker<br/>UWP · 3信号AFK · 标题解析"]
-  Worker --> Store["本地数据目录 (%LOCALAPPDATA%\\DayDial)<br/>events/ · annotations/ · live_state.json · daily_summaries.json · crash.log"]
-  Worker --> Daemon["常驻后台 daydial.exe (2.3 MB)<br/>纯托盘 + CPU-SDF 按需浮条"]
-  Daemon <-->|"WM_APP_* 轻量 IPC"| Panel["按需面板 daydial.exe --panel (28.3–33.0 MB)<br/>Direct2D + DirectWrite · 关窗归还 100% 内存"]
+  Worker --> Store["本地数据目录 (%LOCALAPPDATA%\\DayDial)<br/>events/ · annotations/ · live_state.json · daemon_runtime.json · crash.log"]
+  Worker --> Daemon["常驻后台 daydial.exe (2.3 MB)<br/>纯托盘 + CPU-SDF 按需浮条 + RegisterHotKey"]
+  Daemon <-->|"WM_APP_* 轻量 IPC"| Panel["按需面板 daydial.exe --panel (25.1–33.0 MB)<br/>Direct2D + DirectWrite · 关窗归还 100% 内存"]
   Store --> Panel
-  Store --> CLI["同步 CLI (today / summary / report / export / search / log / annotate / status / purge / doctor)"]
+  Store --> CLI["同步 CLI (today / summary / report / export / search / log / annotate / status / backup / purge / doctor)"]
 ```
 
 以下数据采自 Windows 11 x64（`rustc 1.100.0` `x86_64-pc-windows-gnu`，LTO + `strip`，运行 `cargo test --workspace --all-targets`、`objdump -p` 与 `daydial.exe --self-test --allow-multiple`）：
 
 | 指标 | 实测结果 | 说明 |
 | :--- | ---: | :--- |
-| 便携单文件体积（`daydial.exe`） | **`1.74 MiB`** | `1,828,352 B`，无额外运行时 DLL |
+| 便携单文件体积（`daydial.exe`） | **`2.07 MiB`** | `2,169,344 B`，无额外运行时 DLL |
 | 后台常驻私用内存（`daemon_priv_mb`） | **`2.3 MB`** | 纯托盘静默约 `2.0–2.3 MB`，进程内零 D2D / DWrite / WARP / WIC |
-| 展开面板内存峰值（`panel_priv_mb`） | **`26.8–33.0 MB`** | 覆盖全部 4 视图 × 双主题 × 脱敏共 17 次渲染后峰值 |
+| 展开面板内存峰值（`panel_priv_mb`） | **`25.1–33.0 MB`** | 覆盖全部 4 视图 × 双主题 × 脱敏共 17 次渲染后峰值 |
 | 关闭面板后常驻内存（`after_close_priv_mb`） | **`2.3 MB`** | 面板子进程退出，系统即时回收全部图形栈内存 |
-| 面板启动耗时（冷开 / 再开） | **约 `90–115 ms`** | 交互桌面参考值（自动化隐藏桌面自检并发负载下约 `252–257 ms`） |
-| 静态导入表隔离（`objdump -p`） | **15 个系统 DLL · 0 禁止项** | 零图形（`d2d1`/`dwrite`/`windowscodecs`/`d3d10warp`）、零对话框、零 UIA、零网络 DLL |
-| 自动化测试（`cargo test --workspace`） | **`201 / 201` 通过** | `core` 77 · `collector` 52 · `ui` 40 · `app` 32，0 警告 |
+| 面板启动耗时（冷开 / 再开） | **约 `90–115 ms`** | 交互桌面参考值（自动化隐藏桌面自检并发负载下约 `236–268 ms`） |
+| 静态导入表隔离（`objdump -p`） | **15 个核心 Win32 系统 DLL · 0 禁止项** | 后台守护零加载 Direct2D / DirectWrite / WIC / WARP 图形栈 DLL，零对话框、零 UIA、零网络 DLL |
+| 自动化测试（`cargo test --workspace`） | **`274 / 274` 通过** | `core` 104 · `collector` 64 · `ui` 57 · `app` 49，0 警告 |
 
 <br />
 
@@ -279,7 +283,7 @@ daydial today --privacy --json                                  # 脱敏 JSON �
 daydial report --demo --privacy --compact --copy                # 脱敏 Markdown 日报（支持 --weekly / --detailed）
 
 # 2. 任意日期区间与跨天检索
-daydial summary --days 14 --demo                                       # 近 14 天节律与连续达标汇总
+daydial summary --days 14 --demo                                       # 近 14 天活动、专注与项目汇总（1–365 天）
 daydial summary --since 2026-11-24 --until 2026-12-01 --demo           # 任意起止日期区间汇总
 daydial report --since 2026-11-24 --until 2026-12-01 --lang en --demo  # 任意区间双语 Markdown 复盘（zh / en）
 daydial search rust-lang --days 30 --privacy                           # 跨天全文检索活动与备注（支持 --since/--until / --json）
@@ -288,14 +292,16 @@ daydial search rust-lang --days 30 --privacy                           # 跨天�
 daydial log "客户架构评审" --from 14:00 --to 14:45 --cat media_meeting --project daydial
 daydial annotate --date 2026-12-01 --from 10:00 --to 10:30 --cat engineering --note "发版复盘"
 
-# 4. 分享卡与明细导出
-daydial export --demo --svg card.svg --dark --privacy           # 导出 720×480 矢量 SVG 分享卡
+# 4. 分享卡与明细导出（未开 --privacy 时也会自动匿名标记了敏感锁的项目）
+daydial export --demo --svg card.svg --dark --privacy           # 导出 720×480 矢量 SVG 分享卡（支持 --since/--until）
 daydial export --demo --png card.png --dark --privacy           # 导出 1440×960 (3×) 高清 PNG 分享卡
-daydial export --demo --csv today.csv --privacy                 # 导出脱敏 CSV 明细（支持 --since/--until）
+daydial export --demo --csv today.csv --privacy                 # 导出 CSV 明细（支持 --weekly 与 --since/--until）
 
-# 5. 运行状态、原子清理与体检
+# 5. 运行状态、本地 ZIP 备份、原子清理与体检
 daydial status                                                  # 查看后台守护状态、当前专注与数据目录
-daydial purge --app WeChat.exe                                  # 清理指定应用、日期（--date）或过期记录（--before）
+daydial backup --out daydial-backup.zip                         # 纯本地打包配置、规则、events/ 与 annotations/ 为标准 ZIP
+daydial purge --app WeChat.exe                                  # 仅预览，追加 --confirm 才删除
+daydial purge --before 2026-11-01 --dry-run                      # 预览指定日期之前的记录，也可传保留天数
 daydial doctor --privacy                                        # 只读诊断：体积、数据目录、守护与隔离状态
 ```
 
@@ -303,10 +309,12 @@ daydial doctor --privacy                                        # 只读诊断�
 
 | 快捷键 | 操作 | 快捷键 | 操作 |
 | :--- | :--- | :--- | :--- |
-| `1` – `4` | 切换 今日 / 节律 / 偏好设置 / 报告与分享 | `P` | 开关脱敏模式（同步浮条与导出，关闭敏感编辑框） |
+| `1` – `4` | 切换 记录 / 节律 / 偏好设置 / 报告与分享 | `P` | 开关全局脱敏（同步浮条与导出，关闭敏感编辑框） |
 | `Ctrl+F` | 跨天全文搜索历史活动（轻浮窗下自动展开） | `D` | 切换 Warm Paper 浅色 / Obsidian 深色主题 |
-| `←` / `→` | 切换前/后一日、周或月 | `Ctrl+C` | 复制当前 Markdown 日报/周报到剪贴板 |
-| `T` / `R` | 回到今日 / 立即刷新本地数据 | `Esc` | 关闭弹层/测距框选，再按一次关闭面板释放内存 |
+| `←` / `→` | 切换前/后一日、周、月或自定义区间 | `Ctrl+C` | 复制当前 Markdown 日报/周报/区间报告到剪贴板 |
+| `T` / `R` | 回到今日 / 立即刷新本地数据 | `Esc` | 逐层收起弹层/测距框选，再按一次关闭面板释放内存 |
+
+> 另可在「偏好设置」中按需开启**系统全局快捷键**（默认关闭，支持自定义切换脱敏如 `Ctrl+Alt+P` 与一键开启/暂停专注冲刺如 `Ctrl+Alt+F`）。
 
 <br />
 

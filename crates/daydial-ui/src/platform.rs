@@ -14,7 +14,8 @@ use daydial_core::model::DockAnchor;
 use windows::core::{s, w, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, FreeLibrary, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS,
-    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, HANDLE, HWND, LPARAM, POINT, RECT,
+    ERROR_FILE_NOT_FOUND, ERROR_HOTKEY_ALREADY_REGISTERED, ERROR_MORE_DATA, HANDLE, HWND, LPARAM,
+    POINT, RECT,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -48,10 +49,15 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN,
+};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW,
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    NOTIFYICONIDENTIFIER, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, RegisterWindowMessageW, HICON, SW_SHOWNORMAL,
@@ -183,6 +189,241 @@ pub fn enable_dpi_awareness() {
 
 pub fn register_taskbar_created_msg() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
+}
+
+// ============================================================================
+// Cross-Process Focus Timer Command & Global Hotkeys (`user32.dll`)
+// ============================================================================
+
+/// Cross-process focus/break countdown commands posted over `WM_APP_FOCUS_TIMER`.
+/// Defined in `daydial-ui::platform` (and re-exported by `daydial-app::ipc`) so panel UI
+/// actions and daemon IPC share one exact ABI without circular crate dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTimerIpcCmd {
+    /// Start a focus sprint (`lparam = 0`, `wparam = mins` in `1..=180`).
+    StartFocus(u32),
+    /// Start a break countdown (`lparam = 1`, `wparam = mins` in `1..=60`).
+    StartBreak(u32),
+    /// Pause a running sprint or resume a paused sprint (`lparam = 2`, `wparam = 0`).
+    TogglePause,
+    /// Extend the current/paused focus sprint (`lparam = 3`, `wparam = mins` in `1..=60`).
+    ExtendFocus(u32),
+    /// Stop the countdown (`lparam = 4`, `wparam = 0`; decoder also accepts legacy `wparam == 0 && lparam <= 1`).
+    Stop,
+}
+
+impl FocusTimerIpcCmd {
+    pub const fn encode(self) -> (usize, isize) {
+        match self {
+            Self::StartFocus(mins) => {
+                let clamped = if mins < 1 {
+                    1
+                } else if mins > 180 {
+                    180
+                } else {
+                    mins
+                };
+                (clamped as usize, 0)
+            }
+            Self::StartBreak(mins) => {
+                let clamped = if mins < 1 {
+                    1
+                } else if mins > 60 {
+                    60
+                } else {
+                    mins
+                };
+                (clamped as usize, 1)
+            }
+            Self::TogglePause => (0, 2),
+            Self::ExtendFocus(mins) => {
+                let clamped = if mins < 1 {
+                    1
+                } else if mins > 60 {
+                    60
+                } else {
+                    mins
+                };
+                (clamped as usize, 3)
+            }
+            Self::Stop => (0, 4),
+        }
+    }
+
+    pub const fn decode(wparam: usize, lparam: isize) -> Option<Self> {
+        match (wparam, lparam) {
+            (_, 4) | (0, 0) | (0, 1) => Some(Self::Stop),
+            (mins, 0) if mins > 0 => {
+                let clamped = if mins > 180 { 180 } else { mins as u32 };
+                Some(Self::StartFocus(clamped))
+            }
+            (mins, 1) if mins > 0 => {
+                let clamped = if mins > 60 { 60 } else { mins as u32 };
+                Some(Self::StartBreak(clamped))
+            }
+            (_, 2) => Some(Self::TogglePause),
+            (mins, 3) if mins > 0 => {
+                let clamped = if mins > 60 { 60 } else { mins as u32 };
+                Some(Self::ExtendFocus(clamped))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub const HOTKEY_ID_PRIVACY: i32 = 1;
+pub const HOTKEY_ID_QUICK_FOCUS: i32 = 2;
+
+/// Parses a human-readable hotkey specification such as `"Ctrl+Alt+P"` or `"Ctrl+Shift+F9"`.
+/// Requires at least one modifier key (`Ctrl`, `Alt`, `Shift`, `Win`) and exactly one primary key.
+/// Returns `Some((fs_modifiers | MOD_NOREPEAT, vk))`.
+pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut mods: u32 = 0;
+    let mut vk: Option<u32> = None;
+
+    for raw_part in trimmed.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let lower = part.to_ascii_lowercase();
+        let mod_bit = match lower.as_str() {
+            "ctrl" | "control" => Some(MOD_CONTROL.0),
+            "alt" => Some(MOD_ALT.0),
+            "shift" => Some(MOD_SHIFT.0),
+            "win" | "super" | "meta" => Some(MOD_WIN.0),
+            _ => None,
+        };
+        if let Some(bit) = mod_bit {
+            if (mods & bit) != 0 {
+                return None;
+            }
+            mods |= bit;
+            continue;
+        }
+        if vk.is_some() {
+            return None;
+        }
+        vk = parse_hotkey_vk(&lower);
+        vk?;
+    }
+
+    if mods == 0 {
+        return None;
+    }
+    Some((mods | MOD_NOREPEAT.0, vk?))
+}
+
+fn parse_hotkey_vk(lower: &str) -> Option<u32> {
+    let bytes = lower.as_bytes();
+    if bytes.len() == 1 {
+        let b = bytes[0];
+        if b.is_ascii_alphabetic() {
+            return Some(b.to_ascii_uppercase() as u32);
+        }
+        if b.is_ascii_digit() {
+            return Some(b as u32);
+        }
+        return match b {
+            b'-' => Some(0xBD), // VK_OEM_MINUS
+            b'=' => Some(0xBB), // VK_OEM_PLUS
+            b'[' => Some(0xDB), // VK_OEM_4
+            b']' => Some(0xDD), // VK_OEM_6
+            b';' => Some(0xBA), // VK_OEM_1
+            b'\'' => Some(0xDE), // VK_OEM_7
+            b',' => Some(0xBC), // VK_OEM_COMMA
+            b'.' => Some(0xBE), // VK_OEM_PERIOD
+            b'/' => Some(0xBF), // VK_OEM_2
+            b'`' => Some(0xC0), // VK_OEM_3
+            b'\\' => Some(0xDC), // VK_OEM_5
+            _ => None,
+        };
+    }
+
+    if let Some(rest) = lower.strip_prefix('f') {
+        if let Ok(num) = rest.parse::<u32>() {
+            if (1..=24).contains(&num) {
+                return Some(0x70 + (num - 1)); // VK_F1..=VK_F24
+            }
+        }
+    }
+
+    match lower {
+        "space" => Some(0x20),
+        "tab" => Some(0x09),
+        "enter" | "return" => Some(0x0D),
+        "esc" | "escape" => Some(0x1B),
+        "backspace" | "back" => Some(0x08),
+        "delete" | "del" => Some(0x2E),
+        "insert" | "ins" => Some(0x2D),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "up" => Some(0x26),
+        "down" => Some(0x28),
+        "left" => Some(0x25),
+        "right" => Some(0x27),
+        "pause" => Some(0x13),
+        "minus" => Some(0xBD),
+        "equal" | "equals" => Some(0xBB),
+        "backtick" | "grave" => Some(0xC0),
+        _ => None,
+    }
+}
+
+/// Registers a system-wide hotkey on `hwnd` via `user32.dll`'s `RegisterHotKey`.
+/// Never panics or aborts on conflicts; returns an actionable error string instead.
+pub fn register_global_hotkey(hwnd: HWND, id: i32, spec: &str) -> Result<(), String> {
+    let trimmed = spec.trim();
+    if hwnd.0.is_null() {
+        return Err("invalid hotkey window handle".into());
+    }
+    let Some((mods, vk)) = parse_hotkey_spec(trimmed) else {
+        return Err(format!("无效快捷键格式：{trimmed}"));
+    };
+    // SAFETY:
+    // Operation: Win32 `RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk)` from statically
+    // linked `user32.dll` (zero new DLL imports).
+    // Contract (Win32 `winuser.h` `RegisterHotKey`): takes only scalar/handle values (`HWND`,
+    // `i32`, `HOT_KEY_MODIFIERS`, `u32`); OS validates window ownership and hotkey uniqueness and
+    // returns an error `HRESULT` on invalid handle or conflict without dereferencing caller memory.
+    // Premises: `hwnd` was runtime-checked non-null above; `(mods, vk)` was validated by
+    // `parse_hotkey_spec` to carry at least one modifier bit plus `MOD_NOREPEAT` and a valid VK.
+    // Still holds: all arguments are local `Copy` scalars with no intervening mutation.
+    // Postcondition: on `Ok(())`, `hwnd` receives `WM_HOTKEY` (`wParam == id`) until
+    // `unregister_global_hotkey(hwnd, id)` or window destruction; on `Err`, no registration is held.
+    match unsafe { RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk) } {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if e.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult() {
+                Err(format!("快捷键 {trimmed} 已被其他应用占用"))
+            } else {
+                Err(format!("注册快捷键 {trimmed} 失败 ({})", e.code()))
+            }
+        }
+    }
+}
+
+/// Unregisters a previously registered system-wide hotkey on `hwnd` via `user32.dll`'s
+/// `UnregisterHotKey`. Safe to call even if `id` is not currently registered.
+pub fn unregister_global_hotkey(hwnd: HWND, id: i32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY:
+    // Operation: Win32 `UnregisterHotKey(hwnd, id)` from statically linked `user32.dll`.
+    // Contract (Win32 `winuser.h` `UnregisterHotKey`): takes only handle/integer values (`HWND`,
+    // `i32`) and never dereferences caller memory; returns `ERROR_HOTKEY_NOT_REGISTERED` harmlessly
+    // if `id` is not registered for `hwnd`.
+    // Premises: `hwnd` was runtime-checked non-null above; `id` is a local `i32`.
+    // Still holds: both arguments are `Copy` values with no intervening state change.
+    // Postcondition: if `id` was registered on `hwnd`, the OS releases the hotkey registration.
+    let _ = unsafe { UnregisterHotKey(hwnd, id) };
 }
 
 // ============================================================================
@@ -1331,6 +1572,32 @@ impl TrayIcon {
         }
     }
 
+    /// Displays a silent native Windows tray balloon notification (`NIF_INFO | NIIF_NOSOUND`).
+    pub fn show_balloon(&self, title: &str, body: &str) {
+        if !self.active || self.hwnd.0.is_null() {
+            return;
+        }
+        // SAFETY:
+        // Operation: `std::mem::zeroed::<NOTIFYICONDATAW>()` and `Shell_NotifyIconW(NIM_MODIFY, &nid)`.
+        // Contract (Win32 `Shell_NotifyIconW`): `nid.cbSize` must equal `size_of::<NOTIFYICONDATAW>()`;
+        // `szInfoTitle` (64 WCHARs) and `szInfo` (256 WCHARs) must be NUL-terminated UTF-16 buffers.
+        // Premises: `self.hwnd` is runtime-checked non-null; `NOTIFYICONDATAW` is a C POD struct
+        // valid when zero-initialized; `copy_utf16_fixed` always zero-fills and leaves a trailing NUL.
+        // Still holds: `nid` is a live local stack struct unaliased across the synchronous call.
+        // Postcondition: queues a non-blocking balloon toast on the existing tray icon `uID = 1`.
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_INFO;
+            nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+            copy_utf16_fixed(&mut nid.szInfoTitle, title);
+            copy_utf16_fixed(&mut nid.szInfo, body);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     pub fn update_icon(&mut self, icon: HICON) {
         if icon.0.is_null() || self.icon == icon {
             return;
@@ -1626,5 +1893,87 @@ mod tests {
         assert!(!is_allowed_external_url("cmd.exe"));
         assert!(!is_allowed_external_url("https://github.com/Yanagi42/daydial --evil"));
         assert!(!is_allowed_external_url("ms-settings:startupapps\nwhoami"));
+    }
+
+    #[test]
+    fn parse_hotkey_spec_validates_modifiers_keys_and_norepeat_flag() {
+        assert_eq!(
+            parse_hotkey_spec("Ctrl+Alt+P"),
+            Some((MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0, b'P' as u32))
+        );
+        assert_eq!(
+            parse_hotkey_spec("  ctrl + shift + f9 "),
+            Some((MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0, 0x78))
+        );
+        assert_eq!(
+            parse_hotkey_spec("Control+Alt+F"),
+            Some((MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0, b'F' as u32))
+        );
+        assert_eq!(
+            parse_hotkey_spec("Win+Alt+Space"),
+            Some((MOD_WIN.0 | MOD_ALT.0 | MOD_NOREPEAT.0, 0x20))
+        );
+        assert_eq!(
+            parse_hotkey_spec("Ctrl+1"),
+            Some((MOD_CONTROL.0 | MOD_NOREPEAT.0, b'1' as u32))
+        );
+        assert_eq!(
+            parse_hotkey_spec("Alt+F12"),
+            Some((MOD_ALT.0 | MOD_NOREPEAT.0, 0x7B))
+        );
+
+        // Must reject missing modifier, empty tokens, duplicate modifiers, multiple keys, unknown keys
+        for bad in [
+            "",
+            "   ",
+            "P",
+            "F9",
+            "Ctrl+",
+            "+P",
+            "Ctrl++P",
+            "Ctrl+Alt",
+            "Ctrl+Ctrl+P",
+            "Ctrl+A+B",
+            "Ctrl+Alt+F25",
+            "Ctrl+Alt+F0",
+            "Ctrl+Alt+UnknownKey",
+        ] {
+            assert_eq!(parse_hotkey_spec(bad), None, "spec `{bad}` must be rejected");
+        }
+
+        // Null HWND returns clean error without panicking
+        assert!(register_global_hotkey(HWND::default(), HOTKEY_ID_PRIVACY, "Ctrl+Alt+P").is_err());
+        unregister_global_hotkey(HWND::default(), HOTKEY_ID_PRIVACY);
+    }
+
+    #[test]
+    fn focus_timer_ipc_cmd_roundtrip_clamping_and_legacy_stop() {
+        for cmd in [
+            FocusTimerIpcCmd::StartFocus(25),
+            FocusTimerIpcCmd::StartFocus(180),
+            FocusTimerIpcCmd::StartBreak(5),
+            FocusTimerIpcCmd::StartBreak(60),
+            FocusTimerIpcCmd::TogglePause,
+            FocusTimerIpcCmd::ExtendFocus(5),
+            FocusTimerIpcCmd::Stop,
+        ] {
+            let (w, l) = cmd.encode();
+            assert_eq!(FocusTimerIpcCmd::decode(w, l), Some(cmd));
+        }
+
+        // Out-of-range durations clamp safely
+        assert_eq!(FocusTimerIpcCmd::StartFocus(0).encode(), (1, 0));
+        assert_eq!(FocusTimerIpcCmd::StartFocus(999).encode(), (180, 0));
+        assert_eq!(FocusTimerIpcCmd::StartBreak(999).encode(), (60, 1));
+        assert_eq!(FocusTimerIpcCmd::ExtendFocus(0).encode(), (1, 3));
+        assert_eq!(FocusTimerIpcCmd::ExtendFocus(120).encode(), (60, 3));
+
+        // Legacy Stop encoding compatibility (`wparam == 0 && lparam <= 1`)
+        assert_eq!(FocusTimerIpcCmd::decode(0, 0), Some(FocusTimerIpcCmd::Stop));
+        assert_eq!(FocusTimerIpcCmd::decode(0, 1), Some(FocusTimerIpcCmd::Stop));
+        assert_eq!(FocusTimerIpcCmd::decode(0, 4), Some(FocusTimerIpcCmd::Stop));
+        // Invalid wire encodings return None
+        assert_eq!(FocusTimerIpcCmd::decode(0, 3), None);
+        assert_eq!(FocusTimerIpcCmd::decode(10, 99), None);
     }
 }

@@ -545,6 +545,8 @@ pub enum DayAnnotation {
         note: Option<String>,
         created_at: i64,
     },
+    /// Restore the previous layer underneath the selected part of a manual entry.
+    UndoOffline { v: u8, s: i64, e: i64, id: String },
     /// Non-destructive per-segment category override and/or text note (last-write-wins for `[s, e)`).
     SegmentOverride {
         v: u8,
@@ -560,15 +562,59 @@ pub enum DayAnnotation {
         note: Option<String>,
         updated_at: i64,
     },
+    /// Persisted user-started focus countdown round (completed or >=60s early stop).
+    /// Explicitly skipped by `apply_day_annotations` so active screen time is never double-counted.
+    FocusSession {
+        v: u8,
+        id: String,
+        s: i64,
+        e: i64,
+        planned_secs: u32,
+        actual_secs: u32,
+        distractions: u32,
+        completed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
 }
 
 impl DayAnnotation {
     #[inline]
     pub fn span(&self) -> (i64, i64) {
         match self {
-            Self::OfflineActivity { s, e, .. } | Self::SegmentOverride { s, e, .. } => (*s, *e),
+            Self::OfflineActivity { s, e, .. }
+            | Self::UndoOffline { s, e, .. }
+            | Self::SegmentOverride { s, e, .. }
+            | Self::FocusSession { s, e, .. } => (*s, *e),
         }
     }
+}
+
+/// Individual focus countdown session extracted from `annotations/YYYY-MM-DD.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusSessionRecord {
+    pub id: String,
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub planned_secs: u32,
+    pub actual_secs: u32,
+    pub distractions: u32,
+    pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Aggregated daily focus sprint metrics attached to `DaySummary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FocusSessionSummary {
+    pub completed_rounds: u32,
+    pub aborted_rounds: u32,
+    pub total_planned_secs: u32,
+    pub total_actual_secs: u32,
+    pub total_distractions: u32,
+    #[serde(default)]
+    pub sessions: Vec<FocusSessionRecord>,
 }
 
 impl ActivitySegment {
@@ -682,6 +728,8 @@ pub enum FocusTimerPhase {
     Idle,
     /// Active countdown focus sprint (e.g. 25m / 45m / 60m).
     Focusing,
+    /// Paused countdown retaining remaining seconds; can resume or stop.
+    Paused,
     /// Countdown reached zero, waiting for user to start a break, extend, or dismiss.
     FocusDone,
     /// Rest / stretch break countdown (e.g. 5m).
@@ -718,6 +766,8 @@ pub struct LiveCapsuleState {
     pub timer_total_secs: u32,
     pub timer_distractions: u32,
     pub privacy_mode: bool,
+    /// True once `Redactor::redact_capsule_state` has anonymized `label` and `app_name`.
+    pub redacted: bool,
     pub tracking_paused: bool,
     pub panel_open: bool,
     pub recent_away_span: Option<(i64, i64)>,
@@ -802,6 +852,9 @@ pub struct CollectorConfig {
     pub record_window_titles: bool,
     #[serde(default = "default_daily_deep_goal_secs")]
     pub daily_deep_goal_secs: u32,
+    /// Automatic log retention window in calendar days (`0` = never auto-purge; UI presets `0 | 90 | 180 | 365`).
+    #[serde(default)]
+    pub retention_days: u32,
 }
 
 fn default_daily_deep_goal_secs() -> u32 {
@@ -827,8 +880,70 @@ impl Default for CollectorConfig {
             checkpoint_secs: 15,
             record_window_titles: true,
             daily_deep_goal_secs: default_daily_deep_goal_secs(), // 2h daily streak goal
+            retention_days: 0,
         }
     }
+}
+
+fn default_hotkey_toggle_privacy() -> String {
+    "Ctrl+Alt+P".to_string()
+}
+
+fn default_hotkey_quick_focus() -> String {
+    "Ctrl+Alt+F".to_string()
+}
+
+fn default_hotkey_quick_focus_mins() -> u32 {
+    25
+}
+
+/// Optional global Win32 hotkey configuration (`<data_dir>/config.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub enabled: bool,
+    #[serde(default = "default_hotkey_toggle_privacy")]
+    pub toggle_privacy: String,
+    #[serde(default = "default_hotkey_quick_focus")]
+    pub quick_focus: String,
+    #[serde(default = "default_hotkey_quick_focus_mins")]
+    pub quick_focus_mins: u32,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            toggle_privacy: default_hotkey_toggle_privacy(),
+            quick_focus: default_hotkey_quick_focus(),
+            quick_focus_mins: default_hotkey_quick_focus_mins(),
+        }
+    }
+}
+
+impl HotkeyConfig {
+    /// Quick-focus duration clamped to `1..=180` minutes.
+    #[inline]
+    pub fn effective_quick_focus_mins(&self) -> u32 {
+        self.quick_focus_mins.clamp(1, 180)
+    }
+}
+
+/// Lock-free cross-process daemon runtime state written atomically to
+/// `<data_dir>/daemon_runtime.json` on focus timer and hotkey transitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DaemonRuntimeState {
+    pub pid: u32,
+    pub updated_at: i64,
+    pub timer_phase: FocusTimerPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer_ends_at_unix: Option<i64>,
+    pub timer_remaining_secs: u32,
+    pub timer_total_secs: u32,
+    pub timer_distractions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey_warning: Option<String>,
 }
 
 /// Top-level user configuration (`<data_dir>/config.json`).
@@ -842,6 +957,8 @@ pub struct AppConfig {
     pub collector: CollectorConfig,
     pub autostart: bool,
     pub language: LanguageMode,
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
 }
 
 impl Default for AppConfig {
@@ -854,6 +971,7 @@ impl Default for AppConfig {
             collector: CollectorConfig::default(),
             autostart: false,
             language: LanguageMode::Auto,
+            hotkeys: HotkeyConfig::default(),
         }
     }
 }
@@ -1037,8 +1155,20 @@ pub struct AppBreakdown {
     pub switches: u32,
     pub is_distraction: bool,
     pub is_passive_media: bool,
+    /// Project -> (counted seconds, switches into this app).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_usage: BTreeMap<String, (u32, u32)>,
     pub top_hint: String, // top title/domain/file hint (hidden in Privacy Mode)
     pub project: Option<String>,
+}
+
+impl AppBreakdown {
+    pub fn usage(&self, project: Option<&str>) -> (u32, u32) {
+        match project {
+            Some(name) => self.project_usage.get(name).copied().unwrap_or_default(),
+            None => (self.total_secs, self.switches),
+        }
+    }
 }
 
 /// Complete single-day diagnostic summary (`View 1: Today`, CLI `today`, daily report).
@@ -1073,6 +1203,10 @@ pub struct DaySummary {
     pub hourly_active_secs: [u32; 24],
     pub hourly_deep_secs: [u32; 24],
     pub hourly_switches: [u16; 24],
+    #[serde(default)]
+    pub focus_sessions: FocusSessionSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_day_deep_secs: Option<u32>,
 }
 
 /// Cached per-day breakdown fields required by `compute_period_summary` (`Week`/`Month`)
@@ -1183,6 +1317,14 @@ pub struct RhythmSummary {
     pub weekly_trends: Vec<WeeklyTrendPoint>,
 }
 
+impl RhythmSummary {
+    /// Calendar week through the heatmap anchor for callers without a full period.
+    pub fn week_to_date(&self) -> &[HeatmapDay] {
+        let count = self.heatmap.last().map_or(0, |d| usize::from(d.weekday_mon0.min(6)) + 1);
+        &self.heatmap[self.heatmap.len().saturating_sub(count)..]
+    }
+}
+
 impl Default for RhythmSummary {
     fn default() -> Self {
         Self {
@@ -1210,6 +1352,7 @@ pub enum ReportScope {
     #[default]
     Daily,
     Weekly,
+    Custom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1232,13 +1375,41 @@ pub struct FocusCardData {
     pub focus_score: u8,
     pub context_switches: u32,
     pub privacy_mode: bool,
+    /// Number of distinct `sensitive == true` projects automatically masked during export.
+    pub sensitive_redacted_count: u16,
+    /// True once `Redactor` has already anonymized this card's fields so defensive
+    /// renderers never double-map already-redacted aliases while still redacting real
+    /// projects whose names happen to look like aliases (e.g. `"Project Alpha"`).
+    pub redacted: bool,
     pub timeline_blocks: Vec<TimelineBlock>,
+    pub period_bars: Vec<PeriodBar>,
+    pub is_custom_range: bool,
     pub deep_blocks: Vec<DeepFocusBlock>,
     pub top_projects: Vec<(String, Category, u32, u8)>, // (display_name, cat, secs, pct)
     /// Parallel `category_id` list matching `top_projects` (for custom category swatch lookup).
     pub top_project_category_ids: Vec<Option<String>>,
     /// Map of `category_id -> color_key` (e.g. `"cat-study" -> "teal"`) for rendering custom colors.
     pub category_colors: BTreeMap<String, String>,
+}
+
+impl FocusCardData {
+    pub fn hour_window(&self) -> (u32, u32) {
+        self.timeline_blocks.iter()
+            .filter(|b| !b.state.is_away() && !b.category.is_idle())
+            .fold((8, 20), |(start, end), b| {
+                (start.min(b.start_sod / 3600), end.max(b.end_sod.div_ceil(3600).min(24)))
+            })
+    }
+
+    /// Limit long ranges to readable columns, preserving every day's contribution.
+    pub fn activity_columns(&self) -> Vec<(&str, u64, u64)> {
+        let group = self.period_bars.len().div_ceil(56).max(1);
+        self.period_bars.chunks(group).map(|chunk| {
+            let active = chunk.iter().map(|b| u64::from(b.active_secs)).sum();
+            let deep = chunk.iter().map(|b| u64::from(b.deep_secs)).sum();
+            (chunk[0].date.get(5..).unwrap_or(""), active, deep)
+        }).collect()
+    }
 }
 
 /// Aggregation window for View 1 (`日 | 周 | 月`) and arbitrary custom multi-day rollups.
@@ -1254,6 +1425,7 @@ pub enum PeriodScope {
 
 impl PeriodScope {
     pub const ALL: [PeriodScope; 3] = [Self::Day, Self::Week, Self::Month];
+    pub const ALL_UI: [PeriodScope; 4] = [Self::Day, Self::Week, Self::Month, Self::Custom];
 
     pub const fn label_zh(self) -> &'static str {
         match self {
@@ -1303,6 +1475,76 @@ pub struct PeriodSummary {
     pub daily_bars: Vec<PeriodBar>,
     pub projects: Vec<ProjectBreakdown>,
     pub apps: Vec<AppBreakdown>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_period_deep_secs: Option<u32>,
+}
+
+/// One daily point in a single-project multi-day dossier (`ProjectDossier`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProjectDossierDay {
+    pub date: String,
+    pub total_secs: u32,
+    pub deep_secs: u32,
+}
+
+/// Application share entry in a single-project multi-day dossier (`ProjectDossier`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDossierApp {
+    pub app_exe: String,
+    pub display_name: String,
+    pub total_secs: u32,
+    pub share_pct: u8,
+}
+
+/// Recent manual segment/offline note attached to a project inside `ProjectDossier`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDossierNote {
+    pub date: String,
+    pub start_sod: u32,
+    pub end_sod: u32,
+    pub note: String,
+}
+
+/// Multi-day per-project investment dossier (trend, app share, and historical notes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProjectDossier {
+    pub project_name: String,
+    pub window_days: u32,
+    pub start_date: String,
+    pub end_date: String,
+    pub total_secs: u32,
+    pub deep_secs: u32,
+    pub active_days: u32,
+    pub avg_active_day_secs: u32,
+    pub sensitive: bool,
+    pub daily_series: Vec<ProjectDossierDay>,
+    pub apps: Vec<ProjectDossierApp>,
+    pub recent_notes: Vec<ProjectDossierNote>,
+}
+
+/// One-line factual daily/weekly review insight for the Today view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReviewInsight {
+    pub headline: String,
+    pub deep_delta_label: Option<String>,
+    pub is_positive: bool,
+}
+
+/// Read-only dry-run impact preview before executing a destructive data purge.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PurgePreview {
+    pub files: usize,
+    pub segments: usize,
+    pub total_secs: u32,
+}
+
+/// Summary metadata returned after creating a local backup ZIP archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BackupStats {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub event_days: usize,
+    pub annotation_days: usize,
 }
 
 /// Single matching historical activity record returned by `storage::search_history`.
@@ -1340,6 +1582,10 @@ pub struct DashboardSnapshot {
     pub period_week: Option<PeriodSummary>,
     #[serde(default)]
     pub period_month: Option<PeriodSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_custom: Option<PeriodSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_runtime: Option<DaemonRuntimeState>,
     #[serde(default)]
     pub app_paths: BTreeMap<String, String>,
 }

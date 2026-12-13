@@ -96,11 +96,14 @@ pub fn clean_title(raw: &str) -> String {
     out
 }
 
-/// Strips leading notification badge counters like `(3) `, `(99+) `, `[2] ` and
-/// editor unsaved dirty markers `● `, `• `, `◦ `, `* `.
+/// Strips leading notification badge counters like `(3) `, `(99+) `, `[2] `,
+/// Braille CLI spinners (`\u{2800}..\u{28FF}`), and editor unsaved dirty markers
+/// `● `, `• `, `◦ `, `* `.
 fn strip_leading_badges(mut s: &str) -> &str {
     loop {
         let before = s;
+        s = s.trim_start();
+        s = s.trim_start_matches(|c: char| ('\u{2800}'..='\u{28FF}').contains(&c));
         s = s.trim_start();
         for prefix in ["● ", "• ", "◦ ", "* ", "🔴 ", "🟢 "] {
             if let Some(rest) = s.strip_prefix(prefix) {
@@ -156,19 +159,27 @@ pub fn is_terminal_exe(exe_lower: &str) -> bool {
 }
 
 /// Builds a low-cardinality semantic `ActivityKey` so volatile title ticks
-/// (e.g. `cargo build [12/80]`, `PowerShell` <-> `agy`, `14:02 / 45:00`, `(3) Slack`)
-/// and unknown-domain browser tabs never micro-split JSONL segments.
+/// (e.g. `cargo build [12/80]`, `⠋/⠙` Braille spinners, `agy · 15:47` -> `agy · 15:48`,
+/// `(3) Slack`) and unknown-domain browser tabs never micro-split JSONL segments, while
+/// distinct terminal tabs without a parsed project split cleanly instead of overwriting
+/// previous tab titles in-place.
 pub fn build_activity_key(app_exe: &str, ctx: &ParsedContext) -> ActivityKey {
     let app_id = app_exe.trim().to_ascii_lowercase();
     let context_bucket = match (&ctx.project, &ctx.site) {
         (Some(_), _) => String::new(),
         (None, Some(_)) => String::new(),
-        // Terminals without a parsed project and browsers without a known domain stay on a
-        // stable app-level key so prompt/tab title churn updates `title` in-place instead of
-        // cutting 2–4s JSONL fragments; browsers still split cleanly whenever `site`/`dom` changes.
-        (None, None) if ctx.is_browser || is_browser_exe(&app_id) || is_terminal_exe(&app_id) => {
-            String::new()
-        }
+        // Browsers without a known domain stay on a stable app-level key so page loading /
+        // untagged tabs don't micro-split; browsers still split cleanly whenever `site`/`dom`
+        // or rule-inferred `project` changes.
+        (None, None) if ctx.is_browser || is_browser_exe(&app_id) => String::new(),
+        // Terminals without a parsed project bucket by normalized non-volatile title so
+        // switching tabs (`DayDial...` <-> `agy · HH:MM` <-> `PowerShell`) splits cleanly
+        // without micro-splitting on Braille spinners, clocks, or build counters.
+        (None, None) if is_terminal_exe(&app_id) => ctx
+            .document
+            .as_deref()
+            .map(terminal_context_bucket)
+            .unwrap_or_default(),
         (None, None) => ctx
             .document
             .as_deref()
@@ -181,6 +192,29 @@ pub fn build_activity_key(app_exe: &str, ctx: &ParsedContext) -> ActivityKey {
         site: ctx.site.clone(),
         context_bucket,
     }
+}
+
+/// Normalizes a terminal caption into a bounded (`<= 32` chars) lowercase context bucket:
+/// strips Braille spinners, leading badges, shell elevation prefixes, clocks (`15:47`),
+/// and progress counters (`[12/80]`, `42%`) so same-tab ticks stay merged while distinct
+/// terminal tabs split cleanly and preserve their original title.
+pub fn terminal_context_bucket(cleaned_title: &str) -> String {
+    let cleaned = clean_title(cleaned_title);
+    let core = strip_terminal_prefixes(&cleaned);
+    let normalized = normalize_context_bucket(core);
+    let trimmed = trim_bucket_separators(&normalized);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_lowercase();
+    let bounded: String = lower.chars().take(32).collect();
+    trim_bucket_separators(&bounded).to_string()
+}
+
+fn trim_bucket_separators(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '·' | '-' | '–' | '—' | '|' | ':' | '/' | '•')
+    })
 }
 
 /// Strips volatile numeric counters (`[12/80]`, `42%`, `12:34`) from a context string
@@ -1217,16 +1251,10 @@ fn is_valid_github_ident(s: &str) -> bool {
 // Family 3: Terminals & Shells
 // ============================================================================
 
-fn parse_terminal(exe: &str, title: &str, ctx: &mut ParsedContext) -> bool {
-    if !is_terminal_exe(exe) {
-        return false;
-    }
-
-    ctx.category_hint = Some(Category::Engineering);
-
-    let mut core = title.trim();
+fn strip_terminal_prefixes(mut core: &str) -> &str {
     loop {
         let before = core;
+        core = strip_leading_badges(core).trim();
         for prefix in [
             "Administrator: ",
             "管理员: ",
@@ -1246,6 +1274,93 @@ fn parse_terminal(exe: &str, title: &str, ctx: &mut ParsedContext) -> bool {
             break;
         }
     }
+    core
+}
+
+fn is_generic_terminal_workspace(ws: &str) -> bool {
+    matches!(
+        ws.trim().to_ascii_lowercase().as_str(),
+        "agent-home"
+            | "users"
+            | "desktop"
+            | "documents"
+            | "home"
+            | "projects"
+            | "repos"
+            | "workspace"
+            | "workspaces"
+            | "downloads"
+            | "pictures"
+            | "music"
+            | "videos"
+    )
+}
+
+fn is_shell_pipe_command(tok: &str) -> bool {
+    matches!(
+        tok.trim().to_ascii_lowercase().as_str(),
+        "grep"
+            | "rg"
+            | "awk"
+            | "sed"
+            | "less"
+            | "more"
+            | "head"
+            | "tail"
+            | "sort"
+            | "uniq"
+            | "wc"
+            | "tee"
+            | "jq"
+            | "xargs"
+            | "cat"
+            | "clip"
+            | "findstr"
+            | "select-string"
+            | "out-null"
+            | "format-table"
+    )
+}
+
+fn extract_terminal_pipe_workspace(workspace_raw: &str) -> Option<String> {
+    let raw = workspace_raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(from_path) = extract_project_from_path(raw) {
+        if !is_generic_terminal_workspace(&from_path) {
+            return Some(from_path);
+        }
+        return None;
+    }
+    let cleaned = clean_workspace_name(raw)?;
+    let char_count = cleaned.chars().count();
+    if !(2..=64).contains(&char_count)
+        || cleaned.chars().any(char::is_whitespace)
+        || cleaned.starts_with('-')
+        || cleaned.contains('/')
+        || cleaned.contains('\\')
+        || is_volatile_counter(&cleaned)
+        || is_generic_terminal_workspace(&cleaned)
+        || is_generic_terminal_title(&cleaned)
+        || is_rejected_system_dir(&cleaned)
+        || is_drive_or_root_seg(&cleaned)
+        || is_skipped_subdir(&cleaned)
+        || is_shell_pipe_command(&cleaned)
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn parse_terminal(exe: &str, title: &str, ctx: &mut ParsedContext) -> bool {
+    if !is_terminal_exe(exe) {
+        return false;
+    }
+
+    ctx.category_hint = Some(Category::Engineering);
+
+    let core = strip_terminal_prefixes(title);
 
     // Ignore generic shell/prompt titles & clock stamps (`15:47`, `Windows PowerShell`, `cmd.exe`, etc.)
     if is_generic_terminal_title(core) {
@@ -1282,6 +1397,20 @@ fn parse_terminal(exe: &str, title: &str, ctx: &mut ParsedContext) -> bool {
     if let Some(proj) = extract_project_from_path(core) {
         ctx.project = Some(proj);
         return true;
+    }
+
+    // CLI / AI agent terminal pattern: `<task> | <workspace>` (e.g. `修复构建 | daydial`).
+    // Generic host/root workspace names (`agent-home`, `users`, `workspace`, ...) intentionally
+    // leave `ctx.project = None` so `RuleEngine` can match specific project names inside `<task>`.
+    if let Some((task_raw, ws_raw)) = core.rsplit_once(" | ") {
+        let task = strip_leading_badges(task_raw).trim();
+        if !task.is_empty() {
+            if let Some(ws) = extract_terminal_pipe_workspace(ws_raw) {
+                ctx.project = Some(ws);
+                ctx.document = Some(task.to_string());
+                return true;
+            }
+        }
     }
 
     // Extract CLI tool hint if present at start of terminal title
@@ -2079,15 +2208,35 @@ mod tests {
         assert_eq!(claude.app_name, "Claude");
         assert_eq!(claude.category_hint, Some(Category::ResearchWeb));
 
-        // Terminal prompt flicker without parsed project MUST NOT split ActivityKey!
+        // Same-tab terminal volatile ticks (clocks & Braille spinners) MUST NOT split ActivityKey,
+        // while distinct terminal tabs (`PowerShell` vs `agy · 15:47` vs `DayDial...`) MUST split
+        // cleanly so switching tabs never overwrites the previous tab's title in-place.
         let wt1 = parse_window_context("windowsterminal.exe", "Windows Terminal", "PowerShell");
         let wt2 = parse_window_context("windowsterminal.exe", "Windows Terminal", "agy · 15:47");
-        let wt3 = parse_window_context("windowsterminal.exe", "Windows Terminal", "Trace Project Analysis");
+        let wt2_next = parse_window_context("windowsterminal.exe", "Windows Terminal", "agy · 15:48");
+        let wt3 = parse_window_context(
+            "windowsterminal.exe",
+            "Windows Terminal",
+            "⠋ DayDial 缺陷修复 | agent-home",
+        );
+        let wt3_next = parse_window_context(
+            "windowsterminal.exe",
+            "Windows Terminal",
+            "⠙ DayDial 缺陷修复 | agent-home",
+        );
         assert_eq!(
+            build_activity_key("windowsterminal.exe", &wt2),
+            build_activity_key("windowsterminal.exe", &wt2_next)
+        );
+        assert_eq!(
+            build_activity_key("windowsterminal.exe", &wt3),
+            build_activity_key("windowsterminal.exe", &wt3_next)
+        );
+        assert_ne!(
             build_activity_key("windowsterminal.exe", &wt1),
             build_activity_key("windowsterminal.exe", &wt2)
         );
-        assert_eq!(
+        assert_ne!(
             build_activity_key("windowsterminal.exe", &wt2),
             build_activity_key("windowsterminal.exe", &wt3)
         );
@@ -2098,5 +2247,86 @@ mod tests {
         assert_eq!(build_activity_key("brave.exe", &b1), build_activity_key("brave.exe", &b2));
         // Known-domain browser switch STILL splits cleanly!
         assert_ne!(build_activity_key("brave.exe", &ldo), build_activity_key("brave.exe", &gh_repos));
+    }
+
+    #[test]
+    fn braille_spinner_pipe_workspace_and_terminal_context_bucket() {
+        // 1. Braille spinners (\u{2800}..\u{28FF}) stripped from terminal & IDE captions
+        let spin_proj = parse_window_context(
+            "windowsterminal.exe",
+            "Windows Terminal",
+            "⠋ 修复采集器根因 | daydial",
+        );
+        assert_eq!(spin_proj.project.as_deref(), Some("daydial"));
+        assert_eq!(spin_proj.document.as_deref(), Some("修复采集器根因"));
+
+        let admin_spin = parse_window_context(
+            "windowsterminal.exe",
+            "Windows Terminal",
+            "Administrator: ⠹ cargo test | byteatlas [WSL: Ubuntu]",
+        );
+        assert_eq!(admin_spin.project.as_deref(), Some("byteatlas"));
+        assert_eq!(admin_spin.document.as_deref(), Some("cargo test"));
+
+        // 2. Generic host/root workspaces MUST NOT shadow task-title project inference
+        for generic_ws in [
+            "agent-home",
+            "Users",
+            "Desktop",
+            "Documents",
+            "home",
+            "projects",
+            "repos",
+            "workspace",
+        ] {
+            let title = format!("⠸ 检查 daydial 项目缺陷 | {generic_ws}");
+            let parsed = parse_window_context("windowsterminal.exe", "Windows Terminal", &title);
+            assert_eq!(
+                parsed.project, None,
+                "generic workspace `{generic_ws}` must not populate project_hint"
+            );
+        }
+
+        // Shell pipeline commands after `|` must not become fake projects
+        let pipe_cmd = parse_window_context(
+            "windowsterminal.exe",
+            "Windows Terminal",
+            "cargo test | rg error",
+        );
+        assert_eq!(pipe_cmd.project, None);
+        let pipe_single = parse_window_context(
+            "windowsterminal.exe",
+            "Windows Terminal",
+            "git log | less",
+        );
+        assert_eq!(pipe_single.project, None);
+
+        // 3. `terminal_context_bucket` collapses volatile ticks & caps at 32 chars
+        assert_eq!(
+            terminal_context_bucket("⠋ DayDial 缺陷修复 | agent-home"),
+            terminal_context_bucket("⠙ DayDial 缺陷修复 | agent-home")
+        );
+        assert_eq!(
+            terminal_context_bucket("agy · 15:47"),
+            terminal_context_bucket("agy · 15:48")
+        );
+        assert_eq!(terminal_context_bucket("agy · 15:47"), "agy");
+        assert_eq!(terminal_context_bucket("15:47"), "");
+        assert_eq!(
+            terminal_context_bucket("cargo build [12/80] 15%"),
+            terminal_context_bucket("cargo build [59/80] 74%")
+        );
+        assert_ne!(
+            terminal_context_bucket("DayDial专注修复"),
+            terminal_context_bucket("agy · 15:47")
+        );
+        assert_ne!(
+            terminal_context_bucket("agy · 15:47"),
+            terminal_context_bucket("PowerShell")
+        );
+        let long_bucket = terminal_context_bucket(
+            "⠋ 这是一个非常非常长而且超过三十二个字符的终端任务标题用于验证截断上限",
+        );
+        assert!(long_bucket.chars().count() <= 32);
     }
 }

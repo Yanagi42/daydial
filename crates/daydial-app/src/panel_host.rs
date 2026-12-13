@@ -9,19 +9,25 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use chrono::{Days, Local, NaiveDate};
-use daydial_core::analytics::build_focus_card_data_with_rules;
+use daydial_core::analytics::effective_segments;
+use daydial_core::backup::create_backup_zip;
 use daydial_core::card_svg::render_focus_card_svg;
 use daydial_core::demo::{
-    build_demo_snapshot, build_demo_snapshot_with_rules, default_demo_date, search_demo_history,
+    build_demo_project_dossier_with_rules, build_demo_range_summary, build_demo_snapshot,
+    build_demo_snapshot_with_rules, build_demo_today_segments, default_demo_date,
+    search_demo_history,
 };
-use daydial_core::merger::local_date_of_unix;
+use daydial_core::merger::{local_date_of_unix, local_day_start_unix};
 use daydial_core::model::{
-    DashboardSnapshot, DashboardTab, DayAnnotation, PeriodScope, ReportScope, ReportVerbosity,
-    ThemeMode,
+    ActivitySegment, Category, DaemonRuntimeState, DashboardSnapshot, DashboardTab, DayAnnotation,
+    FocusTimerPhase, PeriodScope, PurgePreview, ReportScope, ReportVerbosity, RulesConfig,
+    SegmentState, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
-use daydial_core::report::{export_day_json, generate_markdown_report};
-use daydial_core::rules::RuleEngine;
+use daydial_core::report::{
+    export_day_json, export_period_json, export_segments_csv_with_rules, generate_snapshot_report,
+};
+use daydial_core::rules::{merge_projects, upsert_project, RuleEngine};
 use daydial_core::storage::{DataDir, DataStore};
 use daydial_ui::d2d::{
     create_d2d_factory, init_dwrite_and_fonts_bg, D2DFactories, Fonts, WindowSurface,
@@ -36,7 +42,8 @@ use daydial_ui::platform::{
     enable_dpi_awareness, get_cursor_pos, get_work_area, is_autostart_enabled, is_packaged_msix,
     monitor_and_work_for_point, monitor_work_center, open_external_url, open_folder_in_explorer,
     popover_rect_near_tray, prompt_save_file, read_self_private_mb, set_autostart_enabled,
-    to_wide_null, window_dpi_scale, GITHUB_ISSUES_URL, GITHUB_REPO_URL, WINDOWS_STARTUP_APPS_URI,
+    to_wide_null, window_dpi_scale, FocusTimerIpcCmd, GITHUB_ISSUES_URL, GITHUB_REPO_URL,
+    WINDOWS_STARTUP_APPS_URI,
 };
 use daydial_ui::theme::theme_for;
 use daydial_ui::widgets::{InlineEditKind, PanelUiState};
@@ -74,9 +81,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::cli::AppOptions;
 use crate::ipc::{
     acquire_panel_guard, activate_existing_panel, broadcast_config_sync, load_res_icon,
-    notify_daemon_panel_state, notify_daemon_rules_changed, request_daemon_flush_live,
-    send_daemon_focus_timer, CLASS_PANEL, RES_ICON_ACTIVE, WM_APP_ACTIVATE_INSTANCE,
-    WM_APP_DATA_UPDATED, WM_APP_OPEN_OFFLINE_LOG, WM_APP_SYNC_CONFIG,
+    notify_daemon_data_purged, notify_daemon_panel_state, notify_daemon_rules_changed,
+    request_daemon_flush_live, send_daemon_focus_timer_cmd, CLASS_PANEL, RES_ICON_ACTIVE,
+    WM_APP_ACTIVATE_INSTANCE, WM_APP_DATA_UPDATED, WM_APP_OPEN_OFFLINE_LOG, WM_APP_SYNC_CONFIG,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -86,6 +93,8 @@ const EN_CHANGE: u16 = 0x0300;
 const IDC_RULE_EDIT: usize = 5101;
 const TIMER_LIVE_REFRESH: usize = 10;
 const TIMER_TOAST_CLEAR: usize = 11;
+const TIMER_SEARCH: usize = 12;
+const TIMER_FOCUS_TICK: usize = 13;
 
 #[derive(Default)]
 struct RuleEditControl {
@@ -177,6 +186,7 @@ impl RuleEditControl {
         rect_dip: Option<(f32, f32, f32, f32)>,
         current_text: &str,
         kind: Option<InlineEditKind>,
+        mask: bool,
     ) {
         let (Some((l, t, r, b)), Some(active_kind)) = (rect_dip, kind) else {
             if self.visible && !self.hwnd.0.is_null() {
@@ -228,6 +238,21 @@ impl RuleEditControl {
             return;
         }
         let kind_changed = self.edit_kind != Some(active_kind);
+        let ch = if mask { '●' as usize } else { 0 };
+        // SAFETY:
+        // - `self.hwnd` was checked non-null above and is a live child single-line `EDIT` control
+        //   created on this UI thread (and cleared in `WM_DESTROY` when the parent tears down).
+        // - `EM_GETPASSWORDCHAR` and `EM_SETPASSWORDCHAR` pass only scalar BMP UTF-16 code units
+        //   (`0x25CF` / `0`) with `LPARAM(0)` (no pointers), and `panel_wndproc` guards all
+        //   reentrant `PANEL`/`RULE_EDIT` borrows with `try_borrow_mut()`.
+        // - `InvalidateRect(self.hwnd, None, true)` passes a null `RECT*` (`None`, meaning entire
+        //   client area, no pointer lifetime requirement) to repaint after changing password char.
+        unsafe {
+            if SendMessageW(self.hwnd, windows::Win32::UI::Controls::EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0)).0 as usize != ch {
+                let _ = SendMessageW(self.hwnd, windows::Win32::UI::Controls::EM_SETPASSWORDCHAR, WPARAM(ch), LPARAM(0));
+                let _ = InvalidateRect(self.hwnd, None, true);
+            }
+        }
         if kind_changed {
             let cue = match active_kind {
                 InlineEditKind::Category => to_wide_null("输入分类名称，如：学习、论文、摸鱼"),
@@ -235,6 +260,9 @@ impl RuleEditControl {
                 InlineEditKind::Search => to_wide_null("搜索历史应用、标题、项目、域名或备注…"),
                 InlineEditKind::OfflineLog => to_wide_null("输入活动标题，如：客户评审会 / 读《DDIA》…"),
                 InlineEditKind::SegmentNote => to_wide_null("记录本段工作要点或说明（留空保存可清除）…"),
+                InlineEditKind::ProjectEditorName => to_wide_null("例如：daydial-rs / 毕业论文"),
+                InlineEditKind::ProjectEditorAliases => to_wide_null("归并别名（逗号分隔），如：daydial, daydial-web"),
+                InlineEditKind::ProjectQuickNew => to_wide_null("输入新项目名称后按 Enter 确定…"),
             };
             unsafe {
                 let _ = SendMessageW(
@@ -319,6 +347,155 @@ enum PendingSaveDialog {
         default_name: String,
         content: String,
     },
+    Csv {
+        owner: HWND,
+        default_name: String,
+        content: String,
+    },
+    BackupZip {
+        owner: HWND,
+        default_name: String,
+    },
+}
+
+/// Builds a scope-aware default export filename stem (e.g. `daydial-report-week-2026-11-23_2026-11-29`
+/// or `daydial-card-range-2026-11-18_2026-12-01`) so weekly/range exports clearly encode their span.
+fn export_filename_stem(prefix: &str, scope: ReportScope, snapshot: &DashboardSnapshot) -> String {
+    match scope {
+        ReportScope::Daily => format!("{prefix}-{}", snapshot.date),
+        ReportScope::Weekly => {
+            if let Some(w) = snapshot
+                .period_week
+                .as_ref()
+                .filter(|p| !p.start_date.is_empty() && !p.end_date.is_empty())
+            {
+                format!("{prefix}-week-{}_{}", w.start_date, w.end_date)
+            } else {
+                format!("{prefix}-week-{}", snapshot.date)
+            }
+        }
+        ReportScope::Custom => {
+            if let Some(c) = snapshot
+                .period_custom
+                .as_ref()
+                .filter(|p| !p.start_date.is_empty() && !p.end_date.is_empty())
+            {
+                format!("{prefix}-range-{}_{}", c.start_date, c.end_date)
+            } else {
+                format!("{prefix}-range-{}", snapshot.date)
+            }
+        }
+    }
+}
+
+/// Builds demo CSV export segments aligned with `cli.rs` across Daily, Weekly, and Custom scopes:
+/// emits detailed segments on the detailed demo day and daily aggregate rows for active historical days.
+fn build_demo_csv_segments(
+    snapshot: &DashboardSnapshot,
+    scope: ReportScope,
+    current_date: NaiveDate,
+    engine: &RuleEngine,
+) -> Vec<ActivitySegment> {
+    let period = match scope {
+        ReportScope::Weekly => snapshot.period_week.as_ref(),
+        ReportScope::Custom => snapshot.period_custom.as_ref(),
+        ReportScope::Daily => None,
+    };
+    let Some(p) = period else {
+        return effective_segments(
+            current_date,
+            &build_demo_today_segments(current_date),
+            engine,
+        );
+    };
+    let demo_day = if scope == ReportScope::Custom {
+        default_demo_date()
+    } else {
+        current_date
+    };
+    let mut rows = Vec::new();
+    for bar in p.daily_bars.iter().filter(|b| b.date <= p.end_date) {
+        let Ok(date) = NaiveDate::parse_from_str(&bar.date, "%Y-%m-%d") else {
+            continue;
+        };
+        if date != demo_day {
+            if bar.active_secs > 0 {
+                let s = local_day_start_unix(date) + 8 * 3600;
+                rows.push(ActivitySegment {
+                    v: 1,
+                    s,
+                    e: s + i64::from(bar.active_secs),
+                    app: "demo".into(),
+                    name: "Demo daily total".into(),
+                    title: String::new(),
+                    proj: None,
+                    dom: None,
+                    src: None,
+                    cat: None,
+                    cat_id: None,
+                    note: None,
+                    manual: false,
+                    state: SegmentState::Active,
+                });
+            }
+        } else {
+            rows.extend(effective_segments(
+                date,
+                &build_demo_today_segments(date),
+                engine,
+            ));
+        }
+    }
+    rows
+}
+
+/// Upserts a project or migrates/renames an existing project (`orig_name != name`) in place so
+/// historical segments and rules bound to `orig_name` follow the new name without leaving a `0m`
+/// duplicate project behind. Returns `Ok(true)` when a rename migration occurred.
+fn apply_project_upsert_or_rename(
+    rules: &mut RulesConfig,
+    orig_name: Option<&str>,
+    name: &str,
+    category: Category,
+    category_id: Option<String>,
+    sensitive: bool,
+    aliases: Vec<String>,
+) -> Result<bool, &'static str> {
+    let clean_new = name.trim();
+    if let Some(orig) = orig_name
+        .map(str::trim)
+        .filter(|o| !o.is_empty() && !o.eq_ignore_ascii_case(clean_new))
+    {
+        // Preserve any aliases that already belonged to `clean_new` if renaming into an existing project
+        let mut pre_target_aliases: Vec<String> = rules
+            .projects
+            .iter()
+            .find(|p| p.name.trim().eq_ignore_ascii_case(clean_new))
+            .map(|p| p.aliases.clone())
+            .unwrap_or_default();
+        for (k, vals) in &rules.project_aliases {
+            if k.trim().eq_ignore_ascii_case(clean_new) {
+                pre_target_aliases.extend(vals.iter().cloned());
+            }
+        }
+        merge_projects(rules, orig, clean_new)?;
+        let mut final_aliases = Vec::with_capacity(aliases.len() + pre_target_aliases.len() + 1);
+        final_aliases.push(orig.to_string());
+        final_aliases.extend(aliases);
+        final_aliases.extend(pre_target_aliases);
+        upsert_project(
+            rules,
+            clean_new,
+            category,
+            category_id,
+            sensitive,
+            final_aliases,
+        )?;
+        Ok(true)
+    } else {
+        upsert_project(rules, clean_new, category, category_id, sensitive, aliases)?;
+        Ok(false)
+    }
 }
 
 /// Snapshot of child `EDIT` layout extracted during `paint_now()` and applied OUTSIDE `PANEL`
@@ -330,6 +507,7 @@ struct RuleEditSyncRequest {
     rect_dip: Option<(f32, f32, f32, f32)>,
     text: String,
     kind: Option<InlineEditKind>,
+    mask: bool,
 }
 
 struct PanelHostState {
@@ -341,6 +519,7 @@ struct PanelHostState {
     snapshot: DashboardSnapshot,
     store: DataStore,
     current_date: NaiveDate,
+    last_calendar_date: NaiveDate,
     is_demo: bool,
     self_test: bool,
     suppress_initial_activate: bool,
@@ -401,6 +580,7 @@ fn sync_native_edit_control(req: RuleEditSyncRequest) {
             req.rect_dip,
             &req.text,
             req.kind,
+            req.mask,
         );
     });
 }
@@ -415,24 +595,11 @@ fn sync_native_edit_control(req: RuleEditSyncRequest) {
 fn apply_privacy_transition_to_ui(ui: &mut PanelUiState, privacy_enabled: bool) {
     if privacy_enabled {
         ui.close_cat_picker();
-        ui.seg_note_open = false;
-        ui.seg_note_text.clear();
-        ui.seg_note_label.clear();
-        ui.seg_note_edit_rect = None;
-        ui.seg_note_card_bounds = None;
-        ui.rule_editor_open = false;
-        ui.rule_editor_pattern.clear();
-        ui.rule_editor_edit_rect = None;
-        ui.cat_editor_open = false;
-        ui.cat_editor_id = None;
-        ui.offline_log_open = false;
-        ui.offline_log_title.clear();
-        ui.offline_log_edit_rect = None;
-        ui.offline_log_card_bounds = None;
+        ui.close_sensitive_editors();
     }
-    if !ui.search_open {
-        ui.search_hits.clear();
-    }
+    ui.search_query.clear();
+    ui.search_hits.clear();
+    ui.search_scroll = 0.0;
 }
 
 /// Resolves the calendar date to load before opening the Offline Activity Sheet from
@@ -459,6 +626,10 @@ fn resolve_offline_log_target_date(
 /// Executes any deferred modal Save File dialog strictly outside `PANEL`'s `RefCell` borrow.
 /// Canceling the dialog (`None`) returns cleanly without writing any file.
 fn run_pending_save_dialog(dialog: PendingSaveDialog) {
+    let shown_path = |path: &std::path::Path| {
+        with_panel(|p| Redactor::new(p.view.privacy_mode, p.snapshot.config.language)
+            .path(&path.to_string_lossy())).unwrap_or_default()
+    };
     match dialog {
         PendingSaveDialog::Markdown {
             owner,
@@ -469,7 +640,7 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                 return;
             };
             let msg = if std::fs::write(&path, &content).is_ok() {
-                format!("已保存日报：{}", path.display())
+                format!("已保存报告：{}", shown_path(&path))
             } else {
                 "保存 Markdown 失败".to_string()
             };
@@ -495,7 +666,7 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                     p.view.privacy_mode,
                     path.clone(),
                 ) {
-                    Ok(()) => p.show_toast(format!("已保存高清卡片：{}", path.display())),
+                    Ok(()) => p.show_toast(format!("已保存高清卡片：{}", Redactor::new(p.view.privacy_mode, p.snapshot.config.language).path(&path.to_string_lossy()))),
                     Err(_) => p.show_toast("导出 PNG 分享卡失败"),
                 }
             });
@@ -510,7 +681,7 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                 return;
             };
             let msg = if std::fs::write(&path, &content).is_ok() {
-                format!("已保存矢量 SVG：{}", path.display())
+                format!("已保存矢量 SVG：{}", shown_path(&path))
             } else {
                 "导出 SVG 失败".to_string()
             };
@@ -526,11 +697,46 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                 return;
             };
             let msg = if std::fs::write(&path, &content).is_ok() {
-                format!("已导出 JSON：{}", path.display())
+                format!("已导出 JSON：{}", shown_path(&path))
             } else {
                 "导出 JSON 失败".to_string()
             };
             with_panel(|p| p.show_toast(msg));
+        }
+        PendingSaveDialog::Csv {
+            owner,
+            default_name,
+            content,
+        } => {
+            let Some(path) = prompt_save_file(owner, &default_name, "CSV (*.csv)", "csv") else {
+                return;
+            };
+            let msg = if std::fs::write(&path, &content).is_ok() {
+                format!("已导出 CSV：{}", shown_path(&path))
+            } else {
+                "导出 CSV 失败".to_string()
+            };
+            with_panel(|p| p.show_toast(msg));
+        }
+        PendingSaveDialog::BackupZip {
+            owner,
+            default_name,
+        } => {
+            let Some(path) =
+                prompt_save_file(owner, &default_name, "ZIP Archive (*.zip)", "zip")
+            else {
+                return;
+            };
+            with_panel(|p| match create_backup_zip(&p.store, &path) {
+                Ok(stats) => {
+                    let kb = (stats.total_bytes as f64 / 1024.0).max(0.1);
+                    p.show_toast(format!(
+                        "✓ 本地备份已完成（{} 个文件，{kb:.1} KB）",
+                        stats.file_count
+                    ));
+                }
+                Err(e) => p.show_toast(format!("备份 ZIP 失败：{e}")),
+            });
         }
     }
 }
@@ -648,13 +854,181 @@ impl PanelHostState {
         }
     }
 
-    fn reload_date(&mut self, date: NaiveDate, include_rhythm: bool) {
+    fn refresh_live_view(&mut self) {
+        if self.is_demo || self.self_test {
+            return;
+        }
+        let today = Local::now().date_naive();
+        if self.current_date == self.last_calendar_date && today != self.last_calendar_date {
+            // Never move an open edit or modal to tomorrow's journal at midnight.
+            if self.view.ui.active_text_editor_open() || self.view.ui.has_blocking_modal() {
+                return;
+            }
+            self.last_calendar_date = today;
+            self.reload_date(today);
+            return;
+        }
+        self.last_calendar_date = today;
+        let today_label = today.to_string();
+        let includes_today = |period: &daydial_core::model::PeriodSummary| {
+            period.daily_bars.iter().any(|bar| bar.date == today_label)
+        };
+        if self.current_date == today
+            || self.snapshot.period_week.as_ref().is_some_and(includes_today)
+            || self.snapshot.period_month.as_ref().is_some_and(includes_today)
+        {
+            self.reload_date(self.current_date);
+        }
+    }
+
+    fn refresh_recorded_apps(&mut self) {
+        if self.is_demo {
+            let mut apps: Vec<(String, String, u32)> = self
+                .snapshot
+                .period_month
+                .as_ref()
+                .map(|p| p.apps.as_slice())
+                .filter(|a| !a.is_empty())
+                .unwrap_or(&self.snapshot.day.apps)
+                .iter()
+                .map(|a| (a.app_exe.clone(), a.display_name.clone(), a.total_secs))
+                .collect();
+            apps.sort_by(|a, b| b.2.cmp(&a.2));
+            apps.truncate(30);
+            self.view.ui.recorded_apps = apps;
+        } else {
+            self.view.ui.recorded_apps = self.store.list_recorded_apps(30);
+        }
+    }
+
+    fn tick_focus_runtime(&mut self) {
+        if self.self_test {
+            return;
+        }
+        if self.is_demo {
+            let mut changed = false;
+            if let Some(ref mut rt) = self.snapshot.daemon_runtime {
+                if matches!(rt.timer_phase, FocusTimerPhase::Focusing | FocusTimerPhase::Breaking) {
+                    if rt.timer_remaining_secs > 1 {
+                        rt.timer_remaining_secs -= 1;
+                    } else if rt.timer_phase == FocusTimerPhase::Focusing {
+                        rt.timer_phase = FocusTimerPhase::FocusDone;
+                        rt.timer_remaining_secs = 0;
+                    } else {
+                        rt.timer_phase = FocusTimerPhase::Idle;
+                        rt.timer_remaining_secs = 0;
+                    }
+                    rt.updated_at = Local::now().timestamp();
+                    changed = true;
+                }
+            }
+            if changed {
+                self.invalidate();
+            }
+            return;
+        }
+        let next_rt = if crate::ipc::is_daemon_running() {
+            self.store.load_daemon_runtime()
+        } else {
+            None
+        };
+        let ticking = next_rt
+            .as_ref()
+            .is_some_and(|r| matches!(r.timer_phase, FocusTimerPhase::Focusing | FocusTimerPhase::Breaking));
+        if next_rt != self.snapshot.daemon_runtime || ticking {
+            self.snapshot.daemon_runtime = next_rt;
+            self.invalidate();
+        }
+    }
+
+    fn reload_custom_range_into_snapshot(&mut self) {
+        let (Some(s_str), Some(e_str)) = (
+            self.view.ui.custom_range_start.as_deref(),
+            self.view.ui.custom_range_end.as_deref(),
+        ) else {
+            return;
+        };
+        let (Ok(s), Ok(e)) = (
+            NaiveDate::parse_from_str(s_str, "%Y-%m-%d"),
+            NaiveDate::parse_from_str(e_str, "%Y-%m-%d"),
+        ) else {
+            return;
+        };
+        let summary = if self.is_demo {
+            build_demo_range_summary(s, e, &self.snapshot.rules)
+        } else {
+            let engine = RuleEngine::from_config(self.snapshot.rules.clone());
+            self.store
+                .load_range_summary(s, e, &engine, &self.snapshot.config.collector)
+        };
+        self.snapshot.period_custom = Some(summary);
+    }
+
+    fn reload_open_dossier(&mut self) {
+        if !self.view.ui.dossier_open || self.view.ui.dossier_project.is_empty() {
+            return;
+        }
+        let project = self.view.ui.dossier_project.clone();
+        let window_days = self.view.ui.dossier_window_days;
+        let dossier = if self.is_demo {
+            build_demo_project_dossier_with_rules(
+                &project,
+                self.current_date,
+                window_days,
+                &self.snapshot.rules,
+            )
+        } else {
+            let engine = RuleEngine::from_config(self.snapshot.rules.clone());
+            self.store.load_project_dossier(
+                &project,
+                self.current_date,
+                window_days,
+                &engine,
+                &self.snapshot.config.collector,
+            )
+        };
+        self.view.ui.dossier_data = Some(dossier);
+    }
+
+    fn apply_autostart(&mut self, enable: bool) {
+        if self.is_demo || self.self_test {
+            self.snapshot.config.autostart = enable;
+            self.show_toast(if enable {
+                "演示模式：已切换自启预览（未写入注册表）"
+            } else {
+                "演示模式：已关闭自启预览（未写入注册表）"
+            });
+        } else if is_packaged_msix() {
+            if open_external_url(WINDOWS_STARTUP_APPS_URI) {
+                self.show_toast("商店版请在 Windows「启动应用」中管理开机自启");
+            } else {
+                self.show_toast("请前往 Windows 设置 → 应用 → 启动 中开启 DayDial");
+            }
+        } else if set_autostart_enabled(enable) {
+            self.snapshot.config.autostart = enable;
+            if !self.persist_config_and_sync() {
+                return;
+            }
+            if enable {
+                self.show_toast("已开启开机自启");
+            } else {
+                self.show_toast("已关闭开机自启");
+            }
+        } else {
+            self.show_toast("无法更新开机自启设置");
+        }
+    }
+
+    fn reload_date(&mut self, date: NaiveDate) {
         let today = if self.is_demo {
             default_demo_date()
         } else {
             Local::now().date_naive()
         };
         let clamped = if date > today { today } else { date };
+        if self.current_date != clamped {
+            self.view.reset_day_filters();
+        }
         self.current_date = clamped;
         let theme = self.view.theme_mode;
         let privacy = self.view.privacy_mode;
@@ -662,6 +1036,9 @@ impl PanelHostState {
             let edited_rules = self.snapshot.rules.clone();
             let edited_collector = self.snapshot.config.collector.clone();
             let edited_capsule = self.snapshot.config.capsule.clone();
+            let edited_hotkeys = self.snapshot.config.hotkeys.clone();
+            let edited_autostart = self.snapshot.config.autostart;
+            let edited_rt = self.snapshot.daemon_runtime.clone();
             let mut snap = if !edited_rules.rules.is_empty() || !edited_rules.projects.is_empty() {
                 build_demo_snapshot_with_rules(clamped, theme, privacy, edited_rules)
             } else {
@@ -669,17 +1046,22 @@ impl PanelHostState {
             };
             snap.config.collector = edited_collector;
             snap.config.capsule = edited_capsule;
+            snap.config.hotkeys = edited_hotkeys;
+            snap.config.autostart = edited_autostart;
+            snap.daemon_runtime = edited_rt;
             Self::reclassify_live_segment_in_memory(&mut snap);
             self.snapshot = snap;
         } else {
-            let prev_rhythm = if include_rhythm {
-                None
-            } else {
-                Some(self.snapshot.rhythm.clone())
-            };
-            let mut snap = self.store.load_dashboard_snapshot(clamped, include_rhythm);
-            if let Some(r) = prev_rhythm {
-                snap.rhythm = r;
+            // All four views must describe the same date and live segment, including
+            // refreshes triggered by timers, foreground activation and IPC.
+            let mut snap = self.store.load_dashboard_snapshot(clamped, true);
+            // A prior checkpoint is useful to totals even after the daemon has exited.
+            let daemon_up = crate::ipc::is_daemon_running();
+            if clamped != today || !daemon_up {
+                snap.live = None;
+            }
+            if !daemon_up {
+                snap.daemon_runtime = None;
             }
             snap.config.theme = theme;
             snap.config.privacy_mode = privacy;
@@ -687,17 +1069,33 @@ impl PanelHostState {
             Self::reclassify_live_segment_in_memory(&mut snap);
             self.snapshot = snap;
         }
+        self.reload_custom_range_into_snapshot();
+        self.reload_open_dossier();
+        self.refresh_recorded_apps();
         self.invalidate();
     }
 
-    fn persist_config_and_sync(&mut self) {
+    fn persist_config_and_sync(&mut self) -> bool {
         self.snapshot.config.theme = self.view.theme_mode;
         self.snapshot.config.privacy_mode = self.view.privacy_mode;
         if !self.is_demo && !self.self_test {
             self.snapshot.config.autostart = is_autostart_enabled();
-            let _ = self.store.save_config(&self.snapshot.config);
+            if let Err(e) = self.store.save_config(&self.snapshot.config) {
+                let mut saved = self.store.load_config();
+                saved.autostart = is_autostart_enabled();
+                // A failed save must never reveal an already masked panel.
+                saved.privacy_mode |= self.view.privacy_mode;
+                self.view.privacy_mode = saved.privacy_mode;
+                self.view.theme_mode = saved.theme;
+                self.snapshot.config = saved;
+                self.handle_privacy_mode_changed();
+                self.sync_dwm_frame();
+                self.show_toast(format!("设置未保存，请检查数据目录权限或可用空间（{e}）"));
+                return false;
+            }
             broadcast_config_sync(self.hwnd);
         }
+        true
     }
 
     fn run_live_search(&mut self) {
@@ -737,6 +1135,7 @@ impl PanelHostState {
             return None;
         }
         let (kind, edit_rect) = match self.view.ui.active_inline_edit() {
+            Some((k, _)) if self.view.privacy_mode && k != InlineEditKind::Search => (None, None),
             Some((k, r)) => (Some(k), Some((r.left, r.top, r.right, r.bottom))),
             None => (None, None),
         };
@@ -745,7 +1144,12 @@ impl PanelHostState {
             dpi,
             light: self.view.theme_mode.is_light(),
             rect_dip: edit_rect,
-            text: self.view.ui.active_inline_text().to_string(),
+            mask: self.view.privacy_mode && kind == Some(InlineEditKind::Search),
+            text: if kind.is_some() {
+                self.view.ui.active_inline_text().to_string()
+            } else {
+                String::new()
+            },
             kind,
         })
     }
@@ -785,15 +1189,20 @@ impl PanelHostState {
     ) -> Option<PendingSaveDialog> {
         match action {
             PanelAction::None => {}
-            PanelAction::Redraw => self.invalidate(),
+            PanelAction::Redraw => {
+                if ui_set_toast {
+                    self.arm_toast_timer();
+                }
+                self.invalidate();
+            }
             PanelAction::NavigatePrevDay => {
                 if let Some(prev) = self.current_date.checked_sub_days(Days::new(1)) {
-                    self.reload_date(prev, false);
+                    self.reload_date(prev);
                 }
             }
             PanelAction::NavigateNextDay => {
                 if let Some(next) = self.current_date.checked_add_days(Days::new(1)) {
-                    self.reload_date(next, false);
+                    self.reload_date(next);
                 }
             }
             PanelAction::JumpToday => {
@@ -802,18 +1211,21 @@ impl PanelHostState {
                 } else {
                     Local::now().date_naive()
                 };
-                self.reload_date(today, false);
+                self.reload_date(today);
             }
             PanelAction::JumpToDate(date_str) => {
                 if let Ok(d) = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
                     self.view.set_tab(DashboardTab::Today);
-                    self.reload_date(d, false);
+                    self.view.reset_day_filters();
+                    self.reload_date(d);
                 }
             }
             PanelAction::ToggleTheme => {
                 // `PanelView` already flipped `self.view.theme_mode` before returning this action.
                 self.sync_dwm_frame();
-                self.persist_config_and_sync();
+                if !self.persist_config_and_sync() {
+                    return None;
+                }
                 let name = if self.view.theme_mode.is_light() {
                     "已切换至浅色纸感主题"
                 } else {
@@ -823,7 +1235,9 @@ impl PanelHostState {
             }
             PanelAction::TogglePrivacy => {
                 // `PanelView::toggle_privacy_action()` already flipped `privacy_mode` & set styled toast.
-                self.persist_config_and_sync();
+                if !self.persist_config_and_sync() {
+                    return None;
+                }
                 self.handle_privacy_mode_changed();
                 self.arm_toast_timer();
                 self.invalidate();
@@ -832,15 +1246,18 @@ impl PanelHostState {
                 if !self.is_demo && !self.self_test {
                     let _ = request_daemon_flush_live();
                 }
-                self.reload_date(self.current_date, true);
+                self.reload_date(self.current_date);
                 self.show_toast("已刷新本地轨迹数据");
             }
             PanelAction::CopyMarkdown(md) => {
                 let payload = if md.is_empty() {
-                    let mut r = Redactor::new(self.view.privacy_mode, self.snapshot.config.language);
-                    generate_markdown_report(
-                        &self.snapshot.day,
-                        &self.snapshot.rhythm,
+                    let mut r = Redactor::for_export(
+                        self.view.privacy_mode,
+                        self.snapshot.config.language,
+                        &self.snapshot.rules,
+                    );
+                    generate_snapshot_report(
+                        &self.snapshot,
                         ReportScope::Daily,
                         ReportVerbosity::Compact,
                         &mut r,
@@ -850,52 +1267,107 @@ impl PanelHostState {
                     md
                 };
                 if copy_text_to_clipboard(&payload) {
-                    self.show_toast("✓ 已复制 Markdown 日报到剪贴板");
+                    self.show_toast("✓ 已复制 Markdown 报告到剪贴板");
                 } else {
                     self.show_toast("复制失败：无法访问系统剪贴板");
                 }
             }
             PanelAction::SaveMarkdown(md) => {
+                let stem = export_filename_stem("daydial-report", self.view.ui.report_scope, &self.snapshot);
                 return Some(PendingSaveDialog::Markdown {
                     owner: self.hwnd,
-                    default_name: format!("daydial-report-{}.md", self.snapshot.date),
+                    default_name: format!("{stem}.md"),
                     content: md,
                 });
             }
             PanelAction::ExportCardPng { scope, theme } => {
+                let stem = export_filename_stem("daydial-card", scope, &self.snapshot);
                 return Some(PendingSaveDialog::CardPng {
                     owner: self.hwnd,
-                    default_name: format!("daydial-card-{}.png", self.snapshot.date),
+                    default_name: format!("{stem}.png"),
                     scope,
                     theme,
                 });
             }
             PanelAction::ExportCardSvg { scope, theme } => {
-                let mut card = build_focus_card_data_with_rules(
-                    &self.snapshot.day,
-                    &self.snapshot.rhythm,
-                    &self.snapshot.rules,
-                    scope,
-                    self.view.privacy_mode,
+                let card = daydial_ui::widgets::build_focus_card_data(
+                    &self.snapshot, scope, self.view.privacy_mode,
                 );
-                if self.view.privacy_mode {
-                    let mut r = Redactor::new(true, self.snapshot.config.language);
-                    card = r.redact_focus_card(&card);
-                }
                 let svg = render_focus_card_svg(&card, theme);
+                let stem = export_filename_stem("daydial-card", scope, &self.snapshot);
                 return Some(PendingSaveDialog::CardSvg {
                     owner: self.hwnd,
-                    default_name: format!("daydial-card-{}.svg", self.snapshot.date),
+                    default_name: format!("{stem}.svg"),
                     content: svg,
                 });
             }
-            PanelAction::ExportDayJson => {
-                let mut r = Redactor::new(self.view.privacy_mode, self.snapshot.config.language);
-                let json = export_day_json(&self.snapshot.day, &mut r);
+            PanelAction::ExportDayJson(scope) => {
+                let mut r = Redactor::for_export(
+                    self.view.privacy_mode,
+                    self.snapshot.config.language,
+                    &self.snapshot.rules,
+                );
+                let json = match scope {
+                    ReportScope::Weekly => match self.snapshot.period_week.as_ref() {
+                        Some(week) => export_period_json(week, &mut r),
+                        None => export_day_json(&self.snapshot.day, &mut r),
+                    },
+                    ReportScope::Custom => match self.snapshot.period_custom.as_ref() {
+                        Some(custom) => export_period_json(custom, &mut r),
+                        None => export_day_json(&self.snapshot.day, &mut r),
+                    },
+                    ReportScope::Daily => export_day_json(&self.snapshot.day, &mut r),
+                };
+                let stem = export_filename_stem("daydial", scope, &self.snapshot);
                 return Some(PendingSaveDialog::DayJson {
                     owner: self.hwnd,
-                    default_name: format!("daydial-{}.json", self.snapshot.date),
+                    default_name: format!("{stem}.json"),
                     content: json,
+                });
+            }
+            PanelAction::ExportCsv(scope) => {
+                let mut r = Redactor::for_export(
+                    self.view.privacy_mode,
+                    self.snapshot.config.language,
+                    &self.snapshot.rules,
+                );
+                let engine = RuleEngine::from_config(self.snapshot.rules.clone());
+                let (start_d, end_d) = match scope {
+                    ReportScope::Weekly => self
+                        .snapshot
+                        .period_week
+                        .as_ref()
+                        .and_then(|p| {
+                            Some((
+                                NaiveDate::parse_from_str(&p.start_date, "%Y-%m-%d").ok()?,
+                                NaiveDate::parse_from_str(&p.end_date, "%Y-%m-%d").ok()?,
+                            ))
+                        })
+                        .unwrap_or((self.current_date, self.current_date)),
+                    ReportScope::Custom => self
+                        .snapshot
+                        .period_custom
+                        .as_ref()
+                        .and_then(|p| {
+                            Some((
+                                NaiveDate::parse_from_str(&p.start_date, "%Y-%m-%d").ok()?,
+                                NaiveDate::parse_from_str(&p.end_date, "%Y-%m-%d").ok()?,
+                            ))
+                        })
+                        .unwrap_or((self.current_date, self.current_date)),
+                    ReportScope::Daily => (self.current_date, self.current_date),
+                };
+                let segments = if self.is_demo {
+                    build_demo_csv_segments(&self.snapshot, scope, self.current_date, &engine)
+                } else {
+                    self.store.load_effective_range_segments(start_d, end_d)
+                };
+                let csv = export_segments_csv_with_rules(&segments, &engine, &mut r);
+                let stem = export_filename_stem("daydial-segments", scope, &self.snapshot);
+                return Some(PendingSaveDialog::Csv {
+                    owner: self.hwnd,
+                    default_name: format!("{stem}.csv"),
+                    content: csv,
                 });
             }
             PanelAction::SaveConfig(cfg) => {
@@ -903,11 +1375,13 @@ impl PanelHostState {
                 let prev_afk = self.snapshot.config.collector.idle_timeout_secs;
                 let prev_titles = self.snapshot.config.collector.record_window_titles;
                 let prev_goal = self.snapshot.config.collector.daily_deep_goal_secs;
+                let prev_retention = self.snapshot.config.collector.retention_days;
                 let prev_cap_vis = self.snapshot.config.capsule.visible;
                 let prev_cap_mode = self.snapshot.config.capsule.display_mode;
                 let prev_distract = self.snapshot.config.capsule.auto_surface_distraction_mins;
                 let prev_stretch = self.snapshot.config.capsule.auto_surface_stretch_mins;
                 let prev_temp = self.snapshot.config.capsule.auto_surface_temp_states;
+                let prev_hotkeys = self.snapshot.config.hotkeys.clone();
                 let prev_privacy = self.view.privacy_mode;
                 self.snapshot.config = cfg;
                 self.view.theme_mode = self.snapshot.config.theme;
@@ -916,11 +1390,30 @@ impl PanelHostState {
                     self.handle_privacy_mode_changed();
                 }
                 self.sync_dwm_frame();
-                self.persist_config_and_sync();
+                if !self.persist_config_and_sync() {
+                    return None;
+                }
                 if self.snapshot.config.collector.daily_deep_goal_secs != prev_goal {
-                    self.reload_date(self.current_date, true);
+                    self.reload_date(self.current_date);
                     let hrs = (self.snapshot.config.collector.daily_deep_goal_secs / 3600).max(1);
                     self.show_toast(format!("已将每日深度目标调整为 {hrs} 小时"));
+                } else if self.snapshot.config.collector.retention_days != prev_retention {
+                    let d = self.snapshot.config.collector.retention_days;
+                    if d == 0 {
+                        self.show_toast("已关闭自动清理，永久保留本地记录");
+                    } else {
+                        self.show_toast(format!("已设为自动保留近 {d} 天历史记录"));
+                    }
+                } else if self.snapshot.config.hotkeys != prev_hotkeys {
+                    if self.snapshot.config.hotkeys.enabled {
+                        self.show_toast(format!(
+                            "已更新全局快捷键（脱敏 {} · 专注 {}）",
+                            self.snapshot.config.hotkeys.toggle_privacy,
+                            self.snapshot.config.hotkeys.quick_focus
+                        ));
+                    } else {
+                        self.show_toast("已关闭全局快捷键");
+                    }
                 } else if self.snapshot.config.capsule.visible != prev_cap_vis {
                     if self.snapshot.config.capsule.visible {
                         self.show_toast("已开启常驻桌面浮条");
@@ -974,11 +1467,68 @@ impl PanelHostState {
                     self.show_toast("配置已保存");
                 }
             }
-            PanelAction::StartFocusTimer(mins) => {
+            PanelAction::FocusTimerCmd(cmd) => {
                 if self.is_demo {
-                    self.show_toast(format!("演示模式预览：正式运行时将唤出 {mins} 分钟专注浮条"));
-                } else if send_daemon_focus_timer(mins, false) {
-                    self.show_toast(format!("已开启 {mins} 分钟专注倒计时浮条"));
+                    let now_ts = Local::now().timestamp();
+                    match cmd {
+                        FocusTimerIpcCmd::StartFocus(mins) => {
+                            let secs = mins.clamp(1, 180) * 60;
+                            self.snapshot.daemon_runtime = Some(DaemonRuntimeState {
+                                timer_phase: FocusTimerPhase::Focusing,
+                                timer_remaining_secs: secs,
+                                timer_total_secs: secs,
+                                timer_ends_at_unix: Some(now_ts + secs as i64),
+                                updated_at: now_ts,
+                                ..DaemonRuntimeState::default()
+                            });
+                            self.show_toast(format!("演示模式预览：已启动 {mins} 分钟专注倒计时"));
+                        }
+                        FocusTimerIpcCmd::StartBreak(mins) => {
+                            let secs = mins.clamp(1, 60) * 60;
+                            self.snapshot.daemon_runtime = Some(DaemonRuntimeState {
+                                timer_phase: FocusTimerPhase::Breaking,
+                                timer_remaining_secs: secs,
+                                timer_total_secs: secs,
+                                timer_ends_at_unix: Some(now_ts + secs as i64),
+                                updated_at: now_ts,
+                                ..DaemonRuntimeState::default()
+                            });
+                            self.show_toast(format!("演示模式预览：已启动 {mins} 分钟休息倒计时"));
+                        }
+                        FocusTimerIpcCmd::TogglePause => {
+                            if let Some(ref mut rt) = self.snapshot.daemon_runtime {
+                                if rt.timer_phase == FocusTimerPhase::Focusing {
+                                    rt.timer_phase = FocusTimerPhase::Paused;
+                                    self.show_toast("演示模式：已暂停专注倒计时");
+                                } else if rt.timer_phase == FocusTimerPhase::Paused {
+                                    rt.timer_phase = FocusTimerPhase::Focusing;
+                                    self.show_toast("演示模式：已继续专注倒计时");
+                                }
+                            }
+                        }
+                        FocusTimerIpcCmd::ExtendFocus(mins) => {
+                            if let Some(ref mut rt) = self.snapshot.daemon_runtime {
+                                let add = mins.clamp(1, 60) * 60;
+                                rt.timer_phase = FocusTimerPhase::Focusing;
+                                rt.timer_remaining_secs = rt.timer_remaining_secs.saturating_add(add);
+                                rt.timer_total_secs = rt.timer_total_secs.saturating_add(add);
+                            }
+                            self.show_toast(format!("演示模式：已延长 {mins} 分钟"));
+                        }
+                        FocusTimerIpcCmd::Stop => {
+                            self.snapshot.daemon_runtime = None;
+                            self.show_toast("演示模式：已结束倒计时");
+                        }
+                    }
+                } else if send_daemon_focus_timer_cmd(cmd) {
+                    let msg = match cmd {
+                        FocusTimerIpcCmd::StartFocus(m) => format!("已开启 {m} 分钟专注倒计时"),
+                        FocusTimerIpcCmd::StartBreak(m) => format!("已开启 {m} 分钟休息倒计时"),
+                        FocusTimerIpcCmd::TogglePause => "已切换专注倒计时暂停/继续".to_string(),
+                        FocusTimerIpcCmd::ExtendFocus(m) => format!("已延长当前专注 {m} 分钟"),
+                        FocusTimerIpcCmd::Stop => "已结束当前倒计时".to_string(),
+                    };
+                    self.show_toast(msg);
                 } else {
                     self.show_toast("未检测到后台守护进程，请先运行 daydial.exe");
                 }
@@ -988,6 +1538,20 @@ impl PanelHostState {
                 self.view.ui.search_days = days;
                 self.run_live_search();
                 self.invalidate();
+            }
+            PanelAction::UndoOffline { start, end } => {
+                if self.is_demo || self.self_test {
+                    self.show_toast("演示模式不会更改记录");
+                } else if self.view.privacy_mode {
+                    self.show_toast("请先关闭脱敏再撤销补录");
+                } else if self.store.undo_offline(self.current_date, start, end).is_ok() {
+                    let _ = notify_daemon_rules_changed();
+                    self.view.reset_day_filters();
+                    self.reload_date(self.current_date);
+                    self.show_toast("已撤销本段补录，原时段已恢复");
+                } else {
+                    self.show_toast("撤销失败，请刷新后检查该时段和目录权限");
+                }
             }
             PanelAction::AddOfflineActivity {
                 date,
@@ -1004,7 +1568,7 @@ impl PanelHostState {
                     let now_ts = Local::now().timestamp();
                     let ann = DayAnnotation::OfflineActivity {
                         v: 1,
-                        id: format!("off-{now_ts}-{start_unix}"),
+                        id: format!("off-{}-{start_unix}", Local::now().timestamp_micros()),
                         s: start_unix,
                         e: end_unix,
                         title,
@@ -1016,10 +1580,55 @@ impl PanelHostState {
                     };
                     if self.store.append_day_annotation(d, &ann).is_ok() {
                         let _ = notify_daemon_rules_changed();
-                        self.reload_date(self.current_date, true);
+                        self.reload_date(self.current_date);
                         self.show_toast("已补录离线活动（原采集日志保持只读）");
                     } else {
                         self.show_toast("保存离线补录失败，请检查数据目录权限");
+                    }
+                }
+            }
+            PanelAction::EditOfflineActivity {
+                date,
+                orig_start,
+                orig_end,
+                start_unix,
+                end_unix,
+                title,
+                category,
+                category_id,
+                project,
+            } => {
+                if self.is_demo || self.self_test {
+                    self.show_toast("演示模式：已预览编辑离线活动（未写入磁盘）");
+                } else if self.view.privacy_mode {
+                    self.show_toast("请先关闭脱敏再编辑离线活动");
+                } else if let Ok(d) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
+                    let now_ts = Local::now().timestamp();
+                    let updated = DayAnnotation::OfflineActivity {
+                        v: 1,
+                        id: format!("off-{}-{start_unix}", Local::now().timestamp_micros()),
+                        s: start_unix,
+                        e: end_unix,
+                        title,
+                        category,
+                        category_id,
+                        project,
+                        note: None,
+                        created_at: now_ts,
+                    };
+                    match self.store.edit_offline(d, orig_start, orig_end, updated) {
+                        Ok(true) => {
+                            let _ = notify_daemon_rules_changed();
+                            self.view.reset_day_filters();
+                            self.reload_date(self.current_date);
+                            self.show_toast("已更新该离线活动");
+                        }
+                        Ok(false) => {
+                            self.show_toast("原离线补录段已变更，请刷新后重试");
+                        }
+                        Err(_) => {
+                            self.show_toast("保存离线活动修改失败，请检查数据目录权限");
+                        }
                     }
                 }
             }
@@ -1029,6 +1638,7 @@ impl PanelHostState {
                 end_unix,
                 category,
                 category_id,
+                project,
                 note,
             } => {
                 if self.is_demo || self.self_test {
@@ -1037,19 +1647,21 @@ impl PanelHostState {
                     let now_ts = Local::now().timestamp();
                     let cleared_note = note.as_deref().is_some_and(|n| n.trim().is_empty());
                     let has_note = note.is_some();
+                    let cleared_proj = project.as_deref().is_some_and(|p| p.trim().is_empty());
+                    let has_proj = project.is_some();
                     let ann = DayAnnotation::SegmentOverride {
                         v: 1,
                         s: start_unix,
                         e: end_unix,
                         category,
                         category_id,
-                        project: None,
+                        project,
                         note,
                         updated_at: now_ts,
                     };
                     if self.store.append_day_annotation(d, &ann).is_ok() {
                         let _ = notify_daemon_rules_changed();
-                        self.reload_date(self.current_date, true);
+                        self.reload_date(self.current_date);
                         if ui_set_toast && self.view.toast_text.is_some() {
                             self.arm_toast_timer();
                             self.invalidate();
@@ -1057,6 +1669,10 @@ impl PanelHostState {
                             self.show_toast("已清除该时段备注");
                         } else if has_note {
                             self.show_toast("已保存该时段备注");
+                        } else if cleared_proj {
+                            self.show_toast("已清除该时段归属项目");
+                        } else if has_proj {
+                            self.show_toast("已更新该时段归属项目");
                         } else {
                             self.show_toast("已更新该时段分类");
                         }
@@ -1064,6 +1680,163 @@ impl PanelHostState {
                         self.show_toast("保存时段覆写失败，请检查数据目录权限");
                     }
                 }
+            }
+            PanelAction::UpsertProject {
+                orig_name,
+                name,
+                category,
+                category_id,
+                sensitive,
+                aliases,
+            } => {
+                let mut next_rules = self.snapshot.rules.clone();
+                match apply_project_upsert_or_rename(
+                    &mut next_rules,
+                    orig_name.as_deref(),
+                    &name,
+                    category,
+                    category_id,
+                    sensitive,
+                    aliases,
+                ) {
+                    Ok(renamed) => {
+                        self.snapshot.rules = next_rules;
+                        let mut save_ok = true;
+                        if !self.is_demo && !self.self_test {
+                            save_ok = self.store.save_rules(&self.snapshot.rules).is_ok();
+                            if save_ok {
+                                let _ = notify_daemon_rules_changed();
+                            }
+                        }
+                        self.reload_date(self.current_date);
+                        if save_ok {
+                            if renamed {
+                                let old = orig_name.as_deref().unwrap_or("");
+                                self.show_toast(format!(
+                                    "已将项目「{old}」重命名为「{name}」并实时重算"
+                                ));
+                            } else {
+                                self.show_toast(format!("已保存项目「{name}」并实时重算"));
+                            }
+                        } else {
+                            self.show_toast("保存项目元数据失败，请检查数据目录权限");
+                        }
+                    }
+                    Err(msg) => self.show_toast(msg),
+                }
+            }
+            PanelAction::MergeProjects { source, target } => {
+                let mut next_rules = self.snapshot.rules.clone();
+                match merge_projects(&mut next_rules, &source, &target) {
+                    Ok(()) => {
+                        self.snapshot.rules = next_rules;
+                        let mut save_ok = true;
+                        if !self.is_demo && !self.self_test {
+                            save_ok = self.store.save_rules(&self.snapshot.rules).is_ok();
+                            if save_ok {
+                                let _ = notify_daemon_rules_changed();
+                            }
+                        }
+                        self.reload_date(self.current_date);
+                        if save_ok {
+                            self.show_toast(format!("已将「{source}」归并到「{target}」并实时重算"));
+                        } else {
+                            self.show_toast("保存项目合并失败，请检查数据目录权限");
+                        }
+                    }
+                    Err(msg) => self.show_toast(msg),
+                }
+            }
+            PanelAction::BackupLocalData => {
+                if self.is_demo || self.self_test {
+                    self.show_toast("演示模式预览：正式运行时将打包本地数据为 .zip");
+                } else {
+                    let default_name = format!(
+                        "daydial-backup-{}.zip",
+                        Local::now().format("%Y-%m-%d")
+                    );
+                    return Some(PendingSaveDialog::BackupZip {
+                        owner: self.hwnd,
+                        default_name,
+                    });
+                }
+            }
+            PanelAction::PreviewPurgeApp(exe) => {
+                if self.is_demo || self.self_test {
+                    let secs = self
+                        .view
+                        .ui
+                        .recorded_apps
+                        .iter()
+                        .find(|(e, _, _)| e.eq_ignore_ascii_case(&exe))
+                        .map(|(_, _, s)| *s)
+                        .unwrap_or(0);
+                    self.view.ui.purge_preview = Some(PurgePreview {
+                        files: usize::from(secs > 0),
+                        segments: usize::from(secs > 0) * 12,
+                        total_secs: secs,
+                    });
+                } else {
+                    self.view.ui.purge_preview = Some(self.store.preview_purge_app(&exe));
+                }
+                self.invalidate();
+            }
+            PanelAction::ConfirmPurgeApp(exe) => {
+                if self.is_demo || self.self_test {
+                    self.show_toast("演示模式不会清理本地事件文件");
+                } else if self.view.privacy_mode {
+                    self.show_toast("请先关闭脱敏再清理数据");
+                } else {
+                    match self.store.purge_app(&exe) {
+                        Ok((files, segs)) => {
+                            let _ = notify_daemon_data_purged();
+                            self.reload_date(self.current_date);
+                            self.show_toast(format!("已从 {files} 个文件中清理「{exe}」的 {segs} 条记录"));
+                        }
+                        Err(e) => self.show_toast(format!("按应用清理失败：{e}")),
+                    }
+                }
+            }
+            PanelAction::PreviewPurgeRetention(days) => {
+                if self.is_demo || self.self_test {
+                    self.view.ui.purge_preview = Some(PurgePreview::default());
+                } else {
+                    self.view.ui.purge_preview = Some(self.store.preview_purge_before_days(days));
+                }
+                self.invalidate();
+            }
+            PanelAction::ConfirmPurgeRetention(days) => {
+                if self.is_demo || self.self_test {
+                    self.show_toast("演示模式不会清理本地事件文件");
+                } else if self.view.privacy_mode {
+                    self.show_toast("请先关闭脱敏再清理数据");
+                } else {
+                    match self.store.purge_before_days(days) {
+                        Ok(removed) => {
+                            let _ = notify_daemon_data_purged();
+                            self.reload_date(self.current_date);
+                            self.show_toast(format!("已清理超过 {days} 天的 {removed} 个历史文件"));
+                        }
+                        Err(e) => self.show_toast(format!("按保留期清理失败：{e}")),
+                    }
+                }
+            }
+            PanelAction::LoadCustomRange { start, end } => {
+                self.view.ui.custom_range_start = Some(start);
+                self.view.ui.custom_range_end = Some(end);
+                self.reload_custom_range_into_snapshot();
+                self.invalidate();
+            }
+            PanelAction::OpenProjectDossier {
+                project,
+                window_days,
+            } => {
+                self.view.ui.dossier_open = true;
+                self.view.ui.dossier_project = project;
+                self.view.ui.dossier_window_days = window_days.clamp(7, 365);
+                self.view.ui.dossier_scroll = 0.0;
+                self.reload_open_dossier();
+                self.invalidate();
             }
             PanelAction::ShowToast(msg) => {
                 self.show_toast(msg);
@@ -1096,7 +1869,7 @@ impl PanelHostState {
                         let _ = notify_daemon_rules_changed();
                     }
                 }
-                self.reload_date(self.current_date, true);
+                self.reload_date(self.current_date);
                 let has_live_ui_toast = ui_set_toast
                     && self.view.toast_text.is_some()
                     && self
@@ -1128,39 +1901,20 @@ impl PanelHostState {
                 }
             }
             PanelAction::ToggleAutostart => {
-                if self.is_demo || self.self_test {
-                    let next = !self.snapshot.config.autostart;
-                    self.snapshot.config.autostart = next;
-                    self.show_toast(if next {
-                        "演示模式：已切换自启预览（未写入注册表）"
-                    } else {
-                        "演示模式：已关闭自启预览（未写入注册表）"
-                    });
-                } else if is_packaged_msix() {
-                    if open_external_url(WINDOWS_STARTUP_APPS_URI) {
-                        self.show_toast("商店版请在 Windows「启动应用」中管理开机自启");
-                    } else {
-                        self.show_toast("请前往 Windows 设置 → 应用 → 启动 中开启 DayDial");
-                    }
+                let next = if self.is_demo || self.self_test {
+                    !self.snapshot.config.autostart
                 } else {
-                    let next = !is_autostart_enabled();
-                    if set_autostart_enabled(next) {
-                        self.snapshot.config.autostart = next;
-                        self.persist_config_and_sync();
-                        if next {
-                            self.show_toast("已开启开机自启");
-                        } else {
-                            self.show_toast("已关闭开机自启");
-                        }
-                    } else {
-                        self.show_toast("无法更新开机自启设置");
-                    }
-                }
+                    !is_autostart_enabled()
+                };
+                self.apply_autostart(next);
             }
-            PanelAction::SwitchToDemo | PanelAction::OpenDemo => {
+            PanelAction::SetAutostart(enable) => {
+                self.apply_autostart(enable);
+            }
+            PanelAction::OpenDemo => {
                 self.is_demo = true;
                 self.snapshot.rules = Default::default();
-                self.reload_date(default_demo_date(), true);
+                self.reload_date(default_demo_date());
                 self.show_toast("已载入 20 周演示数据（零写入）");
             }
             PanelAction::ExpandToFull(tab) => {
@@ -1271,7 +2025,10 @@ unsafe extern "system" fn panel_wndproc(
                     with_panel(|p| {
                         p.view.ui.set_active_inline_text(text);
                         if p.view.ui.search_open {
-                            p.run_live_search();
+                            p.view.ui.search_hits.clear();
+                            if SetTimer(hwnd, TIMER_SEARCH, 180, None) == 0 {
+                                p.run_live_search();
+                            }
                             p.invalidate();
                         }
                     });
@@ -1443,8 +2200,8 @@ unsafe extern "system" fn panel_wndproc(
                     p.popover_activated_once = true;
                     if p.suppress_initial_activate {
                         p.suppress_initial_activate = false;
-                    } else if !p.is_demo && !p.self_test && p.current_date == Local::now().date_naive() {
-                        p.reload_date(p.current_date, false);
+                    } else {
+                        p.refresh_live_view();
                     }
                 });
             } else {
@@ -1477,12 +2234,18 @@ unsafe extern "system" fn panel_wndproc(
                         p.invalidate();
                     }
                 });
-            } else if wparam.0 == TIMER_LIVE_REFRESH {
+            } else if wparam.0 == TIMER_SEARCH {
+                let _ = KillTimer(hwnd, TIMER_SEARCH);
                 with_panel(|p| {
-                    if !p.is_demo && p.current_date == Local::now().date_naive() {
-                        p.reload_date(p.current_date, false);
+                    if p.view.ui.search_open {
+                        p.run_live_search();
+                        p.invalidate();
                     }
                 });
+            } else if wparam.0 == TIMER_LIVE_REFRESH {
+                with_panel(PanelHostState::refresh_live_view);
+            } else if wparam.0 == TIMER_FOCUS_TICK {
+                with_panel(PanelHostState::tick_focus_runtime);
             }
             LRESULT(0)
         }
@@ -1523,8 +2286,8 @@ unsafe extern "system" fn panel_wndproc(
         }
         WM_APP_DATA_UPDATED => {
             with_panel(|p| {
-                if !p.is_demo && p.current_date == Local::now().date_naive() {
-                    p.reload_date(p.current_date, false);
+                if !p.is_demo {
+                    p.reload_date(p.current_date);
                 }
             });
             LRESULT(0)
@@ -1562,7 +2325,11 @@ unsafe extern "system" fn panel_wndproc(
                     Local::now().date_naive(),
                 );
                 if p.current_date != target_date {
-                    p.reload_date(target_date, false);
+                    p.reload_date(target_date);
+                }
+                if p.view.privacy_mode {
+                    p.show_toast("请先关闭脱敏再补录");
+                    return;
                 }
                 panel_today::open_offline_log_sheet(&p.snapshot, &mut p.view.ui, span);
                 p.invalidate();
@@ -1607,6 +2374,15 @@ unsafe extern "system" fn panel_wndproc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_LIVE_REFRESH);
             let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
+            let _ = KillTimer(hwnd, TIMER_SEARCH);
+            let _ = KillTimer(hwnd, TIMER_FOCUS_TICK);
+            RULE_EDIT.with(|cell| {
+                if let Ok(mut edit) = cell.try_borrow_mut() {
+                    edit.hwnd = HWND(std::ptr::null_mut());
+                    edit.visible = false;
+                    edit.edit_kind = None;
+                }
+            });
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1677,6 +2453,9 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             build_demo_snapshot(date, theme, privacy)
         } else {
             let mut s = store_bg.load_dashboard_snapshot(date, true);
+            if date != Local::now().date_naive() || !crate::ipc::is_daemon_running() {
+                s.live = None;
+            }
             s.config.theme = theme;
             s.config.privacy_mode = privacy;
             s.config.autostart = autostart_now;
@@ -1871,12 +2650,12 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         } else {
             PanelView::new(opts.tab, init_theme, init_privacy)
         };
-        if opts.offline_log && !self_test {
+        if opts.offline_log && !self_test && !init_privacy {
             init_view.set_tab(DashboardTab::Today);
             panel_today::open_offline_log_sheet(&snapshot, &mut init_view.ui, opts.offline_span);
         }
 
-        let state = PanelHostState {
+        let mut state = PanelHostState {
             hwnd,
             factories,
             fonts,
@@ -1885,6 +2664,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             snapshot,
             store: DataStore::new(dir),
             current_date,
+            last_calendar_date: Local::now().date_naive(),
             is_demo: demo,
             self_test,
             suppress_initial_activate: !self_test && !demo,
@@ -1899,6 +2679,10 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             cursor_arrow: arrow,
             cursor_hand: hand,
         };
+        if !demo && !crate::ipc::is_daemon_running() {
+            state.snapshot.daemon_runtime = None;
+        }
+        state.refresh_recorded_apps();
         PANEL.with(|cell| *cell.borrow_mut() = Some(state));
 
         let _ = ShowWindow(hwnd, if self_test { SW_SHOWNOACTIVATE } else { SW_SHOW });
@@ -1946,6 +2730,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         }
 
         let _ = notify_daemon_panel_state(true);
+        let _ = SetTimer(hwnd, TIMER_FOCUS_TICK, 1_000, None);
         if !demo {
             let _ = request_daemon_flush_live();
             let _ = SetTimer(hwnd, TIMER_LIVE_REFRESH, 5_000, None);
@@ -1975,10 +2760,15 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
                     }
                     if vk == VK_ESCAPE.0 {
                         with_panel(|p| {
-                            p.view.ui.close_inline_editors();
-                            let _ = SetFocus(p.hwnd);
-                            p.invalidate();
+                            let act = p.view.on_key_down(VK_ESCAPE.0, false, &p.snapshot);
+                            if !p.view.ui.active_text_editor_open() {
+                                let _ = SetFocus(p.hwnd);
+                            }
+                            let _ = p.handle_action(act, false);
                         });
+                        // Repaint immediately outside `PANEL` borrow so `sync_native_edit_control`
+                        // either hides the native EDIT or re-mounts it onto the preserved parent form.
+                        let _ = UpdateWindow(hwnd);
                         continue;
                     }
                     if vk == VK_RETURN.0 {
@@ -2120,11 +2910,115 @@ mod tests {
         assert!(!ui.offline_log_open);
         assert!(ui.offline_log_title.is_empty());
         assert!(ui.cat_picker.is_none());
-        assert!(ui.search_open, "search overlay stays open so host re-runs redacted search");
+        assert!(ui.search_open);
+        assert!(ui.search_query.is_empty() && ui.search_hits.is_empty());
 
         // When search is closed on privacy change, stale hits must also be cleared
         ui.search_open = false;
         apply_privacy_transition_to_ui(&mut ui, true);
         assert!(ui.search_hits.is_empty());
+    }
+
+    #[test]
+    fn export_filename_stem_encodes_daily_weekly_and_custom_date_ranges() {
+        let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        snap.date = "2026-12-01".into();
+        if let Some(ref mut w) = snap.period_week {
+            w.start_date = "2026-11-30".into();
+            w.end_date = "2026-12-06".into();
+        }
+        snap.period_custom = Some(daydial_core::model::PeriodSummary {
+            scope: PeriodScope::Custom,
+            start_date: "2026-11-18".into(),
+            end_date: "2026-12-01".into(),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            export_filename_stem("daydial-report", ReportScope::Daily, &snap),
+            "daydial-report-2026-12-01"
+        );
+        assert_eq!(
+            export_filename_stem("daydial-report", ReportScope::Weekly, &snap),
+            "daydial-report-week-2026-11-30_2026-12-06"
+        );
+        assert_eq!(
+            export_filename_stem("daydial-card", ReportScope::Custom, &snap),
+            "daydial-card-range-2026-11-18_2026-12-01"
+        );
+    }
+
+    #[test]
+    fn project_rename_migrates_old_name_to_alias_without_spawning_duplicate_project() {
+        let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        let orig_count = snap.rules.projects.len();
+        assert!(snap.rules.projects.iter().any(|p| p.name == "daydial-rs"));
+
+        let renamed = apply_project_upsert_or_rename(
+            &mut snap.rules,
+            Some("daydial-rs"),
+            "DayDial-Desktop",
+            Category::DesignWriting,
+            Some("design_writing".into()),
+            true,
+            vec!["daydial-ui".into()],
+        )
+        .expect("rename succeeds");
+        assert!(renamed);
+        assert_eq!(
+            snap.rules.projects.len(),
+            orig_count,
+            "renaming an existing project must not leave a duplicate row"
+        );
+        assert!(
+            !snap.rules.projects.iter().any(|p| p.name.eq_ignore_ascii_case("daydial-rs")),
+            "old project name must be removed from projects list"
+        );
+        let target = snap
+            .rules
+            .projects
+            .iter()
+            .find(|p| p.name == "DayDial-Desktop")
+            .expect("new project name exists");
+        assert!(target.sensitive);
+        assert_eq!(target.category, Category::DesignWriting);
+        assert!(
+            target.aliases.iter().any(|a| a == "daydial-rs"),
+            "old project name must become an alias of the renamed project"
+        );
+        assert!(target.aliases.iter().any(|a| a == "daydial-ui"));
+        assert!(
+            snap.rules
+                .rules
+                .iter()
+                .all(|r| r.assign_project.as_deref() != Some("daydial-rs")),
+            "rules targeting old project name must be rewritten to new name"
+        );
+    }
+
+    #[test]
+    fn demo_csv_segments_span_multiple_days_for_weekly_and_custom_scopes() {
+        let anchor = default_demo_date();
+        let mut snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        snap.period_custom = Some(build_demo_range_summary(
+            anchor - chrono::Duration::days(13),
+            anchor,
+            &snap.rules,
+        ));
+        let engine = RuleEngine::from_config(snap.rules.clone());
+
+        let daily_segs = build_demo_csv_segments(&snap, ReportScope::Daily, anchor, &engine);
+        let weekly_segs = build_demo_csv_segments(&snap, ReportScope::Weekly, anchor, &engine);
+        let custom_segs = build_demo_csv_segments(&snap, ReportScope::Custom, anchor, &engine);
+
+        assert!(!daily_segs.is_empty());
+        assert!(
+            weekly_segs.len() > daily_segs.len(),
+            "weekly demo CSV must include prior active days in the week"
+        );
+        assert!(
+            custom_segs.len() > weekly_segs.len(),
+            "14-day custom demo CSV must include all active days across the 14-day range"
+        );
     }
 }

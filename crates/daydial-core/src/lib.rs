@@ -3,6 +3,7 @@
 //! Markdown reports, SVG Focus Card generator, and deterministic `--demo` dataset.
 
 pub mod analytics;
+pub mod backup;
 pub mod card_svg;
 pub mod demo;
 pub mod merger;

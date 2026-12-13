@@ -69,6 +69,8 @@ const CMD_SNOOZE_NUDGE: u32 = 2046;
 const CMD_DISPLAY_GOAL: u32 = 2047;
 const CMD_DISPLAY_ACTIVITY: u32 = 2048;
 const CMD_OPEN_GITHUB: u32 = 2049;
+const CMD_FOCUS_TOGGLE_PAUSE: u32 = 2050;
+const CMD_FOCUS_EXTEND_5M: u32 = 2051;
 const CMD_QUIT: u32 = 2099;
 
 /// Actions returned from the capsule/tray right-click context menu.
@@ -92,6 +94,7 @@ pub enum CapsuleAction {
     ResumeTracking,
     StartFocusTimer(u32),
     StartBreakTimer(u32),
+    TogglePauseFocusTimer,
     ExtendFocusTimer(u32),
     StopFocusTimer,
     SnoozeNudge,
@@ -1150,7 +1153,7 @@ fn fmt_goal_compact(secs: u32) -> String {
 
 fn effective_status(state: &LiveCapsuleState) -> CapsuleStatus {
     match state.timer_phase {
-        FocusTimerPhase::Focusing => return CapsuleStatus::FocusTimer,
+        FocusTimerPhase::Focusing | FocusTimerPhase::Paused => return CapsuleStatus::FocusTimer,
         FocusTimerPhase::FocusDone | FocusTimerPhase::Breaking => return CapsuleStatus::FocusBreak,
         FocusTimerPhase::Idle => {}
     }
@@ -1171,7 +1174,10 @@ fn effective_status(state: &LiveCapsuleState) -> CapsuleStatus {
 
 fn capsule_display_label_for(state: &LiveCapsuleState, mode: CapsuleDisplayMode) -> String {
     match effective_status(state) {
-        CapsuleStatus::FocusTimer => "专注中".to_string(),
+        CapsuleStatus::FocusTimer => match state.timer_phase {
+            FocusTimerPhase::Paused => "已暂停".to_string(),
+            _ => "专注中".to_string(),
+        },
         CapsuleStatus::FocusBreak => match state.timer_phase {
             FocusTimerPhase::FocusDone => "专注完成".to_string(),
             _ => "休息中".to_string(),
@@ -1193,12 +1199,8 @@ fn capsule_display_label_for(state: &LiveCapsuleState, mode: CapsuleDisplayMode)
                 } else {
                     "今日活跃".to_string()
                 }
-            } else if state.label.is_empty() || state.label.starts_with("项目 ") {
-                if state.label.is_empty() {
-                    "项目 A".to_string()
-                } else {
-                    state.label.clone()
-                }
+            } else if state.redacted && !state.label.is_empty() {
+                state.label.clone()
             } else {
                 "项目 A".to_string()
             }
@@ -1235,7 +1237,13 @@ fn capsule_timer_str_for(
     match effective_status(state) {
         CapsuleStatus::FocusTimer => fmt_countdown_mmss(state.timer_remaining_secs),
         CapsuleStatus::FocusBreak => match state.timer_phase {
-            FocusTimerPhase::FocusDone => "歇5m".to_string(),
+            FocusTimerPhase::FocusDone => {
+                if state.timer_remaining_secs > 0 {
+                    format!("{}s收起", state.timer_remaining_secs)
+                } else {
+                    "歇5m".to_string()
+                }
+            }
             _ => fmt_countdown_mmss(state.timer_remaining_secs),
         },
         CapsuleStatus::DistractionAlert => fmt_capsule_dur(state.distraction_streak_secs),
@@ -1331,7 +1339,11 @@ fn draw_capsule_at(
     } else if status == CapsuleStatus::StretchAlert {
         theme.amber.with_alpha(0.55)
     } else if status == CapsuleStatus::FocusTimer {
-        theme.accent.with_alpha(0.55)
+        if state.timer_phase == FocusTimerPhase::Paused {
+            theme.amber.with_alpha(0.55)
+        } else {
+            theme.accent.with_alpha(0.55)
+        }
     } else if status == CapsuleStatus::FocusBreak {
         if state.timer_phase == FocusTimerPhase::FocusDone {
             theme.accent.with_alpha(0.65)
@@ -1356,8 +1368,12 @@ fn draw_capsule_at(
     let pulse_a = 0.20 + 0.08 * (pulse_phase * 2.0 * PI).sin().abs();
     match status {
         CapsuleStatus::FocusTimer => {
-            surf.fill_circle(dot_x, cy, 5.6, theme.accent.with_alpha(pulse_a + 0.06));
-            surf.fill_circle(dot_x, cy, 3.0, theme.accent);
+            if state.timer_phase == FocusTimerPhase::Paused {
+                surf.draw_pause_sdf(dot_x, cy, theme.amber);
+            } else {
+                surf.fill_circle(dot_x, cy, 5.6, theme.accent.with_alpha(pulse_a + 0.06));
+                surf.fill_circle(dot_x, cy, 3.0, theme.accent);
+            }
         }
         CapsuleStatus::FocusBreak => {
             if state.timer_phase == FocusTimerPhase::FocusDone {
@@ -1409,7 +1425,13 @@ fn draw_capsule_at(
     };
     let goal_met = state.today_deep_secs >= goal_secs;
     let timer_col = match status {
-        CapsuleStatus::FocusTimer => theme.accent,
+        CapsuleStatus::FocusTimer => {
+            if state.timer_phase == FocusTimerPhase::Paused {
+                theme.amber_text
+            } else {
+                theme.accent
+            }
+        }
         CapsuleStatus::FocusBreak => {
             if state.timer_phase == FocusTimerPhase::FocusDone {
                 theme.accent
@@ -1495,7 +1517,12 @@ fn draw_capsule_at(
         CapsuleStatus::FocusTimer => {
             let total = state.timer_total_secs.max(1) as f32;
             let elapsed = state.timer_total_secs.saturating_sub(state.timer_remaining_secs) as f32;
-            Some(((elapsed / total).clamp(0.05, 1.0), theme.accent))
+            let bar_col = if state.timer_phase == FocusTimerPhase::Paused {
+                theme.amber.with_alpha(0.80)
+            } else {
+                theme.accent
+            };
+            Some(((elapsed / total).clamp(0.05, 1.0), bar_col))
         }
         CapsuleStatus::FocusBreak => {
             if state.timer_phase == FocusTimerPhase::FocusDone {
@@ -1596,6 +1623,7 @@ fn draw_top_peek_at(
         0.75,
     );
     let ind_col = match effective_status(state) {
+        CapsuleStatus::FocusTimer if state.timer_phase == FocusTimerPhase::Paused => theme.amber,
         CapsuleStatus::FocusTimer | CapsuleStatus::DeepFocus => theme.accent,
         CapsuleStatus::FocusBreak => theme.cat_engineering,
         CapsuleStatus::DistractionAlert => theme.danger,
@@ -1617,7 +1645,11 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
     let line1 = match status {
         CapsuleStatus::FocusTimer => {
             let mins = state.timer_total_secs.div_ceil(60).max(1);
-            format!("专注倒计时 · {mins} 分钟冲刺")
+            if state.timer_phase == FocusTimerPhase::Paused {
+                format!("专注已暂停 · {mins} 分钟冲刺")
+            } else {
+                format!("专注倒计时 · {mins} 分钟冲刺")
+            }
         }
         CapsuleStatus::FocusBreak => match state.timer_phase {
             FocusTimerPhase::FocusDone => {
@@ -1644,14 +1676,28 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
         &state.streak_start_hhmm
     };
     let line2 = match status {
-        CapsuleStatus::FocusTimer => format!(
-            "剩余 {} · 本轮分心切换 {} 次",
-            fmt_countdown_mmss(state.timer_remaining_secs),
-            state.timer_distractions
-        ),
+        CapsuleStatus::FocusTimer => {
+            if state.timer_phase == FocusTimerPhase::Paused {
+                format!(
+                    "已暂停 {} · 右键可继续或结束",
+                    fmt_countdown_mmss(state.timer_remaining_secs)
+                )
+            } else {
+                format!(
+                    "剩余 {} · 本轮分心切换 {} 次",
+                    fmt_countdown_mmss(state.timer_remaining_secs),
+                    state.timer_distractions
+                )
+            }
+        }
         CapsuleStatus::FocusBreak => match state.timer_phase {
             FocusTimerPhase::FocusDone => {
-                if state.timer_distractions == 0 {
+                if state.timer_remaining_secs > 0 {
+                    format!(
+                        "{}s 后自动收回托盘 · 右键可歇 5m",
+                        state.timer_remaining_secs
+                    )
+                } else if state.timer_distractions == 0 {
                     "全程零分心 · 右键可开启 5 分钟休息".to_string()
                 } else {
                     format!("本轮分心 {} 次 · 右键可开启 5 分钟休息", state.timer_distractions)
@@ -1739,6 +1785,9 @@ fn draw_hover_tooltip_at(
     let l2_col = match effective_status(state) {
         CapsuleStatus::DistractionAlert => theme.danger,
         CapsuleStatus::StretchAlert => theme.amber_text,
+        CapsuleStatus::FocusTimer if state.timer_phase == FocusTimerPhase::Paused => {
+            theme.amber_text
+        }
         CapsuleStatus::Idle | CapsuleStatus::Paused => theme.muted,
         CapsuleStatus::MeetingMedia | CapsuleStatus::FocusBreak => theme.cat_engineering,
         _ => theme.accent,
@@ -2079,6 +2128,7 @@ impl CapsuleRenderer {
                     today_deep_secs: 1 * 3600 + 42 * 60,
                     today_deep_goal_secs: 7_200,
                     privacy_mode: true,
+                    redacted: true,
                     ..Default::default()
                 },
                 CapsuleDisplayMode::CurrentActivity,
@@ -2352,23 +2402,40 @@ impl CapsuleRenderer {
                     }
                 }
                 FocusTimerPhase::Focusing => {
-                    let stop_lbl = format!(
-                        "结束专注计时 (剩余 {})",
+                    let pause_lbl = format!(
+                        "暂停专注计时 (剩余 {})",
+                        fmt_countdown_mmss(ms.timer_remaining_secs)
+                    );
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_FOCUS_TOGGLE_PAUSE as usize,
+                        &pause_lbl,
+                    );
+                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_5M as usize, "专注加时 5 分钟");
+                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_10M as usize, "专注加时 10 分钟");
+                    append_item(menu, MF_STRING, CMD_BREAK_5M as usize, "立即休息 5 分钟");
+                    append_item(menu, MF_STRING, CMD_FOCUS_STOP as usize, "结束专注计时");
+                }
+                FocusTimerPhase::Paused => {
+                    let resume_lbl = format!(
+                        "继续专注 (已暂停 {})",
                         fmt_countdown_mmss(ms.timer_remaining_secs)
                     );
                     append_item(
                         menu,
                         MF_STRING | MF_CHECKED,
-                        CMD_FOCUS_STOP as usize,
-                        &stop_lbl,
+                        CMD_FOCUS_TOGGLE_PAUSE as usize,
+                        &resume_lbl,
                     );
-                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_10M as usize, "专注加时 10 分钟");
-                    append_item(menu, MF_STRING, CMD_BREAK_5M as usize, "立即休息 5 分钟");
+                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_5M as usize, "专注加时 5 分钟");
+                    append_item(menu, MF_STRING, CMD_FOCUS_STOP as usize, "结束专注计时");
                 }
                 FocusTimerPhase::FocusDone => {
                     append_item(menu, MF_STRING, CMD_BREAK_5M as usize, "开始 5 分钟休息");
+                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_5M as usize, "继续专注 5 分钟");
                     append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_10M as usize, "继续专注 10 分钟");
-                    append_item(menu, MF_STRING, CMD_FOCUS_STOP as usize, "收起完成提示");
+                    append_item(menu, MF_STRING, CMD_FOCUS_STOP as usize, "立即收回托盘");
                 }
                 FocusTimerPhase::Breaking => {
                     let stop_lbl = format!(
@@ -2566,6 +2633,8 @@ impl CapsuleRenderer {
                 CMD_FOCUS_45M => Some(CapsuleAction::StartFocusTimer(45)),
                 CMD_FOCUS_60M => Some(CapsuleAction::StartFocusTimer(60)),
                 CMD_BREAK_5M => Some(CapsuleAction::StartBreakTimer(5)),
+                CMD_FOCUS_TOGGLE_PAUSE => Some(CapsuleAction::TogglePauseFocusTimer),
+                CMD_FOCUS_EXTEND_5M => Some(CapsuleAction::ExtendFocusTimer(5)),
                 CMD_FOCUS_EXTEND_10M => Some(CapsuleAction::ExtendFocusTimer(10)),
                 CMD_FOCUS_STOP => Some(CapsuleAction::StopFocusTimer),
                 CMD_SNOOZE_NUDGE => Some(CapsuleAction::SnoozeNudge),
@@ -2734,6 +2803,24 @@ mod tests {
         let lines = hover_tooltip_lines(&st);
         assert_eq!(lines[0], "项目 A");
         assert!(!lines.iter().any(|l| l.contains("secret")));
+
+        // Real project literally starting with "项目 " must never pass through unredacted
+        let sneaky = LiveCapsuleState {
+            status: CapsuleStatus::DeepFocus,
+            label: "项目 客户A".into(),
+            app_name: "VS Code".into(),
+            privacy_mode: true,
+            redacted: false,
+            ..Default::default()
+        };
+        assert_eq!(capsule_display_label(&sneaky), "项目 A");
+        assert!(!hover_tooltip_lines(&sneaky).iter().any(|l| l.contains("客户A")));
+
+        // Properly redacted capsule via Redactor preserves its language-matched alias
+        let mut en_red = daydial_core::privacy::Redactor::new(true, daydial_core::model::LanguageMode::En);
+        let red_en = en_red.redact_capsule_state(&sneaky);
+        assert!(red_en.redacted);
+        assert_eq!(capsule_display_label(&red_en), "Project Alpha");
     }
 
     #[test]
@@ -2980,5 +3067,69 @@ mod tests {
         assert_premultiplied_bgra_valid(w2, h2, &buf2);
         renderer.release_surfaces();
         assert!(!renderer.has_surface());
+    }
+
+    #[test]
+    fn focus_timer_paused_and_done_countdown_render_cleanly_without_privacy_leaks() {
+        let mut renderer = CapsuleRenderer::new();
+        let cfg = CapsuleConfig::default();
+
+        let focusing_st = LiveCapsuleState {
+            status: CapsuleStatus::FocusTimer,
+            label: "secret-repo".into(),
+            timer_phase: FocusTimerPhase::Focusing,
+            timer_remaining_secs: 14 * 60 + 28,
+            timer_total_secs: 25 * 60,
+            privacy_mode: true,
+            ..Default::default()
+        };
+        let paused_st = LiveCapsuleState {
+            timer_phase: FocusTimerPhase::Paused,
+            ..focusing_st.clone()
+        };
+        let done_st = LiveCapsuleState {
+            status: CapsuleStatus::FocusBreak,
+            label: "secret-repo".into(),
+            timer_phase: FocusTimerPhase::FocusDone,
+            timer_remaining_secs: 18,
+            timer_total_secs: 25 * 60,
+            privacy_mode: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            capsule_display_label_for(&paused_st, CapsuleDisplayMode::DailyGoal),
+            "已暂停"
+        );
+        assert_eq!(
+            capsule_timer_str_for(&paused_st, CapsuleDisplayMode::DailyGoal, false),
+            "14:28"
+        );
+        let paused_lines = hover_tooltip_lines(&paused_st);
+        assert!(paused_lines[0].contains("专注已暂停"));
+        assert!(paused_lines[1].contains("已暂停 14:28"));
+        assert!(!paused_lines.iter().any(|l| l.contains("secret")));
+
+        assert_eq!(
+            capsule_display_label_for(&done_st, CapsuleDisplayMode::DailyGoal),
+            "专注完成"
+        );
+        assert_eq!(
+            capsule_timer_str_for(&done_st, CapsuleDisplayMode::DailyGoal, false),
+            "18s收起"
+        );
+        let done_lines = hover_tooltip_lines(&done_st);
+        assert!(done_lines[1].contains("18s 后自动收回托盘"));
+        assert!(!done_lines.iter().any(|l| l.contains("secret")));
+
+        for theme in [ThemeMode::Paper, ThemeMode::Obsidian] {
+            let (fw, fh, fbuf) = renderer.render_to_bgra(&focusing_st, &cfg, theme, 144.0, false, false);
+            let (pw, ph, pbuf) = renderer.render_to_bgra(&paused_st, &cfg, theme, 144.0, false, false);
+            let (dw, dh, dbuf) = renderer.render_to_bgra(&done_st, &cfg, theme, 144.0, false, false);
+            assert_premultiplied_bgra_valid(fw, fh, &fbuf);
+            assert_premultiplied_bgra_valid(pw, ph, &pbuf);
+            assert_premultiplied_bgra_valid(dw, dh, &dbuf);
+            assert_ne!(fbuf, pbuf, "Paused focus pill must render visually distinct from Focusing");
+        }
     }
 }

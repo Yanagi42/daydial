@@ -389,16 +389,21 @@ fn clean_domain_literal(pattern: &str) -> Option<String> {
     Some(clean.to_lowercase())
 }
 
+/// Zero-allocation SIMD-accelerated case-insensitive ASCII word-boundary search.
+/// `needle_lower` MUST be pure ASCII lowercase. Boundaries require non-ASCII-alphanumeric
+/// neighbors (`!left.is_ascii_alphanumeric() && !right.is_ascii_alphanumeric()`), which
+/// rejects substring collisions like `"log"` in `"catalog"` while naturally matching
+/// mixed CJK/ASCII titles like `"DayDial专注..."`, `"【开源】DayDial:"`, and `"daydial-launch-posts"`.
 #[inline]
-fn title_contains_domain_literal_ascii(title_bytes: &[u8], needle_lower: &[u8]) -> bool {
+pub(crate) fn contains_ascii_ci_word_prelowered(haystack: &[u8], needle_lower: &[u8]) -> bool {
     let nlen = needle_lower.len();
-    if nlen == 0 || nlen > title_bytes.len() {
+    if nlen == 0 || nlen > haystack.len() {
         return false;
     }
     let first_lo = needle_lower[0];
     let first_hi = first_lo.to_ascii_uppercase();
-    let max_start = title_bytes.len() - nlen;
-    let search_slice = &title_bytes[..=max_start];
+    let max_start = haystack.len() - nlen;
+    let search_slice = &haystack[..=max_start];
     let mut start = 0usize;
     while start <= max_start {
         let found = if first_lo == first_hi {
@@ -411,9 +416,9 @@ fn title_contains_domain_literal_ascii(title_bytes: &[u8], needle_lower: &[u8]) 
         };
         let idx = start + rel;
         let end = idx + nlen;
-        if title_bytes[idx + 1..end].eq_ignore_ascii_case(&needle_lower[1..]) {
-            let left_ok = idx == 0 || !title_bytes[idx - 1].is_ascii_alphanumeric();
-            let right_ok = end == title_bytes.len() || !title_bytes[end].is_ascii_alphanumeric();
+        if haystack[idx + 1..end].eq_ignore_ascii_case(&needle_lower[1..]) {
+            let left_ok = idx == 0 || !haystack[idx - 1].is_ascii_alphanumeric();
+            let right_ok = end == haystack.len() || !haystack[end].is_ascii_alphanumeric();
             if left_ok && right_ok {
                 return true;
             }
@@ -421,6 +426,11 @@ fn title_contains_domain_literal_ascii(title_bytes: &[u8], needle_lower: &[u8]) 
         start = idx + 1;
     }
     false
+}
+
+#[inline]
+fn title_contains_domain_literal_ascii(title_bytes: &[u8], needle_lower: &[u8]) -> bool {
+    contains_ascii_ci_word_prelowered(title_bytes, needle_lower)
 }
 
 /// Rule classification metadata returned without cloning `ActivitySegment`.
@@ -881,16 +891,23 @@ impl RuleEngine {
             };
         }
 
+        // Sentinel: `Some("")` means a per-segment `SegmentOverride` explicitly cleared project
+        // ownership — skip rule `assign_project`, raw hint, and title alias inference.
+        let proj_explicitly_cleared = seg.proj.as_deref() == Some("");
+
         // 0. Per-segment explicit override or manual offline activity (`cat_id` or `manual`)
         //    takes top precedence over app/domain rules so single-segment edits never mutate rules.
         let explicit_seg_cat_id = seg.cat_id.as_deref().filter(|s| !s.trim().is_empty());
         if explicit_seg_cat_id.is_some() || seg.manual {
             let mut title_lower = None;
-            let raw_project: Option<&'a str> = seg
-                .proj
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| self.infer_project_from_title_ref(&seg.title, &mut title_lower));
+            let raw_project: Option<&'a str> = if proj_explicitly_cleared {
+                None
+            } else {
+                seg.proj
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| self.infer_project_from_title_ref(&seg.title, &mut title_lower))
+            };
             let project = raw_project.map(|p| self.resolve_project_alias_ref(p));
             let base_cat = seg.cat.unwrap_or(Category::Uncategorized);
             let (cat_def_id, cat_focus_role) =
@@ -910,11 +927,15 @@ impl RuleEngine {
         let matched = self.compiled.iter().find(|r| r.matches(&mut ctx));
 
         // 1. Resolve raw project candidate: explicit rule > segment hint > alias scan in title
-        let raw_project: Option<&'a str> = matched
-            .and_then(|r| r.rule.assign_project.as_deref())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| seg.proj.as_deref().filter(|s| !s.trim().is_empty()))
-            .or_else(|| self.infer_project_from_title_ref(&seg.title, &mut ctx.title_lower));
+        let raw_project: Option<&'a str> = if proj_explicitly_cleared {
+            None
+        } else {
+            matched
+                .and_then(|r| r.rule.assign_project.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| seg.proj.as_deref().filter(|s| !s.trim().is_empty()))
+                .or_else(|| self.infer_project_from_title_ref(&seg.title, &mut ctx.title_lower))
+        };
 
         let project = raw_project.map(|p| self.resolve_project_alias_ref(p));
 
@@ -1170,6 +1191,48 @@ impl RuleEngine {
         }
     }
 
+    /// Infer a canonical project name from `title`, checking configured `rules.json`
+    /// project/alias tables first and falling back to caller-supplied `extra_aliases`
+    /// (`(alias_lower, canonical_name, is_ascii)`, longest first).
+    pub fn infer_project_from_title_with_extra<'a>(
+        &'a self,
+        title: &str,
+        extra_aliases: &'a [(String, String, bool)],
+    ) -> Option<&'a str> {
+        if title.is_empty() || (self.title_aliases.is_empty() && extra_aliases.is_empty()) {
+            return None;
+        }
+        let mut title_lower = None;
+        if let Some(hit) = self.infer_project_from_title_ref(title, &mut title_lower) {
+            return Some(hit);
+        }
+        let tb = title.as_bytes();
+        for (alias_lower, canonical, is_ascii) in extra_aliases {
+            if alias_lower.is_empty() {
+                continue;
+            }
+            let matched = if *is_ascii {
+                if alias_lower.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    contains_ascii_ci_word_prelowered(tb, alias_lower.as_bytes())
+                } else {
+                    let lower = alias_lower.to_ascii_lowercase();
+                    contains_ascii_ci_word_prelowered(tb, lower.as_bytes())
+                }
+            } else {
+                let lower = title_lower.get_or_insert_with(|| title.to_lowercase());
+                if alias_lower.chars().any(|c| c.is_uppercase()) {
+                    lower.contains(&alias_lower.to_lowercase())
+                } else {
+                    lower.contains(alias_lower.as_str())
+                }
+            };
+            if matched {
+                return Some(self.resolve_project_alias_ref(canonical.as_str()));
+            }
+        }
+        None
+    }
+
     fn infer_project_from_title_ref(
         &self,
         title: &str,
@@ -1181,7 +1244,7 @@ impl RuleEngine {
         let tb = title.as_bytes();
         for (alias_lower, canonical, is_ascii) in &self.title_aliases {
             if *is_ascii {
-                if contains_ascii_ci_prelowered(tb, alias_lower.as_bytes()) {
+                if contains_ascii_ci_word_prelowered(tb, alias_lower.as_bytes()) {
                     return Some(canonical.as_str());
                 }
             } else {
@@ -1490,6 +1553,233 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
     feed(&mut h, &[0x1e]);
 
     format!("{h:016x}")
+}
+
+/// Create or update a project entry in `rules.projects` and synchronize `rules.project_aliases`.
+/// Rejects blank project names; trims and deduplicates aliases (case-insensitively, excluding self).
+pub fn upsert_project(
+    rules: &mut RulesConfig,
+    name: &str,
+    category: Category,
+    category_id: Option<String>,
+    sensitive: bool,
+    aliases: Vec<String>,
+) -> Result<(), &'static str> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("项目名称不能为空");
+    }
+    ensure_builtin_categories(rules);
+    let resolved = resolve_category(rules, category, category_id.as_deref());
+    let eff_cat = Category::from_builtin_id(&resolved.id).unwrap_or(category);
+    let eff_cat_id = Some(resolved.id);
+
+    let mut clean_aliases: Vec<String> = Vec::with_capacity(aliases.len());
+    for raw in aliases {
+        let a = raw.trim();
+        if a.is_empty() || a.eq_ignore_ascii_case(clean_name) {
+            continue;
+        }
+        if !clean_aliases.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+            clean_aliases.push(a.to_string());
+        }
+    }
+
+    let mut old_name: Option<String> = None;
+    if let Some(slot) = rules
+        .projects
+        .iter_mut()
+        .find(|p| p.name.trim().eq_ignore_ascii_case(clean_name))
+    {
+        old_name = Some(slot.name.clone());
+        slot.name = clean_name.to_string();
+        slot.category = eff_cat;
+        slot.category_id = eff_cat_id;
+        slot.sensitive = sensitive;
+        slot.aliases = clean_aliases.clone();
+    } else {
+        rules.projects.push(ProjectMeta {
+            name: clean_name.to_string(),
+            category: eff_cat,
+            category_id: eff_cat_id,
+            sensitive,
+            aliases: clean_aliases.clone(),
+        });
+    }
+
+    // Keep `project_aliases` map synchronized with `ProjectMeta.aliases`.
+    let keys_to_remove: Vec<String> = rules
+        .project_aliases
+        .keys()
+        .filter(|k| {
+            k.trim().eq_ignore_ascii_case(clean_name)
+                || old_name
+                    .as_deref()
+                    .is_some_and(|old| k.trim().eq_ignore_ascii_case(old))
+        })
+        .cloned()
+        .collect();
+    for k in keys_to_remove {
+        rules.project_aliases.remove(&k);
+    }
+    if !clean_aliases.is_empty() {
+        rules
+            .project_aliases
+            .insert(clean_name.to_string(), clean_aliases);
+    }
+    Ok(())
+}
+
+/// Merge `source` project (and all its aliases) into `target` project:
+/// - Rejects blank names or case-insensitive self-merge (`source == target`).
+/// - Consolidates `source` + its aliases into `target`'s `ProjectMeta.aliases` and `project_aliases`.
+/// - Propagates sensitivity (`target.sensitive |= source.sensitive`).
+/// - Rewrites any `MatchRule.assign_project` referencing `source` (or its aliases) to `target`.
+/// - Removes `source` from `rules.projects` and `rules.project_aliases`, invalidating `compute_rules_hash`.
+pub fn merge_projects(
+    rules: &mut RulesConfig,
+    source: &str,
+    target: &str,
+) -> Result<(), &'static str> {
+    let src_trim = source.trim();
+    let dst_trim = target.trim();
+    if src_trim.is_empty() || dst_trim.is_empty() {
+        return Err("源项目与目标项目名称均不能为空");
+    }
+    if src_trim.eq_ignore_ascii_case(dst_trim) {
+        return Err("不能将项目合并到自身");
+    }
+    ensure_builtin_categories(rules);
+
+    // 1. Collect source metadata & aliases
+    let src_meta = rules
+        .projects
+        .iter()
+        .find(|p| p.name.trim().eq_ignore_ascii_case(src_trim))
+        .cloned();
+    let src_canon = src_meta
+        .as_ref()
+        .map(|m| m.name.trim().to_string())
+        .unwrap_or_else(|| src_trim.to_string());
+    let src_sensitive = src_meta.as_ref().is_some_and(|m| m.sensitive);
+
+    let mut absorbed: Vec<String> = vec![src_canon.clone()];
+    if !src_trim.eq_ignore_ascii_case(&src_canon) {
+        absorbed.push(src_trim.to_string());
+    }
+    if let Some(ref m) = src_meta {
+        absorbed.extend(m.aliases.iter().cloned());
+    }
+
+    let src_map_keys: Vec<String> = rules
+        .project_aliases
+        .keys()
+        .filter(|k| {
+            k.trim().eq_ignore_ascii_case(src_trim) || k.trim().eq_ignore_ascii_case(&src_canon)
+        })
+        .cloned()
+        .collect();
+    for k in src_map_keys {
+        if let Some(vals) = rules.project_aliases.remove(&k) {
+            absorbed.extend(vals);
+        }
+    }
+
+    // 2. Locate or initialize target project metadata
+    let dst_existing_idx = rules
+        .projects
+        .iter()
+        .position(|p| p.name.trim().eq_ignore_ascii_case(dst_trim));
+    let dst_canon = dst_existing_idx
+        .map(|i| rules.projects[i].name.trim().to_string())
+        .unwrap_or_else(|| dst_trim.to_string());
+
+    let mut combined_aliases: Vec<String> = Vec::new();
+    let mut push_alias = |raw: &str| {
+        let a = raw.trim();
+        if a.is_empty() || a.eq_ignore_ascii_case(&dst_canon) {
+            return;
+        }
+        if !combined_aliases.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+            combined_aliases.push(a.to_string());
+        }
+    };
+
+    if let Some(idx) = dst_existing_idx {
+        for a in &rules.projects[idx].aliases {
+            push_alias(a);
+        }
+    }
+    let dst_map_keys: Vec<String> = rules
+        .project_aliases
+        .keys()
+        .filter(|k| {
+            k.trim().eq_ignore_ascii_case(dst_trim) || k.trim().eq_ignore_ascii_case(&dst_canon)
+        })
+        .cloned()
+        .collect();
+    for k in dst_map_keys {
+        if let Some(vals) = rules.project_aliases.remove(&k) {
+            for a in vals {
+                push_alias(&a);
+            }
+        }
+    }
+    for a in &absorbed {
+        push_alias(a);
+    }
+
+    if let Some(idx) = dst_existing_idx {
+        rules.projects[idx].sensitive |= src_sensitive;
+        rules.projects[idx].aliases = combined_aliases.clone();
+    } else {
+        let (cat, cat_id) = match src_meta {
+            Some(ref m) => (m.category, m.category_id.clone()),
+            None => (
+                Category::Engineering,
+                Some(Category::Engineering.builtin_id().to_string()),
+            ),
+        };
+        rules.projects.push(ProjectMeta {
+            name: dst_canon.clone(),
+            category: cat,
+            category_id: cat_id,
+            sensitive: src_sensitive,
+            aliases: combined_aliases.clone(),
+        });
+    }
+
+    // 3. Remove source from `rules.projects` and strip stale source aliases from unrelated entries
+    rules.projects.retain(|p| {
+        !(p.name.trim().eq_ignore_ascii_case(src_trim)
+            || p.name.trim().eq_ignore_ascii_case(&src_canon))
+    });
+    for p in &mut rules.projects {
+        if !p.name.trim().eq_ignore_ascii_case(&dst_canon) {
+            p.aliases
+                .retain(|a| !absorbed.iter().any(|ab| a.trim().eq_ignore_ascii_case(ab)));
+        }
+    }
+    for (k, vals) in &mut rules.project_aliases {
+        if !k.trim().eq_ignore_ascii_case(&dst_canon) {
+            vals.retain(|a| !absorbed.iter().any(|ab| a.trim().eq_ignore_ascii_case(ab)));
+        }
+    }
+    rules
+        .project_aliases
+        .insert(dst_canon.clone(), combined_aliases);
+
+    // 4. Rewrite any rule `assign_project` pointing to source (or its aliases) to target
+    for rule in &mut rules.rules {
+        if let Some(ref assigned) = rule.assign_project {
+            let trimmed = assigned.trim();
+            if absorbed.iter().any(|ab| trimmed.eq_ignore_ascii_case(ab)) {
+                rule.assign_project = Some(dst_canon.clone());
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Add an application executable basename to `rules.ignore_apps` (case-insensitive deduplication).
@@ -2195,7 +2485,13 @@ pub fn default_builtin_rules() -> Vec<MatchRule> {
         builtin_rule(
             "builtin-ai-editors",
             120,
-            &["Cursor.exe", "Windsurf.exe", "Zed.exe", "Trae.exe"],
+            &[
+                "Cursor.exe",
+                "Windsurf.exe",
+                "Zed.exe",
+                "Trae.exe",
+                "Antigravity.exe",
+            ],
             &[],
             &[],
             Category::Engineering,
@@ -3327,5 +3623,147 @@ mod tests {
             engine.classify(&folded).project.as_deref(),
             Some("unicode-site")
         );
+    }
+
+    #[test]
+    fn antigravity_editor_ascii_word_boundary_and_cleared_project_sentinel() {
+        let mut cfg = default_rules_config();
+        cfg.projects.push(ProjectMeta {
+            name: "daydial".into(),
+            category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            sensitive: false,
+            aliases: vec!["log".into()],
+        });
+        cfg.rules.push(MatchRule {
+            id: "usr-assign-proj".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["Code.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec!["special".into()],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some("daydial".into()),
+            mark_distraction: Some(false),
+        });
+        let engine = RuleEngine::from_config(cfg);
+
+        // Antigravity.exe is built-in Engineering (non-distraction)
+        let agy = engine.classify(&seg("Antigravity.exe", "Antigravity", "workspace", None, None));
+        assert_eq!(agy.category, Category::Engineering);
+        assert!(!agy.is_distraction);
+
+        // ASCII word boundary matches mixed CJK/ASCII & hyphenated titles without false substring hits
+        let extra = vec![("daydial".to_string(), "daydial".to_string(), true)];
+        assert_eq!(
+            engine.infer_project_from_title_with_extra("DayDial专注时间统计复盘", &extra),
+            Some("daydial")
+        );
+        assert_eq!(
+            engine.infer_project_from_title_with_extra("【开源】DayDial: 轻量工具", &extra),
+            Some("daydial")
+        );
+        assert_eq!(
+            engine.infer_project_from_title_with_extra("daydial-launch-posts - 文件资源管理器", &extra),
+            Some("daydial")
+        );
+        assert_eq!(
+            engine.infer_project_from_title_with_extra("⠋ 检查 daydial 项目缺陷 | agent-home", &extra),
+            Some("daydial")
+        );
+        // Must NOT match substring inside another ASCII word ("catalog" != "log", "mydaydialapp" != "daydial")
+        assert_eq!(
+            engine.classify(&seg("msedge.exe", "Edge", "product catalog overview", None, None)).project,
+            None
+        );
+        assert_eq!(
+            engine.infer_project_from_title_with_extra("mydaydialapp settings", &extra),
+            None
+        );
+
+        // Explicit cleared sentinel `Some("")` suppresses both MatchRule.assign_project and title inference
+        let cleared = seg("Code.exe", "VS Code", "special DayDial doc", Some(""), None);
+        assert_eq!(engine.classify(&cleared).project, None);
+    }
+
+    #[test]
+    fn upsert_and_merge_projects_consolidate_aliases_sensitivity_rules_and_hash() {
+        let mut cfg = default_rules_config();
+        let h0 = compute_rules_hash(&cfg);
+
+        // Blank project rejected
+        assert!(upsert_project(&mut cfg, "   ", Category::Engineering, None, false, vec![]).is_err());
+
+        // Create two projects + a custom rule pointing to source
+        upsert_project(
+            &mut cfg,
+            "daydial-core",
+            Category::Engineering,
+            Some("engineering".into()),
+            true,
+            vec!["dd-core".into(), "daydial-core".into(), "DD-CORE".into()],
+        )
+        .unwrap();
+        upsert_project(
+            &mut cfg,
+            "daydial",
+            Category::Engineering,
+            Some("engineering".into()),
+            false,
+            vec!["daydial-rs".into()],
+        )
+        .unwrap();
+        cfg.rules.push(MatchRule {
+            id: "usr-core-rule".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["WindowsTerminal.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec!["cargo test".into()],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some("daydial-core".into()),
+            mark_distraction: Some(false),
+        });
+
+        let h1 = compute_rules_hash(&cfg);
+        assert_ne!(h0, h1);
+
+        // Self-merge rejected (case-insensitive)
+        assert!(merge_projects(&mut cfg, "daydial", "DAYDIAL").is_err());
+        assert!(merge_projects(&mut cfg, "", "daydial").is_err());
+
+        // Merge `daydial-core` into `daydial`
+        merge_projects(&mut cfg, "daydial-core", "daydial").unwrap();
+        let h2 = compute_rules_hash(&cfg);
+        assert_ne!(h1, h2);
+
+        // Source removed, target inherits sensitive=true and all aliases
+        assert!(!cfg.projects.iter().any(|p| p.name.eq_ignore_ascii_case("daydial-core")));
+        let target = cfg.projects.iter().find(|p| p.name == "daydial").unwrap();
+        assert!(target.sensitive, "target.sensitive must absorb source.sensitive");
+        assert!(target.aliases.iter().any(|a| a.eq_ignore_ascii_case("daydial-rs")));
+        assert!(target.aliases.iter().any(|a| a.eq_ignore_ascii_case("daydial-core")));
+        assert!(target.aliases.iter().any(|a| a.eq_ignore_ascii_case("dd-core")));
+
+        // Rule assign_project rewritten to target
+        let r = cfg.rules.iter().find(|r| r.id == "usr-core-rule").unwrap();
+        assert_eq!(r.assign_project.as_deref(), Some("daydial"));
+
+        // RuleEngine resolves old source & aliases cleanly to `daydial`
+        let engine = RuleEngine::from_config(cfg);
+        assert_eq!(engine.resolve_project_alias("daydial-core"), "daydial");
+        assert_eq!(engine.resolve_project_alias("dd-core"), "daydial");
+        assert!(engine.is_project_sensitive("daydial"));
+        assert!(engine.is_project_sensitive("dd-core"));
     }
 }

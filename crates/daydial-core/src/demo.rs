@@ -5,23 +5,26 @@
 //! Every Today metric, Deep Focus Block, Seismograph switch tick, 20-week Heatmap cell,
 //! Chronotype curve, and 8-week trend flows through the real `RuleEngine` + `analytics` pipeline.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, Duration, NaiveDate};
 
 use crate::analytics::{
-    analyze_day, compute_range_summary, compute_rhythm_summary, deep_ratio_pct,
-    effective_browser_domain, format_ymd, friendly_app_with_site, period_date_range, YmdBuf,
+    analyze_day, analyze_day_with_overrides, compute_range_summary, compute_rhythm_summary,
+    deep_ratio_pct, effective_browser_domain, format_ymd, friendly_app_with_site,
+    period_date_range, YmdBuf,
 };
 use crate::merger::local_day_start_unix;
 use crate::model::{
     ActivitySegment, AfkState, AppBreakdown, AppConfig, CapsuleStatus, Category, DailyCache,
-    DailyCacheEntry, DashboardSnapshot, DaySummary, DeepFocusBlock, DomainSource, LanguageMode,
-    LiveCapsuleState, LiveState, MatchRule, PeriodScope, PeriodSummary, ProjectBreakdown,
+    DailyCacheEntry, DashboardSnapshot, DayAnnotation, DaySummary, DeepFocusBlock, DomainSource,
+    LanguageMode, LiveCapsuleState, LiveState, MatchRule, PeriodScope, PeriodSummary,
+    ProjectBreakdown, ProjectDossier, ProjectDossierApp, ProjectDossierDay, ProjectDossierNote,
     ProjectMeta, RulesConfig, SearchHit, SegmentState, ThemeMode,
 };
 use crate::privacy::Redactor;
 use crate::rules::{contains_ascii_ci_prelowered, default_rules_config, RuleEngine};
+use crate::storage::prev_period_window;
 
 pub const DEFAULT_DEMO_DATE: (i32, u32, u32) = (2026, 12, 1);
 
@@ -72,7 +75,7 @@ pub fn build_demo_rules_config() -> RulesConfig {
             name: "daydial-rs".into(),
             category: Category::Engineering,
             category_id: Some("engineering".into()),
-            sensitive: true,
+            sensitive: false,
             aliases: vec![
                 "daydial-core".into(),
                 "daydial-ui".into(),
@@ -1024,6 +1027,31 @@ pub fn build_demo_period_summary(
     build_demo_period_summary_capped(scope, anchor, anchor, today, cache, rules)
 }
 
+fn demo_prev_period_deep_secs(
+    scope: PeriodScope,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    cache: &DailyCache,
+) -> Option<u32> {
+    let (ps, pe) = prev_period_window(scope, start_date, end_date)?;
+    let mut deep_sum = 0u32;
+    let mut active_days = 0u32;
+    let mut cur = ps;
+    while cur <= pe {
+        if let Some(entry) = YmdBuf::from_date(cur)
+            .and_then(|b| cache.days.get(b.as_str()))
+            .or_else(|| cache.days.get(&format_ymd(cur)))
+        {
+            if entry.active_secs > 0 {
+                active_days += 1;
+                deep_sum = deep_sum.saturating_add(entry.deep_focus_secs);
+            }
+        }
+        cur += Duration::days(1);
+    }
+    (active_days > 0).then_some(deep_sum)
+}
+
 /// Synthesize a realistic `PeriodSummary` (`Week` or `Month`) for `--demo` mode
 /// capped at `cap_today` (supports navigating to earlier demo weeks/months).
 pub fn build_demo_period_summary_capped(
@@ -1058,15 +1086,18 @@ pub fn build_demo_period_summary_capped(
         cur += Duration::days(1);
     }
 
-    crate::analytics::compute_period_summary_from_lookup(scope, anchor, cap_today, rules, |d| {
-        if YmdBuf::from_date(d).is_some_and(|b| b.as_str() == today.date) {
-            Some(crate::analytics::DayPeriodView::from_day(today))
-        } else {
-            day_summaries
-                .get(&d)
-                .map(crate::analytics::DayPeriodView::from_day)
-        }
-    })
+    let mut summary =
+        crate::analytics::compute_period_summary_from_lookup(scope, anchor, cap_today, rules, |d| {
+            if YmdBuf::from_date(d).is_some_and(|b| b.as_str() == today.date) {
+                Some(crate::analytics::DayPeriodView::from_day(today))
+            } else {
+                day_summaries
+                    .get(&d)
+                    .map(crate::analytics::DayPeriodView::from_day)
+            }
+        });
+    summary.prev_period_deep_secs = demo_prev_period_deep_secs(scope, start_date, end_date, cache);
+    summary
 }
 
 fn build_demo_week_and_month_summaries(
@@ -1111,20 +1142,22 @@ fn build_demo_week_and_month_summaries(
                 .map(crate::analytics::DayPeriodView::from_day)
         }
     };
-    let week = crate::analytics::compute_period_summary_from_lookup(
+    let mut week = crate::analytics::compute_period_summary_from_lookup(
         PeriodScope::Week,
         anchor,
         anchor,
         rules,
         lookup,
     );
-    let month = crate::analytics::compute_period_summary_from_lookup(
+    let mut month = crate::analytics::compute_period_summary_from_lookup(
         PeriodScope::Month,
         anchor,
         anchor,
         rules,
         lookup,
     );
+    week.prev_period_deep_secs = demo_prev_period_deep_secs(PeriodScope::Week, ws, we, cache);
+    month.prev_period_deep_secs = demo_prev_period_deep_secs(PeriodScope::Month, ms, me, cache);
     (week, month)
 }
 
@@ -1193,80 +1226,88 @@ fn synthesize_day_summary_from_cache(
         })
         .collect();
 
-    let primary_proj = entry.top_projects.first().map(|(n, _)| n.clone());
-    let eng_proj = entry
-        .top_projects
-        .iter()
-        .find(|(n, _)| {
-            rules
-                .project_meta(n)
-                .map_or(true, |m| m.category == Category::Engineering)
-        })
-        .map(|(n, _)| n.clone())
-        .or_else(|| primary_proj.clone());
-    let design_proj = entry
-        .top_projects
-        .iter()
-        .find(|(n, _)| n.contains("架构"))
-        .map(|(n, _)| n.clone())
-        .or_else(|| primary_proj.clone());
+    // App rows are derived from the same per-project durations as `projects`, so every
+    // project's `project_usage` across apps sums exactly to its `total_secs` (dossier app
+    // shares add up to 100%) and all app totals add up to at most `entry.active_secs`.
+    // Engineering projects split VS Code 68% / Terminal 32%; design projects split
+    // Obsidian 55% / Figma 45%; the unattributed remainder goes to Docs / chat / meetings
+    // in proportion to their cached category seconds.
+    const APP_CODE: usize = 0;
+    const APP_TERM: usize = 1;
+    const APP_OBSIDIAN: usize = 2;
+    const APP_FIGMA: usize = 3;
+    const APP_DOCS: usize = 4;
+    const APP_CHAT: usize = 5;
+    const APP_MEET: usize = 6;
+    let app_specs: [(&str, &str, Option<&str>, bool); 7] = [
+        ("Code.exe", "VS Code", None, false),
+        ("WindowsTerminal.exe", "Windows Terminal", None, false),
+        ("Obsidian.exe", "Obsidian", None, false),
+        ("Figma.exe", "Figma", None, false),
+        ("msedge.exe", "Edge · Docs.rs", Some("docs.rs"), false),
+        ("WeChat.exe", "微信", None, false),
+        ("wemeetapp.exe", "腾讯会议", None, true),
+    ];
+    let mut app_totals = [0u32; 7];
+    let mut app_usage: [BTreeMap<String, u32>; 7] = Default::default();
 
-    let eng_secs = entry.category_secs.get(&Category::Engineering).copied().unwrap_or(0);
-    let des_secs = entry.category_secs.get(&Category::DesignWriting).copied().unwrap_or(0);
+    let mut attributed = 0u32;
+    for p in &projects {
+        let secs = p.total_secs.min(entry.active_secs.saturating_sub(attributed));
+        if secs == 0 {
+            continue;
+        }
+        attributed = attributed.saturating_add(secs);
+        let (first, second, first_pct) = if p.category == Category::DesignWriting {
+            (APP_OBSIDIAN, APP_FIGMA, 55u64)
+        } else {
+            (APP_CODE, APP_TERM, 68u64)
+        };
+        let first_secs = ((secs as u64 * first_pct) / 100) as u32;
+        let second_secs = secs - first_secs;
+        for (idx, part) in [(first, first_secs), (second, second_secs)] {
+            if part == 0 {
+                continue;
+            }
+            app_totals[idx] = app_totals[idx].saturating_add(part);
+            *app_usage[idx].entry(p.name.clone()).or_insert(0) += part;
+        }
+    }
+
+    let leftover = entry.active_secs.saturating_sub(attributed);
     let res_secs = entry.category_secs.get(&Category::ResearchWeb).copied().unwrap_or(0);
     let chat_secs = entry.category_secs.get(&Category::CommsChat).copied().unwrap_or(0);
     let media_secs = entry.category_secs.get(&Category::MediaMeeting).copied().unwrap_or(0);
-
-    let candidates: [(&str, &str, Option<&str>, Option<&str>, u32, bool); 7] = [
-        (
-            "Code.exe",
-            "VS Code",
-            None,
-            eng_proj.as_deref(),
-            (eng_secs * 68) / 100,
-            false,
-        ),
-        (
-            "WindowsTerminal.exe",
-            "Windows Terminal",
-            None,
-            eng_proj.as_deref(),
-            eng_secs.saturating_sub((eng_secs * 68) / 100),
-            false,
-        ),
-        (
-            "Obsidian.exe",
-            "Obsidian",
-            None,
-            design_proj.as_deref(),
-            (des_secs * 55) / 100,
-            false,
-        ),
-        (
-            "Figma.exe",
-            "Figma",
-            None,
-            design_proj.as_deref(),
-            des_secs.saturating_sub((des_secs * 55) / 100),
-            false,
-        ),
-        (
-            "msedge.exe",
-            "Edge · Docs.rs",
-            Some("docs.rs"),
-            None,
-            res_secs,
-            false,
-        ),
-        ("WeChat.exe", "微信", None, None, chat_secs, false),
-        ("wemeetapp.exe", "腾讯会议", None, None, media_secs, true),
-    ];
+    let weights = [(APP_DOCS, res_secs), (APP_CHAT, chat_secs), (APP_MEET, media_secs)];
+    let weight_sum: u64 = weights.iter().map(|&(_, w)| w as u64).sum();
+    if leftover > 0 && weight_sum > 0 {
+        let mut remaining = leftover;
+        let last_weighted = weights.iter().rposition(|&(_, w)| w > 0).unwrap_or(0);
+        for (pos, &(idx, w)) in weights.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            let part = if pos == last_weighted {
+                remaining
+            } else {
+                ((leftover as u64 * w as u64) / weight_sum) as u32
+            };
+            let part = part.min(remaining);
+            app_totals[idx] = app_totals[idx].saturating_add(part);
+            remaining -= part;
+        }
+    }
 
     let mut apps = Vec::new();
-    for (exe, display, dom, proj, secs, is_passive) in candidates {
+    for (idx, &(exe, display, dom, is_passive)) in app_specs.iter().enumerate() {
+        let secs = app_totals[idx];
         if secs == 0 || rules.is_ignored_app(exe) {
             continue;
         }
+        let dominant = app_usage[idx]
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(name, _)| name.clone());
         let probe = ActivitySegment {
             v: 1,
             s: d0,
@@ -1274,7 +1315,7 @@ fn synthesize_day_summary_from_cache(
             app: exe.into(),
             name: display.into(),
             title: display.into(),
-            proj: proj.map(Into::into),
+            proj: dominant.clone(),
             dom: dom.map(Into::into),
             src: dom.map(|_| DomainSource::Title),
             cat: None,
@@ -1288,7 +1329,13 @@ fn synthesize_day_summary_from_cache(
             },
         };
         let cls = rules.classify_borrowed(&probe);
+        let switches = if cls.is_distraction { 4 } else { 2 };
+        let project_usage: BTreeMap<String, (u32, u32)> = app_usage[idx]
+            .iter()
+            .map(|(name, &s)| (name.clone(), (s, switches)))
+            .collect();
         apps.push(AppBreakdown {
+            project_usage,
             app_exe: exe.into(),
             display_name: display.into(),
             domain: dom.map(Into::into),
@@ -1296,11 +1343,11 @@ fn synthesize_day_summary_from_cache(
             category_id: Some(cls.category_id.to_string()),
             total_secs: secs,
             avg_span_secs: (secs / 3).max(120),
-            switches: if cls.is_distraction { 4 } else { 2 },
+            switches,
             is_distraction: cls.is_distraction,
             is_passive_media: is_passive,
             top_hint: String::new(),
-            project: cls.project.map(str::to_string),
+            project: dominant,
         });
     }
     apps.sort_unstable_by(|a, b| b.total_secs.cmp(&a.total_secs));
@@ -1358,7 +1405,38 @@ pub fn build_demo_snapshot_with_rules(
     let engine = RuleEngine::from_config(rules.clone());
 
     let today_segments = build_demo_today_segments(anchor);
-    let mut day = analyze_day(anchor, &today_segments, &engine, &config.collector);
+    let d0 = local_day_start_unix(anchor);
+    let demo_annotations = vec![
+        DayAnnotation::FocusSession {
+            v: 1,
+            id: "demo-fs-1".into(),
+            s: d0 + 9 * 3600 + 42 * 60,
+            e: d0 + 10 * 3600 + 27 * 60,
+            planned_secs: 45 * 60,
+            actual_secs: 45 * 60,
+            distractions: 0,
+            completed: true,
+            project: Some("daydial-rs".into()),
+        },
+        DayAnnotation::FocusSession {
+            v: 1,
+            id: "demo-fs-2".into(),
+            s: d0 + 14 * 3600 + 52 * 60,
+            e: d0 + 15 * 3600 + 37 * 60,
+            planned_secs: 45 * 60,
+            actual_secs: 45 * 60,
+            distractions: 1,
+            completed: true,
+            project: Some("Q4-架构设计".into()),
+        },
+    ];
+    let mut day = analyze_day_with_overrides(
+        anchor,
+        &today_segments,
+        &demo_annotations,
+        &engine,
+        &config.collector,
+    );
 
     let cache = build_demo_historical_cache(anchor, engine.rules_hash());
     let prev_date = anchor - Duration::days(1);
@@ -1368,6 +1446,7 @@ pub fn build_demo_snapshot_with_rules(
     if let Some(prev_entry) = prev_entry {
         if prev_entry.active_secs > 0 {
             day.prev_day_delta_secs = Some(day.active_secs as i32 - prev_entry.active_secs as i32);
+            day.prev_day_deep_secs = Some(prev_entry.deep_focus_secs);
         }
     }
 
@@ -1378,7 +1457,6 @@ pub fn build_demo_snapshot_with_rules(
     let period_month = Some(month_summary);
 
     let anchor_str = format_ymd(anchor);
-    let d0 = local_day_start_unix(anchor);
     let live = LiveState {
         v: 1,
         pid: 4096,
@@ -1422,6 +1500,8 @@ pub fn build_demo_snapshot_with_rules(
         data_dir_display: "%LOCALAPPDATA%\\DayDial (Demo)".to_string(),
         period_week,
         period_month,
+        period_custom: None,
+        daemon_runtime: None,
         app_paths: BTreeMap::new(),
     }
 }
@@ -1454,7 +1534,191 @@ pub fn build_demo_range_summary(
         }
         cur += Duration::days(1);
     }
-    compute_range_summary(s, e, &days, &engine)
+    let mut summary = compute_range_summary(s, e, &days, &engine);
+    summary.prev_period_deep_secs = demo_prev_period_deep_secs(PeriodScope::Custom, s, e, &cache);
+    summary
+}
+
+/// Build a deterministic multi-day `ProjectDossier` for `--demo` mode using default demo rules.
+pub fn build_demo_project_dossier(
+    project_name: &str,
+    anchor: NaiveDate,
+    window_days: u32,
+) -> ProjectDossier {
+    build_demo_project_dossier_with_rules(project_name, anchor, window_days, &build_demo_rules_config())
+}
+
+/// Build a deterministic multi-day `ProjectDossier` for `--demo` mode against caller-supplied `rules`.
+pub fn build_demo_project_dossier_with_rules(
+    project_name: &str,
+    anchor: NaiveDate,
+    window_days: u32,
+    rules: &RulesConfig,
+) -> ProjectDossier {
+    let span = window_days.max(1);
+    let start_date = anchor - Duration::days(span as i64 - 1);
+    let engine = RuleEngine::from_config(rules.clone());
+    let cfg = AppConfig::default().collector;
+    let canon = {
+        let r = engine.resolve_project_alias(project_name);
+        if r.trim().is_empty() {
+            project_name.trim().to_string()
+        } else {
+            r
+        }
+    };
+    let mut dossier = ProjectDossier {
+        project_name: canon.clone(),
+        window_days: span,
+        start_date: format_ymd(start_date),
+        end_date: format_ymd(anchor),
+        sensitive: engine.is_project_sensitive(&canon),
+        ..ProjectDossier::default()
+    };
+    if canon.is_empty() {
+        return dossier;
+    }
+
+    let today_segs = build_demo_today_segments(anchor);
+    let today_day = analyze_day(anchor, &today_segs, &engine, &cfg);
+    let cache = build_demo_historical_cache(anchor, engine.rules_hash());
+
+    let matches_target = |raw: &str| -> bool {
+        let t = raw.trim();
+        !t.is_empty()
+            && (t.eq_ignore_ascii_case(&canon)
+                || engine
+                    .resolve_project_alias_ref(t)
+                    .eq_ignore_ascii_case(&canon))
+    };
+
+    let mut app_totals: HashMap<String, (String, String, u32)> = HashMap::new();
+    let mut daily_series = Vec::with_capacity(span as usize);
+    let mut total_secs = 0u32;
+    let mut deep_secs = 0u32;
+    let mut active_days = 0u32;
+
+    let mut cur = start_date;
+    while cur <= anchor {
+        let ds = format_ymd(cur);
+        let day_opt = if cur == anchor {
+            Some(today_day.clone())
+        } else {
+            cache
+                .days
+                .get(&ds)
+                .filter(|e| e.active_secs > 0)
+                .map(|e| synthesize_day_summary_from_cache(cur, e, &engine))
+        };
+        let mut day_total = 0u32;
+        let mut day_deep = 0u32;
+        if let Some(day) = day_opt {
+            for p in &day.projects {
+                if matches_target(&p.name) {
+                    day_total = day_total.saturating_add(p.total_secs);
+                    day_deep = day_deep.saturating_add(p.deep_secs);
+                }
+            }
+            if day_total > 0 {
+                for a in &day.apps {
+                    let mut psecs = 0u32;
+                    if !a.project_usage.is_empty() {
+                        for (pn, &(secs, _)) in &a.project_usage {
+                            if matches_target(pn) {
+                                psecs = psecs.saturating_add(secs);
+                            }
+                        }
+                    } else if a.project.as_deref().is_some_and(&matches_target) {
+                        psecs = a.total_secs;
+                    }
+                    if psecs == 0 {
+                        continue;
+                    }
+                    let key = match a.domain.as_deref().filter(|d| !d.trim().is_empty()) {
+                        Some(d) => format!("{}::{}", a.app_exe.to_ascii_lowercase(), d.to_ascii_lowercase()),
+                        None => a.app_exe.to_ascii_lowercase(),
+                    };
+                    app_totals
+                        .entry(key)
+                        .and_modify(|(_, _, s)| *s = s.saturating_add(psecs))
+                        .or_insert_with(|| (a.app_exe.clone(), a.display_name.clone(), psecs));
+                }
+            }
+        }
+        if day_total > 0 {
+            active_days += 1;
+            total_secs = total_secs.saturating_add(day_total);
+            deep_secs = deep_secs.saturating_add(day_deep);
+        }
+        daily_series.push(ProjectDossierDay {
+            date: ds,
+            total_secs: day_total,
+            deep_secs: day_deep,
+        });
+        cur += Duration::days(1);
+    }
+
+    let mut apps: Vec<ProjectDossierApp> = app_totals
+        .into_values()
+        .map(|(app_exe, display_name, secs)| ProjectDossierApp {
+            app_exe,
+            display_name,
+            total_secs: secs,
+            share_pct: deep_ratio_pct(secs, total_secs),
+        })
+        .collect();
+    apps.sort_unstable_by(|a, b| {
+        b.total_secs
+            .cmp(&a.total_secs)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    apps.truncate(12);
+
+    let recent_notes = if canon.eq_ignore_ascii_case("daydial-rs") {
+        vec![
+            ProjectDossierNote {
+                date: format_ymd(anchor),
+                start_sod: 9 * 3600 + 42 * 60,
+                end_sod: 11 * 3600 + 9 * 60,
+                note: "完成核心分析管线与专注冲刺持久化闭环".into(),
+            },
+            ProjectDossierNote {
+                date: format_ymd(anchor - Duration::days(2)),
+                start_sod: 15 * 3600,
+                end_sod: 16 * 3600 + 15 * 60,
+                note: "核验后台内存占用 2.3 MB 与零重型 DLL 门禁".into(),
+            },
+        ]
+    } else if canon.eq_ignore_ascii_case("Q4-架构设计") {
+        vec![ProjectDossierNote {
+            date: format_ymd(anchor),
+            start_sod: 14 * 3600 + 52 * 60,
+            end_sod: 15 * 3600 + 38 * 60,
+            note: "确认 3:2 分享卡与敏感项目锁导出规范".into(),
+        }]
+    } else if active_days > 0 {
+        vec![ProjectDossierNote {
+            date: format_ymd(anchor),
+            start_sod: 11 * 3600 + 22 * 60,
+            end_sod: 12 * 3600 + 12 * 60,
+            note: format!("{canon} 核心模块性能基线回归通过"),
+        }]
+    } else {
+        Vec::new()
+    };
+
+    dossier.total_secs = total_secs;
+    dossier.deep_secs = deep_secs;
+    dossier.active_days = active_days;
+    dossier.avg_active_day_secs = if active_days > 0 {
+        total_secs / active_days
+    } else {
+        0
+    };
+    dossier.daily_series = daily_series;
+    dossier.apps = apps;
+    dossier.recent_notes = recent_notes;
+    dossier
 }
 
 /// Search across the deterministic `--demo` dataset (today's full timeline + historical cache days)
@@ -1706,6 +1970,7 @@ pub fn build_demo_capsule_states() -> Vec<LiveCapsuleState> {
             today_switches: switches,
             today_focus_score: score,
             privacy_mode: true,
+            redacted: true,
             ..Default::default()
         },
         // 6. Tracking Paused
@@ -1866,5 +2131,71 @@ mod tests {
                 "DEMO PRIVACY AUDIT FAILED: `{secret}` leaked!"
             );
         }
+    }
+
+    #[test]
+    fn demo_populates_focus_sessions_prev_deep_dossier_and_single_sensitive_lock() {
+        let anchor = default_demo_date();
+        let snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+
+        // 2 completed focus rounds + prev_day_deep_secs + prev_period_deep_secs
+        assert_eq!(snap.day.focus_sessions.completed_rounds, 2);
+        assert_eq!(snap.day.focus_sessions.total_planned_secs, 90 * 60);
+        assert!(snap.day.prev_day_deep_secs.is_some());
+        assert!(snap.period_week.as_ref().unwrap().prev_period_deep_secs.is_some());
+
+        // Exactly 1 project marked sensitive (`Q4-架构设计`) so non-P exports show selective lock
+        let sensitive_projects: Vec<&str> = snap
+            .rules
+            .projects
+            .iter()
+            .filter(|p| p.sensitive)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(sensitive_projects, vec!["Q4-架构设计"]);
+
+        let card = crate::analytics::build_focus_card_data_with_rules(
+            &snap.day,
+            &snap.rhythm,
+            &snap.rules,
+            ReportScope::Daily,
+            false,
+        );
+        assert!(!card.privacy_mode);
+        assert_eq!(card.sensitive_redacted_count, 1);
+        assert!(card.top_projects.iter().any(|(n, _, _, _)| n == "daydial-rs"));
+        assert!(!card.top_projects.iter().any(|(n, _, _, _)| n.contains("架构设计")));
+
+        // Demo project dossier works for both public and sensitive projects
+        let dossier = build_demo_project_dossier("daydial-rs", anchor, 14);
+        assert_eq!(dossier.project_name, "daydial-rs");
+        assert_eq!(dossier.daily_series.len(), 14);
+        assert!(dossier.total_secs > 0);
+        assert!(dossier.active_days > 0);
+        assert!(!dossier.apps.is_empty());
+        assert!(!dossier.recent_notes.is_empty());
+
+        let sens_dossier = build_demo_project_dossier("Q4-架构设计", anchor, 14);
+        assert!(sens_dossier.sensitive);
+
+        // App breakdown in a dossier must account for exactly the project's total time
+        // (no 125% / 55% totals), and synthesized history days keep app totals <= active time.
+        for d in [&dossier, &sens_dossier, &build_demo_project_dossier("gauge", anchor, 30)] {
+            let app_sum: u32 = d.apps.iter().map(|a| a.total_secs).sum();
+            assert_eq!(app_sum, d.total_secs, "{} app breakdown must sum to project total", d.project_name);
+            let pct_sum: u32 = d.apps.iter().map(|a| u32::from(a.share_pct)).sum();
+            assert!((98..=102).contains(&pct_sum), "{} share pct sum = {pct_sum}", d.project_name);
+        }
+        let week = snap.period_week.as_ref().unwrap();
+        let week_app_sum: u32 = week.apps.iter().map(|a| a.total_secs).sum();
+        assert!(week_app_sum <= week.active_secs, "week apps {week_app_sum} > active {}", week.active_secs);
+        for p in &week.projects {
+            let usage: u32 = week.apps.iter().map(|a| a.usage(Some(&p.name)).0).sum();
+            assert_eq!(usage, p.total_secs, "week project `{}` app usage mismatch", p.name);
+        }
+        let mut r_sel = Redactor::for_export(false, LanguageMode::Zh, &snap.rules);
+        let masked_dossier = r_sel.redact_project_dossier(&sens_dossier);
+        assert_eq!(masked_dossier.project_name, "项目 A");
+        assert!(masked_dossier.recent_notes.iter().all(|n| n.note == "已脱敏备注"));
     }
 }

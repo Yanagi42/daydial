@@ -10,19 +10,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, UNIX_EPOCH};
 
-use chrono::{Duration, Local, NaiveDate};
+use chrono::{Datelike, Duration, Local, NaiveDate};
 use memchr::memchr_iter;
+use serde::{Deserialize, Serialize};
 
 use crate::analytics::{
-    analyze_day, compute_period_summary_from_lookup, compute_range_summary_from_lookup,
-    compute_rhythm_summary, effective_browser_domain, format_ymd, friendly_app_with_site,
-    period_date_range, period_detail_from_day, summarize_for_cache_inner, DayPeriodView, YmdBuf,
+    analyze_day_with_overrides, compute_period_summary_from_lookup,
+    compute_range_summary_from_lookup, compute_rhythm_summary, deep_ratio_pct,
+    effective_browser_domain, effective_segments_with_overrides, format_ymd,
+    friendly_app_with_site, period_date_range, period_detail_from_day, summarize_for_cache_inner,
+    DayPeriodView, YmdBuf,
 };
 use crate::merger::{local_date_of_unix, next_local_midnight_unix, split_at_local_midnight};
 use crate::model::{
-    ActivitySegment, AppConfig, Category, CollectorConfig, DailyCache, DashboardSnapshot,
-    DayAnnotation, DaySummary, LanguageMode, LiveState, PeriodScope, PeriodSummary, RulesConfig,
-    SearchHit, SegmentState, OFFLINE_APP_EXE,
+    ActivitySegment, AppConfig, Category, CollectorConfig, DaemonRuntimeState, DailyCache,
+    DashboardSnapshot, DayAnnotation, DaySummary, FocusSessionRecord, FocusSessionSummary,
+    LanguageMode, LiveState, PeriodScope, PeriodSummary, ProjectDossier, ProjectDossierApp,
+    ProjectDossierDay, ProjectDossierNote, PurgePreview, RulesConfig, SearchHit, SegmentState,
+    OFFLINE_APP_EXE,
 };
 use crate::privacy::Redactor;
 use crate::rules::{
@@ -136,12 +141,20 @@ impl DataDir {
         self.root.join("live_state.json")
     }
 
+    pub fn daemon_runtime_path(&self) -> PathBuf {
+        self.root.join("daemon_runtime.json")
+    }
+
     pub fn cache_path(&self) -> PathBuf {
         self.root.join("cache").join("daily_summaries.json")
     }
 
     pub fn app_paths_cache_path(&self) -> PathBuf {
         self.root.join("cache").join("app_paths.json")
+    }
+
+    pub fn purge_journal_path(&self) -> PathBuf {
+        self.root.join("cache").join("purge_journal.json")
     }
 
     pub fn events_dir(&self) -> PathBuf {
@@ -244,6 +257,44 @@ impl DataStore {
         write_atomic(&self.dir.live_state_path(), &bytes)
     }
 
+    /// Atomically read `daemon_runtime.json`, returning `None` if absent or malformed.
+    pub fn load_daemon_runtime(&self) -> Option<DaemonRuntimeState> {
+        let bytes = fs::read(self.dir.daemon_runtime_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Atomically write `daemon_runtime.json` via sibling temp file + rename.
+    pub fn save_daemon_runtime(&self, state: &DaemonRuntimeState) -> io::Result<()> {
+        let bytes = serde_json::to_vec(state)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.dir.daemon_runtime_path(), &bytes)
+    }
+
+    /// Persist a completed or >=60s aborted focus sprint record into `annotations/YYYY-MM-DD.jsonl`.
+    pub fn append_focus_session(
+        &self,
+        date: NaiveDate,
+        session: &FocusSessionRecord,
+    ) -> io::Result<()> {
+        let ann = DayAnnotation::FocusSession {
+            v: 1,
+            id: session.id.clone(),
+            s: session.start_unix,
+            e: session.end_unix,
+            planned_secs: session.planned_secs,
+            actual_secs: session.actual_secs,
+            distractions: session.distractions,
+            completed: session.completed,
+            project: session
+                .project
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+        };
+        self.append_day_annotation(date, &ann)
+    }
+
     /// Crash-salvage guarantee (`docs/ARCHITECTURE.md` Section 5.4):
     /// On daemon startup, if `live_state.json` holds an unflushed `current_segment`
     /// with `e > s` newer than the last segment persisted in `events/<date>.jsonl`,
@@ -257,44 +308,31 @@ impl DataStore {
         };
         if seg.e <= seg.s {
             live.current_segment = None;
-            let _ = self.save_live_state(&live);
+            self.save_live_state(&live)?;
             return Ok(None);
         }
 
-        // `append_segments` writes `seg`'s first piece into `local_date_of_unix(seg.s)`.
-        // Check that day (and `live.date` if different after a midnight rollover) so an
-        // already-persisted cross-midnight segment is never duplicated on restart.
-        let primary_date = local_date_of_unix(seg.s);
-        let existing_primary = self.read_day_segments(primary_date)?;
-        let mut already_persisted = existing_primary
-            .iter()
-            .map(|s| s.s)
-            .max()
-            .is_some_and(|last_s| seg.s <= last_s);
-
-        if !already_persisted {
-            let live_date = parse_ymd_ascii(&live.date)
-                .or_else(|| NaiveDate::parse_from_str(&live.date, "%Y-%m-%d").ok());
-            if let Some(d) = live_date.filter(|&d| d != primary_date) {
-                let existing_live = self.read_day_segments(d)?;
-                already_persisted = existing_live
-                    .iter()
-                    .map(|s| s.s)
-                    .max()
-                    .is_some_and(|last_s| seg.s <= last_s);
+        // A crash can occur between the two appends for a midnight split.
+        // Check each day independently, then clear the checkpoint after every write succeeds.
+        let mut recovered = false;
+        for part in split_at_local_midnight(seg.clone()) {
+            let date = local_date_of_unix(part.s);
+            // Finish a valid last record (or isolate a torn one) before deduplication.
+            let path = self.dir.event_file_for(date);
+            match OpenOptions::new().read(true).append(true).open(path) {
+                Ok(mut file) => Self::append_line(&mut file, &[])?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let existing = self.read_day_segments(date)?;
+            if let Some(trimmed) = clip_live_part_against_committed(part, &existing) {
+                self.append_segments(std::slice::from_ref(&trimmed))?;
+                recovered = true;
             }
         }
-
-        if already_persisted {
-            live.current_segment = None;
-            let _ = self.save_live_state(&live);
-            return Ok(None);
-        }
-
-        self.append_segments(std::slice::from_ref(&seg))?;
         live.current_segment = None;
-        let _ = self.save_live_state(&live);
-        Ok(Some(seg))
+        self.save_live_state(&live)?;
+        Ok(recovered.then_some(seg))
     }
 
     /// Append finalized segments into their respective local `events/YYYY-MM-DD.jsonl` files.
@@ -354,19 +392,32 @@ impl DataStore {
         Ok(())
     }
 
+    // A crash can leave an unterminated JSON record. Isolate it from the next
+    // append without truncating the journal or modifying any previous bytes.
+    fn append_line(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+        if file.metadata()?.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                file.write_all(b"\n")?;
+            }
+        }
+        file.write_all(bytes)?;
+        file.flush()
+    }
+
     fn append_raw_bytes_to_day(&self, date: NaiveDate, bytes: &[u8]) -> io::Result<()> {
         let path = self.dir.event_file_for(date);
-        let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+        let mut file = match OpenOptions::new().create(true).read(true).append(true).open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 fs::create_dir_all(self.dir.events_dir())?;
-                OpenOptions::new().create(true).append(true).open(&path)?
+                OpenOptions::new().create(true).read(true).append(true).open(&path)?
             }
             Err(e) => return Err(e),
         };
-        file.write_all(bytes)?;
-        file.flush()?;
-        Ok(())
+        Self::append_line(&mut file, bytes)
     }
 
     /// Read all valid `\n`-terminated `ActivitySegment` lines from `events/YYYY-MM-DD.jsonl`.
@@ -460,17 +511,15 @@ impl DataStore {
         buf.push(b'\n');
 
         let path = self.dir.annotation_file_for(date);
-        let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+        let mut file = match OpenOptions::new().create(true).read(true).append(true).open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 fs::create_dir_all(self.dir.annotations_dir())?;
-                OpenOptions::new().create(true).append(true).open(&path)?
+                OpenOptions::new().create(true).read(true).append(true).open(&path)?
             }
             Err(e) => return Err(e),
         };
-        file.write_all(&buf)?;
-        file.flush()?;
-        Ok(())
+        Self::append_line(&mut file, &buf)
     }
 
     /// Read all valid `\n`-terminated `DayAnnotation` records from `annotations/YYYY-MM-DD.jsonl`.
@@ -482,6 +531,180 @@ impl DataStore {
             Err(e) => return Err(e),
         };
         Ok(parse_annotation_complete_lines(&bytes))
+    }
+
+    pub fn undo_offline(&self, date: NaiveDate, s: i64, e: i64) -> io::Result<()> {
+        if e <= s {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "undo span must have end > start",
+            ));
+        }
+        let entries = self.read_day_annotations(date)?;
+        let active = resolve_offline_undos(&entries);
+        let Some((idx, id)) = active.iter().enumerate().rev().find_map(|(i, a)| match a {
+            DayAnnotation::OfflineActivity {
+                id,
+                s: start,
+                e: end,
+                ..
+            } if *start <= s && e <= *end => Some((i, id.clone())),
+            _ => None,
+        }) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "offline entry changed",
+            ));
+        };
+        // Reject if any newer offline entry overlaps `[s, e)` so undoing a stale selection
+        // never clobbers a newer nested/overlapping manual activity.
+        if active[idx + 1..].iter().any(|a| match a {
+            DayAnnotation::OfflineActivity {
+                s: start, e: end, ..
+            } => *end > s && *start < e,
+            _ => false,
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "offline entry changed",
+            ));
+        }
+        self.append_day_annotation(date, &DayAnnotation::UndoOffline { v: 1, s, e, id })
+    }
+
+    /// Non-destructively edit an existing manual offline activity `[orig_start, orig_end)` on `date`:
+    /// validates target presence and new `OfflineActivity` span, then atomically appends
+    /// `UndoOffline` + the updated `OfflineActivity` without mutating raw event logs.
+    /// Returns `Ok(false)` if the original offline entry no longer exists or was superseded.
+    ///
+    /// Note semantics: `updated.note == None` inherits the note currently effective on the
+    /// original span (the newest `SegmentOverride.note` overlapping it, else the original
+    /// `OfflineActivity.note`), because undoing the old entry would otherwise silently drop it.
+    /// Pass `Some("")` to explicitly clear the note.
+    pub fn edit_offline(
+        &self,
+        date: NaiveDate,
+        orig_start: i64,
+        orig_end: i64,
+        updated: DayAnnotation,
+    ) -> io::Result<bool> {
+        let mut updated = updated;
+        if orig_end <= orig_start {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "original offline span must have end > start",
+            ));
+        }
+        let (new_s, new_e) = match &updated {
+            DayAnnotation::OfflineActivity { s, e, .. } if *e > *s => (*s, *e),
+            DayAnnotation::OfflineActivity { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "updated offline span must have end > start",
+                ));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "edit_offline requires DayAnnotation::OfflineActivity",
+                ));
+            }
+        };
+
+        let entries = self.read_day_annotations(date)?;
+        let active = resolve_offline_undos(&entries);
+        let Some((idx, orig_id)) = active.iter().enumerate().rev().find_map(|(i, a)| match a {
+            DayAnnotation::OfflineActivity {
+                id,
+                s: start,
+                e: end,
+                ..
+            } if *start <= orig_start && orig_end <= *end => Some((i, id.clone())),
+            _ => None,
+        }) else {
+            return Ok(false);
+        };
+        if active[idx + 1..].iter().any(|a| match a {
+            DayAnnotation::OfflineActivity {
+                s: start, e: end, ..
+            } => *end > orig_start && *start < orig_end,
+            _ => false,
+        }) {
+            return Ok(false);
+        }
+
+        if let DayAnnotation::OfflineActivity { note: new_note, .. } = &mut updated {
+            if new_note.is_none() {
+                let base_note = match &active[idx] {
+                    DayAnnotation::OfflineActivity { note, .. } => note.clone(),
+                    _ => None,
+                };
+                // Later per-segment notes on the original span win (last-write-wins, including `Some("")` clear).
+                let override_note = active[idx + 1..].iter().rev().find_map(|a| match a {
+                    DayAnnotation::SegmentOverride {
+                        s: os,
+                        e: oe,
+                        note: Some(n),
+                        ..
+                    } if *oe > orig_start && *os < orig_end => Some(n.clone()),
+                    _ => None,
+                });
+                *new_note = override_note
+                    .or(base_note)
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty());
+            } else {
+                *new_note = new_note
+                    .take()
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty());
+            }
+        }
+
+        let undo = DayAnnotation::UndoOffline {
+            v: 1,
+            s: orig_start,
+            e: orig_end,
+            id: orig_id,
+        };
+
+        // Single-day crash-atomic append when updated entry remains on `date`
+        if new_e <= next_local_midnight_unix(new_s) && local_date_of_unix(new_s) == date {
+            let mut buf = Vec::with_capacity(512);
+            serde_json::to_writer(&mut buf, &undo)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            buf.push(b'\n');
+            serde_json::to_writer(&mut buf, &updated)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            buf.push(b'\n');
+
+            let path = self.dir.annotation_file_for(date);
+            let mut file = match OpenOptions::new().create(true).read(true).append(true).open(&path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(self.dir.annotations_dir())?;
+                    OpenOptions::new().create(true).read(true).append(true).open(&path)?
+                }
+                Err(e) => return Err(e),
+            };
+            Self::append_line(&mut file, &buf)?;
+        } else {
+            self.append_single_annotation_line(date, &undo)?;
+            self.append_day_annotation(local_date_of_unix(new_s), &updated)?;
+        }
+        Ok(true)
+    }
+
+    /// Convenience alias for `edit_offline`.
+    pub fn edit_offline_activity(
+        &self,
+        date: NaiveDate,
+        orig_start: i64,
+        orig_end: i64,
+        updated: DayAnnotation,
+    ) -> io::Result<bool> {
+        self.edit_offline(date, orig_start, orig_end, updated)
     }
 
     /// Read raw day segments and overlay any append-only `annotations/YYYY-MM-DD.jsonl`
@@ -519,12 +742,12 @@ impl DataStore {
     pub fn load_daily_cache(&self) -> DailyCache {
         let Ok(bytes) = fs::read(self.dir.cache_path()) else {
             return DailyCache {
-                v: 1,
+                v: 2,
                 ..DailyCache::default()
             };
         };
         serde_json::from_slice(&bytes).unwrap_or_else(|_| DailyCache {
-            v: 1,
+            v: 2,
             ..DailyCache::default()
         })
     }
@@ -534,6 +757,35 @@ impl DataStore {
         let bytes = serde_json::to_vec(cache)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic(&self.dir.cache_path(), &bytes)
+    }
+
+    /// Load `cache/purge_journal.json` (returns generation 0 empty journal if missing or corrupt).
+    pub fn load_purge_journal(&self) -> PurgeJournal {
+        let Ok(bytes) = fs::read(self.dir.purge_journal_path()) else {
+            return PurgeJournal::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    /// Append a durable `PurgeTarget` tombstone to `cache/purge_journal.json` when the data
+    /// directory exists so any active collector worker drops/truncates pre-purge in-memory state.
+    pub fn record_purge_target(&self, target: PurgeTarget) -> io::Result<u64> {
+        if !self.dir.root.is_dir() {
+            return Ok(0);
+        }
+        let mut journal = self.load_purge_journal();
+        journal.v = 1;
+        journal.generation = journal.generation.saturating_add(1);
+        let seq = journal.generation;
+        journal.records.push(PurgeRecord { seq, target });
+        if journal.records.len() > PURGE_JOURNAL_MAX_RECORDS {
+            let drop_n = journal.records.len() - PURGE_JOURNAL_MAX_RECORDS;
+            journal.records.drain(0..drop_n);
+        }
+        let bytes = serde_json::to_vec(&journal)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.dir.purge_journal_path(), &bytes)?;
+        Ok(seq)
     }
 
     /// Single `read_dir` scan over `events/` (plus optional `annotations/`) extracting
@@ -630,9 +882,9 @@ impl DataStore {
         let mut dirty = false;
         let cache_key = effective_cache_rules_key(rules, cfg);
 
-        if cache.v != 1 || cache.rules_hash != cache_key.as_ref() {
+        if cache.v != 2 || cache.rules_hash != cache_key.as_ref() {
             cache = DailyCache {
-                v: 1,
+                v: 2,
                 rules_hash: cache_key.into_owned(),
                 days: BTreeMap::new(),
             };
@@ -665,8 +917,9 @@ impl DataStore {
                 .is_some_and(|e| e.file_len == file_len && e.mtime_secs == mtime_secs);
 
             if !cache_hit {
-                let segs = self.read_day_segments_effective(d).unwrap_or_default();
-                let summary = analyze_day(d, &segs, rules, cfg);
+                let raw = self.read_day_segments(d).unwrap_or_default();
+                let anns = self.read_day_annotations(d).unwrap_or_default();
+                let summary = analyze_day_with_overrides(d, &raw, &anns, rules, cfg);
                 let keep_detail = d >= period_cutoff;
                 let entry = summarize_for_cache_inner(&summary, file_len, mtime_secs, keep_detail);
                 cache.days.insert(ds_ref.to_string(), entry);
@@ -796,7 +1049,7 @@ impl DataStore {
         let (start_date, end_date) = period_date_range(scope, anchor, cap_today);
         let cache = self.load_daily_cache();
         let cache_key = effective_cache_rules_key(rules, cfg);
-        let cache_valid = cache.v == 1 && cache.rules_hash == cache_key.as_ref();
+        let cache_valid = cache.v == 2 && cache.rules_hash == cache_key.as_ref();
         let event_files = self.scan_event_files_meta();
 
         let mut fallback_days: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
@@ -819,16 +1072,17 @@ impl DataStore {
                             && e.period_detail.is_some()
                     });
             if !hit {
-                if let Ok(segs) = self.read_day_segments_effective(cur) {
-                    if !segs.is_empty() {
-                        fallback_days.insert(cur, analyze_day(cur, &segs, rules, cfg));
-                    }
+                let raw = self.read_day_segments(cur).unwrap_or_default();
+                let anns = self.read_day_annotations(cur).unwrap_or_default();
+                if !raw.is_empty() || !anns.is_empty() {
+                    fallback_days
+                        .insert(cur, analyze_day_with_overrides(cur, &raw, &anns, rules, cfg));
                 }
             }
             cur += Duration::days(1);
         }
 
-        compute_period_summary_from_lookup(scope, anchor, cap_today, rules, |d| {
+        let mut summary = compute_period_summary_from_lookup(scope, anchor, cap_today, rules, |d| {
             if d == anchor {
                 if let Some(day) = anchor_day_override {
                     return Some(DayPeriodView::from_day(day));
@@ -850,7 +1104,18 @@ impl DataStore {
                 }
             }
             None
-        })
+        });
+        summary.prev_period_deep_secs = self.compute_prev_period_deep_secs(
+            scope,
+            start_date,
+            end_date,
+            &cache,
+            cache_valid,
+            &event_files,
+            rules,
+            cfg,
+        );
+        summary
     }
 
     /// Aggregate an arbitrary inclusive date range `[start_date, end_date]` (breaking
@@ -871,7 +1136,7 @@ impl DataStore {
         };
         let cache = self.load_daily_cache();
         let cache_key = effective_cache_rules_key(rules, cfg);
-        let cache_valid = cache.v == 1 && cache.rules_hash == cache_key.as_ref();
+        let cache_valid = cache.v == 2 && cache.rules_hash == cache_key.as_ref();
         let event_files = self.scan_event_files_meta();
         let live = self.load_live_state();
         let live_date = live
@@ -883,20 +1148,11 @@ impl DataStore {
         while cur <= e {
             let is_live_day = live_date == Some(cur);
             if is_live_day {
-                let mut segs = self.read_day_segments(cur).unwrap_or_default();
-                if let Some(ref lv) = live {
-                    if let Some(ref cseg) = lv.current_segment {
-                        if cseg.e > cseg.s && !segs.iter().any(|x| x.s >= cseg.s) {
-                            segs.push(cseg.clone());
-                        }
-                    }
-                }
+                let segs = self.read_day_with_live(cur, live.as_ref()).unwrap_or_default();
                 let anns = self.read_day_annotations(cur).unwrap_or_default();
-                if !anns.is_empty() {
-                    segs = apply_day_annotations(segs, &anns);
-                }
-                if !segs.is_empty() {
-                    fallback_days.insert(cur, analyze_day(cur, &segs, rules, cfg));
+                if !segs.is_empty() || !anns.is_empty() {
+                    fallback_days
+                        .insert(cur, analyze_day_with_overrides(cur, &segs, &anns, rules, cfg));
                 }
                 cur += Duration::days(1);
                 continue;
@@ -915,33 +1171,449 @@ impl DataStore {
                             && entry.period_detail.is_some()
                     });
             if !hit {
-                if let Ok(segs) = self.read_day_segments_effective(cur) {
-                    if !segs.is_empty() {
-                        fallback_days.insert(cur, analyze_day(cur, &segs, rules, cfg));
-                    }
+                let raw = self.read_day_segments(cur).unwrap_or_default();
+                let anns = self.read_day_annotations(cur).unwrap_or_default();
+                if !raw.is_empty() || !anns.is_empty() {
+                    fallback_days
+                        .insert(cur, analyze_day_with_overrides(cur, &raw, &anns, rules, cfg));
                 }
             }
             cur += Duration::days(1);
         }
 
-        compute_range_summary_from_lookup(PeriodScope::Custom, s, e, s, e, e, rules, |d| {
-            if let Some(day) = fallback_days.get(&d) {
-                return Some(DayPeriodView::from_day(day));
-            }
-            if cache_valid {
-                if let Some(entry) = YmdBuf::from_date(d).and_then(|b| cache.days.get(b.as_str())) {
-                    if let Some(detail) = entry.period_detail.as_ref() {
-                        if event_files
-                            .get(&d)
-                            .is_some_and(|&(fl, mt)| entry.file_len == fl && entry.mtime_secs == mt)
-                        {
-                            return Some(DayPeriodView::from_cache(entry, detail));
+        let mut summary =
+            compute_range_summary_from_lookup(PeriodScope::Custom, s, e, s, e, e, rules, |d| {
+                if let Some(day) = fallback_days.get(&d) {
+                    return Some(DayPeriodView::from_day(day));
+                }
+                if cache_valid {
+                    if let Some(entry) =
+                        YmdBuf::from_date(d).and_then(|b| cache.days.get(b.as_str()))
+                    {
+                        if let Some(detail) = entry.period_detail.as_ref() {
+                            if event_files.get(&d).is_some_and(|&(fl, mt)| {
+                                entry.file_len == fl && entry.mtime_secs == mt
+                            }) {
+                                return Some(DayPeriodView::from_cache(entry, detail));
+                            }
+                        }
+                    }
+                }
+                None
+            });
+        summary.prev_period_deep_secs = self.compute_prev_period_deep_secs(
+            PeriodScope::Custom,
+            s,
+            e,
+            &cache,
+            cache_valid,
+            &event_files,
+            rules,
+            cfg,
+        );
+        summary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_prev_period_deep_secs(
+        &self,
+        scope: PeriodScope,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        cache: &DailyCache,
+        cache_valid: bool,
+        event_files: &HashMap<NaiveDate, (u64, i64)>,
+        rules: &RuleEngine,
+        cfg: &CollectorConfig,
+    ) -> Option<u32> {
+        let (prev_start, prev_end) = prev_period_window(scope, start_date, end_date)?;
+        let mut deep_sum = 0u32;
+        let mut active_days = 0u32;
+        let mut cur = prev_start;
+        while cur <= prev_end {
+            if let Some(&(fl, mt)) = event_files.get(&cur) {
+                let cached = if cache_valid {
+                    YmdBuf::from_date(cur)
+                        .and_then(|b| cache.days.get(b.as_str()))
+                        .filter(|e| e.file_len == fl && e.mtime_secs == mt)
+                } else {
+                    None
+                };
+                if let Some(entry) = cached {
+                    if entry.active_secs > 0 {
+                        active_days += 1;
+                        deep_sum = deep_sum.saturating_add(entry.deep_focus_secs);
+                    }
+                } else {
+                    let raw = self.read_day_segments(cur).unwrap_or_default();
+                    let anns = self.read_day_annotations(cur).unwrap_or_default();
+                    if !raw.is_empty() || !anns.is_empty() {
+                        let day = analyze_day_with_overrides(cur, &raw, &anns, rules, cfg);
+                        if day.active_secs > 0 {
+                            active_days += 1;
+                            deep_sum = deep_sum.saturating_add(day.deep_focus_secs);
                         }
                     }
                 }
             }
+            cur += Duration::days(1);
+        }
+        (active_days > 0).then_some(deep_sum)
+    }
+
+    /// Load a single day's `DaySummary` (merging live state, `annotations/`, `focus_sessions`,
+    /// and yesterday's `prev_day_delta_secs` / `prev_day_deep_secs`).
+    pub fn load_day_summary(
+        &self,
+        date: NaiveDate,
+        rules: &RuleEngine,
+        cfg: &CollectorConfig,
+    ) -> DaySummary {
+        let live = self.load_live_state();
+        let segs = self.read_day_with_live(date, live.as_ref()).unwrap_or_default();
+        let anns = self.read_day_annotations(date).unwrap_or_default();
+        let mut day = analyze_day_with_overrides(date, &segs, &anns, rules, cfg);
+
+        let prev_date = date - Duration::days(1);
+        let cache = self.load_daily_cache();
+        let cache_key = effective_cache_rules_key(rules, cfg);
+        let event_files = self.scan_event_files_meta();
+        let prev_pair = if cache.v == 2 && cache.rules_hash == cache_key.as_ref() {
+            event_files.get(&prev_date).and_then(|&(fl, mt)| {
+                YmdBuf::from_date(prev_date)
+                    .and_then(|b| cache.days.get(b.as_str()))
+                    .filter(|e| e.file_len == fl && e.mtime_secs == mt)
+                    .map(|e| (e.active_secs, e.deep_focus_secs))
+            })
+        } else {
             None
-        })
+        }
+        .or_else(|| {
+            if !event_files.contains_key(&prev_date) {
+                return None;
+            }
+            let prev_raw = self.read_day_segments(prev_date).ok()?;
+            let prev_anns = self.read_day_annotations(prev_date).unwrap_or_default();
+            if prev_raw.is_empty() && prev_anns.is_empty() {
+                None
+            } else {
+                let ps = analyze_day_with_overrides(prev_date, &prev_raw, &prev_anns, rules, cfg);
+                Some((ps.active_secs, ps.deep_focus_secs))
+            }
+        });
+        if let Some((pa, pd)) = prev_pair {
+            if pa > 0 {
+                day.prev_day_delta_secs = Some(day.active_secs as i32 - pa as i32);
+                day.prev_day_deep_secs = Some(pd);
+            }
+        }
+        day
+    }
+
+    /// Load effective classified segments across an inclusive date range `[start, end]`
+    /// (with live-state merge, `annotations/` overlays, and rule classification) for CSV export.
+    pub fn load_effective_range_segments(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Vec<ActivitySegment> {
+        let (s, e) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let rules_cfg = self.load_rules();
+        let engine = RuleEngine::from_config(rules_cfg);
+        let live = self.load_live_state();
+        let mut out = Vec::new();
+        let mut cur = s;
+        while cur <= e {
+            let raw = self.read_day_with_live(cur, live.as_ref()).unwrap_or_default();
+            let anns = self.read_day_annotations(cur).unwrap_or_default();
+            if !raw.is_empty() || !anns.is_empty() {
+                out.extend(effective_segments_with_overrides(cur, &raw, &anns, &engine));
+            }
+            cur += Duration::days(1);
+        }
+        out
+    }
+
+    /// Build a multi-day single-project investment dossier (`window_days` ending at `anchor`),
+    /// reading warm `DailyCache.period_detail` entries with zero JSONL parse on cache hits
+    /// and scanning only existing `annotations/` files inside the window for historical notes.
+    pub fn load_project_dossier(
+        &self,
+        project_name: &str,
+        anchor: NaiveDate,
+        window_days: u32,
+        engine: &RuleEngine,
+        cfg: &CollectorConfig,
+    ) -> ProjectDossier {
+        let span = window_days.max(1);
+        let start_date = anchor - Duration::days(span as i64 - 1);
+        let canon = {
+            let r = engine.resolve_project_alias(project_name);
+            if r.trim().is_empty() {
+                project_name.trim().to_string()
+            } else {
+                r
+            }
+        };
+        let mut dossier = ProjectDossier {
+            project_name: canon.clone(),
+            window_days: span,
+            start_date: format_ymd(start_date),
+            end_date: format_ymd(anchor),
+            sensitive: engine.is_project_sensitive(&canon),
+            ..ProjectDossier::default()
+        };
+        if canon.is_empty() {
+            return dossier;
+        }
+
+        let cache = self.load_daily_cache();
+        let cache_key = effective_cache_rules_key(engine, cfg);
+        let cache_valid = cache.v == 2 && cache.rules_hash == cache_key.as_ref();
+        let event_files = self.scan_event_files_meta();
+        let live = self.load_live_state();
+        let live_date = live.as_ref().and_then(|lv| parse_ymd_ascii(&lv.date));
+
+        let matches_target = |raw: &str| -> bool {
+            let t = raw.trim();
+            !t.is_empty()
+                && (t.eq_ignore_ascii_case(&canon)
+                    || engine
+                        .resolve_project_alias_ref(t)
+                        .eq_ignore_ascii_case(&canon))
+        };
+
+        // App key -> (app_exe, display_name, total_secs)
+        let mut app_totals: HashMap<String, (String, String, u32)> = HashMap::new();
+        let mut daily_series = Vec::with_capacity(span as usize);
+        let mut total_secs = 0u32;
+        let mut deep_secs = 0u32;
+        let mut active_days = 0u32;
+
+        let mut cur = start_date;
+        while cur <= anchor {
+            let ds = format_ymd(cur);
+            let mut day_total = 0u32;
+            let mut day_deep = 0u32;
+
+            let is_live_day = live_date == Some(cur);
+            let mut parsed_day: Option<DaySummary> = None;
+
+            if is_live_day {
+                let segs = self.read_day_with_live(cur, live.as_ref()).unwrap_or_default();
+                let anns = self.read_day_annotations(cur).unwrap_or_default();
+                if !segs.is_empty() || !anns.is_empty() {
+                    parsed_day = Some(analyze_day_with_overrides(cur, &segs, &anns, engine, cfg));
+                }
+            } else if let Some(&(fl, mt)) = event_files.get(&cur) {
+                let cache_entry = if cache_valid {
+                    YmdBuf::from_date(cur)
+                        .and_then(|b| cache.days.get(b.as_str()))
+                        .filter(|e| e.file_len == fl && e.mtime_secs == mt)
+                } else {
+                    None
+                };
+
+                if let Some(entry) = cache_entry {
+                    if let Some(detail) = entry.period_detail.as_ref() {
+                        for p in &detail.projects {
+                            if matches_target(&p.name) {
+                                day_total = day_total.saturating_add(p.total_secs);
+                                day_deep = day_deep.saturating_add(p.deep_secs);
+                            }
+                        }
+                        if day_total > 0 {
+                            collect_dossier_apps(&detail.apps, &matches_target, &mut app_totals);
+                        }
+                    } else if entry.top_projects.iter().any(|(n, _)| matches_target(n)) {
+                        // Outside 62-day period_detail window, but project appears in top_projects
+                        let raw = self.read_day_segments(cur).unwrap_or_default();
+                        let anns = self.read_day_annotations(cur).unwrap_or_default();
+                        if !raw.is_empty() || !anns.is_empty() {
+                            parsed_day =
+                                Some(analyze_day_with_overrides(cur, &raw, &anns, engine, cfg));
+                        }
+                    }
+                } else {
+                    let raw = self.read_day_segments(cur).unwrap_or_default();
+                    let anns = self.read_day_annotations(cur).unwrap_or_default();
+                    if !raw.is_empty() || !anns.is_empty() {
+                        parsed_day = Some(analyze_day_with_overrides(cur, &raw, &anns, engine, cfg));
+                    }
+                }
+            }
+
+            if let Some(ref day) = parsed_day {
+                for p in &day.projects {
+                    if matches_target(&p.name) {
+                        day_total = day_total.saturating_add(p.total_secs);
+                        day_deep = day_deep.saturating_add(p.deep_secs);
+                    }
+                }
+                if day_total > 0 {
+                    collect_dossier_apps(&day.apps, &matches_target, &mut app_totals);
+                }
+            }
+
+            if day_total > 0 {
+                active_days += 1;
+                total_secs = total_secs.saturating_add(day_total);
+                deep_secs = deep_secs.saturating_add(day_deep);
+            }
+            daily_series.push(ProjectDossierDay {
+                date: ds,
+                total_secs: day_total,
+                deep_secs: day_deep,
+            });
+            cur += Duration::days(1);
+        }
+
+        // Scan only existing annotation files within `[start_date, anchor]` for project notes
+        let mut ann_dates: Vec<NaiveDate> = Vec::new();
+        if let Ok(rd) = fs::read_dir(self.dir.annotations_dir()) {
+            for entry in rd.flatten() {
+                if let Some(stem) = entry.file_name().to_str().and_then(|s| s.strip_suffix(".jsonl"))
+                {
+                    if let Some(d) = parse_ymd_ascii(stem) {
+                        if d >= start_date && d <= anchor {
+                            ann_dates.push(d);
+                        }
+                    }
+                }
+            }
+        }
+        ann_dates.sort_unstable();
+        ann_dates.reverse(); // newest first
+
+        let mut recent_notes: Vec<ProjectDossierNote> = Vec::new();
+        for d in ann_dates {
+            if recent_notes.len() >= 20 {
+                break;
+            }
+            let Ok(anns) = self.read_day_annotations(d) else {
+                continue;
+            };
+            let active_anns = resolve_offline_undos(&anns);
+            let ds = format_ymd(d);
+            let day_start = crate::merger::local_day_start_unix(d);
+            let mut cached_eff_segs: Option<Vec<ActivitySegment>> = None;
+
+            for ann in active_anns.iter().rev() {
+                match ann {
+                    DayAnnotation::OfflineActivity {
+                        s,
+                        e,
+                        project,
+                        note,
+                        ..
+                    } => {
+                        let Some(note_text) = note.as_deref().map(str::trim).filter(|n| !n.is_empty())
+                        else {
+                            continue;
+                        };
+                        if project.as_deref().is_some_and(&matches_target) {
+                            let s_sod = s.saturating_sub(day_start).clamp(0, 86_400) as u32;
+                            let e_sod = e.saturating_sub(day_start).clamp(0, 86_400) as u32;
+                            recent_notes.push(ProjectDossierNote {
+                                date: ds.clone(),
+                                start_sod: s_sod,
+                                end_sod: e_sod,
+                                note: note_text.to_string(),
+                            });
+                        }
+                    }
+                    DayAnnotation::SegmentOverride {
+                        s,
+                        e,
+                        project,
+                        note,
+                        ..
+                    } => {
+                        let Some(note_text) = note.as_deref().map(str::trim).filter(|n| !n.is_empty())
+                        else {
+                            continue;
+                        };
+                        let belongs = if let Some(p) = project.as_deref() {
+                            matches_target(p)
+                        } else {
+                            let eff = cached_eff_segs.get_or_insert_with(|| {
+                                let raw = self.read_day_with_live(d, live.as_ref()).unwrap_or_default();
+                                effective_segments_with_overrides(d, &raw, &anns, engine)
+                            });
+                            eff.iter().any(|seg| {
+                                seg.s < *e
+                                    && seg.e > *s
+                                    && seg.proj.as_deref().is_some_and(&matches_target)
+                            })
+                        };
+                        if belongs {
+                            let s_sod = s.saturating_sub(day_start).clamp(0, 86_400) as u32;
+                            let e_sod = e.saturating_sub(day_start).clamp(0, 86_400) as u32;
+                            recent_notes.push(ProjectDossierNote {
+                                date: ds.clone(),
+                                start_sod: s_sod,
+                                end_sod: e_sod,
+                                note: note_text.to_string(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                if recent_notes.len() >= 20 {
+                    break;
+                }
+            }
+        }
+        recent_notes.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.start_sod.cmp(&a.start_sod)));
+        recent_notes.truncate(20);
+
+        let mut apps: Vec<ProjectDossierApp> = app_totals
+            .into_values()
+            .map(|(app_exe, display_name, secs)| ProjectDossierApp {
+                app_exe,
+                display_name,
+                total_secs: secs,
+                share_pct: deep_ratio_pct(secs, total_secs),
+            })
+            .collect();
+        apps.sort_unstable_by(|a, b| {
+            b.total_secs
+                .cmp(&a.total_secs)
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+        apps.truncate(12);
+
+        dossier.total_secs = total_secs;
+        dossier.deep_secs = deep_secs;
+        dossier.active_days = active_days;
+        dossier.avg_active_day_secs = if active_days > 0 {
+            total_secs / active_days
+        } else {
+            0
+        };
+        dossier.daily_series = daily_series;
+        dossier.apps = apps;
+        dossier.recent_notes = recent_notes;
+        dossier
+    }
+
+    /// Convenience wrapper around `storage::preview_purge_app`.
+    pub fn preview_purge_app(&self, app_exe: &str) -> PurgePreview {
+        preview_purge_app(self, app_exe)
+    }
+
+    /// Convenience wrapper around `storage::preview_purge_before_days`.
+    pub fn preview_purge_before_days(&self, keep_days: u32) -> PurgePreview {
+        preview_purge_before_days(self, keep_days)
+    }
+
+    /// Convenience wrapper around `storage::list_recorded_apps`.
+    pub fn list_recorded_apps(&self, limit: usize) -> Vec<(String, String, u32)> {
+        list_recorded_apps(self, limit)
     }
 
     /// Convenience wrapper around `storage::search_history_in_range`.
@@ -982,6 +1654,28 @@ impl DataStore {
         search_history(self, query, days, rules, privacy)
     }
 
+    /// Merge the in-flight segment before applying overrides, just like the dashboard.
+    pub fn read_day_with_live(
+        &self,
+        date: NaiveDate,
+        live: Option<&LiveState>,
+    ) -> io::Result<Vec<ActivitySegment>> {
+        let mut segments = self.read_day_segments(date)?;
+        if let Some(cur) = live.and_then(|lv| lv.current_segment.as_ref()) {
+            if cur.e > cur.s {
+                for part in split_at_local_midnight(cur.clone()) {
+                    if local_date_of_unix(part.s) == date {
+                        if let Some(trimmed) = clip_live_part_against_committed(part, &segments) {
+                            segments.push(trimmed);
+                        }
+                    }
+                }
+            }
+        }
+        let annotations = self.read_day_annotations(date)?;
+        Ok(apply_day_annotations(segments, &annotations))
+    }
+
     /// Load a complete `DashboardSnapshot` for `date` (merging active `live_state.json`
     /// when viewing the live day and incrementally updating the 140-day cache when requested).
     pub fn load_dashboard_snapshot(
@@ -1006,28 +1700,10 @@ impl DataStore {
         let live = self.load_live_state();
 
         let date_str = format_ymd(date);
-        let mut segments = self.read_day_segments(date).unwrap_or_default();
-
-        // Merge in-flight live segment if it belongs to `date` and isn't already persisted
-        if let Some(ref lv) = live {
-            if lv.date == date_str {
-                if let Some(ref cur) = lv.current_segment {
-                    if cur.e > cur.s {
-                        let already = segments.iter().any(|s| s.s >= cur.s);
-                        if !already {
-                            segments.push(cur.clone());
-                        }
-                    }
-                }
-            }
-        }
-
+        let segments = self.read_day_with_live(date, live.as_ref()).unwrap_or_default();
         let annotations = self.read_day_annotations(date).unwrap_or_default();
-        if !annotations.is_empty() {
-            segments = apply_day_annotations(segments, &annotations);
-        }
-
-        let mut day = analyze_day(date, &segments, &engine, &config.collector);
+        let mut day =
+            analyze_day_with_overrides(date, &segments, &annotations, &engine, &config.collector);
 
         let (mut cache, mut computed_days, event_files) = if include_rhythm {
             let (c, d, ef) =
@@ -1037,14 +1713,14 @@ impl DataStore {
             (self.load_daily_cache(), BTreeMap::new(), None)
         };
 
-        // Populate prev_day_delta_secs vs yesterday
+        // Populate prev_day_delta_secs & prev_day_deep_secs vs yesterday
         let prev_date = date - Duration::days(1);
         let cache_key = effective_cache_rules_key(&engine, &config.collector);
-        let prev_active = if cache.rules_hash == cache_key.as_ref() {
+        let prev_pair = if cache.v == 2 && cache.rules_hash == cache_key.as_ref() {
             YmdBuf::from_date(prev_date)
                 .and_then(|b| cache.days.get(b.as_str()))
                 .or_else(|| cache.days.get(&format_ymd(prev_date)))
-                .map(|e| e.active_secs)
+                .map(|e| (e.active_secs, e.deep_focus_secs))
         } else {
             None
         }
@@ -1054,16 +1730,25 @@ impl DataStore {
                     return None;
                 }
             }
-            let prev_segs = self.read_day_segments_effective(prev_date).ok()?;
-            if prev_segs.is_empty() {
+            let prev_raw = self.read_day_segments(prev_date).ok()?;
+            let prev_anns = self.read_day_annotations(prev_date).unwrap_or_default();
+            if prev_raw.is_empty() && prev_anns.is_empty() {
                 None
             } else {
-                Some(analyze_day(prev_date, &prev_segs, &engine, &config.collector).active_secs)
+                let ps = analyze_day_with_overrides(
+                    prev_date,
+                    &prev_raw,
+                    &prev_anns,
+                    &engine,
+                    &config.collector,
+                );
+                Some((ps.active_secs, ps.deep_focus_secs))
             }
         });
-        if let Some(pa) = prev_active {
+        if let Some((pa, pd)) = prev_pair {
             if pa > 0 {
                 day.prev_day_delta_secs = Some(day.active_secs as i32 - pa as i32);
+                day.prev_day_deep_secs = Some(pd);
             }
         }
 
@@ -1084,6 +1769,18 @@ impl DataStore {
             let period_cutoff = date - Duration::days(PERIOD_DETAIL_RETENTION_DAYS);
             let ef = event_files.as_ref();
             let mut cache_backfilled = false;
+
+            if let Some(d) = live.as_ref().and_then(|lv| parse_ymd_ascii(&lv.date)) {
+                if d != date && (union_start..=union_end).contains(&d) {
+                    if let Ok(segs) = self.read_day_with_live(d, live.as_ref()) {
+                        let anns = self.read_day_annotations(d).unwrap_or_default();
+                        computed_days.insert(
+                            d,
+                            analyze_day_with_overrides(d, &segs, &anns, &engine, &config.collector),
+                        );
+                    }
+                }
+            }
 
             // Populate any missing days in `union_start..=union_end` at most ONCE across Week + Month.
             let mut cur = union_start;
@@ -1107,25 +1804,26 @@ impl DataStore {
                             && e.period_detail.is_some()
                     });
                 if !cache_has_detail {
-                    if let Ok(segs) = self.read_day_segments_effective(cur) {
-                        if !segs.is_empty() {
-                            let summary = analyze_day(cur, &segs, &engine, &config.collector);
-                            // Lazily backfill legacy v1 cache entries inside retention window
-                            if cur < date && cur >= period_cutoff {
-                                if let Some(k) = ds_ref {
-                                    if let Some(entry) = cache.days.get_mut(k) {
-                                        if entry.file_len == file_len
-                                            && entry.mtime_secs == mtime_secs
-                                        {
-                                            entry.period_detail =
-                                                Some(period_detail_from_day(&summary));
-                                            cache_backfilled = true;
-                                        }
+                    let raw = self.read_day_segments(cur).unwrap_or_default();
+                    let anns = self.read_day_annotations(cur).unwrap_or_default();
+                    if !raw.is_empty() || !anns.is_empty() {
+                        let summary =
+                            analyze_day_with_overrides(cur, &raw, &anns, &engine, &config.collector);
+                        // Lazily backfill legacy v1 cache entries inside retention window
+                        if cur < date && cur >= period_cutoff {
+                            if let Some(k) = ds_ref {
+                                if let Some(entry) = cache.days.get_mut(k) {
+                                    if entry.file_len == file_len
+                                        && entry.mtime_secs == mtime_secs
+                                    {
+                                        entry.period_detail =
+                                            Some(period_detail_from_day(&summary));
+                                        cache_backfilled = true;
                                     }
                                 }
                             }
-                            computed_days.insert(cur, summary);
                         }
+                        computed_days.insert(cur, summary);
                     }
                 }
                 cur += Duration::days(1);
@@ -1156,26 +1854,49 @@ impl DataStore {
                 None
             };
 
-            (
-                Some(compute_period_summary_from_lookup(
+            let mut week = compute_period_summary_from_lookup(
+                PeriodScope::Week,
+                date,
+                cap_today,
+                &engine,
+                lookup,
+            );
+            let mut month = compute_period_summary_from_lookup(
+                PeriodScope::Month,
+                date,
+                cap_today,
+                &engine,
+                lookup,
+            );
+            if let Some(ef_map) = ef {
+                let cache_valid = cache.v == 2 && cache.rules_hash == cache_key.as_ref();
+                week.prev_period_deep_secs = self.compute_prev_period_deep_secs(
                     PeriodScope::Week,
-                    date,
-                    cap_today,
+                    ws,
+                    we,
+                    &cache,
+                    cache_valid,
+                    ef_map,
                     &engine,
-                    lookup,
-                )),
-                Some(compute_period_summary_from_lookup(
+                    &config.collector,
+                );
+                month.prev_period_deep_secs = self.compute_prev_period_deep_secs(
                     PeriodScope::Month,
-                    date,
-                    cap_today,
+                    ms,
+                    me,
+                    &cache,
+                    cache_valid,
+                    ef_map,
                     &engine,
-                    lookup,
-                )),
-            )
+                    &config.collector,
+                );
+            }
+            (Some(week), Some(month))
         } else {
             (None, None)
         };
 
+        let daemon_runtime = self.load_daemon_runtime();
         let app_paths = self.load_app_paths();
 
         DashboardSnapshot {
@@ -1189,9 +1910,152 @@ impl DataStore {
             data_dir_display: self.dir.root.display().to_string(),
             period_week,
             period_month,
+            period_custom: None,
+            daemon_runtime,
             app_paths,
         }
     }
+}
+
+const PURGE_JOURNAL_MAX_RECORDS: usize = 64;
+
+/// Durable tombstone target recorded in `cache/purge_journal.json` whenever a mutating purge runs,
+/// coordinating running collectors (in-process or across CLI/panel processes) so pre-purge
+/// in-memory segments are dropped/truncated instead of being flushed back onto disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PurgeTarget {
+    App { app: String, fence_unix: i64 },
+    Date { date: String, fence_unix: i64 },
+    Before { cutoff_unix: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeRecord {
+    pub seq: u64,
+    pub target: PurgeTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeJournal {
+    pub v: u8,
+    pub generation: u64,
+    #[serde(default)]
+    pub records: Vec<PurgeRecord>,
+}
+
+impl Default for PurgeJournal {
+    fn default() -> Self {
+        Self {
+            v: 1,
+            generation: 0,
+            records: Vec::new(),
+        }
+    }
+}
+
+fn compute_purge_fence_unix(live: Option<&LiveState>, target_date: Option<NaiveDate>) -> i64 {
+    let now_dt = Local::now();
+    let real_today = now_dt.date_naive();
+    let real_now_unix = now_dt.timestamp();
+    let live_max_ts = live.map_or(0, |l| {
+        l.updated_at
+            .max(l.current_segment.as_ref().map_or(0, |s| s.e.max(s.s)))
+    });
+
+    if let Some(date) = target_date {
+        let day_start = crate::merger::local_day_start_unix(date);
+        let day_end = crate::merger::local_day_start_unix(date + Duration::days(1));
+        let date_str = format_ymd(date);
+        if live.is_some_and(|l| l.date == date_str) {
+            if real_today == date {
+                real_now_unix.max(live_max_ts).clamp(day_start, day_end)
+            } else if live_max_ts > day_start {
+                live_max_ts.clamp(day_start, day_end)
+            } else {
+                day_end
+            }
+        } else if real_today == date {
+            real_now_unix.clamp(day_start, day_end)
+        } else {
+            day_end
+        }
+    } else {
+        let real_today_str = format_ymd(real_today);
+        if let Some(l) = live {
+            if l.date == real_today_str {
+                real_now_unix.max(live_max_ts)
+            } else if live_max_ts > 0 {
+                live_max_ts
+            } else {
+                real_now_unix
+            }
+        } else {
+            real_now_unix
+        }
+    }
+}
+
+/// Subtract or advance `seg`'s time span against all ordered `records` in a `PurgeJournal`.
+/// Returns zero or more surviving non-empty `ActivitySegment` pieces.
+pub fn clip_segment_against_purge_records(
+    seg: &ActivitySegment,
+    records: &[PurgeRecord],
+) -> Vec<ActivitySegment> {
+    if seg.e <= seg.s {
+        return Vec::new();
+    }
+    let mut spans = vec![(seg.s, seg.e)];
+    for rec in records {
+        match &rec.target {
+            PurgeTarget::App { app, fence_unix } => {
+                if seg.app.trim().eq_ignore_ascii_case(app) {
+                    spans = spans
+                        .into_iter()
+                        .filter_map(|(s, e)| {
+                            let ns = s.max(*fence_unix);
+                            (e > ns).then_some((ns, e))
+                        })
+                        .collect();
+                }
+            }
+            PurgeTarget::Before { cutoff_unix } => {
+                spans = spans
+                    .into_iter()
+                    .filter_map(|(s, e)| {
+                        let ns = s.max(*cutoff_unix);
+                        (e > ns).then_some((ns, e))
+                    })
+                    .collect();
+            }
+            PurgeTarget::Date { date, fence_unix } => {
+                if let Some(d) = parse_ymd_ascii(date) {
+                    let ds = crate::merger::local_day_start_unix(d);
+                    let de = crate::merger::local_day_start_unix(d + Duration::days(1));
+                    let cut_end = (*fence_unix).clamp(ds, de);
+                    if cut_end > ds {
+                        spans = spans
+                            .into_iter()
+                            .flat_map(|sp| subtract_spans(sp, &[(ds, cut_end)]))
+                            .collect();
+                    }
+                }
+            }
+        }
+        if spans.is_empty() {
+            break;
+        }
+    }
+    spans
+        .into_iter()
+        .filter(|(ps, pe)| pe > ps)
+        .map(|(ps, pe)| {
+            let mut piece = seg.clone();
+            piece.s = ps;
+            piece.e = pe;
+            piece
+        })
+        .collect()
 }
 
 /// Permanently delete all recorded event segments and manual annotations for `date`
@@ -1201,6 +2065,8 @@ impl DataStore {
 pub fn purge_date(store: &DataStore, date: NaiveDate) -> io::Result<usize> {
     let path = store.dir().event_file_for(date);
     let date_str = date.format("%Y-%m-%d").to_string();
+    let existing_live = store.load_live_state();
+    let fence_unix = compute_purge_fence_unix(existing_live.as_ref(), Some(date));
 
     let mut removed = match store.read_day_segments(date) {
         Ok(segs) => segs.len(),
@@ -1225,28 +2091,156 @@ pub fn purge_date(store: &DataStore, date: NaiveDate) -> io::Result<usize> {
         Err(e) => return Err(e),
     }
 
-    // Clear matching in-flight live segment and recent away prompt so they don't resurrect the purged day
-    if let Some(mut live) = store.load_live_state() {
-        if live.date == date_str {
-            if live.current_segment.take().is_some() {
+    // Clear matching in-flight live segment (including cross-midnight spans) and recent away prompt
+    // so they don't resurrect the purged day.
+    if let Some(mut live) = existing_live {
+        let day_start = crate::merger::local_day_start_unix(date);
+        let day_end = crate::merger::local_day_start_unix(date + Duration::days(1));
+        let mut live_dirty = false;
+
+        if let Some(seg) = live.current_segment.clone() {
+            let touches_day = if seg.e > seg.s {
+                seg.s < day_end && seg.e > day_start
+            } else {
+                live.date == date_str || local_date_of_unix(seg.s) == date
+            };
+            if touches_day {
+                let remaining = if seg.e > seg.s {
+                    subtract_spans((seg.s, seg.e), &[(day_start, day_end)])
+                } else {
+                    Vec::new()
+                };
+                if let Some(&(ps, pe)) = remaining.last() {
+                    let mut clipped = seg;
+                    clipped.s = ps;
+                    clipped.e = pe;
+                    live.current_segment = Some(clipped);
+                } else {
+                    live.current_segment = None;
+                }
                 removed += 1;
+                live_dirty = true;
             }
-            live.today_active_secs = 0;
-            live.today_deep_secs = 0;
-            live.today_longest_deep_secs = 0;
-            live.today_switches = 0;
-            live.today_focus_score = 0;
-            live.recent_away_span = None;
-            let _ = store.save_live_state(&live);
+        }
+
+        if live.date == date_str {
+            if live.today_active_secs != 0
+                || live.today_deep_secs != 0
+                || live.today_longest_deep_secs != 0
+                || live.today_switches != 0
+                || live.today_focus_score != 0
+                || live.current_focus_streak_secs != 0
+                || live.recent_away_span.is_some()
+            {
+                live.today_active_secs = 0;
+                live.today_deep_secs = 0;
+                live.today_longest_deep_secs = 0;
+                live.today_switches = 0;
+                live.today_focus_score = 0;
+                live.current_focus_streak_secs = 0;
+                live.recent_away_span = None;
+                live_dirty = true;
+            }
+        }
+
+        if live_dirty {
+            store.save_live_state(&live)?;
         }
     }
 
     let mut cache = store.load_daily_cache();
     if cache.days.remove(&date_str).is_some() {
-        let _ = store.save_daily_cache(&cache);
+        store.save_daily_cache(&cache)?;
     }
 
+    store.record_purge_target(PurgeTarget::Date {
+        date: date_str,
+        fence_unix,
+    })?;
+
     Ok(removed)
+}
+
+fn clip_live_part_against_committed(
+    mut part: ActivitySegment,
+    existing: &[ActivitySegment],
+) -> Option<ActivitySegment> {
+    if part.e <= part.s {
+        return None;
+    }
+    if existing.iter().any(|s| s.s >= part.s || s.e >= part.e) {
+        return None;
+    }
+    if let Some(max_end) = existing.iter().filter(|s| s.e > part.s).map(|s| s.e).max() {
+        part.s = part.s.max(max_end);
+    }
+    (part.e > part.s).then_some(part)
+}
+
+/// Return the calendar dates inside `live_state.json` that would be modified or cleared
+/// by `purge` for the given target (`app`, `date`, or exclusive `cutoff`).
+pub fn live_state_affected_dates(
+    live: &LiveState,
+    app: Option<&str>,
+    date: Option<NaiveDate>,
+    cutoff: Option<NaiveDate>,
+) -> Vec<NaiveDate> {
+    let mut dates = std::collections::BTreeSet::new();
+    let live_date = parse_ymd_ascii(&live.date);
+
+    if let Some(seg) = live.current_segment.as_ref() {
+        let mut seg_dates = live_segment_dates(seg);
+        if seg.e <= seg.s {
+            if let Some(ld) = live_date {
+                seg_dates.push(ld);
+            }
+        }
+        if let Some(exe) = app {
+            if seg.app.trim().eq_ignore_ascii_case(exe) {
+                dates.extend(seg_dates);
+            }
+        } else {
+            for d in seg_dates {
+                if date == Some(d) || cutoff.is_some_and(|c| d < c) {
+                    dates.insert(d);
+                }
+            }
+        }
+    }
+
+    if app.is_none() && live_has_day_stats(live) {
+        if let Some(ld) = live_date {
+            if date == Some(ld) || cutoff.is_some_and(|c| ld < c) {
+                dates.insert(ld);
+            }
+        }
+    }
+
+    dates.into_iter().collect()
+}
+
+fn live_has_day_stats(live: &LiveState) -> bool {
+    live.today_active_secs > 0
+        || live.today_deep_secs > 0
+        || live.today_longest_deep_secs > 0
+        || live.today_switches > 0
+        || live.today_focus_score > 0
+        || live.current_focus_streak_secs > 0
+        || live.recent_away_span.is_some()
+}
+
+fn live_segment_dates(seg: &ActivitySegment) -> Vec<NaiveDate> {
+    if seg.e > seg.s {
+        let mut dates: Vec<NaiveDate> = split_at_local_midnight(seg.clone())
+            .into_iter()
+            .map(|p| local_date_of_unix(p.s))
+            .collect();
+        dates.sort_unstable();
+        dates.dedup();
+        dates
+    } else {
+        vec![local_date_of_unix(seg.s)]
+    }
 }
 
 fn subtract_spans(span: (i64, i64), cuts: &[(i64, i64)]) -> Vec<(i64, i64)> {
@@ -1312,10 +2306,10 @@ pub fn purge_app(store: &DataStore, app_exe: &str) -> io::Result<(usize, usize)>
 
         let anns = store.read_day_annotations(d)?;
         if purging_offline {
-            for ann in &anns {
+            for ann in resolve_offline_undos(&anns) {
                 if let DayAnnotation::OfflineActivity { s, e, .. } = ann {
-                    if *e > *s {
-                        removed_spans.push((*s, *e));
+                    if e > s {
+                        removed_spans.push((s, e));
                     }
                 }
             }
@@ -1327,7 +2321,10 @@ pub fn purge_app(store: &DataStore, app_exe: &str) -> io::Result<(usize, usize)>
         if !anns.is_empty() {
             for ann in anns {
                 match ann {
-                    DayAnnotation::OfflineActivity { .. } => {
+                    DayAnnotation::FocusSession { .. } => {
+                        kept_anns.push(ann);
+                    }
+                    DayAnnotation::OfflineActivity { .. } | DayAnnotation::UndoOffline { .. } => {
                         if purging_offline {
                             removed_anns_here += 1;
                             anns_modified = true;
@@ -1445,7 +2442,9 @@ pub fn purge_app(store: &DataStore, app_exe: &str) -> io::Result<(usize, usize)>
     }
 
     // Clear matching in-flight live segment if present
-    if let Some(mut live) = store.load_live_state() {
+    let existing_live = store.load_live_state();
+    let fence_unix = compute_purge_fence_unix(existing_live.as_ref(), None);
+    if let Some(mut live) = existing_live {
         let matches_live = live
             .current_segment
             .as_ref()
@@ -1453,13 +2452,18 @@ pub fn purge_app(store: &DataStore, app_exe: &str) -> io::Result<(usize, usize)>
         if matches_live {
             live.current_segment = None;
             segments_removed += 1;
-            let _ = store.save_live_state(&live);
+            store.save_live_state(&live)?;
         }
     }
 
     if cache_dirty {
-        let _ = store.save_daily_cache(&cache);
+        store.save_daily_cache(&cache)?;
     }
+
+    store.record_purge_target(PurgeTarget::App {
+        app: needle.to_ascii_lowercase(),
+        fence_unix,
+    })?;
 
     Ok((files_modified, segments_removed))
 }
@@ -1473,9 +2477,41 @@ pub fn purge_before_days(store: &DataStore, keep_days: u32) -> io::Result<usize>
 }
 
 /// Permanently delete daily JSONL logs strictly before `cutoff_exclusive` (`date < cutoff_exclusive`)
-/// and prune corresponding `cache/daily_summaries.json` entries. Returns the number of daily files removed.
+/// and prune corresponding `cache/daily_summaries.json` entries and stale `live_state.json` data.
+/// Returns the number of affected calendar days removed/cleared.
 pub fn purge_before_date(store: &DataStore, cutoff_exclusive: NaiveDate) -> io::Result<usize> {
-    let mut removed_files = 0usize;
+    let mut removed_days = std::collections::BTreeSet::new();
+    let cutoff = crate::merger::local_day_start_unix(cutoff_exclusive);
+    if let Some(mut live) = store.load_live_state() {
+        let affected_live_dates = live_state_affected_dates(&live, None, None, Some(cutoff_exclusive));
+        let live_date = parse_ymd_ascii(&live.date).filter(|&d| d < cutoff_exclusive);
+        let old_segment = live.current_segment.as_ref().is_some_and(|s| s.s < cutoff);
+        let mut live_dirty = false;
+
+        if live_date.is_some() && live_has_day_stats(&live) {
+            live.today_active_secs = 0;
+            live.today_deep_secs = 0;
+            live.today_longest_deep_secs = 0;
+            live.today_switches = 0;
+            live.today_focus_score = 0;
+            live.current_focus_streak_secs = 0;
+            live.recent_away_span = None;
+            live_dirty = true;
+        }
+        if old_segment {
+            if let Some(seg) = &mut live.current_segment {
+                seg.s = seg.s.max(cutoff);
+                if seg.e <= seg.s {
+                    live.current_segment = None;
+                }
+                live_dirty = true;
+            }
+        }
+        if live_dirty {
+            removed_days.extend(affected_live_dates);
+            store.save_live_state(&live)?;
+        }
+    }
     let mut cache = store.load_daily_cache();
     let mut cache_dirty = false;
 
@@ -1501,7 +2537,7 @@ pub fn purge_before_date(store: &DataStore, cutoff_exclusive: NaiveDate) -> io::
             Err(e) => return Err(e),
         }
         if removed_day {
-            removed_files += 1;
+            removed_days.insert(d);
         }
         let ds = d.format("%Y-%m-%d").to_string();
         if cache.days.remove(&ds).is_some() {
@@ -1517,10 +2553,318 @@ pub fn purge_before_date(store: &DataStore, cutoff_exclusive: NaiveDate) -> io::
     }
 
     if cache_dirty {
-        let _ = store.save_daily_cache(&cache);
+        store.save_daily_cache(&cache)?;
     }
 
-    Ok(removed_files)
+    store.record_purge_target(PurgeTarget::Before {
+        cutoff_unix: cutoff,
+    })?;
+
+    Ok(removed_days.len())
+}
+
+/// Extract aggregated focus sprint metrics (`FocusSessionSummary`) from a day's annotations.
+/// Deduplicates non-empty identical session IDs (last-write-wins) and sorts chronologically.
+pub fn extract_focus_sessions(annotations: &[DayAnnotation]) -> FocusSessionSummary {
+    let mut records: Vec<FocusSessionRecord> = Vec::new();
+    for ann in annotations {
+        if let DayAnnotation::FocusSession {
+            id,
+            s,
+            e,
+            planned_secs,
+            actual_secs,
+            distractions,
+            completed,
+            project,
+            ..
+        } = ann
+        {
+            if *e <= *s {
+                continue;
+            }
+            let rec = FocusSessionRecord {
+                id: id.clone(),
+                start_unix: *s,
+                end_unix: *e,
+                planned_secs: *planned_secs,
+                actual_secs: *actual_secs,
+                distractions: *distractions,
+                completed: *completed,
+                project: project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string),
+            };
+            if !rec.id.is_empty() {
+                if let Some(slot) = records.iter_mut().find(|r| r.id == rec.id) {
+                    *slot = rec;
+                    continue;
+                }
+            }
+            records.push(rec);
+        }
+    }
+    records.sort_by(|a, b| a.start_unix.cmp(&b.start_unix).then_with(|| a.end_unix.cmp(&b.end_unix)));
+
+    let mut summary = FocusSessionSummary::default();
+    for r in &records {
+        if r.completed {
+            summary.completed_rounds = summary.completed_rounds.saturating_add(1);
+        } else {
+            summary.aborted_rounds = summary.aborted_rounds.saturating_add(1);
+        }
+        summary.total_planned_secs = summary.total_planned_secs.saturating_add(r.planned_secs);
+        summary.total_actual_secs = summary.total_actual_secs.saturating_add(r.actual_secs);
+        summary.total_distractions = summary.total_distractions.saturating_add(r.distractions);
+    }
+    summary.sessions = records;
+    summary
+}
+
+/// Compute the equal-length previous comparison window for `Week`, `Month`, or `Custom` periods.
+pub(crate) fn prev_period_window(
+    scope: PeriodScope,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> Option<(NaiveDate, NaiveDate)> {
+    if end_date < start_date {
+        return None;
+    }
+    match scope {
+        PeriodScope::Day => None,
+        PeriodScope::Week => Some((start_date - Duration::days(7), end_date - Duration::days(7))),
+        PeriodScope::Month => {
+            let (py, pm) = if start_date.month() == 1 {
+                (start_date.year() - 1, 12)
+            } else {
+                (start_date.year(), start_date.month() - 1)
+            };
+            let prev_first = NaiveDate::from_ymd_opt(py, pm, 1)?;
+            let prev_last = NaiveDate::from_ymd_opt(start_date.year(), start_date.month(), 1)?
+                - Duration::days(1);
+            let elapsed = (end_date - start_date).num_days().max(0);
+            let prev_end = (prev_first + Duration::days(elapsed)).min(prev_last);
+            Some((prev_first, prev_end))
+        }
+        PeriodScope::Custom => {
+            let span = (end_date - start_date).num_days().max(0) + 1;
+            Some((start_date - Duration::days(span), start_date - Duration::days(1)))
+        }
+    }
+}
+
+fn collect_dossier_apps<F: Fn(&str) -> bool>(
+    apps: &[crate::model::AppBreakdown],
+    matches_target: &F,
+    out: &mut HashMap<String, (String, String, u32)>,
+) {
+    for a in apps {
+        let mut proj_secs = 0u32;
+        if !a.project_usage.is_empty() {
+            for (proj, &(secs, _)) in &a.project_usage {
+                if matches_target(proj) {
+                    proj_secs = proj_secs.saturating_add(secs);
+                }
+            }
+        } else if a.project.as_deref().is_some_and(matches_target) {
+            proj_secs = a.total_secs;
+        }
+        if proj_secs == 0 {
+            continue;
+        }
+        let key = match a.domain.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            Some(dom) => format!("{}::{}", a.app_exe.to_ascii_lowercase(), dom.to_ascii_lowercase()),
+            None => a.app_exe.to_ascii_lowercase(),
+        };
+        out.entry(key)
+            .and_modify(|(_, _, secs)| *secs = secs.saturating_add(proj_secs))
+            .or_insert_with(|| (a.app_exe.clone(), a.display_name.clone(), proj_secs));
+    }
+}
+
+/// Read-only dry-run impact preview for `purge_app(store, app_exe)`.
+pub fn preview_purge_app(store: &DataStore, app_exe: &str) -> PurgePreview {
+    let needle = app_exe.trim();
+    if needle.is_empty() {
+        return PurgePreview::default();
+    }
+    let purging_offline = needle.eq_ignore_ascii_case(OFFLINE_APP_EXE);
+    let mut preview = PurgePreview::default();
+
+    for d in store.list_event_dates() {
+        let mut day_segs = 0usize;
+        if let Ok(segs) = store.read_day_segments(d) {
+            for s in segs {
+                if s.app.trim().eq_ignore_ascii_case(needle) {
+                    day_segs += 1;
+                    preview.total_secs = preview.total_secs.saturating_add(s.duration_secs());
+                }
+            }
+        }
+        if purging_offline {
+            if let Ok(anns) = store.read_day_annotations(d) {
+                for ann in resolve_offline_undos(&anns) {
+                    if let DayAnnotation::OfflineActivity { s, e, .. } = ann {
+                        if e > s {
+                            day_segs += 1;
+                            preview.total_secs = preview
+                                .total_secs
+                                .saturating_add((e - s).clamp(0, u32::MAX as i64) as u32);
+                        }
+                    }
+                }
+            }
+        }
+        if day_segs > 0 {
+            preview.files += 1;
+            preview.segments += day_segs;
+        }
+    }
+
+    if let Some(live) = store.load_live_state() {
+        if let Some(seg) = live.current_segment {
+            if seg.app.trim().eq_ignore_ascii_case(needle) {
+                preview.segments += 1;
+                preview.total_secs = preview.total_secs.saturating_add(seg.duration_secs());
+            }
+        }
+    }
+
+    preview
+}
+
+/// Read-only dry-run impact preview for `purge_before_days(store, keep_days)`.
+/// Returns an empty preview when `keep_days == 0` (retention disabled / keep forever).
+pub fn preview_purge_before_days(store: &DataStore, keep_days: u32) -> PurgePreview {
+    if keep_days == 0 {
+        return PurgePreview::default();
+    }
+    let cutoff = Local::now().date_naive() - Duration::days(keep_days as i64);
+    preview_purge_before_date(store, cutoff)
+}
+
+/// Deterministic dry-run impact preview for `purge_before_date(store, cutoff_exclusive)`.
+pub fn preview_purge_before_date(store: &DataStore, cutoff_exclusive: NaiveDate) -> PurgePreview {
+    let mut preview = PurgePreview::default();
+    for d in store.list_event_dates() {
+        if d >= cutoff_exclusive {
+            continue;
+        }
+        preview.files += 1;
+        if let Ok(segs) = store.read_day_segments(d) {
+            preview.segments += segs.len();
+            for s in segs {
+                if !s.state.is_away() {
+                    preview.total_secs = preview.total_secs.saturating_add(s.duration_secs());
+                }
+            }
+        }
+        if let Ok(anns) = store.read_day_annotations(d) {
+            for ann in resolve_offline_undos(&anns) {
+                if let DayAnnotation::OfflineActivity { s, e, .. } = ann {
+                    if e > s {
+                        preview.segments += 1;
+                        preview.total_secs = preview
+                            .total_secs
+                            .saturating_add((e - s).clamp(0, u32::MAX as i64) as u32);
+                    }
+                }
+            }
+        }
+    }
+    preview
+}
+
+/// Return recorded applications across stored history sorted by total active duration descending,
+/// as `(app_exe, display_name, total_secs)`. Excludes away/system markers and self-tracking apps.
+pub fn list_recorded_apps(store: &DataStore, limit: usize) -> Vec<(String, String, u32)> {
+    let cache = store.load_daily_cache();
+    let event_files = store.scan_event_files_meta();
+    let mut totals: HashMap<String, (String, String, u32)> = HashMap::new();
+
+    for d in store.list_event_dates() {
+        let used_cache = event_files.get(&d).is_some_and(|&(fl, mt)| {
+            if cache.v != 2 {
+                return false;
+            }
+            let Some(entry) = YmdBuf::from_date(d).and_then(|b| cache.days.get(b.as_str())) else {
+                return false;
+            };
+            if entry.file_len != fl || entry.mtime_secs != mt {
+                return false;
+            }
+            let Some(detail) = entry.period_detail.as_ref() else {
+                return false;
+            };
+            for app in &detail.apps {
+                if app.total_secs == 0
+                    || app.app_exe.eq_ignore_ascii_case("__system__")
+                    || app.app_exe.eq_ignore_ascii_case("daydial.exe")
+                    || app.app_exe.eq_ignore_ascii_case("trace.exe")
+                {
+                    continue;
+                }
+                let key = app.app_exe.trim().to_ascii_lowercase();
+                let base_name = app
+                    .display_name
+                    .split_once(" · ")
+                    .map_or(app.display_name.as_str(), |(l, _)| l)
+                    .trim();
+                totals
+                    .entry(key)
+                    .and_modify(|(_, _, secs)| *secs = secs.saturating_add(app.total_secs))
+                    .or_insert_with(|| {
+                        (
+                            app.app_exe.clone(),
+                            if base_name.is_empty() {
+                                app.app_exe.clone()
+                            } else {
+                                base_name.to_string()
+                            },
+                            app.total_secs,
+                        )
+                    });
+            }
+            true
+        });
+
+        if !used_cache {
+            if let Ok(segs) = store.read_day_segments_effective(d) {
+                for s in segs {
+                    if s.e <= s.s
+                        || s.state.is_away()
+                        || s.app.eq_ignore_ascii_case("__system__")
+                        || s.app.eq_ignore_ascii_case("daydial.exe")
+                        || s.app.eq_ignore_ascii_case("trace.exe")
+                    {
+                        continue;
+                    }
+                    let dur = s.duration_secs();
+                    let key = s.app.trim().to_ascii_lowercase();
+                    let base_name = if s.app.eq_ignore_ascii_case(OFFLINE_APP_EXE) {
+                        "离线活动"
+                    } else if !s.name.trim().is_empty() {
+                        s.name.trim()
+                    } else {
+                        s.app.trim()
+                    };
+                    totals
+                        .entry(key)
+                        .and_modify(|(_, _, secs)| *secs = secs.saturating_add(dur))
+                        .or_insert_with(|| (s.app.clone(), base_name.to_string(), dur));
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<(String, String, u32)> = totals.into_values().collect();
+    rows.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    if limit > 0 {
+        rows.truncate(limit);
+    }
+    rows
 }
 
 /// Fast case-insensitive history search across local daily JSONL logs within the past `days` days
@@ -1591,8 +2935,14 @@ pub fn search_history_in_range(
         other => other,
     };
 
-    let mut dates: Vec<NaiveDate> = store
-        .list_event_dates()
+    let live = store.load_live_state();
+    let mut available = store.list_event_dates();
+    if let Some(d) = live.as_ref().and_then(|lv| parse_ymd_ascii(&lv.date)) {
+        if let Err(i) = available.binary_search(&d) {
+            available.insert(i, d);
+        }
+    }
+    let mut dates: Vec<NaiveDate> = available
         .into_iter()
         .filter(|d| eff_since.is_none_or(|s| *d >= s) && eff_until.is_none_or(|u| *d <= u))
         .collect();
@@ -1600,11 +2950,12 @@ pub fn search_history_in_range(
 
     let mut hits = Vec::new();
     for d in dates {
-        let Ok(segs) = store.read_day_segments_effective(d) else {
+        let Ok(segs) = store.read_day_with_live(d, live.as_ref()) else {
             continue;
         };
+        let anns = store.read_day_annotations(d).unwrap_or_default();
         let ds = format_ymd(d);
-        for seg in segs {
+        for seg in effective_segments_with_overrides(d, &segs, &anns, &engine) {
             if seg.e <= seg.s || seg.state.is_away() || engine.is_ignored_app(&seg.app) {
                 continue;
             }
@@ -1705,9 +3056,17 @@ pub fn apply_day_annotations(
     }
 
     let mut segs = raw;
+    let resolved;
+    let annotations = if annotations.iter().any(|a| matches!(a, DayAnnotation::UndoOffline { .. })) {
+        resolved = resolve_offline_undos(annotations);
+        resolved.as_slice()
+    } else {
+        annotations
+    };
 
     for ann in annotations {
         match ann {
+            DayAnnotation::UndoOffline { .. } | DayAnnotation::FocusSession { .. } => continue,
             DayAnnotation::OfflineActivity {
                 s,
                 e,
@@ -1835,7 +3194,7 @@ pub fn apply_day_annotations(
                     if let Some(raw_proj) = project.as_deref() {
                         let trimmed = raw_proj.trim();
                         seg.proj = if trimmed.is_empty() {
-                            None
+                            Some(String::new())
                         } else {
                             Some(trimmed.to_string())
                         };
@@ -1860,6 +3219,74 @@ pub fn apply_day_annotations(
 
     segs.sort_by(|a, b| a.s.cmp(&b.s).then_with(|| a.e.cmp(&b.e)));
     segs
+}
+
+// Resolve the journal in order. Slice only the targeted manual entry and any notes
+// applied to its uncovered span, never clipping newer overlapping OfflineActivity entries
+// or notes belonging to those newer entries.
+pub(crate) fn resolve_offline_undos(entries: &[DayAnnotation]) -> Vec<DayAnnotation> {
+    let mut active = Vec::new();
+    for entry in entries {
+        let DayAnnotation::UndoOffline { s, e, id, .. } = entry else {
+            active.push(entry.clone());
+            continue;
+        };
+        if e <= s {
+            continue;
+        }
+        let Some(index) = active.iter().rposition(|a| {
+            matches!(
+                a,
+                DayAnnotation::OfflineActivity {
+                    id: key,
+                    s: start,
+                    e: end,
+                    ..
+                } if key == id && start <= s && end >= e
+            )
+        }) else {
+            continue;
+        };
+        let tail = active.split_off(index);
+        let mut newer_offline_spans: Vec<(i64, i64)> = Vec::new();
+        for (offset, old) in tail.into_iter().enumerate() {
+            if offset == 0 {
+                for (start, end) in subtract_spans(old.span(), &[(*s, *e)]) {
+                    let mut part = old.clone();
+                    if let DayAnnotation::OfflineActivity { s, e, .. } = &mut part {
+                        *s = start;
+                        *e = end;
+                    }
+                    active.push(part);
+                }
+                continue;
+            }
+            match old {
+                DayAnnotation::OfflineActivity { s: ns, e: ne, .. } => {
+                    if ne > ns {
+                        newer_offline_spans.push((ns, ne));
+                    }
+                    active.push(old);
+                }
+                DayAnnotation::SegmentOverride { .. } => {
+                    let uncovered_cuts = subtract_spans((*s, *e), &newer_offline_spans);
+                    for (start, end) in subtract_spans(old.span(), &uncovered_cuts) {
+                        let mut part = old.clone();
+                        if let DayAnnotation::SegmentOverride { s, e, .. } = &mut part {
+                            *s = start;
+                            *e = end;
+                        }
+                        active.push(part);
+                    }
+                }
+                DayAnnotation::FocusSession { .. } => {
+                    active.push(old);
+                }
+                DayAnnotation::UndoOffline { .. } => {}
+            }
+        }
+    }
+    active
 }
 
 fn parse_annotation_complete_lines(bytes: &[u8]) -> Vec<DayAnnotation> {
@@ -1973,6 +3400,7 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analytics::analyze_day;
     use crate::merger::local_day_start_unix;
     use crate::model::{AfkState, Category, SegmentState, ThemeMode};
 
@@ -2143,6 +3571,84 @@ mod tests {
         let (batch2, off2) = store.read_day_segments_from_offset(date, off1).unwrap();
         assert!(batch2.is_empty());
         assert_eq!(off1, off2);
+    }
+
+    #[test]
+    fn historical_week_reports_search_and_csv_include_live_only_day_once() {
+        use crate::analytics::{build_period_card, effective_segments};
+        use crate::report::{generate_snapshot_report, export_period_json};
+        use crate::model::{ReportScope, ReportVerbosity};
+        let tmp = TempDirGuard::new("weekly-live");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let mon = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let tue = mon + Duration::days(1);
+        let t = local_day_start_unix(tue) + 23 * 3600;
+        let seg = make_seg(t, t + 1800, "Code.exe", Some("night-project"));
+        store.ensure_dirs().unwrap();
+        store.save_live_state(&LiveState {
+            current_segment: Some(seg.clone()), date: format_ymd(tue), ..Default::default()
+        }).unwrap();
+        let snap = store.load_dashboard_snapshot_anchored(mon, tue, true);
+        let week = snap.period_week.as_ref().unwrap();
+        assert_eq!(week.active_secs, 1800);
+        assert_eq!(snap.day.active_secs, 0);
+        let card = build_period_card(week, &snap.rules, false);
+        assert_eq!(card.period_bars.len(), 2);
+        assert_eq!(card.activity_columns()[1].1, 1800);
+        assert_eq!(card.top_projects[0].0, "night-project");
+        let day = store.load_dashboard_snapshot_anchored(tue, tue, true);
+        let single = crate::analytics::build_focus_card_data(&day.day, &day.rhythm, ReportScope::Daily, false);
+        assert_eq!(single.hour_window(), (8, 24));
+        let mut mask = Redactor::new(true, LanguageMode::Zh);
+        let md = generate_snapshot_report(&snap, ReportScope::Weekly, ReportVerbosity::Detailed, &mut mask, LanguageMode::Zh);
+        assert!(md.contains("2026-11-30") && md.contains("2026-12-01"));
+        assert!(!md.contains("night-project"));
+        assert!(!export_period_json(week, &mut mask).contains("night-project"));
+        assert_eq!(store.search_history_in_range("night-project", Some(mon), Some(tue), &snap.rules, false).len(), 1);
+        store.append_segments(&[seg]).unwrap();
+        let rows = store.read_day_with_live(tue, snap.live.as_ref()).unwrap();
+        let engine = RuleEngine::from_config(snap.rules.clone());
+        let effective = effective_segments(tue, &rows, &engine);
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].duration_secs(), 1800);
+    }
+
+    #[test]
+    fn recovery_deduplicates_valid_unterminated_tail_and_respects_purge_cutoff() {
+        let tmp = TempDirGuard::new("valid-tail");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let t = local_day_start_unix(date);
+        let seg = make_seg(t, t + 600, "Code.exe", None);
+        let live = LiveState {
+            date: format_ymd(date), current_segment: Some(seg.clone()), ..Default::default()
+        };
+        store.ensure_dirs().unwrap();
+        fs::write(store.dir().event_file_for(date), serde_json::to_vec(&seg).unwrap()).unwrap();
+        store.save_live_state(&live).unwrap();
+        assert!(store.salvage_live_state().unwrap().is_none());
+        assert_eq!(store.read_day_segments(date).unwrap(), vec![seg]);
+        store.save_live_state(&live).unwrap();
+        purge_before_date(&store, date + Duration::days(1)).unwrap();
+        assert!(store.salvage_live_state().unwrap().is_none());
+        assert!(store.read_day_segments(date).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_separates_a_torn_tail_before_clearing_checkpoint() {
+        let tmp = TempDirGuard::new("torn-recovery");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let t = local_day_start_unix(date) + 3600;
+        let seg = make_seg(t, t + 1800, "Code.exe", Some("sample"));
+        store.ensure_dirs().unwrap();
+        fs::write(store.dir().event_file_for(date), b"{\"v\":1,").unwrap();
+        store.save_live_state(&LiveState {
+            current_segment: Some(seg.clone()), date: format_ymd(date), ..Default::default()
+        }).unwrap();
+        store.salvage_live_state().unwrap();
+        assert_eq!(store.read_day_segments(date).unwrap(), vec![seg]);
+        assert!(store.load_live_state().unwrap().current_segment.is_none());
     }
 
     #[test]
@@ -2828,6 +4334,14 @@ mod tests {
         assert!(!json.contains("客户架构评审会"));
         assert_eq!(priv_hits[0].note.as_deref(), Some("已脱敏备注"));
 
+        let logged = eff.iter().find(|x| x.manual).unwrap();
+        store.undo_offline(d1, logged.s, logged.e).unwrap();
+        assert!(store.undo_offline(d1, logged.s, logged.e).is_err());
+        assert_eq!(store.read_day_segments_effective(d1).unwrap().len(), 3);
+        assert_eq!(store.read_day_segments(d1).unwrap().len(), 3);
+        assert_eq!(store.load_dashboard_snapshot_anchored(d2, d2, true)
+            .period_week.unwrap().active_secs, 5400);
+
         // purge_date removes annotation sidecar too
         store.purge_date(d1).unwrap();
         assert!(!store.dir().annotation_file_for(d1).exists());
@@ -2971,6 +4485,25 @@ mod tests {
     }
 
     #[test]
+    fn crash_between_midnight_appends_recovers_only_missing_piece() {
+        let tmp = TempDirGuard::new("partial-midnight");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let day = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let t = local_day_start_unix(day);
+        let seg = make_seg(t - 60, t + 120, "Code.exe", None);
+        let mut first = seg.clone();
+        first.e = t;
+        store.append_segments(&[first]).unwrap();
+        store.save_live_state(&LiveState {
+            date: format_ymd(day), current_segment: Some(seg), ..Default::default()
+        }).unwrap();
+        assert!(store.salvage_live_state().unwrap().is_some());
+        assert!(store.salvage_live_state().unwrap().is_none());
+        assert_eq!(store.read_day_segments(day - Duration::days(1)).unwrap().len(), 1);
+        assert_eq!(store.read_day_segments(day).unwrap()[0].duration_secs(), 120);
+    }
+
+    #[test]
     fn salvage_live_state_dedupes_cross_midnight_segment_and_clears_stale_live() {
         let dir = TempDirGuard::new("salvage_cross_midnight");
         let store = DataStore::new(DataDir::resolve(Some(dir.path()), false));
@@ -3040,5 +4573,534 @@ mod tests {
         custom_cfg.deep_focus_grace_secs = 180;
         let c3 = store.refresh_daily_cache(anchor, 7, &engine, &custom_cfg);
         assert_ne!(c3.rules_hash, c2.rules_hash);
+    }
+
+    #[test]
+    fn salvage_live_state_avoids_overlapping_duplicate_and_clips_partial_tail() {
+        let dir = TempDirGuard::new("salvage_overlap_dedupe");
+        let store = DataStore::open(DataDir::resolve(Some(dir.path()), false));
+        let day = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let d0 = local_day_start_unix(day);
+
+        // Already committed [10:00, 10:30]
+        let committed = make_seg(d0 + 36_000, d0 + 37_800, "Code.exe", Some("daydial"));
+        store.append_segments(&[committed]).unwrap();
+
+        // 1. Completely covered checkpoint [10:10, 10:30] (earlier committed start < live start)
+        let covered = make_seg(d0 + 36_600, d0 + 37_800, "Code.exe", Some("daydial"));
+        store
+            .save_live_state(&LiveState {
+                date: format_ymd(day),
+                current_segment: Some(covered),
+                ..LiveState::default()
+            })
+            .unwrap();
+        assert_eq!(store.salvage_live_state().unwrap(), None);
+        assert_eq!(store.read_day_segments(day).unwrap().len(), 1);
+        assert!(store.load_live_state().unwrap().current_segment.is_none());
+
+        // 2. Partially overlapping checkpoint [10:20, 10:45] -> recover only [10:30, 10:45]
+        let partial = make_seg(d0 + 37_200, d0 + 38_700, "Code.exe", Some("daydial"));
+        store
+            .save_live_state(&LiveState {
+                date: format_ymd(day),
+                current_segment: Some(partial),
+                ..LiveState::default()
+            })
+            .unwrap();
+        assert!(store.salvage_live_state().unwrap().is_some());
+        let segs = store.read_day_segments(day).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!((segs[1].s, segs[1].e), (d0 + 37_800, d0 + 38_700));
+    }
+
+    #[test]
+    fn purge_date_and_before_handle_live_only_and_cross_midnight_checkpoints() {
+        let dir = TempDirGuard::new("purge_live_only");
+        let store = DataStore::open(DataDir::resolve(Some(dir.path()), false));
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let d2_mid = local_day_start_unix(d2);
+
+        // Live-only checkpoint crossing midnight (d1 23:50 .. d2 00:10), with zero JSONL files
+        let cross = make_seg(d2_mid - 600, d2_mid + 600, "Code.exe", Some("daydial"));
+        store
+            .save_live_state(&LiveState {
+                date: format_ymd(d2),
+                current_segment: Some(cross),
+                today_active_secs: 600,
+                ..LiveState::default()
+            })
+            .unwrap();
+
+        // Purging d1 must clip the d1 portion from live_state while keeping d2 intact
+        let removed_d1 = purge_date(&store, d1).unwrap();
+        assert_eq!(removed_d1, 1);
+        let live_after_d1 = store.load_live_state().unwrap();
+        let kept = live_after_d1.current_segment.expect("d2 portion kept");
+        assert_eq!((kept.s, kept.e), (d2_mid, d2_mid + 600));
+
+        // Live-only old record on d1 (no JSONL file): purge_before_date(d2) must report 1 day cleared
+        store
+            .save_live_state(&LiveState {
+                date: format_ymd(d1),
+                current_segment: Some(make_seg(d2_mid - 600, d2_mid - 120, "Code.exe", None)),
+                today_active_secs: 480,
+                ..LiveState::default()
+            })
+            .unwrap();
+        assert_eq!(purge_before_date(&store, d2).unwrap(), 1);
+        let cleared = store.load_live_state().unwrap();
+        assert!(cleared.current_segment.is_none());
+        assert_eq!(cleared.today_active_secs, 0);
+        // Second call is a clean no-op (0 affected days)
+        assert_eq!(purge_before_date(&store, d2).unwrap(), 0);
+    }
+
+    #[test]
+    fn undo_offline_protects_newer_overlapping_entries_and_purge_preserves_restored_app_notes() {
+        let dir = TempDirGuard::new("undo_nested_offline");
+        let store = DataStore::open(DataDir::resolve(Some(dir.path()), false));
+        let day = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let d0 = local_day_start_unix(day);
+
+        // Underlying Code.exe segment [10:00, 11:00]
+        store
+            .append_segments(&[make_seg(d0 + 36_000, d0 + 39_600, "Code.exe", Some("daydial"))])
+            .unwrap();
+
+        // Invalid e <= s undo must fail with InvalidInput
+        assert_eq!(
+            store.undo_offline(day, d0 + 36_000, d0 + 36_000).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // O1 [10:00, 11:00] + nested newer O2 [10:20, 10:40] + note on O2
+        store
+            .append_day_annotation(
+                day,
+                &DayAnnotation::OfflineActivity {
+                    v: 1,
+                    id: "off-outer".into(),
+                    s: d0 + 36_000,
+                    e: d0 + 39_600,
+                    title: "Outer".into(),
+                    category: Category::MediaMeeting,
+                    category_id: Some("media_meeting".into()),
+                    project: None,
+                    note: None,
+                    created_at: d0 + 39_601,
+                },
+            )
+            .unwrap();
+        store
+            .append_day_annotation(
+                day,
+                &DayAnnotation::OfflineActivity {
+                    v: 1,
+                    id: "off-inner".into(),
+                    s: d0 + 37_200,
+                    e: d0 + 38_400,
+                    title: "Inner".into(),
+                    category: Category::DesignWriting,
+                    category_id: Some("design_writing".into()),
+                    project: None,
+                    note: None,
+                    created_at: d0 + 39_602,
+                },
+            )
+            .unwrap();
+        store
+            .append_day_annotation(
+                day,
+                &DayAnnotation::SegmentOverride {
+                    v: 1,
+                    s: d0 + 37_200,
+                    e: d0 + 38_400,
+                    category: None,
+                    category_id: None,
+                    project: None,
+                    note: Some("inner-note".into()),
+                    updated_at: d0 + 39_603,
+                },
+            )
+            .unwrap();
+
+        // Stale undo targeting full O1 span must be rejected because O2 overlaps it
+        assert_eq!(
+            store.undo_offline(day, d0 + 36_000, d0 + 39_600).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Even if a legacy journal contains UndoOffline for off-outer spanning [10:00, 11:00],
+        // resolve_offline_undos must preserve newer O2 and its note untouched.
+        let mut legacy = store.read_day_annotations(day).unwrap();
+        legacy.push(DayAnnotation::UndoOffline {
+            v: 1,
+            s: d0 + 36_000,
+            e: d0 + 39_600,
+            id: "off-outer".into(),
+        });
+        let resolved = resolve_offline_undos(&legacy);
+        let eff = apply_day_annotations(store.read_day_segments(day).unwrap(), &resolved);
+        let inner = eff.iter().find(|s| s.title == "Inner").expect("newer O2 preserved");
+        assert_eq!((inner.s, inner.e), (d0 + 37_200, d0 + 38_400));
+        assert_eq!(inner.note.as_deref(), Some("inner-note"));
+
+        // Separate day: undo O1, add note to restored Code.exe, then purge __offline__ -> Code note survives
+        let day2 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let d2 = local_day_start_unix(day2);
+        store
+            .append_segments(&[make_seg(d2 + 36_000, d2 + 39_600, "Code.exe", Some("daydial"))])
+            .unwrap();
+        store
+            .append_day_annotation(
+                day2,
+                &DayAnnotation::OfflineActivity {
+                    v: 1,
+                    id: "off-temp".into(),
+                    s: d2 + 36_000,
+                    e: d2 + 39_600,
+                    title: "Mistake".into(),
+                    category: Category::MediaMeeting,
+                    category_id: Some("media_meeting".into()),
+                    project: None,
+                    note: None,
+                    created_at: d2 + 39_601,
+                },
+            )
+            .unwrap();
+        store.undo_offline(day2, d2 + 36_000, d2 + 39_600).unwrap();
+        store
+            .append_day_annotation(
+                day2,
+                &DayAnnotation::SegmentOverride {
+                    v: 1,
+                    s: d2 + 36_000,
+                    e: d2 + 39_600,
+                    category: None,
+                    category_id: None,
+                    project: None,
+                    note: Some("real-code-note".into()),
+                    updated_at: d2 + 39_602,
+                },
+            )
+            .unwrap();
+        purge_app(&store, OFFLINE_APP_EXE).unwrap();
+        let after_segs = store.read_day_segments_effective(day2).unwrap();
+        assert_eq!(after_segs.len(), 1);
+        assert_eq!(after_segs[0].note.as_deref(), Some("real-code-note"));
+    }
+
+    #[test]
+    fn daemon_runtime_focus_sessions_and_edit_offline_roundtrip() {
+        let tmp = TempDirGuard::new("runtime_focus_edit");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let date = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let d0 = local_day_start_unix(date);
+
+        // 1. DaemonRuntimeState atomic roundtrip + snapshot attachment
+        assert!(store.load_daemon_runtime().is_none());
+        let rt = DaemonRuntimeState {
+            pid: 9001,
+            updated_at: d0 + 40_000,
+            timer_phase: crate::model::FocusTimerPhase::Paused,
+            timer_ends_at_unix: None,
+            timer_remaining_secs: 900,
+            timer_total_secs: 1500,
+            timer_distractions: 1,
+            hotkey_warning: Some("Ctrl+Alt+F 已被其他程序占用".into()),
+        };
+        store.save_daemon_runtime(&rt).unwrap();
+        assert_eq!(store.load_daemon_runtime(), Some(rt.clone()));
+
+        // 2. FocusSession persists & is excluded from active_secs (zero double-counting) and survives purge_app
+        store
+            .append_segments(&[make_seg(d0 + 36_000, d0 + 39_600, "Code.exe", Some("daydial"))])
+            .unwrap();
+        store
+            .append_focus_session(
+                date,
+                &FocusSessionRecord {
+                    id: "fs-round-1".into(),
+                    start_unix: d0 + 36_000,
+                    end_unix: d0 + 37_500,
+                    planned_secs: 1500,
+                    actual_secs: 1500,
+                    distractions: 0,
+                    completed: true,
+                    project: Some("daydial".into()),
+                },
+            )
+            .unwrap();
+
+        let snap = store.load_dashboard_snapshot_anchored(date, date, true);
+        assert_eq!(snap.daemon_runtime, Some(rt));
+        assert_eq!(snap.day.active_secs, 3600);
+        assert_eq!(snap.day.focus_sessions.completed_rounds, 1);
+        assert_eq!(snap.day.focus_sessions.total_planned_secs, 1500);
+
+        // Purging Code.exe must NOT delete FocusSession records
+        purge_app(&store, "Code.exe").unwrap();
+        let remaining_anns = store.read_day_annotations(date).unwrap();
+        assert_eq!(extract_focus_sessions(&remaining_anns).completed_rounds, 1);
+
+        // 3. Offline activity creation & non-destructive edit_offline
+        store
+            .append_day_annotation(
+                date,
+                &DayAnnotation::OfflineActivity {
+                    v: 1,
+                    id: "off-1".into(),
+                    s: d0 + 50_400,
+                    e: d0 + 52_200,
+                    title: "Initial Standup".into(),
+                    category: Category::MediaMeeting,
+                    category_id: Some("media_meeting".into()),
+                    project: Some("daydial".into()),
+                    note: Some("old note".into()),
+                    created_at: d0 + 52_201,
+                },
+            )
+            .unwrap();
+
+        // Edit offline activity: move & extend span + update title/category/note
+        let edited = store
+            .edit_offline(
+                date,
+                d0 + 50_400,
+                d0 + 52_200,
+                DayAnnotation::OfflineActivity {
+                    v: 1,
+                    id: "off-1-v2".into(),
+                    s: d0 + 54_000,
+                    e: d0 + 56_700, // moved & extended to 45m
+                    title: "Updated Architecture Review".into(),
+                    category: Category::DesignWriting,
+                    category_id: Some("design_writing".into()),
+                    project: Some("daydial".into()),
+                    note: Some("updated note".into()),
+                    created_at: d0 + 56_800,
+                },
+            )
+            .unwrap();
+        assert!(edited);
+
+        // Editing the old moved-away span a second time returns Ok(false)
+        let edited_again = store
+            .edit_offline(
+                date,
+                d0 + 50_400,
+                d0 + 52_200,
+                DayAnnotation::OfflineActivity {
+                    v: 1,
+                    id: "off-1-v3".into(),
+                    s: d0 + 50_400,
+                    e: d0 + 52_200,
+                    title: "Stale".into(),
+                    category: Category::DesignWriting,
+                    category_id: None,
+                    project: None,
+                    note: None,
+                    created_at: d0 + 56_900,
+                },
+            )
+            .unwrap();
+        assert!(!edited_again);
+
+        let eff = store.read_day_segments_effective(date).unwrap();
+        let manual: Vec<_> = eff.iter().filter(|s| s.manual).collect();
+        assert_eq!(manual.len(), 1);
+        assert_eq!((manual[0].s, manual[0].e), (d0 + 54_000, d0 + 56_700));
+        assert_eq!(manual[0].title, "Updated Architecture Review");
+        assert_eq!(manual[0].duration_secs(), 2700);
+        assert_eq!(manual[0].cat, Some(Category::DesignWriting));
+        assert_eq!(manual[0].note.as_deref(), Some("updated note"));
+    }
+
+    #[test]
+    fn edit_offline_inherits_effective_note_when_none_and_clears_on_empty() {
+        let tmp = TempDirGuard::new("edit_offline_note");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let date = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let d0 = local_day_start_unix(date);
+        let offline = |id: &str, s: i64, e: i64, title: &str, note: Option<&str>| {
+            DayAnnotation::OfflineActivity {
+                v: 1,
+                id: id.into(),
+                s,
+                e,
+                title: title.into(),
+                category: Category::MediaMeeting,
+                category_id: Some("media_meeting".into()),
+                project: None,
+                note: note.map(Into::into),
+                created_at: e + 1,
+            }
+        };
+        let manual_note = |store: &DataStore| {
+            store
+                .read_day_segments_effective(date)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.manual)
+                .and_then(|s| s.note)
+        };
+
+        // 1. Original OfflineActivity.note survives an edit that sends `note: None`
+        store
+            .append_day_annotation(date, &offline("a", d0 + 36_000, d0 + 37_800, "Call", Some("agenda")))
+            .unwrap();
+        assert!(store
+            .edit_offline(date, d0 + 36_000, d0 + 37_800, offline("a2", d0 + 36_000, d0 + 38_700, "Call v2", None))
+            .unwrap());
+        assert_eq!(manual_note(&store).as_deref(), Some("agenda"));
+
+        // 2. A later SegmentOverride note on the span wins over the original note
+        store
+            .append_day_annotation(
+                date,
+                &DayAnnotation::SegmentOverride {
+                    v: 1,
+                    s: d0 + 36_000,
+                    e: d0 + 38_700,
+                    category: None,
+                    category_id: None,
+                    project: None,
+                    note: Some("follow-up decided".into()),
+                    updated_at: d0 + 38_800,
+                },
+            )
+            .unwrap();
+        assert!(store
+            .edit_offline(date, d0 + 36_000, d0 + 38_700, offline("a3", d0 + 39_600, d0 + 41_400, "Call v3", None))
+            .unwrap());
+        assert_eq!(manual_note(&store).as_deref(), Some("follow-up decided"));
+
+        // 3. Explicit `Some("")` clears the note
+        assert!(store
+            .edit_offline(date, d0 + 39_600, d0 + 41_400, offline("a4", d0 + 39_600, d0 + 41_400, "Call v4", Some("")))
+            .unwrap());
+        assert_eq!(manual_note(&store), None);
+
+        // 4. If a SegmentOverride explicitly cleared an earlier note (`Some("")`),
+        //    a subsequent edit with `note: None` must NOT resurrect the deleted note.
+        store
+            .append_day_annotation(date, &offline("b", d0 + 43_200, d0 + 45_000, "Review", Some("draft note")))
+            .unwrap();
+        store
+            .append_day_annotation(
+                date,
+                &DayAnnotation::SegmentOverride {
+                    v: 1,
+                    s: d0 + 43_200,
+                    e: d0 + 45_000,
+                    category: None,
+                    category_id: None,
+                    project: None,
+                    note: Some(String::new()),
+                    updated_at: d0 + 45_100,
+                },
+            )
+            .unwrap();
+        assert!(store
+            .edit_offline(date, d0 + 43_200, d0 + 45_000, offline("b2", d0 + 43_200, d0 + 45_900, "Review v2", None))
+            .unwrap());
+        let b2_note = store
+            .read_day_segments_effective(date)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.manual && s.title == "Review v2")
+            .and_then(|s| s.note);
+        assert_eq!(b2_note, None);
+    }
+
+    #[test]
+    fn project_dossier_purge_preview_recorded_apps_and_prev_deep_comparisons() {
+        let tmp = TempDirGuard::new("dossier_preview");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+
+        let t1 = local_day_start_unix(d1);
+        let t2 = local_day_start_unix(d2);
+        let t3 = local_day_start_unix(d3);
+
+        // Day 1: 30m deep on daydial (Code.exe) + 15m WeChat
+        store
+            .append_segments(&[
+                make_seg(t1 + 36_000, t1 + 37_800, "Code.exe", Some("daydial")),
+                make_seg(t1 + 40_000, t1 + 40_900, "WeChat.exe", None),
+            ])
+            .unwrap();
+        // Day 2: 40m deep on daydial (Code.exe)
+        store
+            .append_segments(&[make_seg(t2 + 36_000, t2 + 38_400, "Code.exe", Some("daydial"))])
+            .unwrap();
+        // Day 3: 50m deep on daydial (Code.exe + Terminal) + a project note
+        store
+            .append_segments(&[
+                make_seg(t3 + 36_000, t3 + 38_400, "Code.exe", Some("daydial")),
+                make_seg(t3 + 38_400, t3 + 39_000, "WindowsTerminal.exe", Some("daydial")),
+            ])
+            .unwrap();
+        store
+            .append_day_annotation(
+                d3,
+                &DayAnnotation::SegmentOverride {
+                    v: 1,
+                    s: t3 + 36_000,
+                    e: t3 + 38_400,
+                    category: None,
+                    category_id: None,
+                    project: None,
+                    note: Some("Shipped Wave 1 core ABI".into()),
+                    updated_at: t3 + 39_100,
+                },
+            )
+            .unwrap();
+
+        // Snapshot fills prev_day_deep_secs (2400s from d2)
+        let snap = store.load_dashboard_snapshot_anchored(d3, d3, true);
+        assert_eq!(snap.day.prev_day_deep_secs, Some(2400));
+        assert_eq!(snap.day.deep_focus_secs, 3000);
+
+        // Multi-day ProjectDossier over 7 days
+        let dossier = store.load_project_dossier("daydial", d3, 7, &engine, &cfg);
+        assert_eq!(dossier.project_name, "daydial");
+        assert_eq!(dossier.window_days, 7);
+        assert_eq!(dossier.daily_series.len(), 7);
+        assert_eq!(dossier.active_days, 3);
+        assert_eq!(dossier.total_secs, 1800 + 2400 + 3000);
+        assert_eq!(dossier.deep_secs, 1800 + 2400 + 3000);
+        assert_eq!(dossier.apps.len(), 2);
+        assert_eq!(dossier.apps[0].app_exe, "Code.exe");
+        assert_eq!(dossier.recent_notes.len(), 1);
+        assert_eq!(dossier.recent_notes[0].note, "Shipped Wave 1 core ABI");
+
+        // Purge previews are strictly read-only and accurate
+        let app_prev = preview_purge_app(&store, "WeChat.exe");
+        assert_eq!(app_prev.files, 1);
+        assert_eq!(app_prev.segments, 1);
+        assert_eq!(app_prev.total_secs, 900);
+
+        let ret_prev = preview_purge_before_date(&store, d2);
+        assert_eq!(ret_prev.files, 1);
+        assert_eq!(ret_prev.segments, 2);
+        assert_eq!(ret_prev.total_secs, 1800 + 900);
+        assert_eq!(preview_purge_before_days(&store, 0), PurgePreview::default());
+
+        // Recorded apps sorted descending
+        let apps = list_recorded_apps(&store, 10);
+        assert_eq!(apps[0].0, "Code.exe");
+        assert_eq!(apps[0].2, 1800 + 2400 + 2400);
+
+        // Effective range segments spans all 3 days
+        let range_segs = store.load_effective_range_segments(d1, d3);
+        assert_eq!(range_segs.len(), 5);
     }
 }

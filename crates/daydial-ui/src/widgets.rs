@@ -6,11 +6,13 @@ use std::f32::consts::PI;
 use std::time::Instant;
 
 use chrono::{Datelike, NaiveDate};
-use daydial_core::analytics::{build_focus_card_data_with_rules, period_date_range};
+use daydial_core::analytics::period_date_range;
 use daydial_core::model::{
     CapsuleDisplayMode, Category, DashboardSnapshot, DashboardTab, FocusCardData, FocusRole,
-    PeriodScope, ReportScope, ReportVerbosity, SearchHit, ThemeMode,
+    FocusTimerPhase, PeriodScope, ProjectDossier, PurgePreview, ReportScope, ReportVerbosity,
+    SearchHit, ThemeMode,
 };
+use daydial_core::privacy::Redactor;
 use daydial_core::rules::default_categories;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -21,6 +23,7 @@ use crate::d2d::{
     fill_circle, fill_rect, fill_round_rect, hit_rect, pop_clip, push_clip, rect_f, snap_half,
     stroke_circle, stroke_round_rect, with_solid_brush, D2DFactories, DashFonts, Fonts,
 };
+use crate::platform::FocusTimerIpcCmd;
 use crate::theme::{ColorF, Theme};
 
 // ============================================================================
@@ -100,6 +103,57 @@ pub fn fmt_date_nav_zh(date_str: &str, today_str: &str) -> String {
     format!("{md} · {}", fmt_weekday_zh(date_str))
 }
 
+/// Seconds -> `"MM:SS"` (or `"H:MM:SS"` when >= 60m) for live focus countdown display.
+pub fn fmt_countdown_mmss(secs: u32) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Computes live effective daemon focus-timer state `(phase, remaining_secs, total_secs, distractions)`.
+/// Returns `None` when no daemon runtime is active or the timer is `Idle`.
+pub fn active_daemon_timer(snapshot: &DashboardSnapshot) -> Option<(FocusTimerPhase, u32, u32, u32)> {
+    let rt = snapshot.daemon_runtime.as_ref()?;
+    if !rt.timer_phase.is_active() {
+        return None;
+    }
+    let remaining = match rt.timer_phase {
+        FocusTimerPhase::Focusing | FocusTimerPhase::Breaking => {
+            if let Some(ends_at) = rt.timer_ends_at_unix {
+                let now = chrono::Local::now().timestamp();
+                ends_at.saturating_sub(now).clamp(0, u32::MAX as i64) as u32
+            } else {
+                rt.timer_remaining_secs
+            }
+        }
+        FocusTimerPhase::Paused => rt.timer_remaining_secs,
+        FocusTimerPhase::FocusDone | FocusTimerPhase::Idle => 0,
+    };
+    Some((rt.timer_phase, remaining, rt.timer_total_secs, rt.timer_distractions))
+}
+
+/// Formats an inclusive custom range `[start, end]` concisely in Chinese.
+pub fn fmt_custom_range_zh(start_str: &str, end_str: &str, compact: bool) -> String {
+    let (Ok(s), Ok(e)) = (
+        NaiveDate::parse_from_str(start_str, "%Y-%m-%d"),
+        NaiveDate::parse_from_str(end_str, "%Y-%m-%d"),
+    ) else {
+        return format!("{start_str}–{end_str}");
+    };
+    if compact {
+        format!("{:02}/{:02}–{:02}/{:02}", s.month(), s.day(), e.month(), e.day())
+    } else if s.year() == e.year() && s.month() == e.month() {
+        format!("{}月{}日–{}日", s.month(), s.day(), e.day())
+    } else {
+        format!("{}月{}日–{}月{}日", s.month(), s.day(), e.month(), e.day())
+    }
+}
+
 /// Period-aware Date Navigator label (`Day` -> `"今日 · 12月1日"`, `Week` -> `"11月30日–12月1日"`
 /// or compact `"11/30–12/01"` at narrow widths, `Month` -> `"2026年12月"`).
 pub fn fmt_period_nav_zh(
@@ -148,19 +202,48 @@ pub const fn focus_grade_zh(score: u8) -> &'static str {
 }
 
 /// Builds a `FocusCardData` snapshot for View 4 preview & PNG/SVG export via `daydial-core`'s
-/// unified `build_focus_card_data_with_rules` (populating custom category swatches & applying
-/// zero-leak `Redactor` when `privacy_mode` is true).
+/// unified `build_focus_card_data_with_rules_in_lang` / `build_period_card_in_lang` (populating
+/// custom category swatches & applying `Redactor::for_export` for global `P` + sensitive locks).
 pub fn build_focus_card_data(
     snapshot: &DashboardSnapshot,
     scope: ReportScope,
     privacy_mode: bool,
 ) -> FocusCardData {
-    build_focus_card_data_with_rules(
+    let lang = snapshot.config.language;
+    match scope {
+        ReportScope::Custom => {
+            if let Some(period) = snapshot
+                .period_custom
+                .as_ref()
+                .or(snapshot.period_week.as_ref())
+            {
+                return daydial_core::analytics::build_period_card_in_lang(
+                    period,
+                    &snapshot.rules,
+                    privacy_mode,
+                    lang,
+                );
+            }
+        }
+        ReportScope::Weekly => {
+            if let Some(period) = &snapshot.period_week {
+                return daydial_core::analytics::build_period_card_in_lang(
+                    period,
+                    &snapshot.rules,
+                    privacy_mode,
+                    lang,
+                );
+            }
+        }
+        ReportScope::Daily => {}
+    }
+    daydial_core::analytics::build_focus_card_data_with_rules_in_lang(
         &snapshot.day,
         &snapshot.rhythm,
         &snapshot.rules,
         scope,
         privacy_mode,
+        lang,
     )
 }
 
@@ -211,6 +294,9 @@ pub enum InlineEditKind {
     Search,
     OfflineLog,
     SegmentNote,
+    ProjectEditorName,
+    ProjectEditorAliases,
+    ProjectQuickNew,
 }
 
 /// Active Floating Category Picker Popover state anchored to a clicked category pill.
@@ -219,6 +305,31 @@ pub struct CategoryPickerState {
     pub target: CategoryPickerTarget,
     pub anchor: D2D_RECT_F,
     pub current_cat_id: String,
+}
+
+/// Semantic target for the unified Floating Project Picker Popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectPickerTarget {
+    /// Non-destructive per-segment project override targeting `[start_unix, end_unix)` on `date`.
+    Segment {
+        date: String,
+        start_unix: i64,
+        end_unix: i64,
+    },
+    /// Project binding inside the Offline Activity create/edit modal.
+    OfflineLog,
+    /// Project binding inside the Rule Editor drawer.
+    RuleEditor,
+    /// Choose target project to merge `source` (and its aliases) into.
+    MergeSource(String),
+}
+
+/// Active Floating Project Picker Popover state anchored to a clicked project button.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectPickerState {
+    pub target: ProjectPickerTarget,
+    pub anchor: D2D_RECT_F,
+    pub current_project: String,
 }
 
 // ============================================================================
@@ -240,20 +351,19 @@ pub enum HitId {
     TogglePrivacy,
     ToggleTheme,
     ToggleSearch,
-    ExportQuick,
-    ExportMenuMarkdown,
-    ExportMenuPng,
-    ExportMenuSvg,
-    ExportMenuJson,
 
     // View 1: Today
-    KpiScoreCard,
     TimelineRangeToggle,
     TimelineCategoryFilter(Category),
     TimelineBlock(usize),
+    ScrubberShield,
+    ScrubberClose,
     TodayPopoverQuickCat,
     TodayPopoverSegmentCat,
+    TodayPopoverSegmentProject,
     TodayPopoverSegmentNote,
+    EditOffline,
+    UndoOffline,
     ToggleOfflineLog,
     AfkReturnLog,
     AfkReturnDismiss,
@@ -267,6 +377,15 @@ pub enum HitId {
     OfflineLogCancel,
     SegmentNoteSave,
     SegmentNoteCancel,
+    CustomRangePreset(u32),
+    CustomRangeStartDelta(i32),
+    CustomRangeEndDelta(i32),
+    ToggleFocusPopover,
+    FocusCustomMinsDelta(i32),
+    FocusTimerCmd(FocusTimerIpcCmd),
+    OpenProjectDossier(String),
+    DossierWindowDays(u32),
+    DossierClose,
     SearchDays(u32),
     SearchClose,
     SearchResultClick(usize),
@@ -279,7 +398,6 @@ pub enum HitId {
     EnableBrowserUiaPrompt,
     DismissBrowserUiaPrompt,
     EmptyJumpToday,
-    EmptySwitchDemo,
     EmptyToggleAutostart,
     EmptyOpenDemo,
 
@@ -288,19 +406,26 @@ pub enum HitId {
     HeatmapDay(String),
     SpotlightOpenDay(String),
     ChronoHour(u8),
-    WeeklyModeToggle(bool),
     WeeklyBar(usize),
 
-    // View 3: Projects & Rules + Custom Category Manager + Data Hygiene Settings
+    // View 3: Projects & Rules + Custom Category Manager + Preferences & Data Hygiene
     AddProject,
+    ProjectEdit(usize),
+    ProjectMergeStart(usize),
     ProjectCycleCat(usize),
     ProjectToggleSensitive(usize),
+    ProjectEditorFocus(u8),
+    ProjectEditorCycleCat,
+    ProjectEditorToggleSensitive,
+    ProjectEditorSave,
+    ProjectEditorCancel,
     ToggleBrowserUia,
     ToggleMediaAfkGuard,
     SetAfkTimeout(u32),
     SettingsDeepGoal(u32),
     SettingsToggleRecordTitles,
     SettingsRemoveIgnoredApp(String),
+    SettingsNextIgnored(usize),
     SettingsCardMode(SettingsCardMode),
     SettingsAdvancedMode(bool),
     SettingsToggleCapsuleVisible,
@@ -308,11 +433,23 @@ pub enum HitId {
     SettingsDistractionNudge(u32),
     SettingsStretchNudge(u32),
     SettingsToggleTempSurface,
-    StartFocusTimer(u32),
+    SettingsToggleAutostart,
+    SettingsRetentionDays(u32),
+    SettingsToggleHotkeys,
+    SettingsCycleHotkeyPrivacy,
+    SettingsCycleHotkeyFocus,
+    SettingsHotkeyFocusMins(u32),
+    OpenRetentionPurgePreview,
+    OpenAppPurgeModal,
+    PurgeSelectApp(usize),
+    PurgeConfirm,
+    PurgeClose,
+    BackupLocalData,
     OpenDataDir,
     OpenGithubRepo,
     OpenGithubIssues,
     RuleFilterCat(Option<Category>),
+    RuleFilterCatId(Option<String>),
     RuleFilterDistraction,
     ToggleRuleEditor,
     RuleEditorCycleCat,
@@ -339,12 +476,19 @@ pub enum HitId {
     CatPickerManage,
     CatPickerIgnoreApp,
 
+    // Unified Floating Project Picker Popover (top Z-layer)
+    ProjPickerSelect(String),
+    ProjPickerClear,
+    ProjPickerToggleNew,
+    ProjPickerConfirmNew,
+
     // View 4: Share & Reports
     ShareCardScope(ReportScope),
     ShareCardTheme(Option<ThemeMode>),
     ShareExportPng,
     ShareExportSvg,
     ShareExportJson,
+    ShareExportCsv,
     ReportScopeToggle(ReportScope),
     ReportVerbosityToggle(ReportVerbosity),
     CopyMarkdown,
@@ -386,6 +530,10 @@ impl HitRegistry {
     pub fn is_empty(&self) -> bool {
         self.regions.is_empty()
     }
+
+    pub fn has_hit(&self, pred: impl Fn(&HitId) -> bool) -> bool {
+        self.regions.iter().any(|r| pred(&r.id))
+    }
 }
 
 /// Interactive per-view state shared cleanly between `panel/mod.rs` and `panel/{today,rhythm,projects,share}.rs`.
@@ -397,18 +545,33 @@ pub struct PanelUiState {
     pub toast_is_privacy: bool,
     pub toast_until: Option<Instant>,
     pub copied_flash_until: Option<Instant>,
-    pub export_menu_open: bool,
 
     // Unified Floating Category Picker Popover
     pub cat_picker: Option<CategoryPickerState>,
     pub cat_picker_bounds: Option<D2D_RECT_F>,
+    pub cat_picker_scroll: f32,
+
+    // Unified Floating Project Picker Popover (Segment / Offline / Rule / Merge)
+    pub proj_picker: Option<ProjectPickerState>,
+    pub proj_picker_bounds: Option<D2D_RECT_F>,
+    pub proj_picker_scroll: f32,
+    pub proj_picker_new_mode: bool,
+    pub proj_picker_new_text: String,
+    pub proj_picker_new_edit_rect: Option<D2D_RECT_F>,
+
+    // Focus Sprint Launcher Popover (Hero quick custom-duration launcher)
+    pub focus_custom_mins: u32,
+    pub focus_popover_open: bool,
+    pub focus_popover_bounds: Option<D2D_RECT_F>,
 
     // Tray Popover state
     pub popover_show_projects: bool,
     pub popover_scroll: f32,
 
-    // View 1: Today (Day / Week / Month rollup + ribbon drag-to-measure)
+    // View 1: Today (Day / Week / Month / Custom rollup + ribbon drag-to-measure)
     pub period_scope: PeriodScope,
+    pub custom_range_start: Option<String>,
+    pub custom_range_end: Option<String>,
     pub timeline_24h: bool,
     pub timeline_cat_filter: Option<Category>,
     pub selected_project: Option<String>,
@@ -416,32 +579,44 @@ pub struct PanelUiState {
     pub browser_uia_tip_dismissed: bool,
     pub hovered_timeline_idx: Option<usize>,
     pub pinned_timeline_idx: Option<usize>,
+    pub pending_offline_undo: Option<(i64, i64)>,
+    pub pending_overlap: Option<(i64, i64)>,
     pub timeline_ribbon_rect: Option<D2D_RECT_F>,
     pub timeline_drag_anchor_x: Option<f32>,
     pub timeline_drag_cur_x: Option<f32>,
     pub timeline_dragging: bool,
-    pub hovered_kpi_score: bool,
     pub project_sort_deep: bool,
     pub app_sort_interrupts: bool,
     pub project_scroll: f32,
     pub app_scroll: f32,
 
+    // Single-Project Cross-Day Dossier Modal
+    pub dossier_open: bool,
+    pub dossier_project: String,
+    pub dossier_window_days: u32,
+    pub dossier_data: Option<ProjectDossier>,
+    pub dossier_scroll: f32,
+    pub dossier_card_bounds: Option<D2D_RECT_F>,
+
     // View 2: Rhythm
-    pub heatmap_metric: u8, // 0 = Deep Focus, 1 = Total Active, 2 = Focus Score
+    pub heatmap_metric: u8, // 0 = Deep Focus, 1 = Total Active
     pub hovered_heatmap_date: Option<String>,
     pub selected_heatmap_date: Option<String>,
-    pub weekly_show_score: bool,
     pub hovered_chrono_hour: Option<u8>,
     pub hovered_week_idx: Option<usize>,
 
-    // View 3: Projects, Rules & Category Manager
+    // View 3: Projects, Rules, Category Manager & Preferences
     pub settings_advanced_open: bool,
+    pub preferences_scroll: f32,
+    pub projects_split_x: f32,
+    pub ignored_offset: usize,
     pub projects_right_mode: ProjectsRightMode,
     pub settings_card_mode: SettingsCardMode,
     pub project_list_scroll: f32,
     pub rules_scroll: f32,
     pub categories_scroll: f32,
     pub rule_cat_filter: Option<Category>,
+    pub rule_cat_id_filter: Option<String>,
     pub rule_distraction_only: bool,
     pub rule_editor_open: bool,
     pub rule_editor_edit_id: Option<String>,
@@ -457,6 +632,29 @@ pub struct PanelUiState {
     pub cat_editor_id: Option<String>,
     pub cat_editor_color: String,
     pub cat_editor_role: FocusRole,
+
+    // Project Create / Edit Modal (View 3)
+    pub proj_editor_open: bool,
+    pub proj_editor_orig_name: Option<String>,
+    pub proj_editor_name: String,
+    pub proj_editor_aliases: String,
+    pub proj_editor_cat: Category,
+    pub proj_editor_cat_id: Option<String>,
+    pub proj_editor_sensitive: bool,
+    pub proj_editor_focus: u8, // 0 = name, 1 = aliases
+    pub proj_editor_name_rect: Option<D2D_RECT_F>,
+    pub proj_editor_aliases_rect: Option<D2D_RECT_F>,
+    pub proj_editor_card_bounds: Option<D2D_RECT_F>,
+
+    // Data Purge Preview & Confirm Modal (Preferences)
+    pub recorded_apps: Vec<(String, String, u32)>,
+    pub purge_modal_open: bool,
+    pub purge_modal_card_bounds: Option<D2D_RECT_F>,
+    pub purge_modal_scroll: f32,
+    pub purge_selected_app: Option<(String, String)>,
+    pub purge_retention_days: Option<u32>,
+    pub purge_preview: Option<PurgePreview>,
+    pub purge_confirmed_step: bool,
 
     // View 4: Share & Reports
     pub card_scope: ReportScope,
@@ -474,8 +672,9 @@ pub struct PanelUiState {
     pub search_edit_rect: Option<D2D_RECT_F>,
     pub search_card_bounds: Option<D2D_RECT_F>,
 
-    // Append-Only Offline Activity Log Sheet + Non-Intrusive AFK Return Banner
+    // Append-Only Offline Activity Log Sheet (Create & Edit) + Non-Intrusive AFK Return Banner
     pub offline_log_open: bool,
+    pub offline_log_edit_orig: Option<(i64, i64)>,
     pub offline_log_start_sod: u32,
     pub offline_log_end_sod: u32,
     pub offline_log_title: String,
@@ -505,12 +704,23 @@ impl Default for PanelUiState {
             toast_is_privacy: false,
             toast_until: None,
             copied_flash_until: None,
-            export_menu_open: false,
             cat_picker: None,
             cat_picker_bounds: None,
+            cat_picker_scroll: 0.0,
+            proj_picker: None,
+            proj_picker_bounds: None,
+            proj_picker_scroll: 0.0,
+            proj_picker_new_mode: false,
+            proj_picker_new_text: String::new(),
+            proj_picker_new_edit_rect: None,
+            focus_custom_mins: 25,
+            focus_popover_open: false,
+            focus_popover_bounds: None,
             popover_show_projects: false,
             popover_scroll: 0.0,
             period_scope: PeriodScope::Day,
+            custom_range_start: None,
+            custom_range_end: None,
             timeline_24h: false,
             timeline_cat_filter: None,
             selected_project: None,
@@ -518,28 +728,38 @@ impl Default for PanelUiState {
             browser_uia_tip_dismissed: false,
             hovered_timeline_idx: None,
             pinned_timeline_idx: None,
+            pending_offline_undo: None,
+            pending_overlap: None,
             timeline_ribbon_rect: None,
             timeline_drag_anchor_x: None,
             timeline_drag_cur_x: None,
             timeline_dragging: false,
-            hovered_kpi_score: false,
             project_sort_deep: false,
             app_sort_interrupts: false,
             project_scroll: 0.0,
             app_scroll: 0.0,
+            dossier_open: false,
+            dossier_project: String::new(),
+            dossier_window_days: 30,
+            dossier_data: None,
+            dossier_scroll: 0.0,
+            dossier_card_bounds: None,
             heatmap_metric: 0,
             hovered_heatmap_date: None,
             selected_heatmap_date: None,
-            weekly_show_score: false,
             hovered_chrono_hour: None,
             hovered_week_idx: None,
             settings_advanced_open: false,
+            preferences_scroll: 0.0,
+            projects_split_x: 400.0,
+            ignored_offset: 0,
             projects_right_mode: ProjectsRightMode::Rules,
             settings_card_mode: SettingsCardMode::Collector,
             project_list_scroll: 0.0,
             rules_scroll: 0.0,
             categories_scroll: 0.0,
             rule_cat_filter: None,
+            rule_cat_id_filter: None,
             rule_distraction_only: false,
             rule_editor_open: false,
             rule_editor_edit_id: None,
@@ -553,6 +773,25 @@ impl Default for PanelUiState {
             cat_editor_id: None,
             cat_editor_color: "teal".to_string(),
             cat_editor_role: FocusRole::Deep,
+            proj_editor_open: false,
+            proj_editor_orig_name: None,
+            proj_editor_name: String::new(),
+            proj_editor_aliases: String::new(),
+            proj_editor_cat: Category::Engineering,
+            proj_editor_cat_id: Some("engineering".to_string()),
+            proj_editor_sensitive: false,
+            proj_editor_focus: 0,
+            proj_editor_name_rect: None,
+            proj_editor_aliases_rect: None,
+            proj_editor_card_bounds: None,
+            recorded_apps: Vec::new(),
+            purge_modal_open: false,
+            purge_modal_card_bounds: None,
+            purge_modal_scroll: 0.0,
+            purge_selected_app: None,
+            purge_retention_days: None,
+            purge_preview: None,
+            purge_confirmed_step: false,
             card_scope: ReportScope::Daily,
             card_theme_override: None,
             report_scope: ReportScope::Daily,
@@ -566,6 +805,7 @@ impl Default for PanelUiState {
             search_edit_rect: None,
             search_card_bounds: None,
             offline_log_open: false,
+            offline_log_edit_orig: None,
             offline_log_start_sod: 14 * 3600,
             offline_log_end_sod: 14 * 3600 + 30 * 60,
             offline_log_title: String::new(),
@@ -601,9 +841,36 @@ impl PanelUiState {
     }
 
     /// Returns the topmost inline text editor and its target DIP rect (if open & laid out).
+    ///
+    /// Returns `None` while a floating Category/Project picker (non-create mode), focus launcher,
+    /// project dossier, or purge modal covers the underlying editor: a native Win32 child `EDIT`
+    /// is never clipped by `WS_CLIPCHILDREN` Direct2D popovers, so hiding it prevents punching a
+    /// hole through the popover or hijacking clicks meant for menu items.
     pub fn active_inline_edit(&self) -> Option<(InlineEditKind, D2D_RECT_F)> {
+        if self.proj_picker.is_some() && self.proj_picker_new_mode {
+            return self
+                .proj_picker_new_edit_rect
+                .map(|r| (InlineEditKind::ProjectQuickNew, r));
+        }
+        if self.cat_picker.is_some()
+            || self.proj_picker.is_some()
+            || self.focus_popover_open
+            || self.dossier_open
+            || self.purge_modal_open
+        {
+            return None;
+        }
         if self.search_open {
             return self.search_edit_rect.map(|r| (InlineEditKind::Search, r));
+        }
+        if self.proj_editor_open {
+            return if self.proj_editor_focus == 1 {
+                self.proj_editor_aliases_rect
+                    .map(|r| (InlineEditKind::ProjectEditorAliases, r))
+            } else {
+                self.proj_editor_name_rect
+                    .map(|r| (InlineEditKind::ProjectEditorName, r))
+            };
         }
         if self.offline_log_open {
             return self
@@ -630,8 +897,16 @@ impl PanelUiState {
 
     /// Reads the text buffer currently owned by the active native Win32 `EDIT` control.
     pub fn active_inline_text(&self) -> &str {
-        if self.search_open {
+        if self.proj_picker.is_some() && self.proj_picker_new_mode {
+            &self.proj_picker_new_text
+        } else if self.search_open {
             &self.search_query
+        } else if self.proj_editor_open {
+            if self.proj_editor_focus == 1 {
+                &self.proj_editor_aliases
+            } else {
+                &self.proj_editor_name
+            }
         } else if self.offline_log_open {
             &self.offline_log_title
         } else if self.seg_note_open {
@@ -643,9 +918,17 @@ impl PanelUiState {
 
     /// Updates the text buffer currently owned by the active native Win32 `EDIT` control.
     pub fn set_active_inline_text(&mut self, text: String) {
-        if self.search_open {
+        if self.proj_picker.is_some() && self.proj_picker_new_mode {
+            self.proj_picker_new_text = text;
+        } else if self.search_open {
             self.search_query = text;
             self.search_scroll = 0.0;
+        } else if self.proj_editor_open {
+            if self.proj_editor_focus == 1 {
+                self.proj_editor_aliases = text;
+            } else {
+                self.proj_editor_name = text;
+            }
         } else if self.offline_log_open {
             self.offline_log_title = text;
         } else if self.seg_note_open {
@@ -657,13 +940,30 @@ impl PanelUiState {
 
     /// True whenever any modal floating sheet/overlay is active above the underlying view.
     pub fn has_blocking_modal(&self) -> bool {
-        self.search_open || self.offline_log_open || self.seg_note_open
+        self.search_open
+            || self.offline_log_open
+            || self.seg_note_open
+            || self.dossier_open
+            || self.proj_editor_open
+            || self.purge_modal_open
     }
 
-    /// True whenever any inline/modal text editor wants the native Win32 `EDIT` control.
+    /// True whenever any inline/modal text editor actively owns the native Win32 `EDIT` control.
     pub fn active_text_editor_open(&self) -> bool {
+        if self.proj_picker.is_some() && self.proj_picker_new_mode {
+            return true;
+        }
+        if self.cat_picker.is_some()
+            || self.proj_picker.is_some()
+            || self.focus_popover_open
+            || self.dossier_open
+            || self.purge_modal_open
+        {
+            return false;
+        }
         self.rule_editor_open
             || self.cat_editor_open
+            || self.proj_editor_open
             || self.search_open
             || self.offline_log_open
             || self.seg_note_open
@@ -672,15 +972,64 @@ impl PanelUiState {
     pub fn close_cat_picker(&mut self) {
         self.cat_picker = None;
         self.cat_picker_bounds = None;
+        self.cat_picker_scroll = 0.0;
+    }
+
+    pub fn close_proj_picker(&mut self) {
+        self.proj_picker = None;
+        self.proj_picker_bounds = None;
+        self.proj_picker_scroll = 0.0;
+        self.proj_picker_new_mode = false;
+        self.proj_picker_new_text.clear();
+        self.proj_picker_new_edit_rect = None;
+    }
+
+    pub fn close_focus_popover(&mut self) {
+        self.focus_popover_open = false;
+        self.focus_popover_bounds = None;
+    }
+
+    pub fn close_dossier(&mut self) {
+        self.dossier_open = false;
+        self.dossier_project.clear();
+        self.dossier_data = None;
+        self.dossier_scroll = 0.0;
+        self.dossier_card_bounds = None;
+    }
+
+    pub fn close_proj_editor(&mut self) {
+        self.proj_editor_open = false;
+        self.proj_editor_orig_name = None;
+        self.proj_editor_name.clear();
+        self.proj_editor_aliases.clear();
+        self.proj_editor_focus = 0;
+        self.proj_editor_name_rect = None;
+        self.proj_editor_aliases_rect = None;
+        self.proj_editor_card_bounds = None;
+    }
+
+    pub fn close_purge_modal(&mut self) {
+        self.purge_modal_open = false;
+        self.purge_modal_card_bounds = None;
+        self.purge_modal_scroll = 0.0;
+        self.purge_selected_app = None;
+        self.purge_retention_days = None;
+        self.purge_preview = None;
+        self.purge_confirmed_step = false;
     }
 
     /// Closes and clears editors that may hold sensitive plaintext (segment notes, custom rule
-    /// patterns, category names, offline titles) while leaving the `Ctrl+F` search overlay intact
-    /// so it can be re-rendered in redacted Privacy Mode.
+    /// patterns, category names, project editors/pickers, dossier, offline titles) while leaving
+    /// the `Ctrl+F` search overlay intact so it can be re-rendered in redacted Privacy Mode.
     pub fn close_sensitive_editors(&mut self) {
+        self.search_query.clear();
+        self.search_hits.clear();
+        self.offline_log_project.clear();
+        self.offline_log_edit_orig = None;
         self.rule_editor_open = false;
         self.rule_editor_edit_id = None;
         self.rule_editor_pattern.clear();
+        self.rule_editor_project.clear();
         self.cat_editor_open = false;
         self.cat_editor_id = None;
         self.rule_editor_edit_rect = None;
@@ -693,6 +1042,11 @@ impl PanelUiState {
         self.seg_note_text.clear();
         self.seg_note_edit_rect = None;
         self.seg_note_card_bounds = None;
+        self.close_proj_picker();
+        self.close_proj_editor();
+        self.close_dossier();
+        self.close_purge_modal();
+        self.close_focus_popover();
     }
 
     pub fn close_inline_editors(&mut self) {
@@ -705,11 +1059,60 @@ impl PanelUiState {
         self.search_edit_rect = None;
         self.search_card_bounds = None;
         self.offline_log_open = false;
+        self.offline_log_edit_orig = None;
         self.offline_log_edit_rect = None;
         self.offline_log_card_bounds = None;
         self.seg_note_open = false;
         self.seg_note_edit_rect = None;
         self.seg_note_card_bounds = None;
+        self.close_proj_picker();
+        self.close_proj_editor();
+        self.close_dossier();
+        self.close_purge_modal();
+        self.close_focus_popover();
+    }
+
+    /// Closes exactly ONE topmost overlay layer (`Esc` semantics), preserving any unsaved form
+    /// underneath (e.g. pressing `Esc` inside the quick-new-project input only dismisses the
+    /// project picker and keeps the Offline Activity sheet's title/time edits intact).
+    pub fn peel_topmost_overlay(&mut self) -> bool {
+        if self.proj_picker.is_some() {
+            self.close_proj_picker();
+        } else if self.cat_picker.is_some() {
+            self.close_cat_picker();
+        } else if self.focus_popover_open {
+            self.close_focus_popover();
+        } else if self.search_open {
+            self.search_open = false;
+            self.search_edit_rect = None;
+            self.search_card_bounds = None;
+        } else if self.purge_modal_open {
+            self.close_purge_modal();
+        } else if self.proj_editor_open {
+            self.close_proj_editor();
+        } else if self.dossier_open {
+            self.close_dossier();
+        } else if self.seg_note_open {
+            self.seg_note_open = false;
+            self.seg_note_edit_rect = None;
+            self.seg_note_card_bounds = None;
+        } else if self.offline_log_open {
+            self.offline_log_open = false;
+            self.offline_log_edit_orig = None;
+            self.offline_log_edit_rect = None;
+            self.offline_log_card_bounds = None;
+        } else if self.cat_editor_open {
+            self.cat_editor_open = false;
+            self.cat_editor_id = None;
+            self.rule_editor_edit_rect = None;
+        } else if self.rule_editor_open {
+            self.rule_editor_open = false;
+            self.rule_editor_edit_id = None;
+            self.rule_editor_edit_rect = None;
+        } else {
+            return false;
+        }
+        true
     }
 
     pub fn clear_timeline_drag(&mut self) {
@@ -1319,8 +1722,12 @@ pub fn draw_category_picker_popover(
     let max_rows = (((max_pop_h - pad_t - div_h - foot_h - ignore_h - pad_b) / row_h).floor() as usize)
         .max(1)
         .min(cats.len());
-    let visible_cats = &cats[..max_rows];
-    let pop_h = pad_t + visible_cats.len() as f32 * row_h + div_h + foot_h + ignore_h + pad_b;
+    let list_h = max_rows as f32 * row_h;
+    let content_h = cats.len() as f32 * row_h;
+    let max_scroll = (content_h - list_h).max(0.0);
+    ui.cat_picker_scroll = ui.cat_picker_scroll.clamp(0.0, max_scroll);
+    let has_scroll = content_h > list_h + 1.0;
+    let pop_h = pad_t + list_h + div_h + foot_h + ignore_h + pad_b;
 
     // Auto-flip X (left-aligned to anchor, flip right-aligned near right edge)
     let raw_x = if picker.anchor.left + pop_w <= window_w - 12.0 {
@@ -1359,12 +1766,24 @@ pub fn draw_category_picker_popover(
     fill_round_rect(rt, pop_r, 8.0, theme.tooltip_bg);
     stroke_round_rect(rt, pop_r, 8.0, theme.border, 1.0);
 
-    // Category rows
-    let mut ry = py + pad_t;
-    for cat in visible_cats {
-        let rr = rect_f(px + 5.0, ry, pop_w - 10.0, row_h);
+    // Scrollable category rows viewport (zero silent truncation!)
+    let list_vp = rect_f(px + 3.0, py + pad_t, pop_w - 6.0, list_h);
+    let sb_pad = if has_scroll { 7.0 } else { 0.0 };
+    let row_w = (pop_w - 10.0 - sb_pad).max(120.0);
+    let mouse_in_vp = ui
+        .mouse_dip
+        .map(|(mx, my)| hit_rect(&list_vp, mx, my))
+        .unwrap_or(false);
+
+    push_clip(rt, list_vp);
+    for (idx, cat) in cats.iter().enumerate() {
+        let ry = list_vp.top + idx as f32 * row_h - ui.cat_picker_scroll;
+        if ry + row_h <= list_vp.top + 0.5 || ry >= list_vp.bottom - 0.5 {
+            continue;
+        }
+        let rr = rect_f(px + 5.0, ry, row_w, row_h);
         let is_active = cat.id.eq_ignore_ascii_case(&picker.current_cat_id);
-        let is_hov = ui.is_hovered(&rr);
+        let is_hov = mouse_in_vp && ui.is_hovered(&rr);
 
         if is_hov {
             fill_round_rect(rt, rr, 5.0, theme.hover);
@@ -1421,9 +1840,30 @@ pub fn draw_category_picker_popover(
             },
         );
 
-        hits.push(rr, HitId::CatPickerSelect(cat.id.clone()));
-        ry += row_h;
+        let hit_r = D2D_RECT_F {
+            left: rr.left,
+            top: rr.top.max(list_vp.top),
+            right: rr.right,
+            bottom: rr.bottom.min(list_vp.bottom),
+        };
+        if hit_r.bottom > hit_r.top + 4.0 {
+            hits.push(hit_r, HitId::CatPickerSelect(cat.id.clone()));
+        }
     }
+    pop_clip(rt);
+
+    if has_scroll {
+        draw_scrollbar(
+            rt,
+            rect_f(px + pop_w - 8.0, list_vp.top + 2.0, 4.0, (list_h - 4.0).max(20.0)),
+            content_h,
+            list_h,
+            ui.cat_picker_scroll,
+            theme,
+        );
+    }
+
+    let ry = list_vp.bottom;
 
     // Hairline divider
     let div_y = ry + 4.0;
@@ -1461,6 +1901,302 @@ pub fn draw_category_picker_popover(
             if ign_hov { theme.danger } else { theme.muted },
         );
         hits.push(ign_r, HitId::CatPickerIgnoreApp);
+    }
+}
+
+// ============================================================================
+// Unified Floating Project Picker Popover (Segment / Offline / Rule / Merge)
+// ============================================================================
+
+/// Collects a deterministic, deduplicated list of known projects from today's activity,
+/// weekly rollup, `rules.projects`, and `rules.project_aliases`.
+pub fn collect_known_project_names(snapshot: &DashboardSnapshot) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let t = raw.trim();
+        if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    };
+    for p in &snapshot.day.projects {
+        push(&p.name);
+    }
+    if let Some(wk) = &snapshot.period_week {
+        for p in &wk.projects {
+            push(&p.name);
+        }
+    }
+    for p in &snapshot.rules.projects {
+        push(&p.name);
+    }
+    for k in snapshot.rules.project_aliases.keys() {
+        push(k);
+    }
+    out
+}
+
+/// Renders the Swiss T3/T4 Floating Project Picker Popover anchored cleanly to `ui.proj_picker`,
+/// supporting scrolling, inline "+ 新建项目" creation, explicit clear, and project merge target selection.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_project_picker_popover(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    window_w: f32,
+    window_h: f32,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let Some(picker) = ui.proj_picker.clone() else {
+        ui.proj_picker_bounds = None;
+        ui.proj_picker_new_edit_rect = None;
+        return;
+    };
+
+    let is_merge = matches!(picker.target, ProjectPickerTarget::MergeSource(_));
+    let merge_src = match &picker.target {
+        ProjectPickerTarget::MergeSource(s) => Some(s.as_str()),
+        _ => None,
+    };
+
+    let mut projects = collect_known_project_names(snapshot);
+    if let Some(src) = merge_src {
+        projects.retain(|p| !p.eq_ignore_ascii_case(src));
+    }
+
+    let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
+    if privacy_mode {
+        let names: Vec<&str> = projects.iter().map(String::as_str).collect();
+        redactor.seed_projects(names);
+    }
+
+    let pop_w = 236.0_f32.min((window_w - 24.0).max(180.0));
+    let row_h = 27.0_f32;
+    let pad_t = 6.0_f32;
+    let hdr_h = if is_merge { 24.0_f32 } else { 0.0 };
+    let div_h = if is_merge { 0.0 } else { 9.0_f32 };
+    let new_h = if is_merge {
+        0.0
+    } else if ui.proj_picker_new_mode {
+        34.0_f32
+    } else {
+        26.0_f32
+    };
+    let clear_h = if is_merge { 0.0 } else { 26.0_f32 };
+    let pad_b = 6.0_f32;
+
+    let max_pop_h = (window_h - 68.0).max(160.0);
+    let max_list_h = (max_pop_h - pad_t - hdr_h - div_h - new_h - clear_h - pad_b).max(row_h);
+    let row_count = projects.len().max(1);
+    let max_rows = ((max_list_h / row_h).floor() as usize).clamp(1, 7).min(row_count);
+    let list_h = max_rows as f32 * row_h;
+    let content_h = projects.len() as f32 * row_h;
+    let max_scroll = (content_h - list_h).max(0.0);
+    ui.proj_picker_scroll = ui.proj_picker_scroll.clamp(0.0, max_scroll);
+    let has_scroll = content_h > list_h + 1.0;
+
+    let pop_h = pad_t + hdr_h + list_h + div_h + new_h + clear_h + pad_b;
+
+    let raw_x = if picker.anchor.left + pop_w <= window_w - 12.0 {
+        picker.anchor.left
+    } else {
+        picker.anchor.right - pop_w
+    };
+    let px = raw_x.clamp(12.0, (window_w - pop_w - 12.0).max(12.0));
+
+    let raw_y = if picker.anchor.bottom + 4.0 + pop_h <= window_h - 12.0 {
+        picker.anchor.bottom + 4.0
+    } else {
+        picker.anchor.top - 4.0 - pop_h
+    };
+    let py = raw_y.clamp(52.0, (window_h - pop_h - 12.0).max(52.0));
+
+    let pop_r = rect_f(px, py, pop_w, pop_h);
+    ui.proj_picker_bounds = Some(pop_r);
+
+    // Elevation shadow + opaque card body
+    fill_round_rect(
+        rt,
+        rect_f(px + 2.0, py + 5.0, pop_w, pop_h),
+        8.0,
+        ColorF::rgba(0, 0, 0, 0.28 * theme.shadow_alpha),
+    );
+    fill_round_rect(rt, pop_r, 8.0, theme.surface);
+    fill_round_rect(rt, pop_r, 8.0, theme.tooltip_bg);
+    stroke_round_rect(rt, pop_r, 8.0, theme.border, 1.0);
+
+    let mut cur_y = py + pad_t;
+    if let Some(src) = merge_src {
+        let hdr_txt = format!("合并「{}」到：", redactor.project(src));
+        draw_text(
+            rt,
+            &hdr_txt,
+            &fonts.ui_micro,
+            rect_f(px + 10.0, cur_y, pop_w - 20.0, 20.0),
+            theme.muted,
+        );
+        draw_h_divider(rt, px + 8.0, px + pop_w - 8.0, cur_y + hdr_h - 2.0, theme.grid);
+        cur_y += hdr_h;
+    }
+
+    let list_vp = rect_f(px + 3.0, cur_y, pop_w - 6.0, list_h);
+    let sb_pad = if has_scroll { 7.0 } else { 0.0 };
+    let row_w = (pop_w - 10.0 - sb_pad).max(120.0);
+    let mouse_in_vp = ui
+        .mouse_dip
+        .map(|(mx, my)| hit_rect(&list_vp, mx, my))
+        .unwrap_or(false);
+
+    if projects.is_empty() {
+        draw_text(
+            rt,
+            if is_merge {
+                "暂无其他可合并的目标项目"
+            } else {
+                "暂无已有项目，可下方新建"
+            },
+            &fonts.ui_micro_center,
+            list_vp,
+            theme.muted,
+        );
+    } else {
+        push_clip(rt, list_vp);
+        for (idx, proj) in projects.iter().enumerate() {
+            let ry = list_vp.top + idx as f32 * row_h - ui.proj_picker_scroll;
+            if ry + row_h <= list_vp.top + 0.5 || ry >= list_vp.bottom - 0.5 {
+                continue;
+            }
+            let rr = rect_f(px + 5.0, ry, row_w, row_h);
+            let is_active = !is_merge
+                && !picker.current_project.trim().is_empty()
+                && proj.eq_ignore_ascii_case(picker.current_project.trim());
+            let is_hov = mouse_in_vp && ui.is_hovered(&rr);
+            if is_hov {
+                fill_round_rect(rt, rr, 5.0, theme.hover);
+            } else if is_active {
+                fill_round_rect(rt, rr, 5.0, theme.accent_soft);
+            }
+
+            let disp = redactor.project(proj);
+            let mut right_edge = rr.right - 6.0;
+            if is_active {
+                draw_checkmark(
+                    factories,
+                    rt,
+                    right_edge - 6.0,
+                    ry + row_h * 0.5,
+                    theme.accent,
+                );
+                right_edge -= 17.0;
+            }
+            draw_text(
+                rt,
+                &disp,
+                &fonts.ui_small,
+                rect_f(rr.left + 8.0, ry, (right_edge - rr.left - 12.0).max(60.0), row_h),
+                if is_active || is_hov {
+                    theme.text
+                } else {
+                    theme.sub
+                },
+            );
+
+            let hit_r = D2D_RECT_F {
+                left: rr.left,
+                top: rr.top.max(list_vp.top),
+                right: rr.right,
+                bottom: rr.bottom.min(list_vp.bottom),
+            };
+            if hit_r.bottom > hit_r.top + 4.0 {
+                hits.push(hit_r, HitId::ProjPickerSelect(proj.clone()));
+            }
+        }
+        pop_clip(rt);
+
+        if has_scroll {
+            draw_scrollbar(
+                rt,
+                rect_f(px + pop_w - 8.0, list_vp.top + 2.0, 4.0, (list_h - 4.0).max(20.0)),
+                content_h,
+                list_h,
+                ui.proj_picker_scroll,
+                theme,
+            );
+        }
+    }
+
+    if !is_merge {
+        let mut fy = list_vp.bottom;
+        draw_h_divider(rt, px + 8.0, px + pop_w - 8.0, fy + 4.0, theme.grid);
+        fy += div_h;
+
+        if ui.proj_picker_new_mode {
+            let ok_w = 44.0;
+            let ok_r = rect_f(px + pop_w - 6.0 - ok_w, fy + 4.0, ok_w, 26.0);
+            let in_r = rect_f(px + 6.0, fy + 4.0, (ok_r.left - 5.0 - (px + 6.0)).max(90.0), 26.0);
+            draw_inset_well(rt, in_r, 5.0, theme);
+            stroke_round_rect(rt, in_r, 5.0, theme.accent.with_alpha(0.6), 1.0);
+            let edit_r = rect_f(in_r.left + 6.0, in_r.top + 3.0, (in_r.right - in_r.left - 12.0).max(50.0), 20.0);
+            ui.proj_picker_new_edit_rect = if privacy_mode { None } else { Some(edit_r) };
+            let txt = if ui.proj_picker_new_text.is_empty() {
+                "输入新项目名…"
+            } else {
+                ui.proj_picker_new_text.as_str()
+            };
+            draw_text(
+                rt,
+                txt,
+                &fonts.ui_small,
+                edit_r,
+                if ui.proj_picker_new_text.is_empty() {
+                    theme.muted
+                } else {
+                    theme.text
+                },
+            );
+            draw_primary_button(rt, fonts, theme, ok_r, "确定", ui.is_hovered(&ok_r));
+            hits.push(ok_r, HitId::ProjPickerConfirmNew);
+        } else {
+            ui.proj_picker_new_edit_rect = None;
+            let new_r = rect_f(px + 5.0, fy, pop_w - 10.0, new_h);
+            let new_hov = ui.is_hovered(&new_r);
+            if new_hov {
+                fill_round_rect(rt, new_r, 5.0, theme.accent_soft);
+            }
+            draw_text(
+                rt,
+                "+ 新建并归属项目…",
+                &fonts.ui_small,
+                rect_f(new_r.left + 8.0, fy, new_r.right - new_r.left - 12.0, new_h),
+                theme.accent,
+            );
+            hits.push(new_r, HitId::ProjPickerToggleNew);
+        }
+        fy += new_h;
+
+        let clr_r = rect_f(px + 5.0, fy, pop_w - 10.0, clear_h);
+        let clr_hov = ui.is_hovered(&clr_r);
+        if clr_hov {
+            fill_round_rect(rt, clr_r, 5.0, theme.danger_soft);
+        }
+        let clr_lbl = match picker.target {
+            ProjectPickerTarget::Segment { .. } => "清除此段项目归属",
+            ProjectPickerTarget::RuleEditor => "自动提取（不指定）",
+            _ => "不关联项目",
+        };
+        draw_text(
+            rt,
+            clr_lbl,
+            &fonts.ui_small,
+            rect_f(clr_r.left + 8.0, fy, clr_r.right - clr_r.left - 12.0, clear_h),
+            if clr_hov { theme.danger } else { theme.muted },
+        );
+        hits.push(clr_r, HitId::ProjPickerClear);
+    } else {
+        ui.proj_picker_new_edit_rect = None;
     }
 }
 
@@ -1870,6 +2606,7 @@ pub fn draw_share_focus_card_dash(
         theme.text,
     );
 
+    let show_sensitive_badge = !card.privacy_mode && card.sensitive_redacted_count > 0;
     let right_end = x + w - pad;
     let date_r = if card.privacy_mode {
         let badge_w = 56.0;
@@ -1882,6 +2619,25 @@ pub fn draw_share_focus_card_dash(
             theme.amber_soft,
             theme.amber_text,
             Some(theme.amber.with_alpha(0.6)),
+        );
+        rect_f(
+            x + pad + 104.0,
+            top_y,
+            right_end - badge_w - 8.0 - (x + pad + 104.0),
+            18.0,
+        )
+    } else if show_sensitive_badge {
+        let badge_txt = format!("已匿名 {} 项", card.sensitive_redacted_count);
+        let badge_w = 72.0;
+        let badge_r = rect_f(right_end - badge_w, top_y + 1.0, badge_w, 17.0);
+        draw_pill_badge(
+            rt,
+            fonts,
+            badge_r,
+            &badge_txt,
+            theme.amber_soft,
+            theme.amber_text,
+            Some(theme.amber.with_alpha(0.55)),
         );
         rect_f(
             x + pad + 104.0,
@@ -2004,67 +2760,107 @@ pub fn draw_share_focus_card_dash(
         theme.sub,
     );
 
-    // 4. Mini Precision Timeline Ribbon (08:00–22:00 window)
+    // 4. Activity ribbon for the actual day or calendar period.
     let rib_y = y + 132.0;
     let rib_h = 24.0;
     let rib_r = rect_f(x + pad, rib_y, cw, rib_h);
     fill_round_rect(rt, rib_r, 5.0, theme.surface_subtle);
     stroke_round_rect(rt, rib_r, 5.0, theme.border, 0.8);
 
-    let win_start = 8.0 * 3600.0;
-    let win_span = 14.0 * 3600.0; // 08:00..22:00
-    draw_dashed_line(
-        factories,
-        rt,
-        rib_r.left + 4.0,
-        rib_y + rib_h * 0.5,
-        rib_r.right - 4.0,
-        rib_y + rib_h * 0.5,
-        theme.muted.with_alpha(0.28),
-        0.9,
-    );
+    let (start_h, end_h) = card.hour_window();
+    let win_start = start_h as f32 * 3600.0;
+    let win_span = (end_h - start_h) as f32 * 3600.0;
+    let bars = card.activity_columns();
 
-    for blk in &card.timeline_blocks {
-        if blk.category.is_idle() || blk.state.is_away() {
-            continue;
+    // Draw AFK dashed baseline ONLY for Daily timeline (never behind semi-transparent period bars).
+    if bars.is_empty() {
+        draw_dashed_line(
+            factories,
+            rt,
+            rib_r.left + 4.0,
+            rib_y + rib_h * 0.5,
+            rib_r.right - 4.0,
+            rib_y + rib_h * 0.5,
+            theme.muted.with_alpha(0.28),
+            0.9,
+        );
+
+        for blk in &card.timeline_blocks {
+            if blk.category.is_idle() || blk.state.is_away() {
+                continue;
+            }
+            let s = (blk.start_sod as f32 - win_start) / win_span;
+            let e = (blk.end_sod as f32 - win_start) / win_span;
+            if e <= 0.0 || s >= 1.0 {
+                continue;
+            }
+            let bx0 = rib_r.left + 3.0 + s.clamp(0.0, 1.0) * (cw - 6.0);
+            let bx1 = rib_r.left + 3.0 + e.clamp(0.0, 1.0) * (cw - 6.0);
+            let bw = (bx1 - bx0).max(1.8);
+            let br = rect_f(bx0, rib_y + 3.0, bw, rib_h - 6.0);
+            let col = card_resolved_color(theme, card, blk.category, blk.category_id.as_deref());
+            if blk.state.is_passive_or_meeting() {
+                draw_hatched_round_rect(rt, br, 2.0, col, theme.passive_hatch_color(), 5.0);
+            } else {
+                fill_round_rect(rt, br, 2.0, col);
+            }
+            if blk.is_deep_focus {
+                fill_rect(rt, rect_f(bx0, rib_y + 3.0, bw, 2.0), theme.accent);
+            }
         }
-        let s = (blk.start_sod as f32 - win_start) / win_span;
-        let e = (blk.end_sod as f32 - win_start) / win_span;
-        if e <= 0.0 || s >= 1.0 {
-            continue;
-        }
-        let bx0 = rib_r.left + 3.0 + s.clamp(0.0, 1.0) * (cw - 6.0);
-        let bx1 = rib_r.left + 3.0 + e.clamp(0.0, 1.0) * (cw - 6.0);
-        let bw = (bx1 - bx0).max(1.8);
-        let br = rect_f(bx0, rib_y + 3.0, bw, rib_h - 6.0);
-        let col = card_resolved_color(theme, card, blk.category, blk.category_id.as_deref());
-        if blk.state.is_passive_or_meeting() {
-            draw_hatched_round_rect(rt, br, 2.0, col, theme.passive_hatch_color(), 5.0);
-        } else {
-            fill_round_rect(rt, br, 2.0, col);
-        }
-        if blk.is_deep_focus {
-            fill_rect(rt, rect_f(bx0, rib_y + 3.0, bw, 2.0), theme.accent);
+
+        // Mini overhead emerald halo lines for deep blocks
+        for db in &card.deep_blocks {
+            let s = (db.start_sod as f32 - win_start) / win_span;
+            let e = (db.end_sod as f32 - win_start) / win_span;
+            if e <= 0.0 || s >= 1.0 {
+                continue;
+            }
+            let bx0 = rib_r.left + 3.0 + s.clamp(0.0, 1.0) * (cw - 6.0);
+            let bx1 = rib_r.left + 3.0 + e.clamp(0.0, 1.0) * (cw - 6.0);
+            if bx1 - bx0 >= 6.0 {
+                draw_line(rt, bx0, rib_y - 3.5, bx1, rib_y - 3.5, theme.accent, 1.4);
+            }
         }
     }
 
-    // Mini overhead emerald halo lines for deep blocks
-    for db in &card.deep_blocks {
-        let s = (db.start_sod as f32 - win_start) / win_span;
-        let e = (db.end_sod as f32 - win_start) / win_span;
-        if e <= 0.0 || s >= 1.0 {
-            continue;
-        }
-        let bx0 = rib_r.left + 3.0 + s.clamp(0.0, 1.0) * (cw - 6.0);
-        let bx1 = rib_r.left + 3.0 + e.clamp(0.0, 1.0) * (cw - 6.0);
-        if bx1 - bx0 >= 6.0 {
-            draw_line(rt, bx0, rib_y - 3.5, bx1, rib_y - 3.5, theme.accent, 1.4);
-        }
-    }
-
-    // Compact hour ticks below ribbon (flush left margin at 08:00, uniform 9.5 DIP size, clamped inside ribbon)
     let tick_y = rib_y + rib_h + 3.0;
-    for hr in [8u32, 12, 16, 20] {
+    if !bars.is_empty() {
+        // Subtle mid-height reference rule behind opaque-blended columns (never cuts through fill!)
+        draw_dashed_line(
+            factories,
+            rt,
+            rib_r.left + 4.0,
+            rib_y + rib_h * 0.5,
+            rib_r.right - 4.0,
+            rib_y + rib_h * 0.5,
+            theme.grid.with_alpha(0.65),
+            0.8,
+        );
+        let peak = bars.iter().map(|b| b.1).max().unwrap_or(0).max(1) as f32;
+        let step = (cw - 6.0) / bars.len().max(1) as f32;
+        // Cap short-period column width cleanly so 2-day weeks never turn into wide blocks
+        let col_w = (step * 0.62).clamp(4.0, 28.0);
+        let active_bar_col = theme.muted.with_alpha(0.55).over(theme.surface_subtle);
+        for (i, (date, active, deep)) in bars.iter().enumerate() {
+            let mid = rib_r.left + 3.0 + (i as f32 + 0.5) * step;
+            let bx = (mid - col_w * 0.5).floor();
+            if *active > 0 {
+                let h = ((rib_h - 5.0) * *active as f32 / peak).max(2.0);
+                fill_round_rect(rt, rect_f(bx, rib_r.bottom - 2.0 - h, col_w, h), 2.0, active_bar_col);
+            }
+            if *deep > 0 {
+                let h = ((rib_h - 5.0) * *deep as f32 / peak).max(2.0);
+                fill_round_rect(rt, rect_f(bx, rib_r.bottom - 2.0 - h, col_w, h), 2.0, theme.accent);
+            }
+            if i % bars.len().div_ceil(7) == 0 {
+                draw_text(rt, date, &fonts.mono_small_center, rect_f(mid - 18.0, tick_y, 36.0, 12.0), theme.muted);
+            }
+        }
+    }
+
+    let spacing = (end_h - start_h).div_ceil(5) as usize;
+    for hr in (start_h..=end_h).step_by(spacing).filter(|_| bars.is_empty()) {
         let f = ((hr as f32 * 3600.0) - win_start) / win_span;
         let tx = rib_r.left + f * cw;
         let label = format!("{hr:02}:00");
@@ -2072,7 +2868,7 @@ pub fn draw_share_focus_card_dash(
             .measure_text_width(&label, &fonts.mono_small_center)
             .max(26.0)
             + 2.0;
-        let lx = if hr == 8 {
+        let lx = if hr == start_h {
             rib_r.left
         } else {
             (tx - tw * 0.5).clamp(rib_r.left, (rib_r.right - tw).max(rib_r.left))
@@ -2086,16 +2882,26 @@ pub fn draw_share_focus_card_dash(
         );
     }
 
-    // 5. Top 3 Projects Horizontal Bars (respecting live custom category colors!)
+    // 5. Top 3 Projects Horizontal Bars (respecting live custom category colors + defensive redaction!)
     let proj_y = y + 178.0;
-    let max_secs = card
-        .top_projects
+    let safe_projects: Vec<(String, Category, u32, u8)> = if card.privacy_mode && !card.redacted {
+        let mut redactor =
+            daydial_core::privacy::Redactor::new(true, daydial_core::model::LanguageMode::Auto);
+        card.top_projects
+            .iter()
+            .take(3)
+            .map(|(name, cat, secs, pct)| (redactor.project(name), *cat, *secs, *pct))
+            .collect()
+    } else {
+        card.top_projects.iter().take(3).cloned().collect()
+    };
+    let max_secs = safe_projects
         .iter()
         .map(|(_, _, s, _)| *s)
         .max()
         .unwrap_or(1)
         .max(1);
-    for (idx, (name, cat, secs, pct)) in card.top_projects.iter().take(3).enumerate() {
+    for (idx, (name, cat, secs, pct)) in safe_projects.iter().enumerate() {
         let ry = proj_y + idx as f32 * 26.0;
         let cat_id = card
             .top_project_category_ids
@@ -2131,7 +2937,7 @@ pub fn draw_share_focus_card_dash(
     // 6. Minimalist Factual Colophon Footer (zero marketing copy, twin to `card_svg.rs`)
     let foot_y = y + h - 30.0;
     draw_h_divider(rt, x + pad, x + w - pad, foot_y, theme.grid);
-    let foot_dot = if card.privacy_mode {
+    let foot_dot = if card.privacy_mode || show_sensitive_badge {
         theme.amber
     } else {
         theme.accent
@@ -2158,4 +2964,109 @@ pub fn draw_share_focus_card_dash(
         rect_f(x + w - pad - repo_w, foot_y + 6.0, repo_w, 16.0),
         theme.muted,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daydial_core::demo::{build_demo_range_summary, build_demo_snapshot, default_demo_date};
+    use daydial_core::model::DaemonRuntimeState;
+
+    #[test]
+    fn countdown_formatter_and_custom_range_label_behave_cleanly() {
+        assert_eq!(fmt_countdown_mmss(0), "00:00");
+        assert_eq!(fmt_countdown_mmss(125), "02:05");
+        assert_eq!(fmt_countdown_mmss(3665), "1:01:05");
+        assert_eq!(
+            fmt_custom_range_zh("2026-11-18", "2026-12-01", false),
+            "11月18日–12月1日"
+        );
+        assert_eq!(
+            fmt_custom_range_zh("2026-11-18", "2026-12-01", true),
+            "11/18–12/01"
+        );
+        assert_eq!(
+            fmt_custom_range_zh("2026-12-01", "2026-12-07", false),
+            "12月1日–7日"
+        );
+    }
+
+    #[test]
+    fn build_focus_card_data_supports_custom_scope_and_sensitive_redaction_count() {
+        let anchor = default_demo_date();
+        let mut snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        let start = anchor - chrono::Duration::days(13);
+        snap.period_custom = Some(build_demo_range_summary(start, anchor, &snap.rules));
+
+        // Even with global privacy OFF, demo has a sensitive project ("Q4-架构设计") which must be masked!
+        let card = build_focus_card_data(&snap, ReportScope::Daily, false);
+        assert!(!card.privacy_mode);
+        assert!(card.sensitive_redacted_count >= 1);
+        assert!(
+            !card.top_projects.iter().any(|(n, _, _, _)| n.contains("Q4-架构设计")),
+            "sensitive project must be masked in FocusCardData even when global P is OFF"
+        );
+
+        let custom_card = build_focus_card_data(&snap, ReportScope::Custom, false);
+        assert_eq!(custom_card.scope, ReportScope::Custom);
+        assert!(!custom_card.period_bars.is_empty());
+    }
+
+    #[test]
+    fn active_daemon_timer_handles_paused_and_idle_states() {
+        let mut snap = DashboardSnapshot::default();
+        assert!(active_daemon_timer(&snap).is_none());
+
+        snap.daemon_runtime = Some(DaemonRuntimeState {
+            timer_phase: FocusTimerPhase::Paused,
+            timer_remaining_secs: 780,
+            timer_total_secs: 1500,
+            timer_distractions: 2,
+            ..DaemonRuntimeState::default()
+        });
+        assert_eq!(
+            active_daemon_timer(&snap),
+            Some((FocusTimerPhase::Paused, 780, 1500, 2))
+        );
+    }
+
+    #[test]
+    fn active_inline_edit_hides_under_pickers_and_peels_one_layer_at_a_time() {
+        let r = rect_f(20.0, 20.0, 200.0, 24.0);
+        let mut ui = PanelUiState::default();
+        ui.offline_log_open = true;
+        ui.offline_log_title = "架构评审讨论".into();
+        ui.offline_log_edit_rect = Some(r);
+
+        assert_eq!(ui.active_inline_edit(), Some((InlineEditKind::OfflineLog, r)));
+        assert!(ui.active_text_editor_open());
+
+        // Opening ProjectPicker (non-create mode) or CategoryPicker hides underlying native EDIT
+        ui.proj_picker = Some(ProjectPickerState {
+            target: ProjectPickerTarget::OfflineLog,
+            anchor: r,
+            current_project: String::new(),
+        });
+        assert!(ui.active_inline_edit().is_none());
+        assert!(!ui.active_text_editor_open());
+
+        // Entering quick-new mode inside ProjectPicker mounts ProjectQuickNew EDIT
+        ui.proj_picker_new_mode = true;
+        ui.proj_picker_new_edit_rect = Some(r);
+        assert_eq!(ui.active_inline_edit(), Some((InlineEditKind::ProjectQuickNew, r)));
+        assert!(ui.active_text_editor_open());
+
+        // Peeling topmost overlay on Esc closes ONLY ProjectPicker and restores OfflineLog form intact!
+        assert!(ui.peel_topmost_overlay());
+        assert!(ui.proj_picker.is_none());
+        assert!(ui.offline_log_open);
+        assert_eq!(ui.offline_log_title, "架构评审讨论");
+        assert_eq!(ui.active_inline_edit(), Some((InlineEditKind::OfflineLog, r)));
+        assert!(ui.active_text_editor_open());
+
+        // Next Esc closes OfflineLog
+        assert!(ui.peel_topmost_overlay());
+        assert!(!ui.offline_log_open);
+        assert!(!ui.active_text_editor_open());
+    }
 }

@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use crate::analytics::{deep_ratio_pct, format_hhmm};
 use crate::model::{Category, FocusCardData, LanguageMode, ReportScope, ThemeMode};
-use crate::privacy::{is_redacted_project_alias, Redactor};
+use crate::privacy::Redactor;
 use crate::report::{format_duration, format_duration_badge};
 
 struct CardPalette {
@@ -132,20 +132,13 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
         &PALETTE_OBSIDIAN
     };
 
-    // Defensive zero-leak enforcement if caller set `privacy_mode = true` on raw data
-    let safe_projects: Vec<(String, Category, u32, u8)> = if card.privacy_mode {
+    // Defensive zero-leak enforcement if caller set `privacy_mode = true` on unredacted data
+    let safe_projects: Vec<(String, Category, u32, u8)> = if card.privacy_mode && !card.redacted {
         let mut redactor = Redactor::new(true, LanguageMode::Auto);
         card.top_projects
             .iter()
             .take(3)
-            .map(|(name, cat, secs, pct)| {
-                let clean = if is_redacted_project_alias(name) {
-                    name.clone()
-                } else {
-                    redactor.project(name)
-                };
-                (clean, *cat, *secs, *pct)
-            })
+            .map(|(name, cat, secs, pct)| (redactor.project(name), *cat, *secs, *pct))
             .collect()
     } else {
         card.top_projects.iter().take(3).cloned().collect()
@@ -200,6 +193,8 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
 
     let scope_tag = match card.scope {
         ReportScope::Daily => "DAILY",
+        ReportScope::Custom => "RANGE",
+        ReportScope::Weekly if card.is_custom_range => "RANGE",
         ReportScope::Weekly => "WEEKLY",
     };
     let _ = write!(
@@ -217,7 +212,14 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
         scope = scope_tag,
     );
 
-    let date_x = if card.privacy_mode { 564 } else { 678 };
+    let show_sensitive_badge = !card.privacy_mode && card.sensitive_redacted_count > 0;
+    let date_x = if card.privacy_mode {
+        564
+    } else if show_sensitive_badge {
+        526
+    } else {
+        678
+    };
     let _ = writeln!(
         svg,
         r#"  <text x="{date_x}" y="52.5" fill="{sub}" font-family="{mono}" font-size="12" font-weight="500" text-anchor="end">{date}</text>"#,
@@ -237,6 +239,20 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
             amber = p.amber,
             amber_text = p.amber_text,
             ui = ui_font,
+        );
+    } else if show_sensitive_badge {
+        let badge_txt = format!("已匿名 {} 个敏感项目", card.sensitive_redacted_count);
+        let _ = write!(
+            svg,
+            r#"  <rect x="536" y="36" width="144" height="24" rx="12" fill="{amber_soft}" stroke="{amber}" stroke-width="1"/>
+  <circle cx="549" cy="48" r="3" fill="{amber}"/>
+  <text x="613" y="52" fill="{amber_text}" font-family="{ui}" font-size="10" font-weight="600" text-anchor="middle">{badge}</text>
+"#,
+            amber_soft = p.amber_soft,
+            amber = p.amber,
+            amber_text = p.amber_text,
+            ui = ui_font,
+            badge = escape_xml(&badge_txt),
         );
     }
 
@@ -437,7 +453,11 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
     // ------------------------------------------------------------------------
     // Clean Swiss Colophon Footer (factual, zero marketing copy)
     // ------------------------------------------------------------------------
-    let footer_dot = if card.privacy_mode { p.amber } else { p.accent };
+    let footer_dot = if card.privacy_mode || show_sensitive_badge {
+        p.amber
+    } else {
+        p.accent
+    };
     let footer_left = format!(
         "DAYDIAL · 深度 {deep_str} · 切换 {} 次",
         card.context_switches
@@ -456,16 +476,21 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
         fleft = escape_xml(&footer_left),
     );
     let footer_right = if card.privacy_mode {
-        "已脱敏 · GitHub · Yanagi42/daydial"
+        "已脱敏 · GitHub · Yanagi42/daydial".to_string()
+    } else if show_sensitive_badge {
+        format!(
+            "已匿名 {} 个敏感项目 · GitHub · Yanagi42/daydial",
+            card.sensitive_redacted_count
+        )
     } else {
-        "GitHub · Yanagi42/daydial"
+        "GitHub · Yanagi42/daydial".to_string()
     };
     let _ = writeln!(
         svg,
         r#"  <text x="680" y="445" fill="{muted}" font-family="{mono}" font-size="10.5" text-anchor="end">{fright}</text>"#,
         muted = p.muted,
         mono = mono_font,
-        fright = footer_right,
+        fright = escape_xml(&footer_right),
     );
     svg.push_str("</svg>\n");
 
@@ -522,32 +547,41 @@ fn draw_timeline_ribbon(
     let ry = 216.0_f64;
     let rh = 34.0_f64;
 
-    // Determine smart hour window covering all non-away activity
-    let (mut min_sod, mut max_sod) = (8 * 3600u32, 20 * 3600u32);
-    let mut has_active = false;
-    for tb in &card.timeline_blocks {
-        if tb.state.is_away() || tb.category.is_idle() {
-            continue;
+    if !card.period_bars.is_empty() {
+        let bars = card.activity_columns();
+        let peak = bars.iter().map(|b| b.1).max().unwrap_or(0).max(1) as f64;
+        let step = rw / bars.len() as f64;
+        // Draw dashed reference gridline behind bars so it never cuts across bar fills
+        let mid_y = ry + rh * 0.5;
+        let base_y = ry + rh;
+        let _ = writeln!(
+            svg,
+            r#"  <line x1="{rx:.1}" y1="{mid_y:.1}" x2="{x2:.1}" y2="{mid_y:.1}" stroke="{grid}" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="{rx:.1}" y1="{base_y:.1}" x2="{x2:.1}" y2="{base_y:.1}" stroke="{border}" stroke-width="1"/>"#,
+            x2 = rx + rw,
+            grid = p.grid,
+            border = p.border,
+        );
+        for (i, (date, active, deep)) in bars.iter().enumerate() {
+            let mid = rx + (i as f64 + 0.5) * step;
+            let width = (step * 0.78).clamp(3.0, 44.0);
+            let left = mid - width * 0.5;
+            for (value, color) in [(*active, p.grid), (*deep, p.accent)] {
+                if value == 0 {
+                    continue;
+                }
+                let h = (rh * value as f64 / peak).max(2.0);
+                let y = ry + rh - h;
+                let _ = writeln!(svg, r#"  <rect x="{left:.1}" y="{y:.1}" width="{width:.1}" height="{h:.1}" rx="2" fill="{color}"/>"#);
+            }
+            if i % bars.len().div_ceil(8) == 0 {
+                let _ = writeln!(svg, r#"  <text x="{mid:.1}" y="266" fill="{}" font-family="{mono_font}" font-size="10" text-anchor="middle">{}</text>"#, p.muted, escape_xml(date));
+            }
         }
-        if !has_active {
-            min_sod = tb.start_sod;
-            max_sod = tb.end_sod;
-            has_active = true;
-        } else {
-            min_sod = min_sod.min(tb.start_sod);
-            max_sod = max_sod.max(tb.end_sod);
-        }
+        return;
     }
-    let start_h = if has_active {
-        (min_sod / 3600).min(8)
-    } else {
-        8
-    };
-    let end_h = if has_active {
-        ((max_sod + 3599) / 3600).clamp(start_h + 6, 24).max(19)
-    } else {
-        20
-    };
+
+    let (start_h, end_h) = card.hour_window();
     let win_start = (start_h * 3600) as f64;
     let win_span = ((end_h - start_h).max(1) * 3600) as f64;
 
@@ -652,7 +686,7 @@ fn draw_timeline_ribbon(
     }
     let _ = writeln!(svg, "  </g>");
 
-    if !has_active {
+    if !card.timeline_blocks.iter().any(|b| !b.state.is_away() && !b.category.is_idle()) {
         let _ = writeln!(
             svg,
             r#"  <text x="360" y="237" fill="{muted}" font-family="{ui}" font-size="11" text-anchor="middle">当日暂无时间轴记录</text>"#,
@@ -731,6 +765,10 @@ mod tests {
             focus_score: 86,
             context_switches: 28,
             privacy_mode,
+            sensitive_redacted_count: 0,
+            redacted: false,
+            period_bars: Vec::new(),
+            is_custom_range: false,
             timeline_blocks: vec![
                 TimelineBlock {
                     start_sod: 9 * 3600 + 42 * 60,
@@ -860,6 +898,10 @@ mod tests {
             focus_score: 0,
             context_switches: 0,
             privacy_mode: false,
+            sensitive_redacted_count: 0,
+            redacted: false,
+            period_bars: Vec::new(),
+            is_custom_range: false,
             timeline_blocks: Vec::new(),
             deep_blocks: Vec::new(),
             top_projects: Vec::new(),
@@ -895,5 +937,46 @@ mod tests {
         let svg_dark = render_focus_card_svg(&card, ThemeMode::Obsidian);
         assert!(svg_dark.contains("#4BB6B8")); // teal dark
         assert!(svg_dark.contains("#7B8EDB")); // indigo dark
+    }
+
+    #[test]
+    fn svg_card_renders_custom_range_bars_capped_width_behind_gridline_and_sensitive_badge() {
+        let mut card = sample_card(false);
+        card.scope = ReportScope::Custom;
+        card.is_custom_range = true;
+        card.sensitive_redacted_count = 2;
+        card.top_projects = vec![
+            ("项目 A".into(), Category::Engineering, 12_000, 50),
+            ("open-tool".into(), Category::DesignWriting, 6_000, 25),
+        ];
+        card.period_bars = vec![
+            crate::model::PeriodBar {
+                date: "2026-12-11".into(),
+                label: "12/11".into(),
+                active_secs: 7200,
+                deep_secs: 5400,
+                distraction_secs: 300,
+                is_today: false,
+            },
+            crate::model::PeriodBar {
+                date: "2026-12-12".into(),
+                label: "12/12".into(),
+                active_secs: 10_800,
+                deep_secs: 7200,
+                distraction_secs: 600,
+                is_today: true,
+            },
+        ];
+
+        let svg = render_focus_card_svg(&card, ThemeMode::Paper);
+        assert!(svg.contains(">RANGE<"));
+        assert!(svg.contains("已匿名 2 个敏感项目"));
+        assert!(!svg.contains("已脱敏 · P"));
+        // Short 2-day bar width must be capped at 44.0 (not 249.6)
+        assert!(svg.contains(r#"width="44.0""#));
+        // Dashed midline emitted before bar rects so it sits behind bar fills
+        let dash_pos = svg.find(r#"stroke-dasharray="3 3""#).expect("dashed midline");
+        let bar_pos = svg.find(r#"width="44.0""#).expect("capped bar");
+        assert!(dash_pos < bar_pos, "dashed midline must be drawn before bars");
     }
 }

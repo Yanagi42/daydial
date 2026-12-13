@@ -7,6 +7,7 @@ use std::process::{Child, Command};
 
 use chrono::NaiveDate;
 use daydial_core::model::{DashboardTab, ThemeMode};
+pub use daydial_ui::platform::FocusTimerIpcCmd;
 use daydial_ui::platform::{to_wide_null, SingleInstanceGuard};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
@@ -41,6 +42,7 @@ pub const WM_APP_COLLECTOR_EVENT: u32 = WM_APP + 9;
 pub const WM_APP_SHUTDOWN: u32 = WM_APP + 10;
 pub const WM_APP_FOCUS_TIMER: u32 = WM_APP + 11;
 pub const WM_APP_OPEN_OFFLINE_LOG: u32 = WM_APP + 12;
+pub const WM_APP_DATA_PURGED: u32 = WM_APP + 13;
 
 /// Arguments forwarded from daemon when spawning the on-demand `--panel` subprocess.
 #[derive(Debug, Clone, Default)]
@@ -131,6 +133,10 @@ pub fn notify_daemon_rules_changed() -> bool {
     post_to_class(CLASS_CAPSULE, WM_APP_SYNC_RULES, 0, 0)
 }
 
+pub fn notify_daemon_data_purged() -> bool {
+    post_to_class(CLASS_CAPSULE, WM_APP_DATA_PURGED, 0, 0)
+}
+
 pub fn notify_daemon_panel_state(open: bool) -> bool {
     post_to_class(CLASS_CAPSULE, WM_APP_PANEL_STATE, usize::from(open), 0)
 }
@@ -139,15 +145,26 @@ pub fn request_daemon_flush_live() -> bool {
     post_to_class(CLASS_CAPSULE, WM_APP_FLUSH_LIVE, 0, 0)
 }
 
+/// Sends a structured focus/break countdown command (`StartFocus`, `StartBreak`, `TogglePause`,
+/// `ExtendFocus`, `Stop`) to the resident daemon over `WM_APP_FOCUS_TIMER`.
+pub fn send_daemon_focus_timer_cmd(cmd: FocusTimerIpcCmd) -> bool {
+    let (wparam, lparam) = cmd.encode();
+    post_to_class(CLASS_CAPSULE, WM_APP_FOCUS_TIMER, wparam, lparam)
+}
+
 /// Starts (`mins > 0`) or stops (`mins == 0`) the daemon's on-demand focus/break countdown.
 /// `is_break == false` starts a focus sprint; `is_break == true` starts a break countdown.
+/// Delegates to `send_daemon_focus_timer_cmd` for full backward compatibility.
+#[allow(dead_code)]
 pub fn send_daemon_focus_timer(mins: u32, is_break: bool) -> bool {
-    post_to_class(
-        CLASS_CAPSULE,
-        WM_APP_FOCUS_TIMER,
-        mins as usize,
-        isize::from(is_break),
-    )
+    let cmd = if mins == 0 {
+        FocusTimerIpcCmd::Stop
+    } else if is_break {
+        FocusTimerIpcCmd::StartBreak(mins)
+    } else {
+        FocusTimerIpcCmd::StartFocus(mins)
+    };
+    send_daemon_focus_timer_cmd(cmd)
 }
 
 pub fn notify_panel_data_updated() -> bool {
@@ -311,5 +328,22 @@ mod tests {
         let g2 = acquire_isolated_guard(&suffix).expect("re-acquire succeeds after drop");
         drop(g2);
         let _ = is_panel_running();
+    }
+
+    #[test]
+    fn focus_timer_ipc_cmd_wire_protocol_matches_contract() {
+        assert_eq!(FocusTimerIpcCmd::StartFocus(45).encode(), (45, 0));
+        assert_eq!(FocusTimerIpcCmd::StartBreak(10).encode(), (10, 1));
+        assert_eq!(FocusTimerIpcCmd::TogglePause.encode(), (0, 2));
+        assert_eq!(FocusTimerIpcCmd::ExtendFocus(5).encode(), (5, 3));
+        assert_eq!(FocusTimerIpcCmd::Stop.encode(), (0, 4));
+
+        assert_eq!(FocusTimerIpcCmd::decode(25, 0), Some(FocusTimerIpcCmd::StartFocus(25)));
+        assert_eq!(FocusTimerIpcCmd::decode(5, 1), Some(FocusTimerIpcCmd::StartBreak(5)));
+        assert_eq!(FocusTimerIpcCmd::decode(0, 2), Some(FocusTimerIpcCmd::TogglePause));
+        assert_eq!(FocusTimerIpcCmd::decode(5, 3), Some(FocusTimerIpcCmd::ExtendFocus(5)));
+        assert_eq!(FocusTimerIpcCmd::decode(0, 4), Some(FocusTimerIpcCmd::Stop));
+        assert_eq!(FocusTimerIpcCmd::decode(0, 0), Some(FocusTimerIpcCmd::Stop));
+        assert_eq!(FocusTimerIpcCmd::decode(0, 1), Some(FocusTimerIpcCmd::Stop));
     }
 }

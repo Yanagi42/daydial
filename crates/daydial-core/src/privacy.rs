@@ -5,11 +5,11 @@
 //! completely hides window titles / file paths / hints, and preserves all focus timing,
 //! categories, Focus Quality Scores, deep-focus windows, and 20-week heatmaps.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::model::{
     ActivitySegment, CapsuleStatus, Category, DashboardSnapshot, DaySummary, FocusCardData,
-    LanguageMode, LiveCapsuleState, PeriodSummary, RhythmSummary,
+    LanguageMode, LiveCapsuleState, PeriodSummary, ProjectDossier, RhythmSummary, RulesConfig,
 };
 
 /// Convenience alias for `Redactor`.
@@ -22,11 +22,12 @@ const ENGLISH_PHONETIC: [&str; 24] = [
 ];
 
 /// Safe well-known desktop tool/app names that carry zero private project or URL information.
-const SAFE_TOOL_SOURCES: [&str; 32] = [
+const SAFE_TOOL_SOURCES: [&str; 33] = [
     "vs code",
     "cursor",
     "windsurf",
     "zed",
+    "antigravity",
     "visual studio",
     "intellij idea",
     "rustrover",
@@ -63,6 +64,12 @@ pub struct Redactor {
     lang: LanguageMode,
     project_map: HashMap<String, String>,
     domain_map: HashMap<String, String>,
+    /// Lowercased canonical names and aliases of projects marked `sensitive == true`.
+    sensitive_projects: HashSet<String>,
+    /// Lowercased alias/name -> lowercased canonical sensitive key so aliases map identically.
+    sensitive_alias_to_canon: HashMap<String, String>,
+    /// Distinct lowercased canonical names of projects marked `sensitive == true`.
+    sensitive_canonicals: HashSet<String>,
 }
 
 impl Redactor {
@@ -72,6 +79,58 @@ impl Redactor {
             lang,
             project_map: HashMap::new(),
             domain_map: HashMap::new(),
+            sensitive_projects: HashSet::new(),
+            sensitive_alias_to_canon: HashMap::new(),
+            sensitive_canonicals: HashSet::new(),
+        }
+    }
+
+    /// Build an export redactor that enforces both global Privacy Mode (`global_privacy`)
+    /// and per-project Sensitive Project Locks (`ProjectMeta.sensitive == true` + aliases).
+    pub fn for_export(global_privacy: bool, lang: LanguageMode, rules: &RulesConfig) -> Self {
+        let mut r = Self::new(global_privacy, lang);
+        r.merge_sensitive_from_rules(rules);
+        r
+    }
+
+    /// Merge all `sensitive == true` projects (and their aliases) from `rules` into this redactor.
+    pub fn merge_sensitive_from_rules(&mut self, rules: &RulesConfig) {
+        for meta in &rules.projects {
+            if !meta.sensitive {
+                continue;
+            }
+            let canon = meta.name.trim();
+            if canon.is_empty() {
+                continue;
+            }
+            let canon_lower = canon.to_lowercase();
+            self.sensitive_canonicals.insert(canon_lower.clone());
+            self.sensitive_projects.insert(canon_lower.clone());
+            self.sensitive_alias_to_canon
+                .insert(canon_lower.clone(), canon_lower.clone());
+
+            for alias in &meta.aliases {
+                let a = alias.trim();
+                if !a.is_empty() {
+                    let al = a.to_lowercase();
+                    self.sensitive_projects.insert(al.clone());
+                    self.sensitive_alias_to_canon
+                        .insert(al, canon_lower.clone());
+                }
+            }
+            for (map_canon, aliases) in &rules.project_aliases {
+                if map_canon.trim().eq_ignore_ascii_case(canon) {
+                    for alias in aliases {
+                        let a = alias.trim();
+                        if !a.is_empty() {
+                            let al = a.to_lowercase();
+                            self.sensitive_projects.insert(al.clone());
+                            self.sensitive_alias_to_canon
+                                .insert(al, canon_lower.clone());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -79,37 +138,86 @@ impl Redactor {
         self.enabled
     }
 
+    /// True if either global Privacy Mode (`P`) is active OR at least one sensitive project
+    /// lock is registered on this redactor.
+    pub fn has_active_redaction(&self) -> bool {
+        self.enabled || !self.sensitive_projects.is_empty()
+    }
+
+    /// Number of distinct `sensitive == true` projects registered on this redactor.
+    pub fn sensitive_count(&self) -> usize {
+        self.sensitive_canonicals.len()
+    }
+
+    /// True when project `raw` will be anonymized (either global Privacy Mode is ON
+    /// or `raw` matches a configured `sensitive == true` project or one of its aliases).
+    pub fn is_project_redacted(&self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.enabled || self.is_sensitive_project(trimmed)
+    }
+
+    #[inline]
+    fn is_sensitive_project(&self, raw: &str) -> bool {
+        if self.sensitive_projects.is_empty() {
+            return false;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.sensitive_projects.contains(&trimmed.to_lowercase())
+    }
+
+    fn canonical_sensitive_key(&self, raw: &str) -> Option<String> {
+        if self.sensitive_projects.is_empty() {
+            return None;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_lowercase();
+        if let Some(canon) = self.sensitive_alias_to_canon.get(&lower) {
+            Some(canon.clone())
+        } else if self.sensitive_projects.contains(&lower) {
+            Some(lower)
+        } else {
+            None
+        }
+    }
+
     pub fn language(&self) -> LanguageMode {
         self.lang
     }
 
     /// Pre-seed project names in a canonical order (e.g., descending duration)
-    /// so the #1 project always maps to `项目 A` / `Project Alpha` across all surfaces.
+    /// so the #1 redacted project always maps to `项目 A` / `Project Alpha` across all surfaces.
     pub fn seed_projects<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
-        if !self.enabled {
+        if !self.has_active_redaction() {
             return;
         }
         for name in names {
             let trimmed = name.trim();
-            if !trimmed.is_empty() && !is_redacted_project_alias(trimmed) {
-                let _ = self.project(trimmed);
+            if !trimmed.is_empty() && (self.enabled || self.is_sensitive_project(trimmed)) {
+                let _ = self.force_project(trimmed);
             }
         }
     }
 
-    /// Deterministically map a real project name to a clean alias.
-    pub fn project(&mut self, raw: &str) -> String {
-        if !self.enabled {
-            return raw.to_string();
-        }
+    fn force_project(&mut self, raw: &str) -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return String::new();
         }
-        if is_redacted_project_alias(trimmed) {
-            return trimmed.to_string();
-        }
-        let key = trimmed.to_lowercase();
+        let lower = trimmed.to_lowercase();
+        let key = self
+            .sensitive_alias_to_canon
+            .get(&lower)
+            .cloned()
+            .unwrap_or(lower);
         if let Some(existing) = self.project_map.get(&key) {
             return existing.clone();
         }
@@ -130,17 +238,10 @@ impl Redactor {
         alias
     }
 
-    /// Deterministically map a domain/site name to `site-01`, `site-02`, ...
-    pub fn domain(&mut self, raw: &str) -> String {
-        if !self.enabled {
-            return raw.to_string();
-        }
+    fn force_domain(&mut self, raw: &str) -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return String::new();
-        }
-        if is_redacted_domain_alias(trimmed) {
-            return trimmed.to_string();
         }
         let key = trimmed.to_lowercase();
         if let Some(existing) = self.domain_map.get(&key) {
@@ -152,15 +253,76 @@ impl Redactor {
         alias
     }
 
+    fn force_title(&self, category: Category) -> String {
+        match self.lang {
+            LanguageMode::En => format!("{} Session", category.label_en()),
+            LanguageMode::Auto | LanguageMode::Zh => format!("{}（已脱敏）", category.label_zh()),
+        }
+    }
+
+    fn force_note(&self, raw: &str) -> String {
+        if raw.trim().is_empty() {
+            return String::new();
+        }
+        match self.lang {
+            LanguageMode::En => "[redacted note]".to_string(),
+            LanguageMode::Auto | LanguageMode::Zh => "已脱敏备注".to_string(),
+        }
+    }
+
+    fn force_app_display_name(&mut self, raw: &str, domain: Option<&str>) -> String {
+        if let Some((left, right)) = raw.split_once(" · ") {
+            let masked_site = match domain.filter(|d| !d.trim().is_empty()) {
+                Some(d) => self.force_domain(d),
+                None => self.force_domain(right),
+            };
+            return format!("{} · {}", left.trim(), masked_site);
+        }
+        if looks_like_path_or_url(raw) {
+            return match self.lang {
+                LanguageMode::En => "Browser".to_string(),
+                LanguageMode::Auto | LanguageMode::Zh => "浏览器".to_string(),
+            };
+        }
+        if let Some(dom) = domain.filter(|d| !d.trim().is_empty()) {
+            if raw.to_lowercase().contains(&dom.to_lowercase()) {
+                return self.force_domain(dom);
+            }
+        }
+        raw.to_string()
+    }
+
+    fn force_source_chip(&mut self, raw: &str) -> String {
+        let lower = raw.trim().to_lowercase();
+        if SAFE_TOOL_SOURCES.iter().any(|s| *s == lower) {
+            return raw.trim().to_string();
+        }
+        self.force_domain(raw)
+    }
+
+    /// Deterministically map a real project name to a clean alias when global Privacy Mode
+    /// is enabled or when `raw` matches a locked sensitive project (or its alias).
+    pub fn project(&mut self, raw: &str) -> String {
+        if !self.is_project_redacted(raw) {
+            return raw.to_string();
+        }
+        self.force_project(raw)
+    }
+
+    /// Deterministically map a domain/site name to `site-01`, `site-02`, ...
+    pub fn domain(&mut self, raw: &str) -> String {
+        if !self.enabled {
+            return raw.to_string();
+        }
+        self.force_domain(raw)
+    }
+
     /// Mask any window title to a category-only label (zero original characters survive).
     pub fn title(&self, raw: &str, category: Category) -> String {
         if !self.enabled {
             return raw.to_string();
         }
-        match self.lang {
-            LanguageMode::En => format!("{} Session", category.label_en()),
-            LanguageMode::Auto | LanguageMode::Zh => format!("{}（已脱敏）", category.label_zh()),
-        }
+        self.force_title(category)
     }
 
     /// Completely hide inline file/window/PR hints in Privacy Mode.
@@ -176,13 +338,7 @@ impl Redactor {
         if !self.enabled {
             return raw.to_string();
         }
-        if raw.trim().is_empty() {
-            return String::new();
-        }
-        match self.lang {
-            LanguageMode::En => "[redacted note]".to_string(),
-            LanguageMode::Auto | LanguageMode::Zh => "已脱敏备注".to_string(),
-        }
+        self.force_note(raw)
     }
 
     /// Redact local filesystem paths / usernames.
@@ -190,7 +346,10 @@ impl Redactor {
         if !self.enabled {
             return raw.to_string();
         }
-        "~/.local/DayDial".to_string()
+        match self.lang {
+            LanguageMode::En => "[path hidden]".to_string(),
+            _ => "[路径已隐藏]".to_string(),
+        }
     }
 
     /// Scrub an app display name so browser site suffixes (`"Edge · GitHub"`, `"Chrome · internal.corp"`)
@@ -199,25 +358,7 @@ impl Redactor {
         if !self.enabled {
             return raw.to_string();
         }
-        if let Some((left, right)) = raw.split_once(" · ") {
-            let masked_site = match domain.filter(|d| !d.trim().is_empty()) {
-                Some(d) => self.domain(d),
-                None => self.domain(right),
-            };
-            return format!("{} · {}", left.trim(), masked_site);
-        }
-        if looks_like_path_or_url(raw) {
-            return match self.lang {
-                LanguageMode::En => "Browser".to_string(),
-                LanguageMode::Auto | LanguageMode::Zh => "浏览器".to_string(),
-            };
-        }
-        if let Some(dom) = domain.filter(|d| !d.trim().is_empty()) {
-            if raw.to_lowercase().contains(&dom.to_lowercase()) {
-                return self.domain(dom);
-            }
-        }
-        raw.to_string()
+        self.force_app_display_name(raw, domain)
     }
 
     /// Scrub a project cross-app source chip (keeps desktop tool names like `VS Code` / `终端`,
@@ -226,39 +367,117 @@ impl Redactor {
         if !self.enabled {
             return raw.to_string();
         }
-        let lower = raw.trim().to_lowercase();
-        if SAFE_TOOL_SOURCES.iter().any(|s| *s == lower) {
-            return raw.trim().to_string();
-        }
-        self.domain(raw)
+        self.force_source_chip(raw)
     }
 
-    /// Produce a redacted copy of an `ActivitySegment`.
+    /// Produce a redacted copy of an `ActivitySegment` (full redaction when global `P` is ON,
+    /// or selective redaction when the segment belongs to a locked sensitive project).
     pub fn redact_segment(&mut self, seg: &ActivitySegment, category: Category) -> ActivitySegment {
-        if !self.enabled {
-            return seg.clone();
-        }
         let mut out = seg.clone();
+        if out.proj.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            out.proj = None;
+        }
+        if !self.has_active_redaction() {
+            return out;
+        }
+        let should_mask = self.enabled
+            || out
+                .proj
+                .as_deref()
+                .is_some_and(|p| self.is_sensitive_project(p));
+        if !should_mask {
+            return out;
+        }
         let orig_dom = seg.dom.clone();
-        out.name = self.app_display_name(&seg.name, orig_dom.as_deref());
-        out.title = self.title(&seg.title, category);
-        out.proj = seg.proj.as_deref().map(|p| self.project(p));
-        out.dom = orig_dom.as_deref().map(|d| self.domain(d));
+        out.name = self.force_app_display_name(&seg.name, orig_dom.as_deref());
+        out.title = self.force_title(category);
+        out.proj = out.proj.as_deref().map(|p| self.force_project(p));
+        out.dom = orig_dom.as_deref().map(|d| self.force_domain(d));
         out.note = seg
             .note
             .as_deref()
             .filter(|n| !n.trim().is_empty())
-            .map(|n| self.note(n));
+            .map(|n| self.force_note(n));
         out
+    }
+
+    fn redact_app_breakdown_in_place(&mut self, app: &mut crate::model::AppBreakdown) {
+        if self.enabled {
+            let mut next_usage: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+            for (name, (secs, sw)) in std::mem::take(&mut app.project_usage) {
+                let mapped = self.force_project(&name);
+                let slot = next_usage.entry(mapped).or_default();
+                slot.0 = slot.0.saturating_add(secs);
+                slot.1 = slot.1.saturating_add(sw);
+            }
+            app.project_usage = next_usage;
+            let orig_dom = app.domain.clone();
+            app.display_name = self.force_app_display_name(&app.display_name, orig_dom.as_deref());
+            app.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
+            app.top_hint.clear();
+            app.project = app.project.as_deref().map(|p| self.force_project(p));
+            return;
+        }
+
+        let proj_is_sens = app
+            .project
+            .as_deref()
+            .is_some_and(|p| self.is_sensitive_project(p));
+        let mut touches_sensitive = proj_is_sens;
+        let mut sensitive_secs = 0u32;
+        let mut has_nonsensitive_usage = false;
+
+        for (name, &(secs, _)) in &app.project_usage {
+            if self.is_sensitive_project(name) {
+                touches_sensitive = true;
+                sensitive_secs = sensitive_secs.saturating_add(secs);
+            } else if secs > 0 {
+                has_nonsensitive_usage = true;
+            }
+        }
+        if !touches_sensitive {
+            return;
+        }
+
+        let all_sensitive = if !app.project_usage.is_empty() {
+            !has_nonsensitive_usage && sensitive_secs >= app.total_secs
+        } else {
+            proj_is_sens
+        };
+
+        let mut next_usage: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        for (name, (secs, sw)) in std::mem::take(&mut app.project_usage) {
+            let mapped = if self.is_sensitive_project(&name) {
+                self.force_project(&name)
+            } else {
+                name
+            };
+            let slot = next_usage.entry(mapped).or_default();
+            slot.0 = slot.0.saturating_add(secs);
+            slot.1 = slot.1.saturating_add(sw);
+        }
+        app.project_usage = next_usage;
+        if let Some(p) = app.project.as_deref() {
+            if self.is_sensitive_project(p) {
+                app.project = Some(self.force_project(p));
+            }
+        }
+        app.top_hint.clear();
+        if all_sensitive {
+            let orig_dom = app.domain.clone();
+            app.display_name = self.force_app_display_name(&app.display_name, orig_dom.as_deref());
+            app.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
+        }
     }
 
     /// Produce a zero-leak redacted copy of `DaySummary`, preserving all metrics,
     /// categories, durations, switch counts, hourly arrays, and deep-focus time windows.
+    /// Supports both global Privacy Mode (`P`) and selective Sensitive Project Locks.
     pub fn redact_day_summary(&mut self, day: &DaySummary) -> DaySummary {
-        if !self.enabled {
+        if !self.has_active_redaction() {
             return day.clone();
         }
-        // Seed in project rank order so #1 project is always Project A / Alpha
+        // Seed in project rank order so #1 redacted project is always Project A / Alpha
         let names: Vec<&str> = day.projects.iter().map(|p| p.name.as_str()).collect();
         self.seed_projects(names);
 
@@ -275,47 +494,56 @@ impl Redactor {
             block.primary_project = block.primary_project.as_deref().map(|p| self.project(p));
         }
 
+        for sess in &mut out.focus_sessions.sessions {
+            sess.project = sess.project.as_deref().map(|p| self.project(p));
+        }
+
         for tb in &mut out.timeline {
-            let orig_dom = tb.domain.clone();
-            tb.app_name = self.app_display_name(&tb.app_name, orig_dom.as_deref());
-            tb.project = tb.project.as_deref().map(|p| self.project(p));
-            tb.domain = orig_dom.as_deref().map(|d| self.domain(d));
-            tb.title_sample = self.title(&tb.title_sample, tb.category);
-            tb.note = tb
-                .note
-                .as_deref()
-                .filter(|n| !n.trim().is_empty())
-                .map(|n| self.note(n));
+            let should_mask = self.enabled
+                || tb
+                    .project
+                    .as_deref()
+                    .is_some_and(|p| self.is_sensitive_project(p));
+            if should_mask {
+                let orig_dom = tb.domain.clone();
+                tb.app_name = self.force_app_display_name(&tb.app_name, orig_dom.as_deref());
+                tb.project = tb.project.as_deref().map(|p| self.force_project(p));
+                tb.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
+                tb.title_sample = self.force_title(tb.category);
+                tb.note = tb
+                    .note
+                    .as_deref()
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|n| self.force_note(n));
+            }
         }
 
         for proj in &mut out.projects {
-            proj.name = self.project(&proj.name);
-            let mut scrubbed = Vec::with_capacity(proj.sources.len());
-            for src in &proj.sources {
-                let s = self.source_chip(src);
-                if !scrubbed.contains(&s) {
-                    scrubbed.push(s);
+            if self.enabled || self.is_sensitive_project(&proj.name) {
+                proj.name = self.force_project(&proj.name);
+                let mut scrubbed = Vec::with_capacity(proj.sources.len());
+                for src in &proj.sources {
+                    let s = self.force_source_chip(src);
+                    if !scrubbed.contains(&s) {
+                        scrubbed.push(s);
+                    }
                 }
+                proj.sources = scrubbed;
             }
-            proj.sources = scrubbed;
         }
 
         for app in &mut out.apps {
-            let orig_dom = app.domain.clone();
-            app.display_name = self.app_display_name(&app.display_name, orig_dom.as_deref());
-            app.domain = orig_dom.as_deref().map(|d| self.domain(d));
-            app.top_hint = self.hint(&app.top_hint);
-            app.project = app.project.as_deref().map(|p| self.project(p));
+            self.redact_app_breakdown_in_place(app);
         }
 
         out
     }
 
-    /// Produce a zero-leak redacted copy of `PeriodSummary` (`Week` or `Month`), preserving
-    /// all durations, bar counts, categories, and switch counts while anonymizing projects,
-    /// domains, and hints.
+    /// Produce a zero-leak redacted copy of `PeriodSummary` (`Week`, `Month`, or `Custom`),
+    /// preserving all durations, bar counts, categories, and switch counts while anonymizing
+    /// all projects/domains (global `P`) or locked sensitive projects selectively.
     pub fn redact_period_summary(&mut self, period: &PeriodSummary) -> PeriodSummary {
-        if !self.enabled {
+        if !self.has_active_redaction() {
             return period.clone();
         }
         let names: Vec<&str> = period.projects.iter().map(|p| p.name.as_str()).collect();
@@ -331,23 +559,21 @@ impl Redactor {
         }
 
         for proj in &mut out.projects {
-            proj.name = self.project(&proj.name);
-            let mut scrubbed = Vec::with_capacity(proj.sources.len());
-            for src in &proj.sources {
-                let s = self.source_chip(src);
-                if !scrubbed.contains(&s) {
-                    scrubbed.push(s);
+            if self.enabled || self.is_sensitive_project(&proj.name) {
+                proj.name = self.force_project(&proj.name);
+                let mut scrubbed = Vec::with_capacity(proj.sources.len());
+                for src in &proj.sources {
+                    let s = self.force_source_chip(src);
+                    if !scrubbed.contains(&s) {
+                        scrubbed.push(s);
+                    }
                 }
+                proj.sources = scrubbed;
             }
-            proj.sources = scrubbed;
         }
 
         for app in &mut out.apps {
-            let orig_dom = app.domain.clone();
-            app.display_name = self.app_display_name(&app.display_name, orig_dom.as_deref());
-            app.domain = orig_dom.as_deref().map(|d| self.domain(d));
-            app.top_hint = self.hint(&app.top_hint);
-            app.project = app.project.as_deref().map(|p| self.project(p));
+            self.redact_app_breakdown_in_place(app);
         }
 
         out
@@ -355,7 +581,7 @@ impl Redactor {
 
     /// Produce a zero-leak redacted copy of `RhythmSummary`.
     pub fn redact_rhythm_summary(&mut self, rhythm: &RhythmSummary) -> RhythmSummary {
-        if !self.enabled {
+        if !self.has_active_redaction() {
             return rhythm.clone();
         }
         let mut out = rhythm.clone();
@@ -379,47 +605,129 @@ impl Redactor {
         out
     }
 
+    /// Produce a zero-leak redacted copy of a single-project multi-day `ProjectDossier`.
+    /// When global `P` is active OR the dossier belongs to a locked sensitive project,
+    /// anonymizes `project_name`, masks browser site suffixes in `apps`, and redacts `recent_notes`.
+    pub fn redact_project_dossier(&mut self, dossier: &ProjectDossier) -> ProjectDossier {
+        if !self.has_active_redaction() {
+            return dossier.clone();
+        }
+        if !self.enabled && !self.is_sensitive_project(&dossier.project_name) {
+            return dossier.clone();
+        }
+        let mut out = dossier.clone();
+        out.project_name = self.force_project(&dossier.project_name);
+        for app in &mut out.apps {
+            app.display_name = self.force_app_display_name(&app.display_name, None);
+        }
+        for n in &mut out.recent_notes {
+            n.note = self.force_note(&n.note);
+        }
+        out
+    }
+
     /// Redact a `FocusCardData` in place (zero clone of `timeline_blocks` / `deep_blocks`).
+    /// Under global `P`, anonymizes all projects/titles/domains and sets `privacy_mode = true, redacted = true`.
+    /// Under selective sensitive-project lock (`!enabled`), anonymizes ONLY locked sensitive projects
+    /// and populates `sensitive_redacted_count` while keeping `privacy_mode = false`.
     pub(crate) fn redact_focus_card_in_place(&mut self, out: &mut FocusCardData) {
-        if !self.enabled {
+        if !self.has_active_redaction() || out.redacted {
             return;
         }
         // Seed projects in rank order before rewriting
         for i in 0..out.top_projects.len() {
             let trimmed = out.top_projects[i].0.trim();
-            if !trimmed.is_empty() && !is_redacted_project_alias(trimmed) {
+            if !trimmed.is_empty() && (self.enabled || self.is_sensitive_project(trimmed)) {
                 let raw = out.top_projects[i].0.clone();
-                let _ = self.project(&raw);
+                let _ = self.force_project(&raw);
             }
         }
 
-        out.privacy_mode = true;
+        let mut distinct_sensitive: HashSet<String> = HashSet::new();
 
-        for (name, _, _, _) in &mut out.top_projects {
-            *name = self.project(name);
+        if self.enabled {
+            out.privacy_mode = true;
+            out.redacted = true;
+
+            for (name, _, _, _) in &mut out.top_projects {
+                if let Some(canon) = self.canonical_sensitive_key(name) {
+                    distinct_sensitive.insert(canon);
+                }
+                *name = self.force_project(name);
+            }
+
+            for block in &mut out.deep_blocks {
+                if let Some(p) = block.primary_project.as_deref() {
+                    if let Some(canon) = self.canonical_sensitive_key(p) {
+                        distinct_sensitive.insert(canon);
+                    }
+                }
+                block.primary_project = block.primary_project.as_deref().map(|p| self.force_project(p));
+            }
+
+            for tb in &mut out.timeline_blocks {
+                if let Some(p) = tb.project.as_deref() {
+                    if let Some(canon) = self.canonical_sensitive_key(p) {
+                        distinct_sensitive.insert(canon);
+                    }
+                }
+                let orig_dom = tb.domain.take();
+                tb.app_name = self.force_app_display_name(&tb.app_name, orig_dom.as_deref());
+                tb.project = tb.project.as_deref().map(|p| self.force_project(p));
+                tb.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
+                tb.title_sample = self.force_title(tb.category);
+                tb.note = tb
+                    .note
+                    .as_deref()
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|n| self.force_note(n));
+            }
+        } else {
+            out.privacy_mode = false;
+
+            for (name, _, _, _) in &mut out.top_projects {
+                if let Some(canon) = self.canonical_sensitive_key(name) {
+                    distinct_sensitive.insert(canon);
+                    *name = self.force_project(name);
+                }
+            }
+
+            for block in &mut out.deep_blocks {
+                if let Some(p) = block.primary_project.clone() {
+                    if let Some(canon) = self.canonical_sensitive_key(&p) {
+                        distinct_sensitive.insert(canon);
+                        block.primary_project = Some(self.force_project(&p));
+                    }
+                }
+            }
+
+            for tb in &mut out.timeline_blocks {
+                if let Some(p) = tb.project.clone() {
+                    if let Some(canon) = self.canonical_sensitive_key(&p) {
+                        distinct_sensitive.insert(canon);
+                        let orig_dom = tb.domain.take();
+                        tb.app_name = self.force_app_display_name(&tb.app_name, orig_dom.as_deref());
+                        tb.project = Some(self.force_project(&p));
+                        tb.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
+                        tb.title_sample = self.force_title(tb.category);
+                        tb.note = tb
+                            .note
+                            .as_deref()
+                            .filter(|n| !n.trim().is_empty())
+                            .map(|n| self.force_note(n));
+                    }
+                }
+            }
         }
 
-        for block in &mut out.deep_blocks {
-            block.primary_project = block.primary_project.as_deref().map(|p| self.project(p));
-        }
-
-        for tb in &mut out.timeline_blocks {
-            let orig_dom = tb.domain.take();
-            tb.app_name = self.app_display_name(&tb.app_name, orig_dom.as_deref());
-            tb.project = tb.project.as_deref().map(|p| self.project(p));
-            tb.domain = orig_dom.as_deref().map(|d| self.domain(d));
-            tb.title_sample = self.title(&tb.title_sample, tb.category);
-            tb.note = tb
-                .note
-                .as_deref()
-                .filter(|n| !n.trim().is_empty())
-                .map(|n| self.note(n));
-        }
+        out.sensitive_redacted_count = out
+            .sensitive_redacted_count
+            .max(distinct_sensitive.len().min(u16::MAX as usize) as u16);
     }
 
     /// Produce a zero-leak redacted copy of `FocusCardData`.
     pub fn redact_focus_card(&mut self, card: &FocusCardData) -> FocusCardData {
-        if !self.enabled {
+        if !self.has_active_redaction() {
             return card.clone();
         }
         let mut out = card.clone();
@@ -429,11 +737,12 @@ impl Redactor {
 
     /// Produce a zero-leak redacted copy of `LiveCapsuleState`.
     pub fn redact_capsule_state(&mut self, state: &LiveCapsuleState) -> LiveCapsuleState {
-        if !self.enabled {
+        if !self.enabled || state.redacted {
             return state.clone();
         }
         let mut out = state.clone();
         out.privacy_mode = true;
+        out.redacted = true;
         out.app_name = self.app_display_name(&state.app_name, None);
         if !matches!(
             state.status,
@@ -457,7 +766,7 @@ impl Redactor {
     /// Produce a complete zero-leak redacted copy of `DashboardSnapshot` covering
     /// Today, Rhythm, Rules/Projects, LiveState, and DataDir display string.
     pub fn redact_snapshot(&mut self, snap: &DashboardSnapshot) -> DashboardSnapshot {
-        if !self.enabled {
+        if !self.has_active_redaction() {
             return snap.clone();
         }
         // Pre-seed in canonical Today project rank order first, then configured projects
@@ -476,10 +785,16 @@ impl Redactor {
             .period_month
             .as_ref()
             .map(|p| self.redact_period_summary(p));
+        let period_custom = snap
+            .period_custom
+            .as_ref()
+            .map(|p| self.redact_period_summary(p));
         let data_dir_display = self.path(&snap.data_dir_display);
 
         let mut config = snap.config.clone();
-        config.privacy_mode = true;
+        if self.enabled {
+            config.privacy_mode = true;
+        }
 
         let live = snap.live.as_ref().map(|lv| {
             let mut out_lv = lv.clone();
@@ -500,19 +815,29 @@ impl Redactor {
         };
 
         for proj in &mut rules.projects {
-            proj.name = self.project(&proj.name);
-            proj.aliases.clear();
+            if self.enabled || self.is_sensitive_project(&proj.name) {
+                proj.name = self.force_project(&proj.name);
+                proj.aliases.clear();
+            }
         }
 
-        for (canon, _) in &snap.rules.project_aliases {
-            rules.project_aliases.insert(self.project(canon), Vec::new());
+        for (canon, aliases) in &snap.rules.project_aliases {
+            if self.enabled || self.is_sensitive_project(canon) {
+                rules
+                    .project_aliases
+                    .insert(self.force_project(canon), Vec::new());
+            } else {
+                rules.project_aliases.insert(canon.clone(), aliases.clone());
+            }
         }
 
         for rule in &mut rules.rules {
             if let Some(p) = rule.assign_project.clone() {
-                rule.assign_project = Some(self.project(&p));
+                if self.enabled || self.is_sensitive_project(&p) {
+                    rule.assign_project = Some(self.force_project(&p));
+                }
             }
-            if !rule.builtin {
+            if self.enabled && !rule.builtin {
                 let redacted_token = match self.lang {
                     LanguageMode::En => "<redacted>",
                     LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>",
@@ -523,7 +848,7 @@ impl Redactor {
                 rule.match_domain = rule
                     .match_domain
                     .iter()
-                    .map(|d| self.domain(d))
+                    .map(|d| self.force_domain(d))
                     .collect();
                 if !rule.match_title_contains.is_empty() {
                     rule.match_title_contains = vec![redacted_token.into()];
@@ -534,7 +859,7 @@ impl Redactor {
                 rule.exclude_domain = rule
                     .exclude_domain
                     .iter()
-                    .map(|d| self.domain(d))
+                    .map(|d| self.force_domain(d))
                     .collect();
                 if !rule.exclude_title_contains.is_empty() {
                     rule.exclude_title_contains = vec![redacted_token.into()];
@@ -553,7 +878,13 @@ impl Redactor {
             data_dir_display,
             period_week,
             period_month,
-            app_paths: BTreeMap::new(),
+            period_custom,
+            daemon_runtime: snap.daemon_runtime.clone(),
+            app_paths: if self.enabled {
+                BTreeMap::new()
+            } else {
+                snap.app_paths.clone()
+            },
         }
     }
 }
@@ -584,13 +915,6 @@ pub fn is_redacted_project_alias(s: &str) -> bool {
             return !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit());
         }
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase());
-    }
-    false
-}
-
-fn is_redacted_domain_alias(s: &str) -> bool {
-    if let Some(rest) = s.trim().strip_prefix("site-") {
-        return rest.len() >= 2 && rest.bytes().all(|b| b.is_ascii_digit());
     }
     false
 }
@@ -718,6 +1042,7 @@ mod tests {
                 },
             ],
             apps: vec![AppBreakdown {
+                project_usage: Default::default(),
                 app_exe: "msedge.exe".into(),
                 display_name: format!("Edge · {}", secrets[4]),
                 domain: Some(secrets[4].into()),
@@ -794,6 +1119,7 @@ mod tests {
                 daily_bars: Vec::new(),
                 projects: day.projects.clone(),
                 apps: day.apps.clone(),
+                prev_period_deep_secs: None,
             }),
             app_paths: BTreeMap::from([("code.exe".into(), secrets[5].into())]),
             ..DashboardSnapshot::default()
@@ -887,5 +1213,301 @@ mod tests {
         assert_eq!(r_zh.exclude_app, vec!["<已脱敏规则>"]);
         // Builtin rule app patterns remain untouched
         assert!(out_zh.rules.rules.iter().any(|r| r.builtin && !r.match_app.is_empty()));
+    }
+
+    #[test]
+    fn real_projects_and_domains_matching_alias_format_still_redact_without_collision() {
+        // Real project literally named "Project Alpha" must still be anonymized in Zh mode
+        let mut zh = Redactor::new(true, LanguageMode::Zh);
+        assert_eq!(zh.project("Project Alpha"), "项目 A");
+        assert_eq!(zh.project("项目 A"), "项目 B");
+
+        // In En mode, "secret-client" + real "Project Alpha" must never collide onto the same alias
+        let mut en = Redactor::new(true, LanguageMode::En);
+        let a = en.project("secret-client");
+        let b = en.project("Project Alpha");
+        assert_eq!(a, "Project Alpha");
+        assert_eq!(b, "Project Beta");
+        assert_ne!(a, b);
+
+        // Real internal host literally named "site-01" must not collide with another domain
+        let d1 = en.domain("internal.corp");
+        let d2 = en.domain("site-01");
+        assert_eq!(d1, "site-01");
+        assert_eq!(d2, "site-02");
+        assert_ne!(d1, d2);
+
+        // FocusCardData redacted once stays idempotent on subsequent redact_focus_card & SVG render
+        let mut card = FocusCardData {
+            scope: crate::model::ReportScope::Daily,
+            date_label: "2026-12-12".into(),
+            privacy_mode: true,
+            redacted: false,
+            top_projects: vec![("Project Alpha".into(), Category::Engineering, 3600, 100)],
+            top_project_category_ids: vec![Some("engineering".into())],
+            ..FocusCardData::default()
+        };
+        let mut card_red = Redactor::new(true, LanguageMode::Zh);
+        let once = card_red.redact_focus_card(&card);
+        assert!(once.redacted);
+        assert_eq!(once.top_projects[0].0, "项目 A");
+        let mut en_again = Redactor::new(true, LanguageMode::En);
+        let twice = en_again.redact_focus_card(&once);
+        assert_eq!(twice.top_projects[0].0, "项目 A", "already-redacted card must not double-map");
+
+        // Unredacted raw card passed directly to SVG with privacy_mode=true still redacts "Project Alpha"
+        card.redacted = false;
+        let svg = crate::card_svg::render_focus_card_svg(&card, crate::model::ThemeMode::Obsidian);
+        assert!(svg.contains("项目 A"));
+        assert!(!svg.contains("Project Alpha"));
+    }
+
+    #[test]
+    fn selective_sensitive_project_lock_masks_only_sensitive_projects_when_global_p_off() {
+        use crate::model::{
+            FocusSessionRecord, FocusSessionSummary, ProjectDossierApp, ProjectDossierDay,
+            ProjectDossierNote, ProjectMeta,
+        };
+
+        let mut rules = crate::rules::default_rules_config();
+        rules.projects = vec![
+            ProjectMeta {
+                name: "secret-payroll".into(),
+                category: Category::DesignWriting,
+                category_id: Some("design_writing".into()),
+                sensitive: true,
+                aliases: vec!["payroll-v2".into()],
+            },
+            ProjectMeta {
+                name: "open-daydial".into(),
+                category: Category::Engineering,
+                category_id: Some("engineering".into()),
+                sensitive: false,
+                aliases: vec![],
+            },
+        ];
+
+        let mut redactor = Redactor::for_export(false, LanguageMode::Zh, &rules);
+        assert!(!redactor.is_enabled());
+        assert!(redactor.has_active_redaction());
+        assert_eq!(redactor.sensitive_count(), 1);
+        assert!(redactor.is_project_redacted("secret-payroll"));
+        assert!(redactor.is_project_redacted("PAYROLL-V2"));
+        assert!(!redactor.is_project_redacted("open-daydial"));
+
+        // Canonical name and alias map to the exact same anonymized code
+        assert_eq!(redactor.project("secret-payroll"), "项目 A");
+        assert_eq!(redactor.project("payroll-v2"), "项目 A");
+        assert_eq!(redactor.project("open-daydial"), "open-daydial");
+
+        let day = DaySummary {
+            date: "2026-12-12".into(),
+            active_secs: 7200,
+            deep_focus_secs: 3600,
+            longest_deep: Some(DeepFocusBlock {
+                start_ts: 1000,
+                end_ts: 4600,
+                start_sod: 36000,
+                end_sod: 39600,
+                focus_secs: 3600,
+                total_span_secs: 3600,
+                primary_project: Some("secret-payroll".into()),
+                primary_category: Category::DesignWriting,
+                interruption_count: 0,
+            }),
+            deep_blocks: vec![],
+            focus_sessions: FocusSessionSummary {
+                completed_rounds: 2,
+                aborted_rounds: 0,
+                total_planned_secs: 3000,
+                total_actual_secs: 3000,
+                total_distractions: 0,
+                sessions: vec![
+                    FocusSessionRecord {
+                        id: "fs-1".into(),
+                        start_unix: 1000,
+                        end_unix: 2500,
+                        planned_secs: 1500,
+                        actual_secs: 1500,
+                        distractions: 0,
+                        completed: true,
+                        project: Some("secret-payroll".into()),
+                    },
+                    FocusSessionRecord {
+                        id: "fs-2".into(),
+                        start_unix: 3000,
+                        end_unix: 4500,
+                        planned_secs: 1500,
+                        actual_secs: 1500,
+                        distractions: 0,
+                        completed: true,
+                        project: Some("open-daydial".into()),
+                    },
+                ],
+            },
+            timeline: vec![
+                TimelineBlock {
+                    start_sod: 36000,
+                    end_sod: 39600,
+                    start_unix: 1000,
+                    end_unix: 4600,
+                    duration_secs: 3600,
+                    category: Category::DesignWriting,
+                    category_id: Some("design_writing".into()),
+                    state: SegmentState::Active,
+                    app_name: "Edge · hr.secret.corp".into(),
+                    app_exe: "msedge.exe".into(),
+                    project: Some("secret-payroll".into()),
+                    domain: Some("hr.secret.corp".into()),
+                    title_sample: "Q4 Salary Sheet".into(),
+                    note: Some("Executive review note".into()),
+                    is_manual: false,
+                    is_deep_focus: true,
+                    is_distraction: false,
+                    switches_inside: 0,
+                },
+                TimelineBlock {
+                    start_sod: 40000,
+                    end_sod: 43600,
+                    start_unix: 5000,
+                    end_unix: 8600,
+                    duration_secs: 3600,
+                    category: Category::Engineering,
+                    category_id: Some("engineering".into()),
+                    state: SegmentState::Active,
+                    app_name: "VS Code".into(),
+                    app_exe: "Code.exe".into(),
+                    project: Some("open-daydial".into()),
+                    domain: None,
+                    title_sample: "main.rs - open-daydial".into(),
+                    note: Some("Public refactor note".into()),
+                    is_manual: false,
+                    is_deep_focus: false,
+                    is_distraction: false,
+                    switches_inside: 0,
+                },
+            ],
+            projects: vec![
+                ProjectBreakdown {
+                    name: "open-daydial".into(),
+                    category: Category::Engineering,
+                    category_id: Some("engineering".into()),
+                    total_secs: 3600,
+                    deep_secs: 0,
+                    share_pct: 50,
+                    switches: 1,
+                    sources: vec!["VS Code".into(), "GitHub".into()],
+                    sensitive: false,
+                },
+                ProjectBreakdown {
+                    name: "secret-payroll".into(),
+                    category: Category::DesignWriting,
+                    category_id: Some("design_writing".into()),
+                    total_secs: 3600,
+                    deep_secs: 3600,
+                    share_pct: 50,
+                    switches: 1,
+                    sources: vec!["VS Code".into(), "hr.secret.corp".into()],
+                    sensitive: true,
+                },
+            ],
+            apps: vec![
+                AppBreakdown {
+                    app_exe: "msedge.exe".into(),
+                    display_name: "Edge · hr.secret.corp".into(),
+                    domain: Some("hr.secret.corp".into()),
+                    category: Category::DesignWriting,
+                    category_id: Some("design_writing".into()),
+                    total_secs: 3600,
+                    avg_span_secs: 3600,
+                    switches: 1,
+                    is_distraction: false,
+                    is_passive_media: false,
+                    project_usage: BTreeMap::from([("secret-payroll".into(), (3600, 1))]),
+                    top_hint: "Q4 Salary Sheet".into(),
+                    project: Some("secret-payroll".into()),
+                },
+                AppBreakdown {
+                    app_exe: "Code.exe".into(),
+                    display_name: "VS Code".into(),
+                    domain: None,
+                    category: Category::Engineering,
+                    category_id: Some("engineering".into()),
+                    total_secs: 3600,
+                    avg_span_secs: 3600,
+                    switches: 1,
+                    is_distraction: false,
+                    is_passive_media: false,
+                    project_usage: BTreeMap::from([("open-daydial".into(), (3600, 1))]),
+                    top_hint: "main.rs".into(),
+                    project: Some("open-daydial".into()),
+                },
+            ],
+            ..DaySummary::default()
+        };
+
+        let mut r_day = Redactor::for_export(false, LanguageMode::Zh, &rules);
+        let red_day = r_day.redact_day_summary(&day);
+        assert_eq!(red_day.projects[0].name, "open-daydial");
+        assert_eq!(red_day.projects[0].sources, vec!["VS Code", "GitHub"]);
+        assert_eq!(red_day.projects[1].name, "项目 A");
+        assert!(red_day.projects[1].sources.contains(&"VS Code".to_string()));
+        assert!(!red_day.projects[1].sources.iter().any(|s| s.contains("hr.secret.corp")));
+        assert_eq!(red_day.longest_deep.as_ref().unwrap().primary_project.as_deref(), Some("项目 A"));
+        assert_eq!(red_day.focus_sessions.sessions[0].project.as_deref(), Some("项目 A"));
+        assert_eq!(red_day.focus_sessions.sessions[1].project.as_deref(), Some("open-daydial"));
+        // Sensitive timeline block masked, non-sensitive kept plaintext
+        assert!(!red_day.timeline[0].title_sample.contains("Salary"));
+        assert!(!red_day.timeline[0].app_name.contains("hr.secret.corp"));
+        assert_eq!(red_day.timeline[0].note.as_deref(), Some("已脱敏备注"));
+        assert_eq!(red_day.timeline[1].title_sample, "main.rs - open-daydial");
+        assert_eq!(red_day.timeline[1].note.as_deref(), Some("Public refactor note"));
+        // App 100% sensitive has domain/display_name/hint scrubbed; non-sensitive app preserved
+        assert!(red_day.apps[0].top_hint.is_empty());
+        assert!(!red_day.apps[0].display_name.contains("hr.secret.corp"));
+        assert_eq!(red_day.apps[1].top_hint, "main.rs");
+
+        // Dossier selective redaction
+        let sens_dossier = ProjectDossier {
+            project_name: "secret-payroll".into(),
+            window_days: 14,
+            start_date: "2026-11-29".into(),
+            end_date: "2026-12-12".into(),
+            total_secs: 3600,
+            deep_secs: 3600,
+            active_days: 1,
+            avg_active_day_secs: 3600,
+            sensitive: true,
+            daily_series: vec![ProjectDossierDay {
+                date: "2026-12-12".into(),
+                total_secs: 3600,
+                deep_secs: 3600,
+            }],
+            apps: vec![ProjectDossierApp {
+                app_exe: "msedge.exe".into(),
+                display_name: "Edge · hr.secret.corp".into(),
+                total_secs: 3600,
+                share_pct: 100,
+            }],
+            recent_notes: vec![ProjectDossierNote {
+                date: "2026-12-12".into(),
+                start_sod: 36000,
+                end_sod: 39600,
+                note: "Confidential payroll note".into(),
+            }],
+        };
+        let red_dossier = r_day.redact_project_dossier(&sens_dossier);
+        assert_eq!(red_dossier.project_name, "项目 A");
+        assert!(!red_dossier.apps[0].display_name.contains("hr.secret.corp"));
+        assert_eq!(red_dossier.recent_notes[0].note, "已脱敏备注");
+
+        let pub_dossier = ProjectDossier {
+            project_name: "open-daydial".into(),
+            sensitive: false,
+            ..sens_dossier.clone()
+        };
+        let pub_out = r_day.redact_project_dossier(&pub_dossier);
+        assert_eq!(pub_out.project_name, "open-daydial");
+        assert_eq!(pub_out.recent_notes[0].note, "Confidential payroll note");
     }
 }

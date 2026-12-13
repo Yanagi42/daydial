@@ -18,19 +18,23 @@ use std::time::Instant;
 
 use chrono::NaiveDate;
 use daydial_core::analytics::build_focus_card_data_with_rules;
+use daydial_core::backup::create_backup_zip;
 use daydial_core::card_svg::render_focus_card_svg;
 use daydial_core::demo::{build_demo_capsule_states, build_demo_snapshot, default_demo_date};
+use daydial_core::merger::local_day_start_unix;
 use daydial_core::model::{
-    ActivitySegment, AppConfig, CapsuleConfig, Category, LanguageMode, LiveState, ReportScope,
-    ReportVerbosity, RulesConfig, SegmentState, ThemeMode,
+    ActivitySegment, AppConfig, CapsuleConfig, Category, FocusSessionRecord, LanguageMode,
+    LiveState, ProjectMeta, ReportScope, ReportVerbosity, RhythmSummary, RulesConfig, SegmentState,
+    ThemeMode,
 };
 use daydial_core::privacy::Redactor;
-use daydial_core::report::generate_markdown_report;
-use daydial_core::storage::{DataDir, DataStore};
+use daydial_core::report::{export_segments_csv_with_rules, generate_markdown_report};
+use daydial_core::rules::RuleEngine;
+use daydial_core::storage::{extract_focus_sessions, DataDir, DataStore};
 use daydial_ui::capsule::CapsuleRenderer;
 use daydial_ui::platform::{
-    compact_heap_and_trim_working_set, enable_dpi_awareness, read_self_private_mb,
-    read_self_working_set_mb, to_wide_null,
+    compact_heap_and_trim_working_set, enable_dpi_awareness, parse_hotkey_spec,
+    read_self_private_mb, read_self_working_set_mb, to_wide_null,
 };
 use windows::core::PCWSTR;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -147,10 +151,17 @@ fn spawn_panel_child(quick: bool, theme: ThemeMode) -> Option<PanelChildReport> 
 }
 
 fn verify_core_storage_privacy_demo() -> Result<(), String> {
-    let tmp_root = std::env::temp_dir().join(format!("daydial_selftest_{}", std::process::id()));
+    let tmp_root = std::env::temp_dir().join(format!(
+        "daydial_selftest_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let _cleanup = TempDirGuard(tmp_root.clone());
     let store = DataStore::new(DataDir {
-        root: tmp_root,
+        root: tmp_root.clone(),
         is_portable: true,
     });
     store
@@ -165,20 +176,30 @@ fn verify_core_storage_privacy_demo() -> Result<(), String> {
         .map_err(|e| format!("save_config failed: {e}"))?;
     let _loaded_cfg = store.load_config();
 
-    let rules = RulesConfig::default();
+    let mut rules = RulesConfig::default();
+    rules.projects.push(ProjectMeta {
+        name: "SecretAcmeProjectX".into(),
+        category: Category::Engineering,
+        category_id: None,
+        sensitive: true,
+        aliases: vec!["AcmeAlias".into()],
+    });
     store
         .save_rules(&rules)
         .map_err(|e| format!("save_rules failed: {e}"))?;
-    let _loaded_rules = store.load_rules();
+    let loaded_rules = store.load_rules();
+    let engine = RuleEngine::from_config(loaded_rules.clone());
 
+    let d = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let d0 = local_day_start_unix(d);
     let seg = ActivitySegment {
         v: ActivitySegment::SCHEMA_VERSION,
-        s: 1_764_554_400,
-        e: 1_764_556_200,
+        s: d0 + 36_000,
+        e: d0 + 37_800,
         app: "Code.exe".into(),
         name: "VS Code".into(),
-        title: "ConfidentialBoardDeck.pdf - SecretAcmeProjectX - Visual Studio Code".into(),
-        proj: Some("SecretAcmeProjectX".into()),
+        title: "ConfidentialBoardDeck.pdf - AcmeAlias - Visual Studio Code".into(),
+        proj: Some("AcmeAlias".into()),
         dom: Some("internal.secret-corp.example".into()),
         src: None,
         cat: Some(Category::Engineering),
@@ -187,25 +208,73 @@ fn verify_core_storage_privacy_demo() -> Result<(), String> {
         manual: false,
         state: SegmentState::Active,
     };
+    let public_seg = ActivitySegment {
+        v: ActivitySegment::SCHEMA_VERSION,
+        s: d0 + 38_000,
+        e: d0 + 39_800,
+        app: "Code.exe".into(),
+        name: "VS Code".into(),
+        title: "main.rs - PublicDayDial - Visual Studio Code".into(),
+        proj: Some("PublicDayDial".into()),
+        dom: None,
+        src: None,
+        cat: Some(Category::Engineering),
+        cat_id: None,
+        note: None,
+        manual: false,
+        state: SegmentState::Active,
+    };
     store
-        .append_segments(&[seg.clone()])
+        .append_segments(&[seg.clone(), public_seg.clone()])
         .map_err(|e| format!("append_segments failed: {e}"))?;
     let live = LiveState {
         v: 1,
         pid: std::process::id(),
-        updated_at: seg.e,
+        updated_at: public_seg.e,
         date: "2026-12-01".into(),
-        current_segment: Some(seg),
+        current_segment: Some(public_seg.clone()),
         ..LiveState::default()
     };
     store
         .save_live_state(&live)
         .map_err(|e| format!("save_live_state failed: {e}"))?;
 
-    let d = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
-    let _ = store.read_day_segments(d);
+    // FocusSession persistence & non-double-counting verification
+    let focus_rec = FocusSessionRecord {
+        id: "selftest-fs-1".into(),
+        start_unix: d0 + 38_000,
+        end_unix: d0 + 39_500,
+        planned_secs: 1500,
+        actual_secs: 1500,
+        distractions: 1,
+        completed: true,
+        project: Some("PublicDayDial".into()),
+    };
+    store
+        .append_focus_session(d, &focus_rec)
+        .map_err(|e| format!("append_focus_session failed: {e}"))?;
+    let anns = store
+        .read_day_annotations(d)
+        .map_err(|e| format!("read_day_annotations failed: {e}"))?;
+    let fs_sum = extract_focus_sessions(&anns);
+    if fs_sum.completed_rounds != 1 || fs_sum.total_actual_secs != 1500 {
+        return Err(format!(
+            "FocusSession round-trip mismatch: completed={} actual={}",
+            fs_sum.completed_rounds, fs_sum.total_actual_secs
+        ));
+    }
+    let day_summary = store.load_day_summary(d, &engine, &cfg.collector);
+    if day_summary.focus_sessions.completed_rounds != 1 {
+        return Err("load_day_summary missing persisted FocusSession".into());
+    }
+    if day_summary.active_secs != 3600 {
+        return Err(format!(
+            "FocusSession double-counted into active_secs: expected 3600, got {}",
+            day_summary.active_secs
+        ));
+    }
 
-    // Privacy Mode (P) zero-leak verification
+    // Global Privacy Mode (P) zero-leak verification
     let mut redactor = Redactor::new(true, LanguageMode::Zh);
     let masked_proj = redactor.project("SecretAcmeProjectX");
     let masked_dom = redactor.domain("internal.secret-corp.example");
@@ -220,9 +289,122 @@ fn verify_core_storage_privacy_demo() -> Result<(), String> {
         }
     }
 
+    // Sensitive Project Lock zero-leak verification with global privacy OFF (P = false)
+    let mut selective_redactor = Redactor::for_export(false, LanguageMode::Zh, &loaded_rules);
+    let csv = export_segments_csv_with_rules(
+        &[seg.clone(), public_seg.clone()],
+        &engine,
+        &mut selective_redactor,
+    );
+    if !csv.contains("PublicDayDial") {
+        return Err("selective CSV unexpectedly hid non-sensitive project".into());
+    }
+    for secret in [
+        "SecretAcmeProjectX",
+        "AcmeAlias",
+        "ConfidentialBoardDeck",
+        "secret-corp",
+    ] {
+        if csv.contains(secret) {
+            return Err(format!("sensitive project leak in CSV (P=false): {secret}"));
+        }
+    }
+
+    let mut md_selective = Redactor::for_export(false, LanguageMode::Zh, &loaded_rules);
+    let selective_md = generate_markdown_report(
+        &day_summary,
+        &RhythmSummary::default(),
+        ReportScope::Daily,
+        ReportVerbosity::Detailed,
+        &mut md_selective,
+        LanguageMode::Zh,
+    );
+    if !selective_md.contains("PublicDayDial") {
+        return Err("selective Markdown unexpectedly hid non-sensitive project".into());
+    }
+    for secret in [
+        "SecretAcmeProjectX",
+        "AcmeAlias",
+        "ConfidentialBoardDeck",
+        "secret-corp",
+    ] {
+        if selective_md.contains(secret) {
+            return Err(format!(
+                "sensitive project leak in Markdown (P=false): {secret}"
+            ));
+        }
+    }
+
+    let selective_card = build_focus_card_data_with_rules(
+        &day_summary,
+        &RhythmSummary::default(),
+        &loaded_rules,
+        ReportScope::Daily,
+        false,
+    );
+    if selective_card.privacy_mode || selective_card.sensitive_redacted_count < 1 {
+        return Err(format!(
+            "selective FocusCardData metadata mismatch: privacy_mode={} sensitive_redacted_count={}",
+            selective_card.privacy_mode, selective_card.sensitive_redacted_count
+        ));
+    }
+    let selective_svg = render_focus_card_svg(&selective_card, ThemeMode::Paper);
+    if !selective_svg.contains("PublicDayDial") {
+        return Err("selective SVG unexpectedly hid non-sensitive project".into());
+    }
+    for secret in ["SecretAcmeProjectX", "AcmeAlias"] {
+        if selective_svg.contains(secret) {
+            return Err(format!("sensitive project leak in SVG (P=false): {secret}"));
+        }
+    }
+
+    // Store-only ZIP backup integrity check (magic + EOCD + entry count)
+    let zip_path = tmp_root.join("backup-selftest.zip");
+    let stats = create_backup_zip(&store, &zip_path)
+        .map_err(|e| format!("create_backup_zip failed: {e}"))?;
+    if stats.file_count < 4 {
+        return Err(format!(
+            "backup zip expected >= 4 entries, got {}",
+            stats.file_count
+        ));
+    }
+    let zip_bytes =
+        std::fs::read(&zip_path).map_err(|e| format!("read backup zip failed: {e}"))?;
+    if zip_bytes.len() < 22 || !zip_bytes.starts_with(b"PK\x03\x04") {
+        return Err("backup zip missing PK\\x03\\x04 local header magic".into());
+    }
+    let eocd_off = zip_bytes.len() - 22;
+    if &zip_bytes[eocd_off..eocd_off + 4] != b"PK\x05\x06" {
+        return Err("backup zip missing PK\\x05\\x06 EOCD signature".into());
+    }
+    let eocd_entries = u16::from_le_bytes([zip_bytes[eocd_off + 10], zip_bytes[eocd_off + 11]])
+        as usize;
+    if eocd_entries != stats.file_count {
+        return Err(format!(
+            "backup zip EOCD entry count {eocd_entries} != stats.file_count {}",
+            stats.file_count
+        ));
+    }
+
+    // Global hotkey spec parser check
+    let Some((mods, vk)) = parse_hotkey_spec("Ctrl+Alt+P") else {
+        return Err("parse_hotkey_spec failed on Ctrl+Alt+P".into());
+    };
+    if (mods & 0x4000) == 0 || vk != b'P' as u32 {
+        return Err(format!(
+            "parse_hotkey_spec(Ctrl+Alt+P) unexpected result mods=0x{mods:x} vk=0x{vk:x}"
+        ));
+    }
+    if parse_hotkey_spec("Ctrl+Shift+F9").is_none()
+        || parse_hotkey_spec("P").is_some()
+        || parse_hotkey_spec("").is_some()
+    {
+        return Err("parse_hotkey_spec validation mismatch".into());
+    }
+
     // Demo snapshot + report + SVG smoke check
     let demo = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, true);
-    let mut rep_red = Redactor::new(true, LanguageMode::Zh);
+    let mut rep_red = Redactor::for_export(true, LanguageMode::Zh, &demo.rules);
     let md = generate_markdown_report(
         &demo.day,
         &demo.rhythm,
@@ -381,5 +563,10 @@ mod tests {
                 "Cargo.lock must not contain {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn core_storage_sensitive_lock_focus_session_backup_zip_and_hotkey_self_check_passes() {
+        verify_core_storage_privacy_demo().expect("self-test core verification must pass");
     }
 }

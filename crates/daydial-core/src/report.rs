@@ -11,6 +11,7 @@ use crate::model::{
     ReportVerbosity, RhythmSummary,
 };
 use crate::privacy::Redactor;
+use crate::rules::RuleEngine;
 
 /// Three standup report detail tiers (`Compact` / `Standard` / `Detailed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -98,8 +99,33 @@ pub fn focus_grade_en(score: u8) -> &'static str {
     }
 }
 
-/// Generate a paste-ready Markdown Daily or Weekly standup report.
-/// Strictly respects `redactor` whenever Privacy Mode (`P`) is enabled.
+/// Generate a paste-ready Markdown Daily, Weekly, or Custom-range standup report.
+/// Strictly respects global Privacy Mode (`P`) AND automatically merges `snapshot.rules`
+/// sensitive project locks into `redactor` so locked sensitive projects never leak.
+pub fn generate_snapshot_report(
+    snapshot: &crate::model::DashboardSnapshot,
+    scope: ReportScope,
+    verbosity: ReportVerbosity,
+    redactor: &mut Redactor,
+    lang: LanguageMode,
+) -> String {
+    redactor.merge_sensitive_from_rules(&snapshot.rules);
+    match scope {
+        ReportScope::Custom => {
+            if let Some(period) = snapshot.period_custom.as_ref().or(snapshot.period_week.as_ref()) {
+                return generate_range_markdown_report(period, verbosity.into(), redactor, lang);
+            }
+        }
+        ReportScope::Weekly => {
+            if let Some(period) = &snapshot.period_week {
+                return generate_range_markdown_report(period, verbosity.into(), redactor, lang);
+            }
+        }
+        ReportScope::Daily => {}
+    }
+    generate_markdown_report(&snapshot.day, &snapshot.rhythm, scope, verbosity, redactor, lang)
+}
+
 pub fn generate_markdown_report(
     day: &DaySummary,
     rhythm: &RhythmSummary,
@@ -120,14 +146,15 @@ pub fn generate_markdown_report_styled(
     redactor: &mut Redactor,
     lang: LanguageMode,
 ) -> String {
-    let privacy = redactor.is_enabled();
-    if privacy {
+    let global_privacy = redactor.is_enabled();
+    let active_redaction = redactor.has_active_redaction();
+    if active_redaction {
         // Seed redactor in project rank order so aliases match Dashboard / SVG Card identically
         let seed_names: Vec<&str> = day.projects.iter().map(|p| p.name.as_str()).collect();
         redactor.seed_projects(seed_names);
     }
 
-    let effective_day: Cow<'_, DaySummary> = if privacy {
+    let effective_day: Cow<'_, DaySummary> = if active_redaction {
         Cow::Owned(redactor.redact_day_summary(day))
     } else {
         Cow::Borrowed(day)
@@ -137,24 +164,48 @@ pub fn generate_markdown_report_styled(
     match scope {
         ReportScope::Daily => {
             if is_en {
-                render_daily_en(&effective_day, style, privacy)
+                render_daily_en(&effective_day, style, global_privacy)
             } else {
-                render_daily_zh(&effective_day, style, privacy)
+                render_daily_zh(&effective_day, style, global_privacy)
             }
         }
-        ReportScope::Weekly => {
-            // Only redact/clone RhythmSummary when actually generating a Weekly report!
-            let effective_rhythm: Cow<'_, RhythmSummary> = if privacy {
+        ReportScope::Weekly | ReportScope::Custom => {
+            // Only redact/clone RhythmSummary when actually generating a Weekly/Custom report!
+            let effective_rhythm: Cow<'_, RhythmSummary> = if active_redaction {
                 Cow::Owned(redactor.redact_rhythm_summary(rhythm))
             } else {
                 Cow::Borrowed(rhythm)
             };
             if is_en {
-                render_weekly_en(&effective_day, &effective_rhythm, style, privacy)
+                render_weekly_en(&effective_day, &effective_rhythm, style, global_privacy)
             } else {
-                render_weekly_zh(&effective_day, &effective_rhythm, style, privacy)
+                render_weekly_zh(&effective_day, &effective_rhythm, style, global_privacy)
             }
         }
+    }
+}
+
+fn format_deep_delta_zh(current_deep: u32, prev_deep: u32, basis: &str) -> String {
+    let delta = current_deep as i64 - prev_deep as i64;
+    let abs_secs = delta.unsigned_abs().min(u32::MAX as u64) as u32;
+    if abs_secs < 60 {
+        format!("，较{basis}持平")
+    } else if delta > 0 {
+        format!("，较{basis} +{}", format_duration(abs_secs))
+    } else {
+        format!("，较{basis} -{}", format_duration(abs_secs))
+    }
+}
+
+fn format_deep_delta_en(current_deep: u32, prev_deep: u32, basis: &str) -> String {
+    let delta = current_deep as i64 - prev_deep as i64;
+    let abs_secs = delta.unsigned_abs().min(u32::MAX as u64) as u32;
+    if abs_secs < 60 {
+        format!(", flat vs {basis}")
+    } else if delta > 0 {
+        format!(", +{} vs {basis}", format_duration(abs_secs))
+    } else {
+        format!(", -{} vs {basis}", format_duration(abs_secs))
     }
 }
 
@@ -171,12 +222,28 @@ fn render_daily_zh(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
     let deep_pct = pct(day.deep_focus_secs, day.active_secs);
     let avg_mins = day.avg_focus_span_secs as f64 / 60.0;
 
+    let deep_delta = day
+        .prev_day_deep_secs
+        .map(|prev| format_deep_delta_zh(day.deep_focus_secs, prev, "昨日"))
+        .unwrap_or_default();
+
     out.push_str(&format!(
-        "- 活跃时长：{} · 深度专注 {}（{}%）\n",
+        "- 活跃时长：{} · 深度专注 {}（{}%{deep_delta}）\n",
         format_duration(day.active_secs),
         format_duration(day.deep_focus_secs),
         deep_pct
     ));
+
+    if day.focus_sessions.completed_rounds > 0 {
+        let fs = &day.focus_sessions;
+        out.push_str(&format!(
+            "- 专注冲刺：完成 {} 轮 · 计划 {} / 实际 {} · 分心 {} 次\n",
+            fs.completed_rounds,
+            format_duration(fs.total_planned_secs),
+            format_duration(fs.total_actual_secs),
+            fs.total_distractions
+        ));
+    }
 
     if let Some(ref best) = day.longest_deep {
         let win = format_time_window(best.start_sod, best.end_sod);
@@ -317,12 +384,28 @@ fn render_daily_en(day: &DaySummary, style: ReportStyle, privacy: bool) -> Strin
     let deep_pct = pct(day.deep_focus_secs, day.active_secs);
     let avg_mins = day.avg_focus_span_secs as f64 / 60.0;
 
+    let deep_delta = day
+        .prev_day_deep_secs
+        .map(|prev| format_deep_delta_en(day.deep_focus_secs, prev, "yesterday"))
+        .unwrap_or_default();
+
     out.push_str(&format!(
-        "- **Active Time**: {} · Deep Focus {} ({}%)\n",
+        "- **Active Time**: {} · Deep Focus {} ({}%{deep_delta})\n",
         format_duration(day.active_secs),
         format_duration(day.deep_focus_secs),
         deep_pct
     ));
+
+    if day.focus_sessions.completed_rounds > 0 {
+        let fs = &day.focus_sessions;
+        out.push_str(&format!(
+            "- **Focus Sprints**: {} completed · {} planned / {} actual · {} distractions\n",
+            fs.completed_rounds,
+            format_duration(fs.total_planned_secs),
+            format_duration(fs.total_actual_secs),
+            fs.total_distractions
+        ));
+    }
 
     if let Some(ref best) = day.longest_deep {
         let win = format_time_window(best.start_sod, best.end_sod);
@@ -414,7 +497,7 @@ fn render_weekly_zh(
     style: ReportStyle,
     privacy: bool,
 ) -> String {
-    let recent = recent_seven_days(rhythm);
+    let recent: Vec<_> = rhythm.week_to_date().iter().collect();
     if recent.is_empty() {
         return render_daily_zh(day, style, privacy);
     }
@@ -486,7 +569,7 @@ fn render_weekly_en(
     style: ReportStyle,
     privacy: bool,
 ) -> String {
-    let recent = recent_seven_days(rhythm);
+    let recent: Vec<_> = rhythm.week_to_date().iter().collect();
     if recent.is_empty() {
         return render_daily_en(day, style, privacy);
     }
@@ -559,14 +642,6 @@ struct WeekAggregate {
     avg_daily_switches: u32,
     best_block: Option<(String, u32, u32, u32)>,
     top_projects: Vec<(String, u32)>,
-}
-
-fn recent_seven_days(rhythm: &RhythmSummary) -> Vec<&HeatmapDay> {
-    if rhythm.heatmap.len() >= 7 {
-        rhythm.heatmap[rhythm.heatmap.len() - 7..].iter().collect()
-    } else {
-        rhythm.heatmap.iter().collect()
-    }
 }
 
 fn aggregate_week(days: &[&HeatmapDay]) -> WeekAggregate {
@@ -697,41 +772,78 @@ fn pct(part: u32, total: u32) -> u8 {
     ((part as u64 * 100 + total as u64 / 2) / total as u64).min(100) as u8
 }
 
-/// Export raw segments as RFC 4180 CSV, strictly respecting Privacy Mode (`redactor`).
+/// Export raw segments as RFC 4180 CSV, strictly respecting global Privacy Mode (`P`)
+/// and per-project Sensitive Project Locks (`redactor.has_active_redaction()`).
 pub fn export_segments_csv(segments: &[ActivitySegment], redactor: &mut Redactor) -> String {
     let mut out = String::with_capacity(segments.len() * 128 + 112);
     out.push_str(
         "start_unix,end_unix,duration_secs,app,name,category,project,domain,state,title,note,manual\n",
     );
-    let privacy = redactor.is_enabled();
+    let active_redaction = redactor.has_active_redaction();
     for seg in segments {
         let cat = seg.cat.unwrap_or(Category::Uncategorized);
-        let eff: Cow<'_, ActivitySegment> = if privacy {
+        let eff: Cow<'_, ActivitySegment> = if active_redaction {
             Cow::Owned(redactor.redact_segment(seg, cat))
         } else {
             Cow::Borrowed(seg)
         };
-        let _ = write!(out, "{},{},{},", eff.s, eff.e, eff.duration_secs());
-        push_csv_escaped(&mut out, &eff.app);
-        out.push(',');
-        push_csv_escaped(&mut out, &eff.name);
-        out.push(',');
-        push_csv_escaped(&mut out, eff.cat_id.as_deref().unwrap_or_else(|| cat.id()));
-        out.push(',');
-        push_csv_escaped(&mut out, eff.proj.as_deref().unwrap_or(""));
-        out.push(',');
-        push_csv_escaped(&mut out, eff.dom.as_deref().unwrap_or(""));
-        out.push(',');
-        push_csv_escaped(&mut out, eff.state.as_snake_str());
-        out.push(',');
-        push_csv_escaped(&mut out, &eff.title);
-        out.push(',');
-        push_csv_escaped(&mut out, eff.note.as_deref().unwrap_or(""));
-        out.push(',');
-        out.push_str(if eff.manual { "true" } else { "false" });
-        out.push('\n');
+        let proj = eff.proj.as_deref().filter(|s| !s.is_empty()).unwrap_or("");
+        write_csv_segment_row(&mut out, &eff, cat, proj);
     }
     out
+}
+
+/// Export segments as RFC 4180 CSV after classifying through `engine`, ensuring projects
+/// assigned via `MatchRule.assign_project`, aliases, or title inference are resolved BEFORE
+/// `redactor.redact_segment` runs (guaranteeing zero sensitive-project plaintext leaks).
+pub fn export_segments_csv_with_rules(
+    segments: &[ActivitySegment],
+    engine: &RuleEngine,
+    redactor: &mut Redactor,
+) -> String {
+    let mut out = String::with_capacity(segments.len() * 128 + 112);
+    out.push_str(
+        "start_unix,end_unix,duration_secs,app,name,category,project,domain,state,title,note,manual\n",
+    );
+    let active_redaction = redactor.has_active_redaction();
+    for seg in segments {
+        let cls = engine.classify_borrowed(seg);
+        let mut resolved = seg.clone();
+        resolved.cat = Some(cls.category);
+        resolved.cat_id = Some(cls.category_id.to_string());
+        resolved.proj = cls.project.map(str::to_string);
+
+        let eff = if active_redaction {
+            redactor.redact_segment(&resolved, cls.category)
+        } else {
+            resolved
+        };
+        let proj = eff.proj.as_deref().filter(|s| !s.is_empty()).unwrap_or("");
+        write_csv_segment_row(&mut out, &eff, cls.category, proj);
+    }
+    out
+}
+
+fn write_csv_segment_row(out: &mut String, eff: &ActivitySegment, cat: Category, proj: &str) {
+    let _ = write!(out, "{},{},{},", eff.s, eff.e, eff.duration_secs());
+    push_csv_escaped(out, &eff.app);
+    out.push(',');
+    push_csv_escaped(out, &eff.name);
+    out.push(',');
+    push_csv_escaped(out, eff.cat_id.as_deref().unwrap_or_else(|| cat.id()));
+    out.push(',');
+    push_csv_escaped(out, proj);
+    out.push(',');
+    push_csv_escaped(out, eff.dom.as_deref().unwrap_or(""));
+    out.push(',');
+    push_csv_escaped(out, eff.state.as_snake_str());
+    out.push(',');
+    push_csv_escaped(out, &eff.title);
+    out.push(',');
+    push_csv_escaped(out, eff.note.as_deref().unwrap_or(""));
+    out.push(',');
+    out.push_str(if eff.manual { "true" } else { "false" });
+    out.push('\n');
 }
 
 #[inline]
@@ -751,9 +863,10 @@ fn push_csv_escaped(out: &mut String, field: &str) {
     }
 }
 
-/// Export `DaySummary` as formatted JSON, applying `redactor` first when Privacy Mode is ON.
+/// Export `DaySummary` as formatted JSON, applying `redactor` whenever global Privacy Mode
+/// or Sensitive Project Locks are active.
 pub fn export_day_json(day: &DaySummary, redactor: &mut Redactor) -> String {
-    if redactor.is_enabled() {
+    if redactor.has_active_redaction() {
         let redacted = redactor.redact_day_summary(day);
         serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| "{}".into())
     } else {
@@ -761,9 +874,10 @@ pub fn export_day_json(day: &DaySummary, redactor: &mut Redactor) -> String {
     }
 }
 
-/// Export `PeriodSummary` (Week / Month / Custom range) as formatted JSON, strictly respecting Privacy Mode.
+/// Export `PeriodSummary` (Week / Month / Custom range) as formatted JSON, strictly respecting
+/// global Privacy Mode and Sensitive Project Locks.
 pub fn export_period_json(period: &PeriodSummary, redactor: &mut Redactor) -> String {
-    if redactor.is_enabled() {
+    if redactor.has_active_redaction() {
         let redacted = redactor.redact_period_summary(period);
         serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| "{}".into())
     } else {
@@ -772,14 +886,14 @@ pub fn export_period_json(period: &PeriodSummary, redactor: &mut Redactor) -> St
 }
 
 /// Generate a Markdown focus report for an arbitrary inclusive date range (`PeriodSummary`).
-/// Strictly respects `redactor` whenever Privacy Mode is enabled.
+/// Strictly respects `redactor` whenever global Privacy Mode or Sensitive Project Locks are active.
 pub fn generate_range_markdown_report(
     period: &PeriodSummary,
     style: ReportStyle,
     redactor: &mut Redactor,
     lang: LanguageMode,
 ) -> String {
-    let eff: Cow<'_, PeriodSummary> = if redactor.is_enabled() {
+    let eff: Cow<'_, PeriodSummary> = if redactor.has_active_redaction() {
         Cow::Owned(redactor.redact_period_summary(period))
     } else {
         Cow::Borrowed(period)
@@ -811,16 +925,26 @@ pub fn generate_range_markdown_report(
     if is_en {
         let _ = writeln!(
             out,
-            "# Focus Range Report · {} – {}{priv_tag}\n",
+            "# {} · {} – {}{priv_tag}\n",
+            if eff.scope == crate::model::PeriodScope::Week { "Weekly Focus Report" } else { "Focus Range Report" },
             eff.start_date, eff.end_date
         );
         if eff.active_secs == 0 {
             let _ = writeln!(out, "No tracked activity recorded in this date range.");
             return out;
         }
+        let period_basis_en = if eff.scope == crate::model::PeriodScope::Week {
+            "last week"
+        } else {
+            "prior period"
+        };
+        let deep_delta_en = eff
+            .prev_period_deep_secs
+            .map(|prev| format_deep_delta_en(eff.deep_focus_secs, prev, period_basis_en))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "- **Span**: {} active / {} total days · **Active**: {} (avg {}/day) · **Deep Focus**: {} ({deep_pct}%, avg {}/day)",
+            "- **Span**: {} active / {} total days · **Active**: {} (avg {}/day) · **Deep Focus**: {} ({deep_pct}%, avg {}/day{deep_delta_en})",
             eff.active_days,
             eff.days_count,
             format_duration(eff.active_secs),
@@ -879,7 +1003,7 @@ pub fn generate_range_markdown_report(
             let _ = writeln!(out, "\n## Daily Breakdown\n");
             let _ = writeln!(out, "| Date | Active | Deep Focus | Distraction |");
             let _ = writeln!(out, "|---|---:|---:|---:|");
-            for bar in &eff.daily_bars {
+            for bar in eff.daily_bars.iter().filter(|b| b.date <= eff.end_date) {
                 if bar.active_secs == 0 && eff.daily_bars.len() > 14 {
                     continue;
                 }
@@ -909,16 +1033,26 @@ pub fn generate_range_markdown_report(
     } else {
         let _ = writeln!(
             out,
-            "# 专注区间复盘 · {} – {}{priv_tag}\n",
+            "# {} · {} – {}{priv_tag}\n",
+            if eff.scope == crate::model::PeriodScope::Week { "专注周报" } else { "专注区间复盘" },
             eff.start_date, eff.end_date
         );
         if eff.active_secs == 0 {
             let _ = writeln!(out, "该日期区间暂无活动记录。");
             return out;
         }
+        let period_basis_zh = if eff.scope == crate::model::PeriodScope::Week {
+            "上周"
+        } else {
+            "上期"
+        };
+        let deep_delta_zh = eff
+            .prev_period_deep_secs
+            .map(|prev| format_deep_delta_zh(eff.deep_focus_secs, prev, period_basis_zh))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "- **区间概览**：活跃 {} / {} 天 · **总活跃**：{}（日均 {}）· **深度专注**：{}（{deep_pct}%，日均 {}）",
+            "- **区间概览**：活跃 {} / {} 天 · **总活跃**：{}（日均 {}）· **深度专注**：{}（{deep_pct}%，日均 {}{deep_delta_zh}）",
             eff.active_days,
             eff.days_count,
             format_duration(eff.active_secs),
@@ -975,7 +1109,7 @@ pub fn generate_range_markdown_report(
             let _ = writeln!(out, "\n## 逐日明细\n");
             let _ = writeln!(out, "| 日期 | 活跃时长 | 深度专注 | 分心时长 |");
             let _ = writeln!(out, "|---|---:|---:|---:|");
-            for bar in &eff.daily_bars {
+            for bar in eff.daily_bars.iter().filter(|b| b.date <= eff.end_date) {
                 if bar.active_secs == 0 && eff.daily_bars.len() > 14 {
                     continue;
                 }
@@ -1070,6 +1204,7 @@ mod tests {
                 },
             ],
             apps: vec![AppBreakdown {
+                project_usage: Default::default(),
                 app_exe: "msedge.exe".into(),
                 display_name: "Edge · internal.secret.dev".into(),
                 domain: Some("internal.secret.dev".into()),
@@ -1356,6 +1491,7 @@ mod tests {
             }],
             projects: day.projects.clone(),
             apps: day.apps.clone(),
+            prev_period_deep_secs: None,
         };
 
         let mut r_zh = Redactor::new(false, LanguageMode::Zh);
@@ -1387,6 +1523,7 @@ mod tests {
         let mut day = sample_day();
         day.projects[0].sources = vec!["VS Code".into(), "终端".into()];
         day.apps.push(AppBreakdown {
+            project_usage: Default::default(),
             app_exe: "WindowsTerminal.exe".into(),
             display_name: "终端".into(),
             domain: None,
@@ -1417,6 +1554,7 @@ mod tests {
             daily_bars: Vec::new(),
             projects: day.projects.clone(),
             apps: day.apps.clone(),
+            prev_period_deep_secs: None,
         };
 
         let mut r_en = Redactor::new(false, LanguageMode::En);
@@ -1461,6 +1599,7 @@ mod tests {
             ..DaySummary::default()
         };
         day.apps.push(crate::model::AppBreakdown {
+            project_usage: Default::default(),
             app_exe: "WeChat.exe".into(),
             display_name: "WeChat".into(),
             domain: None,
@@ -1475,6 +1614,7 @@ mod tests {
             project: None,
         });
         day.apps.push(crate::model::AppBreakdown {
+            project_usage: Default::default(),
             app_exe: "msedge.exe".into(),
             display_name: "Edge · zhihu.com".into(),
             domain: Some("zhihu.com".into()),
@@ -1545,5 +1685,176 @@ mod tests {
             weekly_md.contains("2026-12-03") && weekly_md.contains("14:00–14:40"),
             "weekly longest deep tie-break must pick latest date: {weekly_md}"
         );
+    }
+
+    #[test]
+    fn sensitive_project_lock_redacts_md_json_and_rule_classified_csv_with_global_p_off() {
+        let mut rules = crate::rules::default_rules_config();
+        rules.projects = vec![
+            crate::model::ProjectMeta {
+                name: "secret-atlas".into(),
+                category: Category::Engineering,
+                category_id: Some("engineering".into()),
+                sensitive: true,
+                aliases: vec!["atlas-core".into()],
+            },
+            crate::model::ProjectMeta {
+                name: "public-daydial".into(),
+                category: Category::Engineering,
+                category_id: Some("engineering".into()),
+                sensitive: false,
+                aliases: vec![],
+            },
+        ];
+        rules.rules.push(crate::model::MatchRule {
+            id: "usr-atlas-rule".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["msedge.exe".into()],
+            match_domain: vec!["internal.atlas.dev".into()],
+            match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some("atlas-core".into()),
+            mark_distraction: Some(false),
+        });
+
+        let mut day = sample_day();
+        day.projects[1].name = "public-daydial".into();
+        day.projects[1].sensitive = false;
+        day.prev_day_deep_secs = Some(13_680); // +30m vs yesterday
+        day.focus_sessions = crate::model::FocusSessionSummary {
+            completed_rounds: 2,
+            aborted_rounds: 0,
+            total_planned_secs: 3000,
+            total_actual_secs: 2940,
+            total_distractions: 1,
+            sessions: vec![],
+        };
+
+        // 1. Daily Markdown with global P = false via for_export masks secret-atlas, preserves public-daydial,
+        //    and includes focus sessions & deep delta comparison
+        let mut r_sel = Redactor::for_export(false, LanguageMode::Zh, &rules);
+        let md = generate_markdown_report_styled(
+            &day,
+            &RhythmSummary::default(),
+            ReportScope::Daily,
+            ReportStyle::Detailed,
+            &mut r_sel,
+            LanguageMode::Zh,
+        );
+        assert!(!md.contains("[已脱敏]"), "selective lock must not show global privacy badge");
+        assert!(md.contains("项目 A"));
+        assert!(md.contains("public-daydial"));
+        assert!(!md.to_lowercase().contains("secret-atlas"));
+        assert!(!md.to_lowercase().contains("internal.secret.dev"));
+        assert!(md.contains("完成 2 轮"));
+        assert!(md.contains("较昨日 +30m"));
+
+        // 2. JSON export via for_export(false, ...) also masks sensitive project
+        let mut r_json = Redactor::for_export(false, LanguageMode::En, &rules);
+        let json = export_day_json(&day, &mut r_json);
+        assert!(json.contains("Project Alpha"));
+        assert!(json.contains("public-daydial"));
+        assert!(!json.to_lowercase().contains("secret-atlas"));
+
+        // 3. export_segments_csv_with_rules resolves rule-assigned sensitive alias BEFORE redaction!
+        let engine = RuleEngine::from_config(rules.clone());
+        let segs = vec![
+            ActivitySegment {
+                v: 1,
+                s: 1000,
+                e: 2000,
+                app: "msedge.exe".into(),
+                name: "Edge · internal.atlas.dev".into(),
+                title: "Top Secret Atlas Spec".into(),
+                proj: None, // only assigned by MatchRule!
+                dom: Some("internal.atlas.dev".into()),
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: Some("Board confidential".into()),
+                manual: false,
+                state: SegmentState::Active,
+            },
+            ActivitySegment {
+                v: 1,
+                s: 2000,
+                e: 3000,
+                app: "Code.exe".into(),
+                name: "VS Code".into(),
+                title: "lib.rs - public-daydial".into(),
+                proj: Some("public-daydial".into()),
+                dom: None,
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+            // Explicit clear sentinel `Some("")` must export empty project column
+            ActivitySegment {
+                v: 1,
+                s: 3000,
+                e: 3600,
+                app: "Code.exe".into(),
+                name: "VS Code".into(),
+                title: "cleared.rs".into(),
+                proj: Some(String::new()),
+                dom: None,
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            },
+        ];
+        let mut r_csv = Redactor::for_export(false, LanguageMode::En, &rules);
+        let csv = export_segments_csv_with_rules(&segs, &engine, &mut r_csv);
+        assert!(csv.contains("Project Alpha"));
+        assert!(csv.contains("public-daydial"));
+        assert!(csv.contains("lib.rs - public-daydial"));
+        for secret in ["secret-atlas", "atlas-core", "internal.atlas.dev", "Top Secret Atlas", "Board confidential"] {
+            assert!(!csv.to_lowercase().contains(&secret.to_lowercase()), "CSV leaked `{secret}`:\n{csv}");
+        }
+
+        // 4. generate_snapshot_report handles ReportScope::Custom and auto-merges snapshot.rules
+        let snap = crate::model::DashboardSnapshot {
+            date: day.date.clone(),
+            day: day.clone(),
+            rules,
+            period_custom: Some(PeriodSummary {
+                scope: crate::model::PeriodScope::Custom,
+                start_date: "2026-11-28".into(),
+                end_date: "2026-12-01".into(),
+                days_count: 4,
+                active_days: 2,
+                active_secs: 40_000,
+                deep_focus_secs: 28_000,
+                prev_period_deep_secs: Some(24_400), // +1h 00m vs prior period
+                projects: day.projects.clone(),
+                apps: day.apps.clone(),
+                ..PeriodSummary::default()
+            }),
+            ..crate::model::DashboardSnapshot::default()
+        };
+        let mut plain_redactor = Redactor::new(false, LanguageMode::Zh);
+        let custom_md = generate_snapshot_report(
+            &snap,
+            ReportScope::Custom,
+            ReportVerbosity::Detailed,
+            &mut plain_redactor,
+            LanguageMode::Zh,
+        );
+        assert!(custom_md.contains("专注区间复盘 · 2026-11-28 – 2026-12-01"));
+        assert!(custom_md.contains("较上期 +1h 00m"));
+        assert!(custom_md.contains("public-daydial"));
+        assert!(!custom_md.to_lowercase().contains("secret-atlas"));
     }
 }

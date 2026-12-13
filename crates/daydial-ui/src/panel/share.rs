@@ -4,9 +4,10 @@
 
 use std::cell::RefCell;
 
+use chrono::{Days, NaiveDate};
 use daydial_core::model::{DashboardSnapshot, ReportScope, ReportVerbosity, ThemeMode};
 use daydial_core::privacy::Redactor;
-use daydial_core::report::generate_markdown_report;
+use daydial_core::report::generate_snapshot_report;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
@@ -27,7 +28,7 @@ const GUTTER: f32 = 12.0;
 const CARD_BASE_W: f32 = 456.0;
 const CARD_BASE_H: f32 = 304.0;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MdLineKind {
     Heading,
     HeadingRedacted,
@@ -37,10 +38,16 @@ enum MdLineKind {
     Body,
 }
 
-fn classify_md_line(line: &str, privacy_mode: bool) -> MdLineKind {
+fn classify_md_line(line: &str, redaction_active: bool) -> MdLineKind {
     let trimmed = line.trim_start();
-    if trimmed.starts_with("##") {
-        if privacy_mode && (trimmed.contains("已脱敏") || trimmed.contains("Privacy Mode")) {
+    if trimmed.starts_with("# ") || trimmed.starts_with("##") {
+        if redaction_active
+            && (trimmed.contains("已脱敏")
+                || trimmed.contains("隐私脱敏")
+                || trimmed.contains("已匿名")
+                || trimmed.contains("Privacy Mode")
+                || trimmed.contains("Redacted"))
+        {
             return MdLineKind::HeadingRedacted;
         }
         return MdLineKind::Heading;
@@ -48,24 +55,102 @@ fn classify_md_line(line: &str, privacy_mode: bool) -> MdLineKind {
     if trimmed.starts_with('>') {
         return MdLineKind::Quote;
     }
-    if privacy_mode
+    if redaction_active
         && (trimmed.contains("项目 ")
             || trimmed.contains("Project ")
             || trimmed.contains("site-")
-            || trimmed.contains("已脱敏"))
+            || trimmed.contains("已脱敏")
+            || trimmed.contains("隐私脱敏")
+            || trimmed.contains("已匿名"))
     {
         return MdLineKind::Redacted;
     }
-    if trimmed.contains("/100") || trimmed.contains("深度专注") || trimmed.contains("最长连续") {
+    if trimmed.contains("/100")
+        || trimmed.contains("深度专注")
+        || trimmed.contains("最长连续")
+        || trimmed.contains("专注冲刺")
+    {
         return MdLineKind::Highlight;
     }
     MdLineKind::Body
 }
 
+#[inline]
+fn is_ascii_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '%' | ':' | '+')
+}
+
+#[inline]
+fn is_wrap_break_after(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '·' | '、' | '，' | '。' | '；' | '：' | '/' | '|' | ')' | '）' | ']' | '】' | ',' | '–'
+        )
+}
+
+/// Finds a word- and token-boundary-aware UTF-8 cut index `<= max_cut` inside `rest`,
+/// preventing mid-word splits such as `"4h 48m"` -> `"4" + "h 48m"`, `"VS Code"` -> `"VS C" + "ode"`,
+/// or `"Figma"` -> `"Figm" + "a"`.
+fn find_preferred_wrap_cut(rest: &str, max_cut: usize) -> usize {
+    if max_cut >= rest.len() || max_cut == 0 {
+        return max_cut.min(rest.len());
+    }
+    // Never split an ASCII word/number/duration token (`4h`, `48m`, `Code`, `Figma`, `2026-12-01`)
+    let prev_ch = rest[..max_cut].chars().next_back();
+    let next_ch = rest[max_cut..].chars().next();
+    let min_soft = (max_cut as f32 * 0.35) as usize;
+
+    // 1. If max_cut lands inside an ASCII word, back up to the start of that token first.
+    let mut candidate = max_cut;
+    if prev_ch.is_some_and(is_ascii_word_char) && next_ch.is_some_and(is_ascii_word_char) {
+        let mut idx = max_cut;
+        for (ci, ch) in rest[..max_cut].char_indices().rev() {
+            if is_ascii_word_char(ch) {
+                idx = ci;
+            } else {
+                break;
+            }
+        }
+        if idx > 0 {
+            // Also avoid stranding a bare opening bracket/quote right at line end
+            let trimmed_idx = idx;
+            // If backing up lands right after `"4h "` in `"4h 48m"`, prefer breaking cleanly at the space
+            candidate = trimmed_idx;
+        }
+    }
+
+    // 2. If candidate is already a clean boundary (after whitespace/punctuation or CJK transition), take it.
+    let c_prev = rest[..candidate].chars().next_back();
+    let c_next = rest[candidate..].chars().next();
+    if candidate > 0
+        && candidate < rest.len()
+        && (c_prev.is_some_and(is_wrap_break_after)
+            || c_next.is_some_and(char::is_whitespace)
+            || !(c_prev.is_some_and(is_ascii_word_char) && c_next.is_some_and(is_ascii_word_char)))
+    {
+        return candidate;
+    }
+
+    // 3. Otherwise search backward within the soft window for a whitespace or separator boundary.
+    for (ci, ch) in rest[..max_cut].char_indices().rev() {
+        let after = ci + ch.len_utf8();
+        if after < min_soft {
+            break;
+        }
+        if is_wrap_break_after(ch) && after < rest.len() {
+            return after;
+        }
+    }
+
+    // Fallback: single unbroken token wider than line width -> use max_cut cleanly.
+    max_cut
+}
+
 struct WrappedMdCache {
     md: String,
     max_w_tenths: i32,
-    privacy_mode: bool,
+    redaction_active: bool,
     lines: Vec<(String, MdLineKind)>,
 }
 
@@ -78,7 +163,7 @@ fn build_wrapped_markdown(
     md: &str,
     fonts: &DashFonts,
     max_w: f32,
-    privacy_mode: bool,
+    redaction_active: bool,
 ) -> Vec<(String, MdLineKind)> {
     let safe_w = max_w.max(120.0);
     let mut out = Vec::new();
@@ -90,7 +175,7 @@ fn build_wrapped_markdown(
             out.push((String::new(), MdLineKind::Body));
             continue;
         }
-        let kind = classify_md_line(raw, privacy_mode);
+        let kind = classify_md_line(raw, redaction_active);
         let fmt = match kind {
             MdLineKind::Heading | MdLineKind::HeadingRedacted => &fonts.ui_reg_semi,
             _ => &fonts.mono_small,
@@ -101,7 +186,7 @@ fn build_wrapped_markdown(
             continue;
         }
 
-        // O(log L) binary-search wrap preserving identical continuation indentation.
+        // O(log L) binary-search + word-boundary wrap preserving continuation indentation.
         let indent = if raw.trim_start().starts_with("- ") {
             "  "
         } else {
@@ -136,12 +221,14 @@ fn build_wrapped_markdown(
                     hi = mid - 1;
                 }
             }
-            let cut = char_bounds[lo - 1];
+            let max_cut = char_bounds[lo - 1];
+            let cut = find_preferred_wrap_cut(rest, max_cut).max(char_bounds[0]);
+            let piece = rest[..cut].trim_end_matches(' ');
             scratch.clear();
             scratch.push_str(prefix);
-            scratch.push_str(&rest[..cut]);
+            scratch.push_str(if piece.is_empty() { &rest[..cut] } else { piece });
             out.push((scratch.clone(), kind));
-            rest = &rest[cut..];
+            rest = rest[cut..].trim_start_matches(' ');
             is_first = false;
         }
     }
@@ -153,7 +240,7 @@ fn with_wrapped_markdown<R>(
     md: String,
     fonts: &DashFonts,
     max_w: f32,
-    privacy_mode: bool,
+    redaction_active: bool,
     f: impl FnOnce(&[(String, MdLineKind)]) -> R,
 ) -> R {
     let max_w_tenths = (max_w.max(120.0) * 10.0).round() as i32;
@@ -161,15 +248,15 @@ fn with_wrapped_markdown<R>(
         let mut slot = cell.borrow_mut();
         let hit = slot.as_ref().is_some_and(|c| {
             c.max_w_tenths == max_w_tenths
-                && c.privacy_mode == privacy_mode
+                && c.redaction_active == redaction_active
                 && c.md == md
         });
         if !hit {
-            let lines = build_wrapped_markdown(factories, &md, fonts, max_w, privacy_mode);
+            let lines = build_wrapped_markdown(factories, &md, fonts, max_w, redaction_active);
             *slot = Some(WrappedMdCache {
                 md,
                 max_w_tenths,
-                privacy_mode,
+                redaction_active,
                 lines,
             });
         }
@@ -253,7 +340,7 @@ fn draw_focus_card_studio(
         theme.text,
     );
 
-    let theme_seg_w = if cw < 460.0 { 108.0 } else { 120.0 };
+    let theme_seg_w = if cw < 450.0 { 102.0 } else { 116.0 };
     let theme_seg_r = rect_f(r.right - pad - theme_seg_w, r.top + 9.0, theme_seg_w, 22.0);
     let theme_idx = match ui.card_theme_override {
         None => 0,
@@ -275,51 +362,59 @@ fn draw_focus_card_studio(
         hits.push(theme_segs[2], HitId::ShareCardTheme(Some(ThemeMode::Paper)));
     }
 
-    let scope_seg_w = 72.0;
-    let scope_seg_r = rect_f(theme_seg_r.left - 8.0 - scope_seg_w, r.top + 9.0, scope_seg_w, 22.0);
+    let scope_seg_w = if cw < 450.0 { 96.0 } else { 106.0 };
+    let scope_seg_r = rect_f(theme_seg_r.left - 6.0 - scope_seg_w, r.top + 9.0, scope_seg_w, 22.0);
     let scope_idx = match ui.card_scope {
         ReportScope::Daily => 0,
         ReportScope::Weekly => 1,
+        ReportScope::Custom => 2,
     };
     let scope_segs = draw_segmented_control(
         rt,
         fonts,
         theme,
         scope_seg_r,
-        &["今日", "本周"],
+        &["单日", "周报", "区间"],
         scope_idx,
         ui.mouse_dip,
     );
-    if scope_segs.len() == 2 {
+    if scope_segs.len() == 3 {
         hits.push(scope_segs[0], HitId::ShareCardScope(ReportScope::Daily));
         hits.push(scope_segs[1], HitId::ShareCardScope(ReportScope::Weekly));
+        hits.push(scope_segs[2], HitId::ShareCardScope(ReportScope::Custom));
     }
 
     draw_h_divider(rt, r.left + 1.0, r.right - 1.0, r.top + header_h, theme.border);
 
-    // Bottom Export Action Bar (`h = 36`)
+    let card_data = build_focus_card_data(snapshot, ui.card_scope, privacy_mode);
+    let card_theme = theme_for(ui.card_theme_override.unwrap_or(theme_mode));
+
+    // Bottom Export Action Bar (`h = 36`): PNG (3×) | SVG | JSON | CSV
     let inner_w = cw - pad * 2.0;
     let action_h = 36.0;
     let action_y = r.bottom - 14.0 - action_h;
 
-    let btn_gap = 8.0;
-    let png_w = ((inner_w - btn_gap * 2.0) * 0.43).floor();
-    let svg_w = ((inner_w - btn_gap * 2.0) * 0.32).floor();
-    let json_w = (inner_w - btn_gap * 2.0 - png_w - svg_w).max(74.0);
+    let btn_gap = 6.0;
+    let png_w = ((inner_w - btn_gap * 3.0) * 0.35).floor().max(114.0);
+    let rem_w = (inner_w - btn_gap * 3.0 - png_w).max(180.0);
+    let svg_w = (rem_w * 0.34).floor();
+    let json_w = (rem_w * 0.33).floor();
+    let csv_w = (rem_w - svg_w - json_w).max(56.0);
 
     let png_r = rect_f(r.left + pad, action_y, png_w, action_h);
     let svg_r = rect_f(png_r.right + btn_gap, action_y, svg_w, action_h);
     let json_r = rect_f(svg_r.right + btn_gap, action_y, json_w, action_h);
+    let csv_r = rect_f(json_r.right + btn_gap, action_y, csv_w, action_h);
 
     draw_primary_button(
         rt,
         fonts,
         theme,
         png_r,
-        if png_w < 164.0 {
-            "导出 3× PNG"
+        if png_w < 148.0 {
+            "PNG (3×)"
         } else {
-            "保存高清 PNG (3×)"
+            "保存 PNG (3×)"
         },
         ui.is_hovered(&png_r),
     );
@@ -328,11 +423,7 @@ fn draw_focus_card_studio(
         fonts,
         theme,
         svg_r,
-        if svg_w < 118.0 {
-            "导出 SVG"
-        } else {
-            "保存矢量 SVG"
-        },
+        if svg_w < 86.0 { "SVG" } else { "导出 SVG" },
         ui.is_hovered(&svg_r),
     );
     draw_secondary_button(
@@ -340,14 +431,23 @@ fn draw_focus_card_studio(
         fonts,
         theme,
         json_r,
-        "导出 JSON",
+        if json_w < 86.0 { "JSON" } else { "导出 JSON" },
         ui.is_hovered(&json_r),
+    );
+    draw_secondary_button(
+        rt,
+        fonts,
+        theme,
+        csv_r,
+        if csv_w < 86.0 { "CSV" } else { "导出 CSV" },
+        ui.is_hovered(&csv_r),
     );
     hits.push(png_r, HitId::ShareExportPng);
     hits.push(svg_r, HitId::ShareExportSvg);
     hits.push(json_r, HitId::ShareExportJson);
+    hits.push(csv_r, HitId::ShareExportCsv);
 
-    // Quiet single-line Privacy Status Caption (replaces bulky 58px warning box, giving +44 DIP gallery mat whitespace!)
+    // Quiet single-line Privacy Status Caption (distinguishes Global P vs Sensitive Project Lock)
     let status_h = 20.0;
     let status_y = action_y - 10.0 - status_h;
     let toggle_w = 56.0;
@@ -387,6 +487,26 @@ fn draw_focus_card_studio(
             toggle_r,
             if toggle_hov { theme.amber_text } else { theme.sub },
         );
+    } else if card_data.sensitive_redacted_count > 0 {
+        fill_circle(rt, dot_cx, dot_cy, 3.0, theme.amber);
+        let msg = format!(
+            "已自动匿名 {} 个敏感项目（按 P 切全局脱敏）",
+            card_data.sensitive_redacted_count
+        );
+        draw_text(
+            rt,
+            &msg,
+            &fonts.ui_micro,
+            rect_f(caption_x, status_y + 1.0, caption_w, 18.0),
+            theme.amber_text,
+        );
+        draw_text(
+            rt,
+            "全局脱敏",
+            &fonts.ui_micro_center,
+            toggle_r,
+            if toggle_hov { theme.accent } else { theme.sub },
+        );
     } else {
         stroke_circle(rt, dot_cx, dot_cy, 3.0, theme.muted, 1.1);
         draw_text(
@@ -406,14 +526,13 @@ fn draw_focus_card_studio(
     }
     hits.push(toggle_r, HitId::TogglePrivacy);
 
-    // Exhibition Stage (`y = header + 10 .. status_y - 8`) — +44 DIP calmer gallery mat breathing room!
+    // Exhibition Stage (`y = header + 10 .. status_y - 8`)
     let stage_top = r.top + header_h + 10.0;
     let stage_h = (status_y - 8.0 - stage_top).max(160.0);
     let stage_r = rect_f(r.left + pad, stage_top, inner_w, stage_h);
     draw_inset_well(rt, stage_r, 8.0, theme);
 
     // Uniformly fit calibrated 456×304 (3:2) Focus Card inside the exhibition mat
-    // (1.0× exact native at 1040×680; smoothly scaled with zero clipping down to 880×580!)
     let scale_x = ((inner_w - 22.0) / CARD_BASE_W).max(0.5);
     let scale_y = ((stage_h - 20.0) / CARD_BASE_H).max(0.5);
     let scale = scale_x.min(scale_y).min(1.0);
@@ -435,9 +554,6 @@ fn draw_focus_card_studio(
         12.0 * scale,
         ColorF::rgba(0, 0, 0, 0.14 * theme.shadow_alpha),
     );
-
-    let card_data = build_focus_card_data(snapshot, ui.card_scope, privacy_mode);
-    let card_theme = theme_for(ui.card_theme_override.unwrap_or(theme_mode));
 
     unsafe {
         let mut prev = Matrix3x2 {
@@ -488,16 +604,16 @@ fn draw_markdown_report_studio(
     let pad = 16.0;
     let header_h = 40.0;
 
-    // Header: Title + Scope (`今日|本周`) + Verbosity (`精简|详细`)
+    // Header: Title + Scope (`单日|周报|区间`) + Verbosity (`精简|详细`)
     draw_text(
         rt,
-        "日报 / 周报草稿",
+        if cw < 400.0 { "报告草稿" } else { "日报 / 区间草稿" },
         &fonts.ui_section,
-        rect_f(r.left + pad, r.top + 9.0, 114.0, 22.0),
+        rect_f(r.left + pad, r.top + 9.0, if cw < 400.0 { 72.0 } else { 112.0 }, 22.0),
         theme.text,
     );
 
-    let verb_w = 72.0;
+    let verb_w = 68.0;
     let verb_r = rect_f(r.right - pad - verb_w, r.top + 9.0, verb_w, 22.0);
     let verb_idx = match ui.report_verbosity {
         ReportVerbosity::Compact => 0,
@@ -517,24 +633,26 @@ fn draw_markdown_report_studio(
         hits.push(verb_segs[1], HitId::ReportVerbosityToggle(ReportVerbosity::Detailed));
     }
 
-    let scope_w = 72.0;
+    let scope_w = 96.0;
     let scope_r = rect_f(verb_r.left - 6.0 - scope_w, r.top + 9.0, scope_w, 22.0);
     let scope_idx = match ui.report_scope {
         ReportScope::Daily => 0,
         ReportScope::Weekly => 1,
+        ReportScope::Custom => 2,
     };
     let scope_segs = draw_segmented_control(
         rt,
         fonts,
         theme,
         scope_r,
-        &["今日", "本周"],
+        &["单日", "周报", "区间"],
         scope_idx,
         ui.mouse_dip,
     );
-    if scope_segs.len() == 2 {
+    if scope_segs.len() == 3 {
         hits.push(scope_segs[0], HitId::ReportScopeToggle(ReportScope::Daily));
         hits.push(scope_segs[1], HitId::ReportScopeToggle(ReportScope::Weekly));
+        hits.push(scope_segs[2], HitId::ReportScopeToggle(ReportScope::Custom));
     }
 
     draw_h_divider(rt, r.left + 1.0, r.right - 1.0, r.top + header_h, theme.border);
@@ -544,8 +662,8 @@ fn draw_markdown_report_studio(
     let action_h = 36.0;
     let action_y = r.bottom - 14.0 - action_h;
 
-    let save_w = 88.0;
-    let copy_w = (inner_w - save_w - 8.0).max(150.0);
+    let save_w = 84.0;
+    let copy_w = (inner_w - save_w - 8.0).max(140.0);
     let copy_r = rect_f(r.left + pad, action_y, copy_w, action_h);
     let save_r = rect_f(copy_r.right + 8.0, action_y, save_w, action_h);
 
@@ -563,6 +681,7 @@ fn draw_markdown_report_studio(
         let copy_lbl = match ui.report_scope {
             ReportScope::Daily => "复制 Markdown 日报 (Ctrl+C)",
             ReportScope::Weekly => "复制 Markdown 周报 (Ctrl+C)",
+            ReportScope::Custom => "复制区间 Markdown (Ctrl+C)",
         };
         draw_primary_button(
             rt,
@@ -590,10 +709,11 @@ fn draw_markdown_report_studio(
     let ledger_r = rect_f(r.left + pad, ledger_top, inner_w, ledger_h);
     draw_inset_well(rt, ledger_r, 7.0, theme);
 
-    let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
-    let md = generate_markdown_report(
-        &snapshot.day,
-        &snapshot.rhythm,
+    let mut redactor =
+        Redactor::for_export(privacy_mode, snapshot.config.language, &snapshot.rules);
+    let redaction_active = redactor.has_active_redaction();
+    let md = generate_snapshot_report(
+        snapshot,
         ui.report_scope,
         ui.report_verbosity,
         &mut redactor,
@@ -615,7 +735,7 @@ fn draw_markdown_report_studio(
         md,
         fonts,
         vp.right - vp.left,
-        privacy_mode,
+        redaction_active,
         |wrapped| {
             let content_h = wrapped.len() as f32 * line_h;
             let max_scroll = (content_h - view_h).max(0.0);
@@ -661,6 +781,23 @@ fn draw_markdown_report_studio(
     );
 }
 
+fn default_custom_range_pair(snapshot: &DashboardSnapshot, ui: &mut PanelUiState) -> (String, String) {
+    let end = ui
+        .custom_range_end
+        .clone()
+        .unwrap_or_else(|| snapshot.date.clone());
+    let start = ui.custom_range_start.clone().unwrap_or_else(|| {
+        NaiveDate::parse_from_str(&end, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.checked_sub_days(Days::new(13)))
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| end.clone())
+    });
+    ui.custom_range_start = Some(start.clone());
+    ui.custom_range_end = Some(end.clone());
+    (start, end)
+}
+
 pub fn handle_click(
     hit: &HitId,
     snapshot: &DashboardSnapshot,
@@ -671,6 +808,10 @@ pub fn handle_click(
     match hit {
         HitId::ShareCardScope(scope) => {
             ui.card_scope = *scope;
+            if *scope == ReportScope::Custom && snapshot.period_custom.is_none() {
+                let (start, end) = default_custom_range_pair(snapshot, ui);
+                return PanelAction::LoadCustomRange { start, end };
+            }
             PanelAction::Redraw
         }
         HitId::ShareCardTheme(override_mode) => {
@@ -685,10 +826,15 @@ pub fn handle_click(
             scope: ui.card_scope,
             theme: ui.card_theme_override.unwrap_or(theme_mode),
         },
-        HitId::ShareExportJson => PanelAction::ExportDayJson,
+        HitId::ShareExportJson => PanelAction::ExportDayJson(ui.card_scope),
+        HitId::ShareExportCsv => PanelAction::ExportCsv(ui.card_scope),
         HitId::ReportScopeToggle(scope) => {
             ui.report_scope = *scope;
             ui.report_scroll = 0.0;
+            if *scope == ReportScope::Custom && snapshot.period_custom.is_none() {
+                let (start, end) = default_custom_range_pair(snapshot, ui);
+                return PanelAction::LoadCustomRange { start, end };
+            }
             PanelAction::Redraw
         }
         HitId::ReportVerbosityToggle(v) => {
@@ -697,10 +843,10 @@ pub fn handle_click(
             PanelAction::Redraw
         }
         HitId::CopyMarkdown => {
-            let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
-            let md = generate_markdown_report(
-                &snapshot.day,
-                &snapshot.rhythm,
+            let mut redactor =
+                Redactor::for_export(privacy_mode, snapshot.config.language, &snapshot.rules);
+            let md = generate_snapshot_report(
+                snapshot,
                 ui.report_scope,
                 ui.report_verbosity,
                 &mut redactor,
@@ -709,10 +855,10 @@ pub fn handle_click(
             PanelAction::CopyMarkdown(md)
         }
         HitId::SaveMarkdown => {
-            let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
-            let md = generate_markdown_report(
-                &snapshot.day,
-                &snapshot.rhythm,
+            let mut redactor =
+                Redactor::for_export(privacy_mode, snapshot.config.language, &snapshot.rules);
+            let md = generate_snapshot_report(
+                snapshot,
                 ui.report_scope,
                 ui.report_verbosity,
                 &mut redactor,
@@ -721,5 +867,86 @@ pub fn handle_click(
             PanelAction::SaveMarkdown(md)
         }
         _ => PanelAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daydial_core::demo::{build_demo_snapshot, default_demo_date};
+
+    #[test]
+    fn classify_md_line_highlights_h1_headings_and_privacy_tags() {
+        assert_eq!(
+            classify_md_line("# 专注周报 · 2026-11-30 – 2026-12-01 [隐私脱敏]", true),
+            MdLineKind::HeadingRedacted
+        );
+        assert_eq!(
+            classify_md_line("# 专注周报 · 2026-11-30 – 2026-12-01", false),
+            MdLineKind::Heading
+        );
+        assert_eq!(
+            classify_md_line("## 专注日报 · 2026-12-01（已脱敏）", true),
+            MdLineKind::HeadingRedacted
+        );
+        assert_eq!(
+            classify_md_line("- **项目 A**: 2h 30m", true),
+            MdLineKind::Redacted
+        );
+    }
+
+    #[test]
+    fn word_boundary_wrap_never_splits_durations_or_app_names() {
+        let s1 = "- **VS Code** 专注 4h 48m · Figma 设计评审";
+        // Cut right inside "4h" (`4` | `h`) -> must back up before "4h"
+        let idx_inside_4h = s1.find("4h").unwrap() + 1;
+        let cut1 = find_preferred_wrap_cut(s1, idx_inside_4h);
+        assert!(!s1[..cut1].ends_with('4'), "must not split `4h`: left=`{}`", &s1[..cut1]);
+
+        // Cut right inside "Code" (`VS C` | `ode`) -> must back up before "Code"
+        let idx_inside_code = s1.find("Code").unwrap() + 1;
+        let cut2 = find_preferred_wrap_cut(s1, idx_inside_code);
+        assert!(!s1[..cut2].ends_with("VS C"), "must not split `Code`: left=`{}`", &s1[..cut2]);
+
+        // Cut right inside "Figma" (`Figm` | `a`) -> must back up before "Figma"
+        let idx_inside_figma = s1.find("Figma").unwrap() + 4;
+        let cut3 = find_preferred_wrap_cut(s1, idx_inside_figma);
+        assert!(!s1[..cut3].ends_with("Figm"), "must not split `Figma`: left=`{}`", &s1[..cut3]);
+    }
+
+    #[test]
+    fn share_copy_markdown_redacts_sensitive_project_even_when_global_privacy_off() {
+        let snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        let mut ui = PanelUiState::default();
+        match handle_click(&HitId::CopyMarkdown, &snap, false, ThemeMode::Paper, &mut ui) {
+            PanelAction::CopyMarkdown(md) => {
+                assert!(
+                    !md.contains("Q4-架构设计"),
+                    "sensitive project must be redacted in exported Markdown even with global P OFF: {md}"
+                );
+                assert!(
+                    md.contains("daydial-rs"),
+                    "non-sensitive project must remain plaintext when global P is OFF"
+                );
+            }
+            other => panic!("expected CopyMarkdown, got {other:?}"),
+        }
+        assert_eq!(
+            handle_click(&HitId::ShareExportCsv, &snap, false, ThemeMode::Paper, &mut ui),
+            PanelAction::ExportCsv(ReportScope::Daily)
+        );
+
+        // Regression (#20.2): Left-column JSON & CSV buttons must track `ui.card_scope`
+        // independently of the right-column draft's `ui.report_scope`.
+        ui.card_scope = ReportScope::Weekly;
+        ui.report_scope = ReportScope::Daily;
+        assert_eq!(
+            handle_click(&HitId::ShareExportJson, &snap, false, ThemeMode::Paper, &mut ui),
+            PanelAction::ExportDayJson(ReportScope::Weekly)
+        );
+        assert_eq!(
+            handle_click(&HitId::ShareExportCsv, &snap, false, ThemeMode::Paper, &mut ui),
+            PanelAction::ExportCsv(ReportScope::Weekly)
+        );
     }
 }

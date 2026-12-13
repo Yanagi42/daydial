@@ -6,7 +6,11 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 use chrono::{Duration, Local, NaiveDate, TimeZone, Timelike};
-use daydial_core::analytics::{build_focus_card_data_with_rules, deep_ratio_pct};
+use daydial_core::analytics::{
+    build_focus_card_data_with_rules_in_lang, build_period_card_in_lang, deep_ratio_pct,
+    effective_segments, effective_segments_with_overrides,
+};
+use daydial_core::backup::create_backup_zip;
 use daydial_core::card_svg::render_focus_card_svg;
 use daydial_core::demo::{
     build_demo_range_summary, build_demo_rules_config, build_demo_snapshot,
@@ -20,18 +24,19 @@ use daydial_core::model::{
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::{
-    export_day_json, export_period_json, export_segments_csv, format_duration,
-    generate_markdown_report, generate_range_markdown_report, ReportStyle,
+    export_day_json, export_period_json, export_segments_csv_with_rules, format_duration,
+    generate_range_markdown_report, generate_snapshot_report, ReportStyle,
 };
 use daydial_core::rules::{resolve_category, RuleEngine};
 use daydial_core::storage::{
-    purge_app, purge_before_days, purge_date, search_history, search_history_in_range, DataDir,
+    purge_app, purge_before_date, purge_date, search_history_in_range, DataDir,
     DataStore,
 };
 use daydial_ui::platform::{copy_text_to_clipboard, is_autostart_enabled, is_packaged_msix};
 
 use crate::ipc::{
-    is_daemon_running, is_panel_running, notify_daemon_rules_changed, notify_panel_data_updated,
+    is_daemon_running, is_panel_running, notify_daemon_data_purged, notify_daemon_rules_changed,
+    notify_panel_data_updated,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +102,9 @@ pub enum CliCommand {
         project: Option<String>,
         note: Option<String>,
     },
+    Backup {
+        out: Option<PathBuf>,
+    },
     Doctor,
 }
 
@@ -140,6 +148,10 @@ pub struct AppOptions {
     pub self_test_quick: bool,
     pub json: bool,
     pub no_ui: bool,
+    pub invalid_argument: bool,
+    pub purge_before: Option<NaiveDate>,
+    pub confirm: bool,
+    pub dry_run: bool,
 }
 
 impl Default for AppOptions {
@@ -171,6 +183,10 @@ impl Default for AppOptions {
             self_test_quick: false,
             json: false,
             no_ui: false,
+            invalid_argument: false,
+            purge_before: None,
+            confirm: false,
+            dry_run: false,
         }
     }
 }
@@ -206,8 +222,37 @@ where
     let mut offline_to: Option<i64> = None;
     let mut explicit_subcommand = false;
 
-    let mut args = iter.into_iter().map(Into::into).peekable();
+    let raw: Vec<String> = iter.into_iter().map(Into::into).collect();
+    let mut args = raw.iter().cloned().peekable();
     while let Some(arg) = args.next() {
+        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        if matches!(flag, "--date" | "--since" | "--until" | "--before" | "--app" | "--days") {
+            let value = inline.map(str::to_owned).or_else(|| {
+                args.next_if(|next| !next.starts_with("--"))
+            }).unwrap_or_default();
+            let v = value.trim();
+            let parsed_date = || NaiveDate::parse_from_str(v, "%Y-%m-%d").ok()
+                .filter(|_| v.len() == 10);
+            let valid = match flag {
+                "--days" => v.parse::<u32>().ok().filter(|d| (1..=365).contains(d)).is_some_and(|d| {
+                    summary_days = d;
+                    days_explicit = Some(d);
+                    true
+                }),
+                "--app" if !v.is_empty() => purge_app_arg.replace(v.to_owned()).is_none(),
+                "--before" if purge_before_days.is_none() && opts.purge_before.is_none() => {
+                    opts.purge_before = parsed_date();
+                    purge_before_days = v.parse().ok().filter(|d| *d > 0 && *d <= 3_650_000);
+                    opts.purge_before.is_some() || purge_before_days.is_some()
+                }
+                "--date" => parsed_date().is_some_and(|d| opts.date.replace(d).is_none()),
+                "--since" => parsed_date().is_some_and(|d| opts.since.replace(d).is_none()),
+                "--until" => parsed_date().is_some_and(|d| opts.until.replace(d).is_none()),
+                _ => false,
+            };
+            opts.invalid_argument |= !valid;
+            continue;
+        }
         if let Some(v) = arg.strip_prefix("--tab=") {
             if let Some(t) = DashboardTab::from_cli_str(v) {
                 opts.tab = t;
@@ -216,18 +261,6 @@ where
         }
         if let Some(v) = arg.strip_prefix("--dock=") {
             opts.dock = DockAnchor::from_cli_str(v);
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--date=") {
-            opts.date = NaiveDate::parse_from_str(v, "%Y-%m-%d").ok();
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--since=") {
-            opts.since = NaiveDate::parse_from_str(v, "%Y-%m-%d").ok();
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--until=") {
-            opts.until = NaiveDate::parse_from_str(v, "%Y-%m-%d").ok();
             continue;
         }
         if let Some(v) = arg.strip_prefix("--lang=") {
@@ -299,26 +332,6 @@ where
             export_out = Some(PathBuf::from(v));
             continue;
         }
-        if let Some(v) = arg.strip_prefix("--days=") {
-            if let Ok(d) = v.parse::<u32>() {
-                let clamped = d.clamp(1, 365);
-                summary_days = clamped;
-                days_explicit = Some(clamped);
-            }
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--app=") {
-            if !v.trim().is_empty() {
-                purge_app_arg = Some(v.trim().to_string());
-            }
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--before=") {
-            if let Ok(d) = v.parse::<u32>() {
-                purge_before_days = Some(d);
-            }
-            continue;
-        }
 
         match arg.as_str() {
             "-h" | "--help" => {
@@ -386,34 +399,13 @@ where
                 summary_days = 7;
             }
             "--daily" => report_weekly = false,
+            "--confirm" => opts.confirm = true,
+            "--dry-run" => opts.dry_run = true,
             "--copy" => report_copy = true,
             "--top-auto-hide" => opts.top_auto_hide = Some(true),
             "--no-top-auto-hide" => opts.top_auto_hide = Some(false),
             "--tray-hover" => opts.tray_hover = Some(true),
             "--no-tray-hover" => opts.tray_hover = Some(false),
-            "--days" => {
-                if let Some(v) = args.next() {
-                    if let Ok(d) = v.parse::<u32>() {
-                        let clamped = d.clamp(1, 365);
-                        summary_days = clamped;
-                        days_explicit = Some(clamped);
-                    }
-                }
-            }
-            "--app" => {
-                if let Some(v) = args.next() {
-                    if !v.trim().is_empty() {
-                        purge_app_arg = Some(v.trim().to_string());
-                    }
-                }
-            }
-            "--before" => {
-                if let Some(v) = args.next() {
-                    if let Ok(d) = v.parse::<u32>() {
-                        purge_before_days = Some(d);
-                    }
-                }
-            }
             "--format" => {
                 if let Some(v) = args.next() {
                     export_format = ExportFormat::parse(&v);
@@ -471,21 +463,6 @@ where
             "--dock" => {
                 if let Some(d) = args.next() {
                     opts.dock = DockAnchor::from_cli_str(&d);
-                }
-            }
-            "--date" => {
-                if let Some(d) = args.next() {
-                    opts.date = NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok();
-                }
-            }
-            "--since" => {
-                if let Some(d) = args.next() {
-                    opts.since = NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok();
-                }
-            }
-            "--until" => {
-                if let Some(d) = args.next() {
-                    opts.until = NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok();
                 }
             }
             "--lang" => {
@@ -604,20 +581,35 @@ where
                 });
                 explicit_subcommand = true;
             }
+            "backup" if !explicit_subcommand => {
+                opts.mode = RunMode::Cli(CliCommand::Backup { out: None });
+                explicit_subcommand = true;
+            }
             "doctor" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Doctor);
                 explicit_subcommand = true;
             }
             other => {
+                if matches!(opts.mode, RunMode::Cli(CliCommand::Purge { .. })) {
+                    opts.invalid_argument = true;
+                }
                 if !other.starts_with('-') {
                     if matches!(opts.mode, RunMode::Cli(CliCommand::Search { .. })) {
                         search_terms.push(other.to_string());
                     } else if matches!(opts.mode, RunMode::Cli(CliCommand::Log { .. })) {
                         log_title_terms.push(other.to_string());
+                    } else if matches!(opts.mode, RunMode::Cli(CliCommand::Backup { .. }))
+                        && export_out.is_none()
+                    {
+                        export_out = Some(PathBuf::from(other));
                     }
                 }
             }
         }
+    }
+
+    if matches!(opts.mode, RunMode::Cli(CliCommand::Purge { .. })) {
+        opts.invalid_argument |= !valid_purge_args(&raw);
     }
 
     // Apply trailing subcommand modifiers parsed after the subcommand verb.
@@ -694,6 +686,9 @@ where
             *project = project_arg;
             *note = note_arg;
         }
+        RunMode::Cli(CliCommand::Backup { out }) => {
+            *out = export_out;
+        }
         _ => {}
     }
     if let (Some(s), Some(e)) = (offline_from, offline_to) {
@@ -703,6 +698,34 @@ where
     }
 
     opts
+}
+
+// Reject unrelated flags before destructive actions, including flags consumed
+// as values by the general CLI parser (e.g. "--format --dry-run").
+fn valid_purge_args(raw: &[String]) -> bool {
+    let mut args = raw.iter().map(String::as_str);
+    let mut targets = 0;
+    let mut dirs = 0;
+    while let Some(arg) = args.next() {
+        match arg {
+            "purge" | "--dry-run" | "--confirm" | "--portable" | "--json"
+            | "--privacy" | "--no-privacy" | "--redact" | "--no-redact"
+            | "--demo" | "--allow-multiple" => continue,
+            _ => {}
+        }
+        let (flag, value) = arg.split_once('=')
+            .map_or_else(|| (arg, args.next().unwrap_or("")), |pair| pair);
+        if value.trim().is_empty() || value.starts_with('-') {
+            return false;
+        }
+        match flag {
+            "--app" | "--before" | "--date" => targets += 1,
+            "--data-dir" => dirs += 1,
+            "--lang" if parse_lang_mode(value).is_some() => {}
+            _ => return false,
+        }
+    }
+    targets == 1 && dirs <= 1
 }
 
 fn parse_lang_mode(s: &str) -> Option<LanguageMode> {
@@ -729,23 +752,27 @@ fn parse_hhmm_sod(s: &str) -> Option<u32> {
     }
 }
 
+fn cli_anchor(opts: &AppOptions) -> NaiveDate {
+    opts.date.unwrap_or_else(|| {
+        if opts.demo { default_demo_date() } else { Local::now().date_naive() }
+    })
+}
+
 fn resolve_cli_range(opts: &AppOptions) -> Option<(NaiveDate, NaiveDate)> {
     if opts.since.is_none() && opts.until.is_none() {
         return None;
     }
-    let default_end = opts.date.unwrap_or_else(|| {
-        if opts.demo {
-            default_demo_date()
-        } else {
-            Local::now().date_naive()
-        }
-    });
+    let default_end = cli_anchor(opts);
     let until = opts.until.unwrap_or(default_end);
     let since = opts.since.unwrap_or_else(|| until - Duration::days(6));
     Some(if since <= until { (since, until) } else { (until, since) })
 }
 
-fn load_cli_range_summary(opts: &AppOptions, since: NaiveDate, until: NaiveDate) -> (PeriodSummary, bool, LanguageMode) {
+fn load_cli_range_summary(
+    opts: &AppOptions,
+    since: NaiveDate,
+    until: NaiveDate,
+) -> (PeriodSummary, bool, LanguageMode, RulesConfig) {
     let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
     let store = DataStore::new(dir);
     let cfg = store.load_config();
@@ -754,12 +781,12 @@ fn load_cli_range_summary(opts: &AppOptions, since: NaiveDate, until: NaiveDate)
     if opts.demo {
         let rules = build_demo_rules_config();
         let period = build_demo_range_summary(since, until, &rules);
-        return (period, privacy, lang);
+        return (period, privacy, lang, rules);
     }
     let rules = store.load_rules();
-    let engine = RuleEngine::from_config(rules);
+    let engine = RuleEngine::from_config(rules.clone());
     let period = store.load_range_summary(since, until, &engine, &cfg.collector);
-    (period, privacy, lang)
+    (period, privacy, lang, rules)
 }
 
 fn resolve_cli_category(rules: &RulesConfig, raw: &str) -> (Category, String) {
@@ -813,7 +840,7 @@ pub fn fmt_sod_hhmm(sod: u32) -> String {
 fn render_hourly_sparkline(hourly_active: &[u32; 24], hourly_deep: &[u32; 24]) -> String {
     const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let mut s = String::with_capacity(64);
-    for h in 7..23 {
+    for h in 0..24 {
         let secs = hourly_deep[h].max(hourly_active[h]);
         let idx = ((secs as f32 / 3600.0).clamp(0.0, 1.0) * 8.0).round() as usize;
         s.push(BLOCKS[idx.min(8)]);
@@ -833,6 +860,9 @@ fn load_cli_snapshot(opts: &AppOptions, include_rhythm: bool) -> (DashboardSnaps
     }
     let date = opts.date.unwrap_or_else(|| Local::now().date_naive());
     let mut snap = store.load_dashboard_snapshot(date, include_rhythm);
+    if snap.live.as_ref().is_some_and(|lv| lv.date != snap.date) {
+        snap.live = None;
+    }
     snap.config.theme = theme;
     snap.config.privacy_mode = privacy;
     (snap, store)
@@ -858,7 +888,8 @@ fn print_help() {
   search      本地全文检索历史活动与备注（search <关键词> [--days 30 | --since/--until] [--privacy]）\n\
   log         追加离线活动补录（log <标题> --from 14:00 --to 14:45 [--cat media_meeting] [--project P]）\n\
   annotate    非破坏性覆写单段分类或添加备注（annotate --from 10:00 --to 10:30 --cat ... --note ...）\n\
-  purge       原子清理敏感记录（purge --app <exe> | --date <YYYY-MM-DD> | --before <天>）\n\
+  purge       预览清理（--app <exe> | --date YYYY-MM-DD | --before 天数或日期），加 --confirm 执行\n\
+  backup      一键打包备份本地数据与配置为标准 ZIP（backup [--out <path.zip>]）\n\
   doctor      只读健康诊断（可执行体积、数据目录、守护状态、采集开关与零联网隔离）\n\
 \n\
 常用选项:\n\
@@ -884,6 +915,10 @@ fn print_help() {
 
 pub fn run_cli(opts: &AppOptions) -> i32 {
     attach_console_if_needed();
+    if opts.invalid_argument {
+        eprintln!("daydial: invalid or duplicate argument. Use YYYY-MM-DD or --days 1..365.");
+        return 2;
+    }
     let code = match &opts.mode {
         RunMode::Version => {
             println!("daydial {}", env!("CARGO_PKG_VERSION"));
@@ -943,6 +978,7 @@ pub fn run_cli(opts: &AppOptions) -> i32 {
             project.as_deref(),
             note.as_deref(),
         ),
+        RunMode::Cli(CliCommand::Backup { out }) => run_backup(opts, out.as_ref()),
         RunMode::Cli(CliCommand::Doctor) => run_doctor(opts),
         _ => 0,
     };
@@ -1015,10 +1051,176 @@ fn format_domain_line(info: &RecentDomainInfo, redactor: &mut Redactor) -> Strin
     }
 }
 
+fn format_today_text(
+    snap: &DashboardSnapshot,
+    recent_domain: Option<&RecentDomainInfo>,
+    redactor: &mut Redactor,
+) -> String {
+    use std::fmt::Write as _;
+
+    let eff = if redactor.has_active_redaction() {
+        redactor.redact_day_summary(&snap.day)
+    } else {
+        snap.day.clone()
+    };
+    let d = &eff;
+    let privacy = snap.config.privacy_mode;
+    let badges = format!(
+        "{}{}",
+        if snap.is_demo { " [DEMO]" } else { "" },
+        if privacy {
+            " [PRIVACY]"
+        } else if redactor.has_active_redaction() {
+            " [SENSITIVE LOCK]"
+        } else {
+            ""
+        }
+    );
+    let deep_pct = deep_ratio_pct(d.deep_focus_secs, d.active_secs);
+    let longest_str = match &d.longest_deep {
+        Some(b) => format!(
+            "{}–{} · {}",
+            fmt_sod_hhmm(b.start_sod),
+            fmt_sod_hhmm(b.end_sod),
+            fmt_duration(b.focus_secs)
+        ),
+        None => "—".to_string(),
+    };
+
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "DAYDIAL · {}{}", d.date, badges);
+    let _ = writeln!(
+        out,
+        "  Active: {:<8} | Deep: {:<8} ({:>2}%) | Longest: {} | Switches: {} (distractions: {})",
+        fmt_duration(d.active_secs),
+        fmt_duration(d.deep_focus_secs),
+        deep_pct,
+        longest_str,
+        d.context_switches,
+        d.focus_interruptions
+    );
+    if d.focus_sessions.completed_rounds > 0 || d.focus_sessions.aborted_rounds > 0 {
+        let early = if d.focus_sessions.aborted_rounds > 0 {
+            format!(" ({} stopped early)", d.focus_sessions.aborted_rounds)
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "  Focus Sprints: {} completed{} | Planned: {} | Actual: {} | Distractions: {}",
+            d.focus_sessions.completed_rounds,
+            early,
+            fmt_duration(d.focus_sessions.total_planned_secs),
+            fmt_duration(d.focus_sessions.total_actual_secs),
+            d.focus_sessions.total_distractions
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  Hours 00..23: [{}]",
+        render_hourly_sparkline(&d.hourly_active_secs, &d.hourly_deep_secs)
+    );
+    if let Some(info) = recent_domain {
+        let _ = writeln!(out, "  {}", format_domain_line(info, redactor));
+    }
+
+    if !d.projects.is_empty() {
+        let _ = writeln!(out, "\n  Top Projects:");
+        for p in d.projects.iter().take(5) {
+            let cat_def = resolve_category(&snap.rules, p.category, p.category_id.as_deref());
+            let _ = writeln!(
+                out,
+                "    - {:<20} {:>7} ({:>2}%)  deep {:>7}  [{}]",
+                p.name,
+                fmt_duration(p.total_secs),
+                p.share_pct,
+                fmt_duration(p.deep_secs),
+                cat_def.name
+            );
+        }
+    }
+
+    if !d.apps.is_empty() {
+        let _ = writeln!(out, "\n  Top Apps:");
+        for a in d.apps.iter().take(6) {
+            let cat_def = resolve_category(&snap.rules, a.category, a.category_id.as_deref());
+            let tag = if a.is_distraction {
+                if a.switches > 0 {
+                    format!(" [分心切入 ×{}]", a.switches)
+                } else {
+                    " [分心]".to_string()
+                }
+            } else if a.is_passive_media {
+                " [影音/会议]".to_string()
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "    - {:<20} {:>7}  {}{}",
+                a.display_name,
+                fmt_duration(a.total_secs),
+                cat_def.name,
+                tag
+            );
+        }
+    }
+    out
+}
+
+fn resolve_live_with_annotations(
+    live: Option<&LiveState>,
+    date: NaiveDate,
+    anns: &[DayAnnotation],
+    engine: &RuleEngine,
+) -> Option<LiveState> {
+    let mut copy = live?.clone();
+    if let Some(seg) = &copy.current_segment {
+        let mut eff =
+            effective_segments_with_overrides(date, std::slice::from_ref(seg), anns, engine);
+        if let Some(first) = eff.pop() {
+            copy.current_segment = Some(first);
+        }
+    }
+    Some(copy)
+}
+
+fn redact_live_and_segments_for_domain_scan(
+    live: Option<&LiveState>,
+    segs: &[ActivitySegment],
+    engine: &RuleEngine,
+    redactor: &mut Redactor,
+) -> (Option<LiveState>, Vec<ActivitySegment>) {
+    if !redactor.has_active_redaction() {
+        return (live.cloned(), segs.to_vec());
+    }
+    let clean_live = live.map(|l| {
+        let mut copy = l.clone();
+        if let Some(seg) = &mut copy.current_segment {
+            let cls = engine.classify(seg);
+            let mut resolved = seg.clone();
+            resolved.proj = cls.project;
+            *seg = redactor.redact_segment(&resolved, cls.category);
+        }
+        copy
+    });
+    let clean_segs = segs
+        .iter()
+        .map(|seg| {
+            let cls = engine.classify(seg);
+            let mut resolved = seg.clone();
+            resolved.proj = cls.project;
+            redactor.redact_segment(&resolved, cls.category)
+        })
+        .collect();
+    (clean_live, clean_segs)
+}
+
 fn run_today(opts: &AppOptions) -> i32 {
     let (snap, store) = load_cli_snapshot(opts, false);
     let privacy = snap.config.privacy_mode;
-    let mut redactor = Redactor::new(privacy, snap.config.language);
+    let lang = opts.lang.unwrap_or(snap.config.language);
+    let mut redactor = Redactor::for_export(privacy, lang, &snap.rules);
 
     if opts.json {
         println!("{}", export_day_json(&snap.day, &mut redactor));
@@ -1032,199 +1234,87 @@ fn run_today(opts: &AppOptions) -> i32 {
             Local::now().date_naive()
         }
     });
-    let segs = if opts.demo {
-        build_demo_today_segments(date)
+    let engine = RuleEngine::from_config(snap.rules.clone());
+    let (segs, eff_live) = if opts.demo {
+        (build_demo_today_segments(date), snap.live.clone())
     } else {
-        store.read_day_segments(date).unwrap_or_default()
+        let raw = store.read_day_with_live(date, snap.live.as_ref()).unwrap_or_default();
+        let anns = store.read_day_annotations(date).unwrap_or_default();
+        let eff_segs = effective_segments_with_overrides(date, &raw, &anns, &engine);
+        let eff_live = resolve_live_with_annotations(snap.live.as_ref(), date, &anns, &engine);
+        (eff_segs, eff_live)
     };
-    let recent_domain = find_recent_domain(snap.live.as_ref(), &segs);
-
-    let d = &snap.day;
-    let badges = format!(
-        "{}{}",
-        if snap.is_demo { " [DEMO]" } else { "" },
-        if privacy { " [PRIVACY]" } else { "" }
-    );
-    let deep_pct = deep_ratio_pct(d.deep_focus_secs, d.active_secs);
-    let longest_str = match &d.longest_deep {
-        Some(b) => format!(
-            "{}–{} · {}",
-            fmt_sod_hhmm(b.start_sod),
-            fmt_sod_hhmm(b.end_sod),
-            fmt_duration(b.focus_secs)
-        ),
-        None => "—".to_string(),
-    };
-
-    println!("DAYDIAL · {}{}", d.date, badges);
-    println!(
-        "  Active: {:<8} | Deep: {:<8} ({:>2}%) | Longest: {} | Switches: {} (distractions: {})",
-        fmt_duration(d.active_secs),
-        fmt_duration(d.deep_focus_secs),
-        deep_pct,
-        longest_str,
-        d.context_switches,
-        d.focus_interruptions
-    );
-    println!(
-        "  Hours 07..22: [{}]",
-        render_hourly_sparkline(&d.hourly_active_secs, &d.hourly_deep_secs)
-    );
-    if let Some(info) = &recent_domain {
-        println!("  {}", format_domain_line(info, &mut redactor));
-    }
-
-    if !d.projects.is_empty() {
-        println!("\n  Top Projects:");
-        for p in d.projects.iter().take(5) {
-            let name = redactor.project(&p.name);
-            let cat_def = resolve_category(&snap.rules, p.category, p.category_id.as_deref());
-            println!(
-                "    - {:<20} {:>7} ({:>2}%)  deep {:>7}  [{}]",
-                name,
-                fmt_duration(p.total_secs),
-                p.share_pct,
-                fmt_duration(p.deep_secs),
-                cat_def.name
-            );
-        }
-    }
-
-    if !d.apps.is_empty() {
-        println!("\n  Top Apps:");
-        for a in d.apps.iter().take(6) {
-            let app_label = redactor.app_display_name(&a.display_name, a.domain.as_deref());
-            let cat_def = resolve_category(&snap.rules, a.category, a.category_id.as_deref());
-            let tag = if a.is_distraction {
-                if a.switches > 0 {
-                    format!(" [分心切入 ×{}]", a.switches)
-                } else {
-                    " [分心]".to_string()
-                }
-            } else if a.is_passive_media {
-                " [影音/会议]".to_string()
-            } else {
-                String::new()
-            };
-            println!(
-                "    - {:<20} {:>7}  {}{}",
-                app_label,
-                fmt_duration(a.total_secs),
-                cat_def.name,
-                tag
-            );
-        }
-    }
+    let (scan_live, scan_segs) =
+        redact_live_and_segments_for_domain_scan(eff_live.as_ref(), &segs, &engine, &mut redactor);
+    let recent_domain = find_recent_domain(scan_live.as_ref(), &scan_segs);
+    let body = format_today_text(&snap, recent_domain.as_ref(), &mut redactor);
+    print!("{body}");
     0
 }
 
 fn run_summary(opts: &AppOptions, days: u32) -> i32 {
-    if let Some((since, until)) = resolve_cli_range(opts) {
-        let (period, privacy, lang) = load_cli_range_summary(opts, since, until);
-        let mut redactor = Redactor::new(privacy, lang);
-        if opts.json {
-            println!("{}", export_period_json(&period, &mut redactor));
-            return 0;
-        }
-        let eff = if privacy {
-            redactor.redact_period_summary(&period)
+    let (since, until) = resolve_cli_range(opts).unwrap_or_else(|| {
+        let end = cli_anchor(opts);
+        (end - Duration::days(i64::from(days.max(1) - 1)), end)
+    });
+    let (period, privacy, lang, rules) = load_cli_range_summary(opts, since, until);
+    let mut redactor = Redactor::for_export(privacy, lang, &rules);
+    if opts.json {
+        println!("{}", export_period_json(&period, &mut redactor));
+        return 0;
+    }
+    let eff = if redactor.has_active_redaction() {
+        redactor.redact_period_summary(&period)
+    } else {
+        period
+    };
+    let deep_pct = deep_ratio_pct(eff.deep_focus_secs, eff.active_secs);
+    let avg_div = eff.active_days.max(1);
+    println!(
+        "DAYDIAL SUMMARY · {} – {} ({} active / {} days){}{}",
+        eff.start_date,
+        eff.end_date,
+        eff.active_days,
+        eff.days_count,
+        if opts.demo { " [DEMO]" } else { "" },
+        if privacy {
+            " [PRIVACY]"
+        } else if redactor.has_active_redaction() {
+            " [SENSITIVE LOCK]"
         } else {
-            period
-        };
-        let deep_pct = deep_ratio_pct(eff.deep_focus_secs, eff.active_secs);
-        let avg_div = eff.active_days.max(1);
+            ""
+        }
+    );
+    println!(
+        "  Active: {} (avg {}/day) | Deep: {} ({}%) | Switches: {} (interruptions: {})",
+        fmt_duration(eff.active_secs),
+        fmt_duration(eff.active_secs / avg_div),
+        fmt_duration(eff.deep_focus_secs),
+        deep_pct,
+        eff.context_switches,
+        eff.focus_interruptions
+    );
+    if let Some(best) = &eff.longest_deep_block {
+        let d_lbl = eff.longest_deep_date.as_deref().unwrap_or(&eff.end_date);
         println!(
-            "DAYDIAL SUMMARY · {} – {} ({} active / {} days){}{}",
-            eff.start_date,
-            eff.end_date,
-            eff.active_days,
-            eff.days_count,
-            if opts.demo { " [DEMO]" } else { "" },
-            if privacy { " [PRIVACY]" } else { "" }
+            "  Longest Deep: {} on {} ({}–{})",
+            fmt_duration(best.focus_secs),
+            d_lbl,
+            fmt_sod_hhmm(best.start_sod),
+            fmt_sod_hhmm(best.end_sod)
         );
-        println!(
-            "  Active: {} (avg {}/day) | Deep: {} ({}%) | Switches: {} (interruptions: {})",
-            fmt_duration(eff.active_secs),
-            fmt_duration(eff.active_secs / avg_div),
-            fmt_duration(eff.deep_focus_secs),
-            deep_pct,
-            eff.context_switches,
-            eff.focus_interruptions
-        );
-        if let Some(best) = &eff.longest_deep_block {
-            let d_lbl = eff.longest_deep_date.as_deref().unwrap_or(&eff.end_date);
+    }
+    if !eff.projects.is_empty() {
+        println!("\n  Top Projects:");
+        for p in eff.projects.iter().take(6) {
             println!(
-                "  Longest Deep: {} on {} ({}–{})",
-                fmt_duration(best.focus_secs),
-                d_lbl,
-                fmt_sod_hhmm(best.start_sod),
-                fmt_sod_hhmm(best.end_sod)
+                "    - {:<20} {:>7} ({:>2}%)  deep {:>7}",
+                p.name,
+                fmt_duration(p.total_secs),
+                p.share_pct,
+                fmt_duration(p.deep_secs)
             );
         }
-        if !eff.projects.is_empty() {
-            println!("\n  Top Projects:");
-            for p in eff.projects.iter().take(6) {
-                println!(
-                    "    - {:<20} {:>7} ({:>2}%)  deep {:>7}",
-                    p.name,
-                    fmt_duration(p.total_secs),
-                    p.share_pct,
-                    fmt_duration(p.deep_secs)
-                );
-            }
-        }
-        return 0;
-    }
-
-    let (snap, _) = load_cli_snapshot(opts, true);
-    let r = &snap.rhythm;
-
-    if opts.json {
-        let mut redactor = Redactor::new(snap.config.privacy_mode, snap.config.language);
-        let out = redactor.redact_rhythm_summary(r);
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
-        );
-        return 0;
-    }
-
-    let tail_len = (days as usize).min(r.heatmap.len());
-    let slice = &r.heatmap[r.heatmap.len().saturating_sub(tail_len)..];
-    let sum_active: u32 = slice.iter().map(|c| c.active_secs).sum();
-    let sum_deep: u32 = slice.iter().map(|c| c.deep_focus_secs).sum();
-    let active_days = slice.iter().filter(|c| c.active_secs > 0).count().max(1) as u32;
-    let deep_pct = if sum_active > 0 {
-        ((sum_deep as f64 / sum_active as f64) * 100.0).round() as u32
-    } else {
-        0
-    };
-
-    println!(
-        "DAYDIAL SUMMARY · Last {} days (ending {}){}",
-        days,
-        r.anchor_date,
-        if snap.is_demo { " [DEMO]" } else { "" }
-    );
-    println!(
-        "  Active: {} (avg {}/day) | Deep: {} ({}%) | Streak: {}d (best {}d) | Golden: {:02}:00–{:02}:00",
-        fmt_duration(sum_active),
-        fmt_duration(sum_active / active_days),
-        fmt_duration(sum_deep),
-        deep_pct,
-        r.current_streak_days,
-        r.longest_streak_days,
-        r.golden_window_start_hour,
-        r.golden_window_end_hour
-    );
-    if let Some(pb) = &r.personal_best {
-        println!(
-            "  Personal Best: {} — deep {} (longest {}, active {})",
-            pb.date,
-            fmt_duration(pb.deep_focus_secs),
-            fmt_duration(pb.longest_deep_secs),
-            fmt_duration(pb.active_secs)
-        );
     }
     0
 }
@@ -1236,20 +1326,23 @@ fn run_report(
     copy: bool,
     out: Option<&PathBuf>,
 ) -> i32 {
+    let privacy;
     let md = if let Some((since, until)) = resolve_cli_range(opts) {
-        let (period, privacy, lang) = load_cli_range_summary(opts, since, until);
-        let mut redactor = Redactor::new(privacy, lang);
+        let (period, private, lang, rules) = load_cli_range_summary(opts, since, until);
+        privacy = private;
+        let mut redactor = Redactor::for_export(privacy, lang, &rules);
         let style = ReportStyle::from(verbosity);
         generate_range_markdown_report(&period, style, &mut redactor, lang)
     } else {
         let (snap, _) = load_cli_snapshot(opts, matches!(scope, ReportScope::Weekly));
         let lang = opts.lang.unwrap_or(snap.config.language);
-        let mut redactor = Redactor::new(snap.config.privacy_mode, lang);
-        generate_markdown_report(&snap.day, &snap.rhythm, scope, verbosity, &mut redactor, lang)
+        let mut redactor = Redactor::for_export(snap.config.privacy_mode, lang, &snap.rules);
+        privacy = snap.config.privacy_mode;
+        generate_snapshot_report(&snap, scope, verbosity, &mut redactor, lang)
     };
     if let Some(path) = out {
         if let Err(e) = std::fs::write(path, &md) {
-            eprintln!("daydial: failed to write {}: {e}", path.display());
+            eprintln!("daydial: failed to write {}: {e}", Redactor::new(privacy, LanguageMode::Auto).path(&path.to_string_lossy()));
             return 1;
         }
     }
@@ -1270,11 +1363,7 @@ fn run_status(opts: &AppOptions) -> i32 {
     let (snap, store) = load_cli_snapshot(opts, false);
     let daemon_running = is_daemon_running();
     let panel_running = is_panel_running();
-    let live = if opts.demo {
-        snap.live.clone()
-    } else {
-        store.load_live_state()
-    };
+    let live = snap.live.clone();
     let date = opts.date.unwrap_or_else(|| {
         if opts.demo {
             default_demo_date()
@@ -1282,14 +1371,21 @@ fn run_status(opts: &AppOptions) -> i32 {
             Local::now().date_naive()
         }
     });
-    let today_segs = if opts.demo {
-        build_demo_today_segments(date)
+    let engine = RuleEngine::from_config(snap.rules.clone());
+    let (today_segs, live) = if opts.demo {
+        (build_demo_today_segments(date), live)
     } else {
-        store.read_day_segments(date).unwrap_or_default()
+        let segs = store.read_day_with_live(date, snap.live.as_ref()).unwrap_or_default();
+        let anns = store.read_day_annotations(date).unwrap_or_default();
+        let eff_segs = effective_segments_with_overrides(date, &segs, &anns, &engine);
+        let eff_live = resolve_live_with_annotations(live.as_ref(), date, &anns, &engine);
+        (eff_segs, eff_live)
     };
-    let recent_domain = find_recent_domain(live.as_ref(), &today_segs);
     let privacy = snap.config.privacy_mode;
-    let mut redactor = Redactor::new(privacy, snap.config.language);
+    let mut redactor = Redactor::for_export(privacy, snap.config.language, &snap.rules);
+    let (scan_live, scan_segs) =
+        redact_live_and_segments_for_domain_scan(live.as_ref(), &today_segs, &engine, &mut redactor);
+    let recent_domain = find_recent_domain(scan_live.as_ref(), &scan_segs);
 
     if opts.json {
         let mut payload = serde_json::json!({
@@ -1311,9 +1407,12 @@ fn run_status(opts: &AppOptions) -> i32 {
         }
         if let Some(l) = &live {
             let mut l_clean = l.clone();
-            if privacy {
+            if redactor.has_active_redaction() {
                 if let Some(seg) = &mut l_clean.current_segment {
-                    *seg = redactor.redact_segment(seg, seg.cat.unwrap_or_default());
+                    let cls = engine.classify(seg);
+                    let mut resolved = seg.clone();
+                    resolved.proj = cls.project;
+                    *seg = redactor.redact_segment(&resolved, cls.category);
                 }
             }
             payload["live"] = serde_json::to_value(l_clean).unwrap_or_default();
@@ -1363,11 +1462,20 @@ fn run_status(opts: &AppOptions) -> i32 {
             .current_segment
             .as_ref()
             .map(|s| {
-                let lbl = s
+                let cls = engine.classify(s);
+                let mut resolved = s.clone();
+                resolved.proj = cls.project;
+                let eff = if redactor.has_active_redaction() {
+                    redactor.redact_segment(&resolved, cls.category)
+                } else {
+                    resolved
+                };
+                let lbl = eff
                     .proj
                     .as_deref()
-                    .map(|p| redactor.project(p))
-                    .unwrap_or_else(|| redactor.app_display_name(&s.name, s.dom.as_deref()));
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| redactor.app_display_name(&eff.name, eff.dom.as_deref()));
                 format!("{lbl} ({})", fmt_duration(l.current_focus_streak_secs))
             })
             .unwrap_or_else(|| "—".to_string());
@@ -1391,94 +1499,107 @@ fn run_export(
     scope: ReportScope,
     out: Option<&PathBuf>,
 ) -> i32 {
-    if let Some((since, until)) = resolve_cli_range(opts) {
-        let (period, privacy, lang) = load_cli_range_summary(opts, since, until);
-        let mut redactor = Redactor::new(privacy, lang);
-        match format {
-            ExportFormat::Json => {
-                let content = export_period_json(&period, &mut redactor);
-                return write_or_print(out, content.as_bytes());
-            }
-            ExportFormat::Markdown => {
-                let content =
-                    generate_range_markdown_report(&period, ReportStyle::Detailed, &mut redactor, lang);
-                return write_or_print(out, content.as_bytes());
-            }
-            ExportFormat::Csv => {
-                let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
-                let store = DataStore::new(dir);
-                let mut all_segs = Vec::new();
-                let mut cur = since;
-                while cur <= until {
-                    if opts.demo {
-                        if cur == default_demo_date() {
-                            all_segs.extend(build_demo_today_segments(cur));
-                        }
-                    } else if let Ok(segs) = store.read_day_segments_effective(cur) {
-                        all_segs.extend(segs);
-                    }
-                    cur += Duration::days(1);
-                }
-                let content = export_segments_csv(&all_segs, &mut redactor);
-                return write_or_print(out, content.as_bytes());
-            }
-            ExportFormat::Svg | ExportFormat::Png => {
-                // Fall through to single-day/weekly Share Card rendering below
-            }
-        }
-    }
-
-    let (snap, store) = load_cli_snapshot(opts, matches!(scope, ReportScope::Weekly));
+    let range = resolve_cli_range(opts);
+    let (mut snap, store) = load_cli_snapshot(opts, scope == ReportScope::Weekly && range.is_none());
+    let scope = if let Some((since, until)) = range {
+        let (range_period, _, _, _) = load_cli_range_summary(opts, since, until);
+        snap.period_custom = Some(range_period.clone());
+        snap.period_week = Some(range_period);
+        ReportScope::Custom
+    } else {
+        scope
+    };
+    let period = match scope {
+        ReportScope::Custom => snap.period_custom.as_ref().or(snap.period_week.as_ref()),
+        ReportScope::Weekly => snap.period_week.as_ref(),
+        ReportScope::Daily => None,
+    };
     let privacy = snap.config.privacy_mode;
     let theme = snap.config.theme;
     let lang = opts.lang.unwrap_or(snap.config.language);
-    let mut redactor = Redactor::new(privacy, lang);
+    snap.config.language = lang;
+    let mut redactor = Redactor::for_export(privacy, lang, &snap.rules);
 
     match format {
         ExportFormat::Json => {
-            let content = export_day_json(&snap.day, &mut redactor);
-            write_or_print(out, content.as_bytes())
+            let content = match period {
+                Some(p) => export_period_json(p, &mut redactor),
+                None => export_day_json(&snap.day, &mut redactor),
+            };
+            write_or_print(out, content.as_bytes(), privacy)
         }
         ExportFormat::Csv => {
-            let date = opts.date.unwrap_or_else(|| {
-                if opts.demo {
-                    default_demo_date()
-                } else {
-                    Local::now().date_naive()
-                }
-            });
-            let segs = if opts.demo {
-                build_demo_today_segments(date)
-            } else {
-                store.read_day_segments_effective(date).unwrap_or_default()
+            let engine = RuleEngine::from_config(snap.rules.clone());
+            let live = if opts.demo { None } else { store.load_live_state() };
+            let anchor = cli_anchor(opts);
+            let mut rows = Vec::new();
+            let dates: Vec<_> = match period {
+                Some(p) => p.daily_bars.iter()
+                    .filter(|bar| bar.date <= p.end_date)
+                    .filter_map(|bar| bar.date.parse::<NaiveDate>().ok().map(|d| (d, bar.active_secs)))
+                    .collect(),
+                None => vec![(anchor, snap.day.active_secs)],
             };
-            let content = export_segments_csv(&segs, &mut redactor);
-            write_or_print(out, content.as_bytes())
+            for (date, active) in dates {
+                if opts.demo {
+                    let demo_day = if range.is_some() { default_demo_date() } else { anchor };
+                    if date != demo_day {
+                        // Demo history stores daily aggregates, not individual window events.
+                        if active > 0 {
+                            let s = local_day_start_unix(date) + 8 * 3600;
+                            rows.push(ActivitySegment {
+                                v: 1, s, e: s + i64::from(active),
+                                app: "demo".into(), name: "Demo daily total".into(),
+                                title: String::new(), proj: None, dom: None, src: None,
+                                cat: None, cat_id: None, note: None, manual: false,
+                                state: daydial_core::model::SegmentState::Active,
+                            });
+                        }
+                        continue;
+                    }
+                    let raw = build_demo_today_segments(date);
+                    rows.extend(effective_segments(date, &raw, &engine));
+                } else {
+                    let raw = match store.read_day_with_live(date, live.as_ref()) {
+                        Ok(raw) => raw,
+                        Err(e) => {
+                            eprintln!("daydial: cannot read activity for {date}: {e}");
+                            return 1;
+                        }
+                    };
+                    let anns = match store.read_day_annotations(date) {
+                        Ok(anns) => anns,
+                        Err(e) => {
+                            eprintln!("daydial: cannot read annotations for {date}: {e}");
+                            return 1;
+                        }
+                    };
+                    rows.extend(effective_segments_with_overrides(date, &raw, &anns, &engine));
+                }
+            }
+            let content = export_segments_csv_with_rules(&rows, &engine, &mut redactor);
+            write_or_print(out, content.as_bytes(), privacy)
         }
         ExportFormat::Markdown => {
-            let content = generate_markdown_report(
-                &snap.day,
-                &snap.rhythm,
-                scope,
-                ReportVerbosity::Detailed,
-                &mut redactor,
-                lang,
+            let content = generate_snapshot_report(
+                &snap, scope, ReportVerbosity::Detailed, &mut redactor, lang,
             );
-            write_or_print(out, content.as_bytes())
+            write_or_print(out, content.as_bytes(), privacy)
         }
         ExportFormat::Svg => {
-            let mut card = build_focus_card_data_with_rules(
-                &snap.day,
-                &snap.rhythm,
-                &snap.rules,
-                scope,
-                privacy,
-            );
-            if privacy {
-                card = redactor.redact_focus_card(&card);
-            }
+            let card = match period {
+                Some(p) => build_period_card_in_lang(p, &snap.rules, privacy, lang),
+                None => build_focus_card_data_with_rules_in_lang(
+                    &snap.day,
+                    &snap.rhythm,
+                    &snap.rules,
+                    scope,
+                    privacy,
+                    lang,
+                ),
+            };
             let svg = render_focus_card_svg(&card, theme);
-            write_or_print(out, svg.as_bytes())
+            write_or_print(out, svg.as_bytes(), privacy)
         }
         ExportFormat::Png => {
             let Some(path) = out else {
@@ -1518,7 +1639,7 @@ fn run_export(
             }
             match res {
                 Ok(()) => {
-                    println!("Exported PNG Focus Card: {}", path.display());
+                    println!("Exported PNG Focus Card: {}", Redactor::new(privacy, LanguageMode::Auto).path(&path.to_string_lossy()));
                     0
                 }
                 Err(e) => {
@@ -1556,18 +1677,27 @@ fn run_search(opts: &AppOptions, query: &str, days: u32) -> i32 {
         store.load_rules()
     };
     let privacy = opts.privacy.unwrap_or(cfg.privacy_mode);
+    let end = cli_anchor(opts);
+    let (since, until) = resolve_cli_range(opts)
+        .unwrap_or_else(|| (end - Duration::days(i64::from(days.max(1) - 1)), end));
+    let days = (until - since).num_days() as u32 + 1;
     let hits = if opts.demo {
-        search_demo_history(trimmed, default_demo_date(), days, &rules, privacy)
-    } else if opts.since.is_some() || opts.until.is_some() {
-        search_history_in_range(&store, trimmed, opts.since, opts.until, &rules, privacy)
+        let anchor = default_demo_date();
+        let lookback = (anchor - since).num_days().clamp(0, 140) as u32 + 1;
+        search_demo_history(trimmed, anchor, lookback, &rules, privacy)
+            .into_iter()
+            .filter(|h| h.date.parse::<NaiveDate>().is_ok_and(|d| (since..=until).contains(&d)))
+            .collect()
     } else {
-        search_history(&store, trimmed, days, &rules, privacy)
+        search_history_in_range(&store, trimmed, Some(since), Some(until), &rules, privacy)
     };
 
     if opts.json {
         let payload = serde_json::json!({
             "query": if privacy { "<redacted>" } else { trimmed },
             "days": days,
+            "since": since.to_string(),
+            "until": until.to_string(),
             "privacy_mode": privacy,
             "count": hits.len(),
             "hits": hits,
@@ -1585,7 +1715,7 @@ fn run_search(opts: &AppOptions, query: &str, days: u32) -> i32 {
     let q_disp = if privacy { "<redacted>" } else { trimmed };
     let _ = writeln!(
         std::io::stdout(),
-        "DAYDIAL SEARCH · \"{q_disp}\" (last {days}d){badge} — {} hits, total {}",
+        "DAYDIAL SEARCH · \"{q_disp}\" ({since} – {until}, {days}d){badge} — {} hits, total {}",
         hits.len(),
         fmt_duration(total_secs)
     );
@@ -1721,7 +1851,7 @@ fn run_log(
     let now_ts = now.timestamp();
     let ann = DayAnnotation::OfflineActivity {
         v: 1,
-        id: format!("off-{now_ts}-{start_unix}"),
+        id: format!("off-{}-{start_unix}", now.timestamp_micros()),
         s: start_unix,
         e: end_unix,
         title: clean_title.to_string(),
@@ -1881,6 +2011,45 @@ fn run_annotate(
     0
 }
 
+fn preview_purge_affected_days(
+    store: &DataStore,
+    app: Option<&str>,
+    date: Option<NaiveDate>,
+    cutoff: Option<NaiveDate>,
+) -> Result<std::collections::BTreeSet<NaiveDate>, String> {
+    let mut affected = std::collections::BTreeSet::new();
+    if let Some(live) = store.load_live_state() {
+        affected.extend(daydial_core::storage::live_state_affected_dates(
+            &live, app, date, cutoff,
+        ));
+    }
+    for d in store.list_event_dates() {
+        let matches = if let Some(exe) = app {
+            let segs = store
+                .read_day_segments(d)
+                .map_err(|_| format!("daydial purge: cannot read events for {d}"))?;
+            let anns = store
+                .read_day_annotations(d)
+                .map_err(|_| format!("daydial purge: cannot read annotations for {d}"))?;
+            segs.iter().any(|s| s.app.trim().eq_ignore_ascii_case(exe))
+                || (exe.eq_ignore_ascii_case("__offline__")
+                    && anns.iter().any(|a| {
+                        matches!(
+                            a,
+                            DayAnnotation::OfflineActivity { .. }
+                                | DayAnnotation::UndoOffline { .. }
+                        )
+                    }))
+        } else {
+            date == Some(d) || cutoff.is_some_and(|c| d < c)
+        };
+        if matches {
+            affected.insert(d);
+        }
+    }
+    Ok(affected)
+}
+
 fn run_purge(
     opts: &AppOptions,
     app: Option<&str>,
@@ -1894,16 +2063,39 @@ fn run_purge(
         );
         return 2;
     }
-    if app.is_none() && date.is_none() && before_days.is_none() {
+    let cutoff = opts.purge_before.or_else(|| {
+        before_days.and_then(|n| Local::now().date_naive().checked_sub_signed(Duration::days(n.into())))
+    });
+    if [app.is_some(), date.is_some(), cutoff.is_some()].into_iter().filter(|v| *v).count() != 1
+        || opts.since.is_some() || opts.until.is_some() || opts.invalid_argument
+        || (opts.confirm && opts.dry_run)
+    {
         let _ = writeln!(
             std::io::stderr(),
-            "daydial purge: specify at least one target: --app <exe> | --date <YYYY-MM-DD> | --before <days>"
+            "daydial purge: specify exactly one target: --app <exe> | --date YYYY-MM-DD | --before <days or YYYY-MM-DD>"
         );
         return 2;
     }
     let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
     let store = DataStore::new(dir);
 
+    let privacy = opts.privacy.unwrap_or_else(|| store.load_config().privacy_mode);
+    if !opts.confirm {
+        let affected = match preview_purge_affected_days(&store, app, date, cutoff) {
+            Ok(days) => days,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 1;
+            }
+        };
+        let days = affected.len();
+        if opts.json {
+            println!("{}", serde_json::json!({"dry_run": true, "affected_days": days}));
+        } else {
+            println!("Preview: {days} affected days. No data deleted. Add --confirm to delete.");
+        }
+        return 0;
+    }
     let mut summary = serde_json::Map::new();
     if let Some(d) = date {
         match purge_date(&store, d) {
@@ -1928,6 +2120,7 @@ fn run_purge(
     if let Some(exe) = app {
         match purge_app(&store, exe) {
             Ok((files, removed)) => {
+                let exe = if privacy { "[hidden]" } else { exe };
                 summary.insert("app".into(), serde_json::json!(exe));
                 summary.insert("app_files_modified".into(), serde_json::json!(files));
                 summary.insert("app_segments_removed".into(), serde_json::json!(removed));
@@ -1945,16 +2138,16 @@ fn run_purge(
             }
         }
     }
-    if let Some(keep_days) = before_days {
-        match purge_before_days(&store, keep_days) {
+    if let Some(cutoff) = cutoff {
+        match purge_before_date(&store, cutoff) {
             Ok(files) => {
-                summary.insert("keep_days".into(), serde_json::json!(keep_days));
+                summary.insert("before".into(), serde_json::json!(cutoff.to_string()));
                 summary.insert("before_files_removed".into(), serde_json::json!(files));
                 if !opts.json {
                     let _ = writeln!(
                         std::io::stdout(),
-                        "Purged history older than {} days: {} daily files removed",
-                        keep_days, files
+                        "Purged history before {}: {} days removed",
+                        cutoff, files
                     );
                 }
             }
@@ -1964,6 +2157,8 @@ fn run_purge(
             }
         }
     }
+    let _ = notify_daemon_data_purged();
+    let _ = notify_panel_data_updated();
     if opts.json {
         let _ = writeln!(
             std::io::stdout(),
@@ -2088,7 +2283,61 @@ fn run_doctor(opts: &AppOptions) -> i32 {
     0
 }
 
-fn write_or_print(out: Option<&PathBuf>, bytes: &[u8]) -> i32 {
+fn run_backup(opts: &AppOptions, out: Option<&PathBuf>) -> i32 {
+    if opts.demo {
+        let _ = writeln!(
+            std::io::stderr(),
+            "daydial backup: refused in --demo mode (no real data directory to back up)."
+        );
+        return 2;
+    }
+    let dir = DataDir::resolve(opts.data_dir.clone(), opts.portable);
+    let store = DataStore::new(dir);
+    let cfg = store.load_config();
+    let privacy = opts.privacy.unwrap_or(cfg.privacy_mode);
+    let lang = opts.lang.unwrap_or(cfg.language);
+    let dest = out.cloned().unwrap_or_else(|| {
+        PathBuf::from(format!("daydial-backup-{}.zip", Local::now().date_naive()))
+    });
+    match create_backup_zip(&store, &dest) {
+        Ok(stats) => {
+            let disp = Redactor::new(privacy, lang).path(&dest.to_string_lossy());
+            if opts.json {
+                let payload = serde_json::json!({
+                    "out": disp,
+                    "file_count": stats.file_count,
+                    "total_bytes": stats.total_bytes,
+                    "event_days": stats.event_days,
+                    "annotation_days": stats.annotation_days,
+                    "privacy_mode": privacy,
+                });
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "Backup created: {} ({} files, {} bytes, {} event days, {} annotation days)",
+                    disp,
+                    stats.file_count,
+                    stats.total_bytes,
+                    stats.event_days,
+                    stats.annotation_days
+                );
+            }
+            0
+        }
+        Err(e) => {
+            let disp = Redactor::new(privacy, lang).path(&dest.to_string_lossy());
+            let _ = writeln!(std::io::stderr(), "daydial backup: failed to write {disp}: {e}");
+            1
+        }
+    }
+}
+
+fn write_or_print(out: Option<&PathBuf>, bytes: &[u8], privacy: bool) -> i32 {
     if let Some(path) = out {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -2096,10 +2345,10 @@ fn write_or_print(out: Option<&PathBuf>, bytes: &[u8]) -> i32 {
             }
         }
         if let Err(e) = std::fs::write(path, bytes) {
-            let _ = writeln!(std::io::stderr(), "daydial: failed to write {}: {e}", path.display());
+            let _ = writeln!(std::io::stderr(), "daydial: failed to write {}: {e}", Redactor::new(privacy, LanguageMode::Auto).path(&path.to_string_lossy()));
             return 1;
         }
-        let _ = writeln!(std::io::stdout(), "Exported: {}", path.display());
+        let _ = writeln!(std::io::stdout(), "Exported: {}", Redactor::new(privacy, LanguageMode::Auto).path(&path.to_string_lossy()));
         0
     } else {
         let mut out = std::io::stdout().lock();
@@ -2114,6 +2363,8 @@ fn write_or_print(out: Option<&PathBuf>, bytes: &[u8]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use daydial_core::model::{FocusSessionRecord, ProjectMeta, SegmentState};
+    use daydial_core::report::export_segments_csv;
 
     #[test]
     fn parse_cli_subcommands_and_flags() {
@@ -2288,6 +2539,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_dates_cannot_fall_back_to_today_or_another_target() {
+        for flag in ["--date=bad", "--before=0", "--before=2026-02-30", "--days=0", "--date"] {
+            assert!(parse_args_from(["purge", "--app=test", flag, "--confirm"]).invalid_argument);
+        }
+        for bad in ["--days", "--format", "--since", "--out", "--data-dir"] {
+            assert!(parse_args_from(["purge", "--app", "test", bad, "--dry-run", "--confirm"]).invalid_argument);
+        }
+        assert!(parse_args_from(["purge", "--app", "test", "--days", "7", "--confirm"]).invalid_argument);
+        let opts = parse_args_from(["purge", "--before", "2026-11-01", "--dry-run"]);
+        assert_eq!(opts.purge_before, NaiveDate::from_ymd_opt(2026, 11, 1));
+        assert!(opts.dry_run && !opts.confirm && !opts.invalid_argument);
+    }
+
+    #[test]
     fn parse_search_purge_and_doctor_subcommands() {
         let s = parse_args_from(["search", "rust-lang", "--days", "14", "--privacy", "--json"]);
         assert_eq!(
@@ -2367,6 +2632,11 @@ mod tests {
 
         assert_eq!(run_search(&opts, "confidential", 7), 0);
         assert_eq!(run_doctor(&opts), 0);
+        assert_eq!(run_purge(&opts, Some("secretapp.exe"), None, None), 0);
+        assert_eq!(store.read_day_segments(today).unwrap().len(), 1);
+        opts.confirm = true;
+        assert_eq!(run_purge(&opts, Some("secretapp.exe"), Some(today), None), 2);
+        assert_eq!(store.read_day_segments(today).unwrap().len(), 1);
         assert_eq!(run_purge(&opts, Some("secretapp.exe"), None, None), 0);
         assert!(store.read_day_segments(today).unwrap().is_empty());
 
@@ -2656,6 +2926,370 @@ mod tests {
             1,
             "--demo purge must never delete real segments"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn purge_preview_detects_live_only_and_cross_midnight_checkpoints() {
+        let tmp = std::env::temp_dir().join(format!(
+            "daydial-cli-purge-live-preview-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = DataStore::open(DataDir::resolve(Some(tmp.clone()), false));
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let d2_mid = local_day_start_unix(d2);
+
+        // Live-only cross-midnight segment with NO events/*.jsonl files on disk
+        store
+            .save_live_state(&LiveState {
+                date: "2026-12-11".into(),
+                current_segment: Some(ActivitySegment {
+                    v: 1,
+                    s: d2_mid - 300,
+                    e: d2_mid + 300,
+                    app: "LiveOnly.exe".into(),
+                    name: "LiveOnly".into(),
+                    title: String::new(),
+                    proj: None,
+                    dom: None,
+                    src: None,
+                    cat: Some(Category::Engineering),
+                    cat_id: None,
+                    note: None,
+                    manual: false,
+                    state: daydial_core::model::SegmentState::Active,
+                }),
+                today_active_secs: 300,
+                ..LiveState::default()
+            })
+            .unwrap();
+
+        // --before d2 must detect d1 from the cross-midnight live checkpoint even though live.date == d2
+        let before_days = preview_purge_affected_days(&store, None, None, Some(d2)).unwrap();
+        assert_eq!(before_days.len(), 1);
+        assert!(before_days.contains(&d1));
+
+        // --date d1 must also detect d1
+        let date_days = preview_purge_affected_days(&store, None, Some(d1), None).unwrap();
+        assert_eq!(date_days.len(), 1);
+        assert!(date_days.contains(&d1));
+
+        // --app LiveOnly.exe must detect both d1 and d2
+        let app_days = preview_purge_affected_days(&store, Some("liveonly.exe"), None, None).unwrap();
+        assert_eq!(app_days.len(), 2);
+        assert!(app_days.contains(&d1) && app_days.contains(&d2));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_backup_subcommand_parses_creates_valid_zip_and_refuses_demo() {
+        let parsed = parse_args_from(["backup", "--out", "my-backup.zip", "--json"]);
+        assert_eq!(
+            parsed.mode,
+            RunMode::Cli(CliCommand::Backup {
+                out: Some(PathBuf::from("my-backup.zip")),
+            })
+        );
+        assert!(parsed.json);
+
+        let parsed_pos = parse_args_from(["backup", "positional.zip"]);
+        assert_eq!(
+            parsed_pos.mode,
+            RunMode::Cli(CliCommand::Backup {
+                out: Some(PathBuf::from("positional.zip")),
+            })
+        );
+
+        let tmp = std::env::temp_dir().join(format!("daydial-cli-backup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = DataStore::open(DataDir::resolve(Some(tmp.clone()), false));
+        let d = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let d0 = local_day_start_unix(d);
+        store
+            .append_segments(&[ActivitySegment {
+                v: 1,
+                s: d0 + 36_000,
+                e: d0 + 37_800,
+                app: "Code.exe".into(),
+                name: "VS Code".into(),
+                title: "lib.rs - daydial".into(),
+                proj: Some("daydial".into()),
+                dom: None,
+                src: None,
+                cat: Some(Category::Engineering),
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+            }])
+            .unwrap();
+
+        let zip_path = tmp.join("out").join("snapshot.zip");
+        let mut demo_opts = AppOptions::default();
+        demo_opts.demo = true;
+        demo_opts.data_dir = Some(tmp.clone());
+        assert_eq!(run_backup(&demo_opts, Some(&zip_path)), 2);
+        assert!(!zip_path.exists());
+
+        let mut real_opts = AppOptions::default();
+        real_opts.data_dir = Some(tmp.clone());
+        real_opts.json = true;
+        assert_eq!(run_backup(&real_opts, Some(&zip_path)), 0);
+        let bytes = std::fs::read(&zip_path).expect("backup zip readable");
+        assert!(bytes.starts_with(b"PK\x03\x04"), "missing ZIP local header magic");
+        assert!(bytes.len() >= 22);
+        assert_eq!(&bytes[bytes.len() - 22..bytes.len() - 18], b"PK\x05\x06");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_sensitive_project_lock_masks_today_csv_report_and_shows_focus_sprints() {
+        let tmp = std::env::temp_dir().join(format!(
+            "daydial-cli-sensitive-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = DataStore::open(DataDir::resolve(Some(tmp.clone()), false));
+        let mut rules = RulesConfig::default();
+        rules.projects.push(ProjectMeta {
+            name: "SecretClientAlpha".into(),
+            category: Category::Engineering,
+            category_id: None,
+            sensitive: true,
+            aliases: vec!["client-alpha-secret".into()],
+        });
+        store.save_rules(&rules).unwrap();
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let d0 = local_day_start_unix(d);
+        store
+            .append_segments(&[
+                ActivitySegment {
+                    v: 1,
+                    s: d0 + 36_000,
+                    e: d0 + 37_800,
+                    app: "Code.exe".into(),
+                    name: "VS Code".into(),
+                    title: "SecretContract.rs - client-alpha-secret - Visual Studio Code".into(),
+                    proj: Some("client-alpha-secret".into()),
+                    dom: Some("secret-portal.internal".into()),
+                    src: None,
+                    cat: Some(Category::Engineering),
+                    cat_id: None,
+                    note: None,
+                    manual: false,
+                    state: SegmentState::Active,
+                },
+                ActivitySegment {
+                    v: 1,
+                    s: d0 + 38_000,
+                    e: d0 + 39_800,
+                    app: "Code.exe".into(),
+                    name: "VS Code".into(),
+                    title: "README.md - PublicOpenSource - Visual Studio Code".into(),
+                    proj: Some("PublicOpenSource".into()),
+                    dom: None,
+                    src: None,
+                    cat: Some(Category::Engineering),
+                    cat_id: None,
+                    note: None,
+                    manual: false,
+                    state: SegmentState::Active,
+                },
+            ])
+            .unwrap();
+        store
+            .append_focus_session(
+                d,
+                &FocusSessionRecord {
+                    id: "fs-cli-1".into(),
+                    start_unix: d0 + 38_000,
+                    end_unix: d0 + 39_500,
+                    planned_secs: 1500,
+                    actual_secs: 1500,
+                    distractions: 1,
+                    completed: true,
+                    project: Some("PublicOpenSource".into()),
+                },
+            )
+            .unwrap();
+
+        let mut opts = AppOptions::default();
+        opts.data_dir = Some(tmp.clone());
+        opts.date = Some(d);
+        opts.privacy = Some(false);
+
+        let (snap, _) = load_cli_snapshot(&opts, false);
+        let mut redactor = Redactor::for_export(false, LanguageMode::Zh, &snap.rules);
+        let today_text = format_today_text(&snap, None, &mut redactor);
+        assert!(
+            today_text.contains("Focus Sprints: 1 completed"),
+            "today output should display completed focus sprints: {today_text}"
+        );
+        assert!(
+            today_text.contains("PublicOpenSource"),
+            "non-sensitive project should remain visible when global privacy is OFF"
+        );
+        assert!(
+            !today_text.contains("SecretClientAlpha") && !today_text.contains("client-alpha-secret"),
+            "sensitive project leaked in today output with global privacy OFF: {today_text}"
+        );
+
+        let csv_path = tmp.join("out.csv");
+        assert_eq!(run_export(&opts, ExportFormat::Csv, ReportScope::Daily, Some(&csv_path)), 0);
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("PublicOpenSource"));
+        for secret in ["SecretClientAlpha", "client-alpha-secret", "SecretContract.rs", "secret-portal.internal"] {
+            assert!(!csv.contains(secret), "CSV leaked sensitive token '{secret}': {csv}");
+        }
+
+        let md_path = tmp.join("out.md");
+        assert_eq!(
+            run_report(&opts, ReportScope::Daily, ReportVerbosity::Detailed, false, Some(&md_path)),
+            0
+        );
+        let md = std::fs::read_to_string(&md_path).unwrap();
+        assert!(md.contains("PublicOpenSource"));
+        assert!(!md.contains("SecretClientAlpha") && !md.contains("client-alpha-secret"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_csv_export_honors_manual_sensitive_project_override_over_conflicting_rule() {
+        use daydial_core::model::{MatchRule, ProjectMeta, SegmentState};
+        use daydial_core::rules::default_rules_config;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "daydial-cli-csv-override-test-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = DataStore::open(DataDir::resolve(Some(tmp.clone()), false));
+
+        let mut rules = default_rules_config();
+        rules.projects.push(ProjectMeta {
+            name: "PublicRepo".into(),
+            category: Category::Engineering,
+            category_id: None,
+            sensitive: false,
+            aliases: vec!["public-repo".into()],
+        });
+        rules.projects.push(ProjectMeta {
+            name: "StealthClient".into(),
+            category: Category::Engineering,
+            category_id: None,
+            sensitive: true,
+            aliases: vec!["stealth-nda".into()],
+        });
+        // Conflicting rule assigning all Code.exe windows to non-sensitive `PublicRepo`
+        rules.rules.push(MatchRule {
+            id: "usr-code-public-default".into(),
+            priority: 400,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["Code.exe".into()],
+            match_domain: vec![],
+            match_title_contains: vec![],
+            exclude_app: vec![],
+            exclude_domain: vec![],
+            exclude_title_contains: vec![],
+            assign_category: Category::Engineering,
+            category_id: None,
+            assign_project: Some("PublicRepo".into()),
+            mark_distraction: Some(false),
+        });
+        store.save_rules(&rules).unwrap();
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let d0 = local_day_start_unix(d);
+        store
+            .append_segments(&[
+                ActivitySegment {
+                    v: 1,
+                    s: d0 + 36_000,
+                    e: d0 + 37_800,
+                    app: "Code.exe".into(),
+                    name: "VS Code".into(),
+                    title: "StealthBidPricing.xlsx - PublicRepo - Visual Studio Code".into(),
+                    proj: Some("PublicRepo".into()),
+                    dom: Some("vault.stealth-client.internal".into()),
+                    src: None,
+                    cat: Some(Category::Engineering),
+                    cat_id: None,
+                    note: None,
+                    manual: false,
+                    state: SegmentState::Active,
+                },
+                ActivitySegment {
+                    v: 1,
+                    s: d0 + 38_000,
+                    e: d0 + 39_800,
+                    app: "Code.exe".into(),
+                    name: "VS Code".into(),
+                    title: "main.rs - PublicRepo - Visual Studio Code".into(),
+                    proj: Some("PublicRepo".into()),
+                    dom: None,
+                    src: None,
+                    cat: Some(Category::Engineering),
+                    cat_id: None,
+                    note: None,
+                    manual: false,
+                    state: SegmentState::Active,
+                },
+            ])
+            .unwrap();
+
+        // Manually reassign [10:00, 10:30) to sensitive project alias WITHOUT changing category
+        store
+            .append_day_annotation(
+                d,
+                &DayAnnotation::SegmentOverride {
+                    v: 1,
+                    s: d0 + 36_000,
+                    e: d0 + 37_800,
+                    category: None,
+                    category_id: None,
+                    project: Some("stealth-nda".into()),
+                    note: Some("Confidential pricing breakdown".into()),
+                    updated_at: d0 + 40_000,
+                },
+            )
+            .unwrap();
+
+        let mut opts = AppOptions::default();
+        opts.data_dir = Some(tmp.clone());
+        opts.date = Some(d);
+        opts.privacy = Some(false);
+
+        let csv_path = tmp.join("override.csv");
+        assert_eq!(
+            run_export(&opts, ExportFormat::Csv, ReportScope::Daily, Some(&csv_path)),
+            0
+        );
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(
+            csv.contains("PublicRepo") && csv.contains("main.rs - PublicRepo"),
+            "unmodified public segment must stay readable:\n{csv}"
+        );
+        for secret in [
+            "StealthClient",
+            "stealth-nda",
+            "StealthBidPricing",
+            "vault.stealth-client.internal",
+            "Confidential pricing breakdown",
+        ] {
+            assert!(
+                !csv.to_lowercase().contains(&secret.to_lowercase()),
+                "CLI CSV export leaked sensitive token `{secret}` when overridden over a rule:\n{csv}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

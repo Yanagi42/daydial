@@ -9,8 +9,14 @@ use std::path::PathBuf;
 
 use daydial_core::analytics::build_focus_card_data_with_rules;
 use daydial_core::card_svg::render_focus_card_svg;
-use daydial_core::demo::{build_demo_snapshot, default_demo_date};
-use daydial_core::model::{DashboardSnapshot, DashboardTab, PeriodScope, ReportScope, ThemeMode};
+use daydial_core::demo::{
+    build_demo_project_dossier_with_rules, build_demo_range_summary, build_demo_snapshot,
+    default_demo_date,
+};
+use daydial_core::model::{
+    DaemonRuntimeState, DashboardSnapshot, DashboardTab, FocusTimerPhase, PeriodScope, ReportScope,
+    ThemeMode,
+};
 use daydial_core::privacy::Redactor;
 use daydial_ui::capsule::CapsuleRenderer;
 use daydial_ui::d2d::{encode_bgra_png_wic, render_offscreen_png, D2DFactories, Fonts};
@@ -248,7 +254,11 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             ReportScope::Daily,
             true,
         );
-        let mut svg_redactor = Redactor::new(true, snap_priv_dark.config.language);
+        let mut svg_redactor = Redactor::for_export(
+            true,
+            snap_priv_dark.config.language,
+            &snap_priv_dark.rules,
+        );
         card_data_priv = svg_redactor.redact_focus_card(&card_data_priv);
         let svg_light_path = out_dir.join("share-card-light.svg");
         let svg_dark_path = out_dir.join("share-card-dark.svg");
@@ -345,9 +355,35 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             })?;
             println!("  [OK] {}", path.display());
         }
-        // 15: View 3 Projects -> Floating Pill & Smart Nudges Settings Tab Light
+        // Minimum-size layout checks, including overflow in the ignored app list.
+        for advanced in [false, true] {
+            let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+            view.ui.settings_advanced_open = advanced;
+            let path = out_dir.join(if advanced { "17-min-rules.png" } else { "16-min-settings.png" });
+            let mut sample = snap_light.clone();
+            sample.rules.ignore_apps.extend((0..16).map(|i| format!("sample-{i}.exe")));
+            render_offscreen_png(&factories, 840, 540, 96.0, &path, |rt| {
+                view.render_to_target(&factories, rt, &fonts, 840.0, 540.0, &sample);
+            })?;
+            println!("  [OK] {}", path.display());
+        }
+        for (tab, name) in [
+            (DashboardTab::Today, "18-min-day.png"),
+            (DashboardTab::Rhythm, "19-min-rhythm.png"),
+            (DashboardTab::Share, "20-min-weekly-share.png"),
+        ] {
+            let mut view = PanelView::new(tab, ThemeMode::Paper, true);
+            view.ui.card_scope = ReportScope::Weekly;
+            view.ui.report_scope = ReportScope::Weekly;
+            let path = out_dir.join(name);
+            render_offscreen_png(&factories, 840, 540, 96.0, &path, |rt| {
+                view.render_to_target(&factories, rt, &fonts, 840.0, 540.0, &snap_light);
+            })?;
+            println!("  [OK] {}", path.display());
+        }
         {
             let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+            view.ui.settings_advanced_open = true;
             view.ui.settings_card_mode = SettingsCardMode::Capsule;
             let s = (dpi / 96.0).max(1.0);
             let w_dip = w_px as f32 / s;
@@ -355,6 +391,114 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             let path = out_dir.join("15-projects-capsule-light.png");
             render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
                 view.render_to_target(&factories, rt, &fonts, w_dip, h_dip, &snap_light);
+            })?;
+            println!("  [OK] {}", path.display());
+        }
+
+        // Wave 2 visual QA captures (21..26): pinned scrubber above track, custom range,
+        // project dossier modal, running focus timer, scrolled preferences & 840x540 dossier.
+        let s_main = (dpi / 96.0).max(1.0);
+        let w_dip_main = w_px as f32 / s_main;
+        let h_dip_main = h_px as f32 / s_main;
+
+        // 21: Pinned timeline scrubber (rendered ABOVE track, zero occlusion of cards below)
+        {
+            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+            view.ui.pinned_timeline_idx = longest_idx;
+            let path = out_dir.join("21-today-pinned-scrubber.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
+                view.render_to_target(&factories, rt, &fonts, w_dip_main, h_dip_main, &snap_light);
+            })?;
+            println!("  [OK] {}", path.display());
+        }
+
+        // 22: Custom 14-day range rollup (`PeriodScope::Custom`)
+        {
+            let mut snap_custom = snap_light.clone();
+            let start_d = anchor - chrono::Duration::days(13);
+            snap_custom.period_custom = Some(build_demo_range_summary(
+                start_d,
+                anchor,
+                &snap_custom.rules,
+            ));
+            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+            view.ui.period_scope = PeriodScope::Custom;
+            view.ui.custom_range_start = Some(start_d.format("%Y-%m-%d").to_string());
+            view.ui.custom_range_end = Some(anchor.format("%Y-%m-%d").to_string());
+            let path = out_dir.join("22-today-custom-range.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
+                view.render_to_target(&factories, rt, &fonts, w_dip_main, h_dip_main, &snap_custom);
+            })?;
+            println!("  [OK] {}", path.display());
+        }
+
+        // 23: Single-Project Cross-Day Dossier Modal (Light, 1040×680)
+        {
+            let dossier =
+                build_demo_project_dossier_with_rules("Q4-架构设计", anchor, 30, &snap_light.rules);
+            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+            view.ui.dossier_open = true;
+            view.ui.dossier_project = "Q4-架构设计".to_string();
+            view.ui.dossier_window_days = 30;
+            view.ui.dossier_data = Some(dossier);
+            let path = out_dir.join("23-project-dossier-light.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
+                view.render_to_target(&factories, rt, &fonts, w_dip_main, h_dip_main, &snap_light);
+            })?;
+            println!("  [OK] {}", path.display());
+        }
+
+        // 24: Today with active daemon focus countdown in Hero header
+        {
+            let mut snap_focus = snap_light.clone();
+            snap_focus.daemon_runtime = Some(DaemonRuntimeState {
+                timer_phase: FocusTimerPhase::Focusing,
+                timer_remaining_secs: 1125,
+                timer_total_secs: 1500,
+                timer_distractions: 1,
+                updated_at: chrono::Local::now().timestamp(),
+                ..DaemonRuntimeState::default()
+            });
+            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+            let path = out_dir.join("24-today-focus-running.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
+                view.render_to_target(&factories, rt, &fonts, w_dip_main, h_dip_main, &snap_focus);
+            })?;
+            println!("  [OK] {}", path.display());
+        }
+
+        // 25: Scrollable Preferences showing Global Hotkeys, Ignored Apps, Retention & Backup
+        {
+            let mut snap_pref = snap_light.clone();
+            snap_pref.config.hotkeys.enabled = true;
+            snap_pref.config.collector.retention_days = 180;
+            snap_pref.rules.ignore_apps.push("WeChat.exe".into());
+            snap_pref.daemon_runtime = Some(DaemonRuntimeState {
+                hotkey_warning: Some("Ctrl+Alt+P 已被其他应用占用".into()),
+                ..DaemonRuntimeState::default()
+            });
+            let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+            view.ui.settings_advanced_open = false;
+            view.ui.preferences_scroll = 260.0;
+            let path = out_dir.join("25-preferences-scrolled-light.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
+                view.render_to_target(&factories, rt, &fonts, w_dip_main, h_dip_main, &snap_pref);
+            })?;
+            println!("  [OK] {}", path.display());
+        }
+
+        // 26: Minimum 840×540 Project Dossier Modal edge-case check
+        {
+            let dossier =
+                build_demo_project_dossier_with_rules("daydial-rs", anchor, 30, &snap_light.rules);
+            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+            view.ui.dossier_open = true;
+            view.ui.dossier_project = "daydial-rs".to_string();
+            view.ui.dossier_window_days = 30;
+            view.ui.dossier_data = Some(dossier);
+            let path = out_dir.join("26-min-840-dossier.png");
+            render_offscreen_png(&factories, 840, 540, 96.0, &path, |rt| {
+                view.render_to_target(&factories, rt, &fonts, 840.0, 540.0, &snap_light);
             })?;
             println!("  [OK] {}", path.display());
         }
