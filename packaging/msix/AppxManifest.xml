@@ -24,7 +24,7 @@
   <Identity
     Name="Yanagi.DayDial"
     Publisher="CN=93082B57-456F-45E2-BFEA-0B822DB88F9D"
-    Version="0.4.0.0"
+    Version="0.4.1.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

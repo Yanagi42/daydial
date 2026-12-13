@@ -2,6 +2,29 @@
 
 All notable changes to DayDial are documented in this file.
 
+## [0.4.1] - 2026-12-14
+
+Bilingual GUI switching, automatic readability & DPI scaling calibration (#1), and full built-in rule & category customization (#2).
+
+### Highlights
+
+- **Bilingual Chinese / English Desktop GUI**
+  - Switch between Simplified Chinese and English directly from the top bar (`EN` / `中文`) or Preferences, synchronizing dashboard views, tray menus, floating capsule, reports, and language-specific DirectWrite fonts without restarting.
+- **Crisper Typography, ClearType & Automatic UI Scaling (#1)**
+  - **Auto-calibrated baseline & Windows Text Size support**: Calibrated the default main-panel scale (`1.12×`, matching native Windows 11 `14px` body typography at 100% OS DPI), switched the opaque panel target to ClearType antialiasing, prioritized `Microsoft YaHei UI` in Chinese UI, and automatically followed Windows Accessibility Text Size (`TextScaleFactor`) live on `WM_SETTINGCHANGE`.
+  - **Stepped override & shortcuts**: Added an `80%–200%` stepped override (`− Auto +`) in Preferences plus `Ctrl +` / `Ctrl -` / `Ctrl 0` shortcuts, with unified sub-100% DPI hit-testing across the panel, native inputs, and floating capsule.
+- **Full Built-in Category & Rule Customization (#2)**
+  - **Hide unused built-in categories**: Any built-in category (except the `Uncategorized` fallback) can now be hidden or restored while keeping historical records intact, alongside custom categories with 8 swatches and Deep / Neutral / Distraction roles.
+  - **Clean built-in vs. custom rule management**: Isolated custom rules above a collapsible `Built-in Defaults` section, added a `Custom` filter chip and live rule search bar, enabled per-rule toggle/delete for built-in rules, added batch `Disable All` / `Enable All` and 2-step `Clear All` built-in controls plus 2-step `Restore Built-ins` (preserving all custom rules), and added rich hover tooltips showing full multi-target lists.
+  - **Rule engine, report & Privacy Mode fixes**: Suppressed collector `seg.cat` resurrection for deleted, disabled, or narrowed built-in rules and hidden categories; downgraded `focus_role` to `Neutral` when distraction is explicitly disabled on a distraction category; added lossless quoted/multi-clause rule editor round-tripping; rendered custom categories in Detailed Daily Markdown reports; and extended zero-leak Privacy Mode (`P`) redaction to custom/renamed category names and ASCII slugs across UI, CLI, Markdown, CSV, and JSON exports.
+
+### Downloads
+
+- **`DayDial-Setup-0.4.1-x64.exe`** (Recommended, about `2.8 MiB`): Per-user Windows installer (`%LOCALAPPDATA%\Programs\DayDial`, zero admin required, Simplified Chinese & English wizard).
+- **PowerShell One-Liner**: `irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex`
+- **`daydial-v0.4.1-windows-x64.zip`** (about `1.1 MiB`): Portable archive with `daydial.exe` (`2.20 MiB`, `2.3 MB` resident tray RAM) and docs.
+- **`SHA256SUMS.txt`**: SHA-256 checksums for the installer and portable archive.
+
 ## [0.4.0] - 2026-12-13
 
 Cross-app project attribution, background-audio focus protection, and workflow closure update — alongside official Microsoft Store MSIX packaging readiness.
