@@ -1456,6 +1456,9 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
     }
 
     let mut h = FNV_OFFSET;
+    // Domain-separate v0.4+ cross-app discovered-project attribution so pre-v0.4
+    // `cache/daily_summaries.json` rollups automatically rebuild once on upgrade.
+    feed(&mut h, b"analytics-v0.4-proj:");
     feed(&mut h, &[cfg.v]);
 
     // Hash all category definitions (names, short_names, color_keys, focus_roles, builtins)
@@ -1873,8 +1876,21 @@ pub fn default_categories() -> Vec<CategoryDef> {
 }
 
 /// Ensure all 6 built-in categories exist in `rules.categories` without losing user edits
-/// or custom categories (automatically upgrades legacy `rules.json` files lacking `categories`).
+/// or custom categories (automatically upgrades legacy `rules.json` files lacking `categories`
+/// and backfills newly supported built-in AI editors such as `Antigravity.exe`).
 pub fn ensure_builtin_categories(rules: &mut RulesConfig) {
+    for rule in &mut rules.rules {
+        if rule.builtin && rule.id.eq_ignore_ascii_case("builtin-ai-editors") {
+            let already_listed = rule
+                .match_app
+                .iter()
+                .chain(rule.exclude_app.iter())
+                .any(|a| a.trim().eq_ignore_ascii_case("Antigravity.exe") || a.trim().eq_ignore_ascii_case("Antigravity"));
+            if !already_listed {
+                rule.match_app.push("Antigravity.exe".to_string());
+            }
+        }
+    }
     let defaults = default_categories();
     if rules.categories.is_empty() {
         rules.categories = defaults;
