@@ -108,6 +108,14 @@ jobs:
             throw "packaging/daydial.iss MyAppVersion mismatch: expected $version"
           }
 
+          $msixManifest = Get-Content 'packaging\msix\AppxManifest.xml' -Raw
+          if ($msixManifest -notmatch "Version=""$([regex]::Escape($version))\.0""") {
+            throw "packaging/msix/AppxManifest.xml Version mismatch: expected $version.0"
+          }
+          if ($msixManifest -match 'REPLACE_WITH_PARTNER_CENTER') {
+            throw "packaging/msix/AppxManifest.xml still contains placeholder Publisher"
+          }
+
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Write-Host "Verified & releasing DayDial $tag (version=$version)"
@@ -117,6 +125,16 @@ jobs:
           RELEASE_VER: ${{ steps.ver.outputs.version }}
         run: |
           .\scripts\package-release.ps1 -Version $env:RELEASE_VER
+
+      - name: Package Microsoft Store MSIX
+        env:
+          RELEASE_VER: ${{ steps.ver.outputs.version }}
+        run: |
+          .\scripts\package-msix.ps1 -Version $env:RELEASE_VER -SkipBuild
+          $msix = "target\msix\DayDial-$($env:RELEASE_VER)-x64.msix"
+          if (-not (Test-Path $msix)) {
+            throw "Expected Microsoft Store MSIX package was not produced at $msix"
+          }
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
@@ -134,6 +152,14 @@ jobs:
             dist/${{ steps.ver.outputs.tag }}/DayDial-Setup-${{ steps.ver.outputs.version }}-x64.exe
             dist/${{ steps.ver.outputs.tag }}/daydial-${{ steps.ver.outputs.tag }}-windows-x64.zip
             dist/${{ steps.ver.outputs.tag }}/SHA256SUMS.txt
+
+      - name: Upload Microsoft Store MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: daydial-${{ steps.ver.outputs.tag }}-msix-store
+          path: |
+            target/msix/DayDial-${{ steps.ver.outputs.version }}-x64.msix
+          if-no-files-found: error
 
       - name: Publish GitHub Release
         if: github.ref_type == 'tag'

@@ -2,6 +2,33 @@
 
 All notable changes to DayDial are documented in this file.
 
+## [0.4.0] - 2026-12-13
+
+Cross-app project attribution, background-audio focus protection, and workflow closure update — alongside official Microsoft Store MSIX packaging readiness.
+
+### Highlights
+
+- **Cross-App Project Attribution & Background Audio Protection**
+  - **Dynamic terminal & AI IDE title parsing**: Parses `<task> | <workspace>` and Braille task spinners in Windows Terminal, recognizes `Antigravity.exe` alongside VS Code, Cursor, Zed, JetBrains, and Visual Studio, and reconciles auto-discovered local workspaces across editors, terminals, and browser tabs.
+  - **Active-input background audio protection**: Listening to music or playing secondary-monitor audio while actively typing/coding no longer downgrades deep focus to passive media; genuine AFK idle detection still cuts segments accurately when you step away.
+- **Timeline Project Reassignment & Duplicate Project Merging**
+  - Click any timeline segment to pin its inspector and reassign, inline-create, or clear its project (`改项目 ▾`), or merge duplicate discovered projects from Preferences (`3`) — all stored non-destructively in `annotations/` without altering raw `events/` logs.
+- **Focus Sprint Pause, Custom Duration & Sprint Persistence**
+  - Focus timers in the tray popover and floating capsule now support `1–180m` custom durations, mid-sprint pause/resume, `+5m` extension, and automatic persistence of completed sprints to `annotations/` for Today and standup reviews.
+- **Sensitive Project Lock**
+  - Lock specific client or private repositories so exported 3:2 PNG/SVG share cards, Markdown standups, CSV/JSON exports, and CLI `today` summaries automatically anonymize locked projects (along with titles, domains, and notes) even when global Privacy Mode (`P`) is off.
+- **One-Click Pure-Rust Local ZIP Backup & Purge Hardening**
+  - Added a dependency-free local Store ZIP backup in Preferences and `daydial backup --out <file>.zip` (propagating all directory/file I/O errors cleanly), UI CSV export parity with annotations and sensitive locks, and live daemon `PurgeJournal` (`WM_APP_DATA_PURGED`) synchronization so running collectors never re-flush purged apps or dates.
+- **Microsoft Store (MSIX) Packaging Pipeline**
+  - Wired Partner Center `AppxManifest.xml` identity verification and automated Windows SDK `.msix` packaging (`scripts/package-msix.ps1`) into the Release workflow.
+
+### Downloads
+
+- **`DayDial-Setup-0.4.0-x64.exe`** (Recommended, about `2.8 MiB`): Per-user Windows installer (`%LOCALAPPDATA%\Programs\DayDial`, zero admin required, Simplified Chinese & English wizard).
+- **PowerShell One-Liner**: `irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex`
+- **`daydial-v0.4.0-windows-x64.zip`** (about `1.0 MiB`): Portable archive with `daydial.exe` (`2.07 MiB`, `2.3 MB` resident tray RAM) and docs.
+- **`SHA256SUMS.txt`**: SHA-256 checksums for the installer and portable archive.
+
 ## [0.3.1] - 2026-12-11
 
 Focus-tracking accuracy and stability update. Tightens how deep work blocks, longest continuous streaks, and distractions are judged, keeps the live tray/capsule numbers in sync with daily reviews, and folds in stability hardening.

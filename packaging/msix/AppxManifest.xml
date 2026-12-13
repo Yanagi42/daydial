@@ -22,14 +22,14 @@
   IgnorableNamespaces="uap uap5 uap10 desktop rescap">
 
   <Identity
-    Name="Yanagi42.DayDial"
-    Publisher="CN=REPLACE_WITH_PARTNER_CENTER_PUBLISHER"
-    Version="0.3.1.0"
+    Name="Yanagi.DayDial"
+    Publisher="CN=93082B57-456F-45E2-BFEA-0B822DB88F9D"
+    Version="0.4.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
     <DisplayName>DayDial</DisplayName>
-    <PublisherDisplayName>Yanagi42</PublisherDisplayName>
+    <PublisherDisplayName>Yanagi</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 

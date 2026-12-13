@@ -10,7 +10,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download_v0.3.1-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial v0.3.1 for Windows 10/11 x64" /></a>
+  <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download_v0.4.0-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial v0.4.0 for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
   <img src="https://img.shields.io/badge/Single%20Exe-2.07%20MiB-2F343D?style=flat-square" alt="2.07 MiB Single Exe" />
   <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
@@ -45,7 +45,7 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 daydial --panel --demo --allow-multiple
 ```
 
-> Prefer a GUI installer? Download **`DayDial-Setup-0.3.1-x64.exe`** (about `2.66 MiB`, English and Simplified Chinese wizard, per-user install) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest).
+> Prefer a GUI installer? Download **`DayDial-Setup-0.4.0-x64.exe`** (about `2.8 MiB`, English and Simplified Chinese wizard, per-user install) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest).
 
 <div align="center">
 
@@ -216,7 +216,7 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 
 ### 1. Windows Installer (Recommended)
 
-Download **`DayDial-Setup-0.3.1-x64.exe`** (about `2.66 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest). The installer supports English and Simplified Chinese, installs per-user to `%LOCALAPPDATA%\Programs\DayDial` (no admin required) while keeping history in `%LOCALAPPDATA%\DayDial`, and offers optional silent login autostart (`--silent`) and User `PATH` setup. Upgrades preserve history automatically, and interactive uninstall from Windows Settings asks before removing `%LOCALAPPDATA%\DayDial`.
+Download **`DayDial-Setup-0.4.0-x64.exe`** (about `2.8 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest). The installer supports English and Simplified Chinese, installs per-user to `%LOCALAPPDATA%\Programs\DayDial` (no admin required) while keeping history in `%LOCALAPPDATA%\DayDial`, and offers optional silent login autostart (`--silent`) and User `PATH` setup. Upgrades preserve history automatically, and interactive uninstall from Windows Settings asks before removing `%LOCALAPPDATA%\DayDial`.
 
 > **SmartScreen note**: Personal open-source builds are not signed with a commercial Authenticode certificate. On first run, choose **More info → Run anyway** if prompted, and verify the release with `SHA256SUMS.txt` or `gh attestation verify` (see [SECURITY.md](SECURITY.md)).
 
@@ -240,7 +240,7 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 
 ### 3. Portable ZIP
 
-Download **`daydial-v0.3.1-windows-x64.zip`** (about `925 KiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. Place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`) to store everything alongside the binary; otherwise data defaults to `%LOCALAPPDATA%\DayDial\`.
+Download **`daydial-v0.4.0-windows-x64.zip`** (about `1.0 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. Place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`) to store everything alongside the binary; otherwise data defaults to `%LOCALAPPDATA%\DayDial\`.
 
 Launching `daydial` starts background tracking and opens the interface; closing the window leaves it running silently in the system tray (login autostart passes `--silent`). Left-click the tray icon to open or close the popover, and right-click for focus/break timers, copying today's standup, toggling Privacy Mode or themes, timed pause, or opening the data folder.
 
