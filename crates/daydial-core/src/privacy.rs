@@ -631,6 +631,9 @@ impl Redactor {
     /// Under selective sensitive-project lock (`!enabled`), anonymizes ONLY locked sensitive projects
     /// and populates `sensitive_redacted_count` while keeping `privacy_mode = false`.
     pub(crate) fn redact_focus_card_in_place(&mut self, out: &mut FocusCardData) {
+        if out.language == LanguageMode::Auto && self.lang != LanguageMode::Auto {
+            out.language = self.lang;
+        }
         if !self.has_active_redaction() || out.redacted {
             return;
         }
@@ -737,10 +740,13 @@ impl Redactor {
 
     /// Produce a zero-leak redacted copy of `LiveCapsuleState`.
     pub fn redact_capsule_state(&mut self, state: &LiveCapsuleState) -> LiveCapsuleState {
-        if !self.enabled || state.redacted {
-            return state.clone();
-        }
         let mut out = state.clone();
+        if out.language == LanguageMode::Auto && self.lang != LanguageMode::Auto {
+            out.language = self.lang;
+        }
+        if !self.enabled || state.redacted {
+            return out;
+        }
         out.privacy_mode = true;
         out.redacted = true;
         out.app_name = self.app_display_name(&state.app_name, None);

@@ -20,7 +20,7 @@ use crate::panel::PanelAction;
 use crate::theme::{theme_for, ColorF, Theme};
 use crate::widgets::{
     build_focus_card_data, draw_card, draw_h_divider, draw_inset_well, draw_primary_button,
-    draw_scrollbar, draw_secondary_button, draw_segmented_control, draw_share_focus_card_dash,
+    draw_scrollbar, draw_secondary_button, draw_segmented_control, draw_share_focus_card_dash, tr,
     HitId, HitRegistry, PanelUiState,
 };
 
@@ -69,6 +69,9 @@ fn classify_md_line(line: &str, redaction_active: bool) -> MdLineKind {
         || trimmed.contains("深度专注")
         || trimmed.contains("最长连续")
         || trimmed.contains("专注冲刺")
+        || trimmed.contains("Deep Focus")
+        || trimmed.contains("Longest")
+        || trimmed.contains("Focus Sprints")
     {
         return MdLineKind::Highlight;
     }
@@ -327,6 +330,7 @@ fn draw_focus_card_studio(
 ) {
     draw_card(rt, r, 10.0, theme);
 
+    let is_en = snapshot.config.language.is_en();
     let cw = r.right - r.left;
     let pad = 16.0;
     let header_h = 40.0;
@@ -334,13 +338,19 @@ fn draw_focus_card_studio(
     // Header: Title + Scope Toggle + Theme Override Toggle
     draw_text(
         rt,
-        "专注分享卡",
+        tr(is_en, "专注分享卡", "Focus Card"),
         &fonts.ui_section,
-        rect_f(r.left + pad, r.top + 9.0, 82.0, 22.0),
+        rect_f(r.left + pad, r.top + 9.0, 96.0, 22.0),
         theme.text,
     );
 
-    let theme_seg_w = if cw < 450.0 { 102.0 } else { 116.0 };
+    let theme_seg_w = if is_en {
+        if cw < 450.0 { 114.0 } else { 126.0 }
+    } else if cw < 450.0 {
+        102.0
+    } else {
+        116.0
+    };
     let theme_seg_r = rect_f(r.right - pad - theme_seg_w, r.top + 9.0, theme_seg_w, 22.0);
     let theme_idx = match ui.card_theme_override {
         None => 0,
@@ -352,7 +362,11 @@ fn draw_focus_card_studio(
         fonts,
         theme,
         theme_seg_r,
-        &["跟随", "深色", "浅色"],
+        if is_en {
+            &["Auto", "Dark", "Light"]
+        } else {
+            &["跟随", "深色", "浅色"]
+        },
         theme_idx,
         ui.mouse_dip,
     );
@@ -362,7 +376,13 @@ fn draw_focus_card_studio(
         hits.push(theme_segs[2], HitId::ShareCardTheme(Some(ThemeMode::Paper)));
     }
 
-    let scope_seg_w = if cw < 450.0 { 96.0 } else { 106.0 };
+    let scope_seg_w = if is_en {
+        if cw < 450.0 { 122.0 } else { 134.0 }
+    } else if cw < 450.0 {
+        96.0
+    } else {
+        106.0
+    };
     let scope_seg_r = rect_f(theme_seg_r.left - 6.0 - scope_seg_w, r.top + 9.0, scope_seg_w, 22.0);
     let scope_idx = match ui.card_scope {
         ReportScope::Daily => 0,
@@ -374,7 +394,11 @@ fn draw_focus_card_studio(
         fonts,
         theme,
         scope_seg_r,
-        &["单日", "周报", "区间"],
+        if is_en {
+            &["Daily", "Weekly", "Range"]
+        } else {
+            &["单日", "周报", "区间"]
+        },
         scope_idx,
         ui.mouse_dip,
     );
@@ -414,7 +438,7 @@ fn draw_focus_card_studio(
         if png_w < 148.0 {
             "PNG (3×)"
         } else {
-            "保存 PNG (3×)"
+            tr(is_en, "保存 PNG (3×)", "Save PNG (3×)")
         },
         ui.is_hovered(&png_r),
     );
@@ -423,7 +447,11 @@ fn draw_focus_card_studio(
         fonts,
         theme,
         svg_r,
-        if svg_w < 86.0 { "SVG" } else { "导出 SVG" },
+        if svg_w < 92.0 {
+            "SVG"
+        } else {
+            tr(is_en, "导出 SVG", "Export SVG")
+        },
         ui.is_hovered(&svg_r),
     );
     draw_secondary_button(
@@ -431,7 +459,11 @@ fn draw_focus_card_studio(
         fonts,
         theme,
         json_r,
-        if json_w < 86.0 { "JSON" } else { "导出 JSON" },
+        if json_w < 96.0 {
+            "JSON"
+        } else {
+            tr(is_en, "导出 JSON", "Export JSON")
+        },
         ui.is_hovered(&json_r),
     );
     draw_secondary_button(
@@ -439,7 +471,11 @@ fn draw_focus_card_studio(
         fonts,
         theme,
         csv_r,
-        if csv_w < 86.0 { "CSV" } else { "导出 CSV" },
+        if csv_w < 92.0 {
+            "CSV"
+        } else {
+            tr(is_en, "导出 CSV", "Export CSV")
+        },
         ui.is_hovered(&csv_r),
     );
     hits.push(png_r, HitId::ShareExportPng);
@@ -450,7 +486,7 @@ fn draw_focus_card_studio(
     // Quiet single-line Privacy Status Caption (distinguishes Global P vs Sensitive Project Lock)
     let status_h = 20.0;
     let status_y = action_y - 10.0 - status_h;
-    let toggle_w = 56.0;
+    let toggle_w = if is_en { 66.0 } else { 56.0 };
     let toggle_r = rect_f(r.right - pad - toggle_w, status_y, toggle_w, status_h);
     let toggle_hov = ui.is_hovered(&toggle_r);
     if toggle_hov {
@@ -475,24 +511,35 @@ fn draw_focus_card_studio(
         fill_circle(rt, dot_cx, dot_cy, 3.0, theme.amber);
         draw_text(
             rt,
-            "已脱敏：项目与标题已匿名（按 P 切换）",
+            tr(
+                is_en,
+                "已脱敏：项目与标题已匿名（按 P 切换）",
+                "Redacted: projects & titles masked (press P)",
+            ),
             &fonts.ui_micro,
             rect_f(caption_x, status_y + 1.0, caption_w, 18.0),
             theme.amber_text,
         );
         draw_text(
             rt,
-            "关闭脱敏",
+            tr(is_en, "关闭脱敏", "Unredact"),
             &fonts.ui_micro_center,
             toggle_r,
             if toggle_hov { theme.amber_text } else { theme.sub },
         );
     } else if card_data.sensitive_redacted_count > 0 {
         fill_circle(rt, dot_cx, dot_cy, 3.0, theme.amber);
-        let msg = format!(
-            "已自动匿名 {} 个敏感项目（按 P 切全局脱敏）",
-            card_data.sensitive_redacted_count
-        );
+        let msg = if is_en {
+            format!(
+                "{} sensitive project(s) auto-masked (press P for all)",
+                card_data.sensitive_redacted_count
+            )
+        } else {
+            format!(
+                "已自动匿名 {} 个敏感项目（按 P 切全局脱敏）",
+                card_data.sensitive_redacted_count
+            )
+        };
         draw_text(
             rt,
             &msg,
@@ -502,7 +549,7 @@ fn draw_focus_card_studio(
         );
         draw_text(
             rt,
-            "全局脱敏",
+            tr(is_en, "全局脱敏", "Redact All"),
             &fonts.ui_micro_center,
             toggle_r,
             if toggle_hov { theme.accent } else { theme.sub },
@@ -511,14 +558,14 @@ fn draw_focus_card_studio(
         stroke_circle(rt, dot_cx, dot_cy, 3.0, theme.muted, 1.1);
         draw_text(
             rt,
-            "按 P 一键匿名脱敏后晒图",
+            tr(is_en, "按 P 一键匿名脱敏后晒图", "Press P to anonymize projects & titles"),
             &fonts.ui_micro,
             rect_f(caption_x, status_y + 1.0, caption_w, 18.0),
             theme.muted,
         );
         draw_text(
             rt,
-            "开启脱敏",
+            tr(is_en, "开启脱敏", "Redact"),
             &fonts.ui_micro_center,
             toggle_r,
             if toggle_hov { theme.accent } else { theme.sub },
@@ -600,6 +647,7 @@ fn draw_markdown_report_studio(
 ) {
     draw_card(rt, r, 10.0, theme);
 
+    let is_en = snapshot.config.language.is_en();
     let cw = r.right - r.left;
     let pad = 16.0;
     let header_h = 40.0;
@@ -607,13 +655,19 @@ fn draw_markdown_report_studio(
     // Header: Title + Scope (`单日|周报|区间`) + Verbosity (`精简|详细`)
     draw_text(
         rt,
-        if cw < 400.0 { "报告草稿" } else { "日报 / 区间草稿" },
+        if is_en {
+            if cw < 420.0 { "Markdown" } else { "Report Draft" }
+        } else if cw < 400.0 {
+            "报告草稿"
+        } else {
+            "日报 / 区间草稿"
+        },
         &fonts.ui_section,
-        rect_f(r.left + pad, r.top + 9.0, if cw < 400.0 { 72.0 } else { 112.0 }, 22.0),
+        rect_f(r.left + pad, r.top + 9.0, if cw < 420.0 { 80.0 } else { 112.0 }, 22.0),
         theme.text,
     );
 
-    let verb_w = 68.0;
+    let verb_w = if is_en { 112.0 } else { 68.0 };
     let verb_r = rect_f(r.right - pad - verb_w, r.top + 9.0, verb_w, 22.0);
     let verb_idx = match ui.report_verbosity {
         ReportVerbosity::Compact => 0,
@@ -624,7 +678,11 @@ fn draw_markdown_report_studio(
         fonts,
         theme,
         verb_r,
-        &["精简", "详细"],
+        if is_en {
+            &["Compact", "Detailed"]
+        } else {
+            &["精简", "详细"]
+        },
         verb_idx,
         ui.mouse_dip,
     );
@@ -633,7 +691,7 @@ fn draw_markdown_report_studio(
         hits.push(verb_segs[1], HitId::ReportVerbosityToggle(ReportVerbosity::Detailed));
     }
 
-    let scope_w = 96.0;
+    let scope_w = if is_en { 124.0 } else { 96.0 };
     let scope_r = rect_f(verb_r.left - 6.0 - scope_w, r.top + 9.0, scope_w, 22.0);
     let scope_idx = match ui.report_scope {
         ReportScope::Daily => 0,
@@ -645,7 +703,11 @@ fn draw_markdown_report_studio(
         fonts,
         theme,
         scope_r,
-        &["单日", "周报", "区间"],
+        if is_en {
+            &["Daily", "Weekly", "Range"]
+        } else {
+            &["单日", "周报", "区间"]
+        },
         scope_idx,
         ui.mouse_dip,
     );
@@ -662,7 +724,7 @@ fn draw_markdown_report_studio(
     let action_h = 36.0;
     let action_y = r.bottom - 14.0 - action_h;
 
-    let save_w = 84.0;
+    let save_w = 86.0;
     let copy_w = (inner_w - save_w - 8.0).max(140.0);
     let copy_r = rect_f(r.left + pad, action_y, copy_w, action_h);
     let save_r = rect_f(copy_r.right + 8.0, action_y, save_w, action_h);
@@ -672,16 +734,28 @@ fn draw_markdown_report_studio(
         stroke_round_rect(rt, copy_r, 6.0, theme.accent, 1.1);
         draw_text(
             rt,
-            "✓ 已复制到剪贴板",
+            tr(is_en, "✓ 已复制到剪贴板", "✓ Copied to Clipboard"),
             &fonts.ui_reg_center,
             copy_r,
             theme.accent,
         );
     } else {
         let copy_lbl = match ui.report_scope {
-            ReportScope::Daily => "复制 Markdown 日报 (Ctrl+C)",
-            ReportScope::Weekly => "复制 Markdown 周报 (Ctrl+C)",
-            ReportScope::Custom => "复制区间 Markdown (Ctrl+C)",
+            ReportScope::Daily => tr(
+                is_en,
+                "复制 Markdown 日报 (Ctrl+C)",
+                "Copy Daily Markdown (Ctrl+C)",
+            ),
+            ReportScope::Weekly => tr(
+                is_en,
+                "复制 Markdown 周报 (Ctrl+C)",
+                "Copy Weekly Markdown (Ctrl+C)",
+            ),
+            ReportScope::Custom => tr(
+                is_en,
+                "复制区间 Markdown (Ctrl+C)",
+                "Copy Range Markdown (Ctrl+C)",
+            ),
         };
         draw_primary_button(
             rt,
@@ -697,7 +771,7 @@ fn draw_markdown_report_studio(
         fonts,
         theme,
         save_r,
-        "保存 .md",
+        tr(is_en, "保存 .md", "Save .md"),
         ui.is_hovered(&save_r),
     );
     hits.push(copy_r, HitId::CopyMarkdown);

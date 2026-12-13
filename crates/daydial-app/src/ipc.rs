@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 
 use chrono::NaiveDate;
-use daydial_core::model::{DashboardTab, ThemeMode};
+use daydial_core::model::{DashboardTab, LanguageMode, ThemeMode};
 pub use daydial_ui::platform::FocusTimerIpcCmd;
 use daydial_ui::platform::{to_wide_null, SingleInstanceGuard};
 use windows::core::{w, PCWSTR};
@@ -53,6 +53,7 @@ pub struct PanelSpawnArgs {
     pub demo: bool,
     pub theme: Option<ThemeMode>,
     pub privacy: Option<bool>,
+    pub lang: Option<LanguageMode>,
     pub portable: bool,
     pub data_dir: Option<PathBuf>,
     pub allow_multiple: bool,
@@ -224,6 +225,14 @@ pub fn spawn_panel_process(args: &PanelSpawnArgs) -> std::io::Result<Child> {
     }
     if let Some(p) = args.privacy {
         cmd.arg(if p { "--privacy" } else { "--no-privacy" });
+    }
+    if let Some(l) = args.lang {
+        let ls = match l {
+            LanguageMode::En => "en",
+            LanguageMode::Zh => "zh",
+            LanguageMode::Auto => "auto",
+        };
+        cmd.arg(format!("--lang={ls}"));
     }
     if args.portable {
         cmd.arg("--portable");

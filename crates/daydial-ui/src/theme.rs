@@ -100,6 +100,31 @@ pub fn palette_label_zh(color_key: &str) -> &'static str {
     }
 }
 
+/// Human-friendly English label for each curated Swiss swatch key.
+pub fn palette_label_en(color_key: &str) -> &'static str {
+    match color_key.trim().to_ascii_lowercase().as_str() {
+        "steel" => "Steel",
+        "amber" => "Amber",
+        "violet" => "Violet",
+        "coral" => "Coral",
+        "slate" => "Bronze",
+        "emerald" => "Emerald",
+        "teal" => "Teal",
+        "indigo" => "Indigo",
+        _ => "Stone",
+    }
+}
+
+/// Bilingual label for each curated Swiss swatch key.
+#[inline]
+pub fn palette_label(color_key: &str, is_en: bool) -> &'static str {
+    if is_en {
+        palette_label_en(color_key)
+    } else {
+        palette_label_zh(color_key)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub is_dark: bool,

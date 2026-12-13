@@ -9,8 +9,8 @@ use chrono::{Datelike, NaiveDate};
 use daydial_core::analytics::period_date_range;
 use daydial_core::model::{
     CapsuleDisplayMode, Category, DashboardSnapshot, DashboardTab, FocusCardData, FocusRole,
-    FocusTimerPhase, PeriodScope, ProjectDossier, PurgePreview, ReportScope, ReportVerbosity,
-    SearchHit, ThemeMode,
+    FocusTimerPhase, LanguageMode, PeriodScope, ProjectDossier, PurgePreview, ReportScope,
+    ReportVerbosity, SearchHit, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::rules::default_categories;
@@ -29,6 +29,35 @@ use crate::theme::{ColorF, Theme};
 // ============================================================================
 // Shared Bilingual Tabular Formatters
 // ============================================================================
+
+/// Zero-allocation bilingual static string selector.
+#[inline]
+pub const fn tr(is_en: bool, zh: &'static str, en: &'static str) -> &'static str {
+    if is_en {
+        en
+    } else {
+        zh
+    }
+}
+
+/// 3-letter English month abbreviation (`1..=12` -> `"Jan".."Dec"`).
+pub const fn month_short_en(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "",
+    }
+}
 
 /// Tabular duration string: `"6h 42m"`, `"47m"`, `"<1m"`, `"0m"`.
 pub fn fmt_duration(secs: u32) -> String {
@@ -71,36 +100,69 @@ pub fn fmt_sod_range(start_sod: u32, end_sod: u32) -> String {
     format!("{}–{}", fmt_sod_hhmm(start_sod), fmt_sod_hhmm(end_sod))
 }
 
-pub fn fmt_weekday_zh(date_str: &str) -> &'static str {
+pub fn fmt_weekday(date_str: &str, is_en: bool) -> &'static str {
     let Ok(d) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
         return "";
     };
-    match d.weekday() {
-        chrono::Weekday::Mon => "周一",
-        chrono::Weekday::Tue => "周二",
-        chrono::Weekday::Wed => "周三",
-        chrono::Weekday::Thu => "周四",
-        chrono::Weekday::Fri => "周五",
-        chrono::Weekday::Sat => "周六",
-        chrono::Weekday::Sun => "周日",
+    if is_en {
+        match d.weekday() {
+            chrono::Weekday::Mon => "Mon",
+            chrono::Weekday::Tue => "Tue",
+            chrono::Weekday::Wed => "Wed",
+            chrono::Weekday::Thu => "Thu",
+            chrono::Weekday::Fri => "Fri",
+            chrono::Weekday::Sat => "Sat",
+            chrono::Weekday::Sun => "Sun",
+        }
+    } else {
+        match d.weekday() {
+            chrono::Weekday::Mon => "周一",
+            chrono::Weekday::Tue => "周二",
+            chrono::Weekday::Wed => "周三",
+            chrono::Weekday::Thu => "周四",
+            chrono::Weekday::Fri => "周五",
+            chrono::Weekday::Sat => "周六",
+            chrono::Weekday::Sun => "周日",
+        }
     }
+}
+
+pub fn fmt_weekday_zh(date_str: &str) -> &'static str {
+    fmt_weekday(date_str, false)
+}
+
+/// Bilingual date navigator label (`"Today · Dec 1"` / `"今日 · 12月1日"`, `"Yesterday · Nov 30"`, or `"Nov 28 · Fri"`).
+pub fn fmt_date_nav(date_str: &str, today_str: &str, is_en: bool) -> String {
+    let Ok(d) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+        return date_str.to_string();
+    };
+    let md = if is_en {
+        format!("{} {}", month_short_en(d.month()), d.day())
+    } else {
+        format!("{}月{}日", d.month(), d.day())
+    };
+    if let Ok(today) = NaiveDate::parse_from_str(today_str, "%Y-%m-%d") {
+        let diff = today.signed_duration_since(d).num_days();
+        if diff == 0 {
+            return if is_en {
+                format!("Today · {md}")
+            } else {
+                format!("今日 · {md}")
+            };
+        } else if diff == 1 {
+            return if is_en {
+                format!("Yesterday · {md}")
+            } else {
+                format!("昨日 · {md}")
+            };
+        }
+    }
+    format!("{md} · {}", fmt_weekday(date_str, is_en))
 }
 
 /// Date navigator label: `"今日 · 12月1日"`, `"昨日 · 11月30日"`, or `"11月28日 · 周五"`.
 pub fn fmt_date_nav_zh(date_str: &str, today_str: &str) -> String {
-    let Ok(d) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
-        return date_str.to_string();
-    };
-    let md = format!("{}月{}日", d.month(), d.day());
-    if let Ok(today) = NaiveDate::parse_from_str(today_str, "%Y-%m-%d") {
-        let diff = today.signed_duration_since(d).num_days();
-        if diff == 0 {
-            return format!("今日 · {md}");
-        } else if diff == 1 {
-            return format!("昨日 · {md}");
-        }
-    }
-    format!("{md} · {}", fmt_weekday_zh(date_str))
+    fmt_date_nav(date_str, today_str, false)
 }
 
 /// Seconds -> `"MM:SS"` (or `"H:MM:SS"` when >= 60m) for live focus countdown display.
@@ -137,8 +199,8 @@ pub fn active_daemon_timer(snapshot: &DashboardSnapshot) -> Option<(FocusTimerPh
     Some((rt.timer_phase, remaining, rt.timer_total_secs, rt.timer_distractions))
 }
 
-/// Formats an inclusive custom range `[start, end]` concisely in Chinese.
-pub fn fmt_custom_range_zh(start_str: &str, end_str: &str, compact: bool) -> String {
+/// Formats an inclusive custom range `[start, end]` concisely in Chinese or English.
+pub fn fmt_custom_range(start_str: &str, end_str: &str, compact: bool, is_en: bool) -> String {
     let (Ok(s), Ok(e)) = (
         NaiveDate::parse_from_str(start_str, "%Y-%m-%d"),
         NaiveDate::parse_from_str(end_str, "%Y-%m-%d"),
@@ -147,10 +209,77 @@ pub fn fmt_custom_range_zh(start_str: &str, end_str: &str, compact: bool) -> Str
     };
     if compact {
         format!("{:02}/{:02}–{:02}/{:02}", s.month(), s.day(), e.month(), e.day())
+    } else if is_en {
+        if s.year() == e.year() && s.month() == e.month() {
+            format!("{} {}–{}", month_short_en(s.month()), s.day(), e.day())
+        } else {
+            format!(
+                "{} {} – {} {}",
+                month_short_en(s.month()),
+                s.day(),
+                month_short_en(e.month()),
+                e.day()
+            )
+        }
     } else if s.year() == e.year() && s.month() == e.month() {
         format!("{}月{}日–{}日", s.month(), s.day(), e.day())
     } else {
         format!("{}月{}日–{}月{}日", s.month(), s.day(), e.month(), e.day())
+    }
+}
+
+/// Formats an inclusive custom range `[start, end]` concisely in Chinese.
+pub fn fmt_custom_range_zh(start_str: &str, end_str: &str, compact: bool) -> String {
+    fmt_custom_range(start_str, end_str, compact, false)
+}
+
+/// Bilingual period-aware Date Navigator label.
+pub fn fmt_period_nav(
+    scope: PeriodScope,
+    date_str: &str,
+    today_str: &str,
+    compact: bool,
+    is_en: bool,
+) -> String {
+    match scope {
+        PeriodScope::Day => fmt_date_nav(date_str, today_str, is_en),
+        PeriodScope::Week => {
+            let Ok(anchor) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+                return date_str.to_string();
+            };
+            let today = NaiveDate::parse_from_str(today_str, "%Y-%m-%d").unwrap_or(anchor);
+            let (s, e) = period_date_range(PeriodScope::Week, anchor, today);
+            if compact {
+                format!("{:02}/{:02}–{:02}/{:02}", s.month(), s.day(), e.month(), e.day())
+            } else if is_en {
+                if s.month() == e.month() {
+                    format!("{} {}–{}", month_short_en(s.month()), s.day(), e.day())
+                } else {
+                    format!(
+                        "{} {} – {} {}",
+                        month_short_en(s.month()),
+                        s.day(),
+                        month_short_en(e.month()),
+                        e.day()
+                    )
+                }
+            } else if s.month() == e.month() {
+                format!("{}月{}日–{}日", s.month(), s.day(), e.day())
+            } else {
+                format!("{}月{}日–{}月{}日", s.month(), s.day(), e.month(), e.day())
+            }
+        }
+        PeriodScope::Month => {
+            let Ok(anchor) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+                return date_str.to_string();
+            };
+            if is_en {
+                format!("{} {}", month_short_en(anchor.month()), anchor.year())
+            } else {
+                format!("{}年{}月", anchor.year(), anchor.month())
+            }
+        }
+        PeriodScope::Custom => date_str.to_string(),
     }
 }
 
@@ -162,35 +291,22 @@ pub fn fmt_period_nav_zh(
     today_str: &str,
     compact: bool,
 ) -> String {
-    match scope {
-        PeriodScope::Day => fmt_date_nav_zh(date_str, today_str),
-        PeriodScope::Week => {
-            let Ok(anchor) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
-                return date_str.to_string();
-            };
-            let today = NaiveDate::parse_from_str(today_str, "%Y-%m-%d").unwrap_or(anchor);
-            let (s, e) = period_date_range(PeriodScope::Week, anchor, today);
-            if compact {
-                format!("{:02}/{:02}–{:02}/{:02}", s.month(), s.day(), e.month(), e.day())
-            } else if s.month() == e.month() {
-                format!("{}月{}日–{}日", s.month(), s.day(), e.day())
-            } else {
-                format!("{}月{}日–{}月{}日", s.month(), s.day(), e.month(), e.day())
-            }
-        }
-        PeriodScope::Month => {
-            let Ok(anchor) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
-                return date_str.to_string();
-            };
-            format!("{}年{}月", anchor.year(), anchor.month())
-        }
-        PeriodScope::Custom => date_str.to_string(),
-    }
+    fmt_period_nav(scope, date_str, today_str, compact, false)
 }
 
 /// Concise Focus Quality grade label (`docs/DESIGN.md` Section 4.3).
-pub const fn focus_grade_zh(score: u8) -> &'static str {
-    if score >= 80 {
+pub const fn focus_grade(score: u8, is_en: bool) -> &'static str {
+    if is_en {
+        if score >= 80 {
+            "Deep Flow"
+        } else if score >= 65 {
+            "Steady"
+        } else if score >= 45 {
+            "Fragmented"
+        } else {
+            "Interrupted"
+        }
+    } else if score >= 80 {
         "高度专注"
     } else if score >= 65 {
         "稳健推进"
@@ -199,6 +315,11 @@ pub const fn focus_grade_zh(score: u8) -> &'static str {
     } else {
         "频繁打断"
     }
+}
+
+/// Concise Focus Quality grade label (`docs/DESIGN.md` Section 4.3).
+pub const fn focus_grade_zh(score: u8) -> &'static str {
+    focus_grade(score, false)
 }
 
 /// Builds a `FocusCardData` snapshot for View 4 preview & PNG/SVG export via `daydial-core`'s
@@ -351,6 +472,8 @@ pub enum HitId {
     TogglePrivacy,
     ToggleTheme,
     ToggleSearch,
+    ToggleLanguage,
+    SetLanguage(LanguageMode),
 
     // View 1: Today
     TimelineRangeToggle,
@@ -535,6 +658,11 @@ impl HitRegistry {
 
     pub fn has_hit(&self, pred: impl Fn(&HitId) -> bool) -> bool {
         self.regions.iter().any(|r| pred(&r.id))
+    }
+
+    #[cfg(test)]
+    pub fn find_rect(&self, pred: impl Fn(&HitId) -> bool) -> Option<D2D_RECT_F> {
+        self.regions.iter().rev().find(|r| pred(&r.id)).map(|r| r.rect)
     }
 }
 
@@ -1711,8 +1839,9 @@ pub fn draw_category_picker_popover(
         &snapshot.rules.categories[..]
     };
 
+    let is_en = snapshot.config.language.is_en();
     let show_ignore_app = matches!(picker.target, CategoryPickerTarget::TodayApp { .. });
-    let pop_w = 216.0_f32.min((window_w - 24.0).max(168.0));
+    let pop_w = (if is_en { 228.0_f32 } else { 216.0_f32 }).min((window_w - 24.0).max(168.0));
     let row_h = 28.0_f32;
     let pad_t = 6.0_f32;
     let div_h = 9.0_f32;
@@ -1810,18 +1939,34 @@ pub fn draw_category_picker_popover(
             right_edge -= 17.0;
         }
 
-        // Subtle role tag (`深度` emerald / `分心` coral; neutral omitted for visual calm)
+        // Subtle role tag (`深度/Deep` emerald / `分心/Distract` coral; neutral omitted for visual calm)
         match cat.focus_role {
             FocusRole::Deep => {
-                let tag_w = 28.0;
+                let tag_w = if is_en { 38.0 } else { 28.0 };
                 let tag_r = rect_f(right_edge - tag_w, ry + 6.0, tag_w, 16.0);
-                draw_pill_badge(rt, fonts, tag_r, "深度", theme.accent_soft, theme.accent, None);
+                draw_pill_badge(
+                    rt,
+                    fonts,
+                    tag_r,
+                    tr(is_en, "深度", "Deep"),
+                    theme.accent_soft,
+                    theme.accent,
+                    None,
+                );
                 right_edge -= tag_w + 5.0;
             }
             FocusRole::Distraction => {
-                let tag_w = 28.0;
+                let tag_w = if is_en { 50.0 } else { 28.0 };
                 let tag_r = rect_f(right_edge - tag_w, ry + 6.0, tag_w, 16.0);
-                draw_pill_badge(rt, fonts, tag_r, "分心", theme.danger_soft, theme.danger, None);
+                draw_pill_badge(
+                    rt,
+                    fonts,
+                    tag_r,
+                    tr(is_en, "分心", "Distract"),
+                    theme.danger_soft,
+                    theme.danger,
+                    None,
+                );
                 right_edge -= tag_w + 5.0;
             }
             FocusRole::Neutral => {}
@@ -1832,7 +1977,7 @@ pub fn draw_category_picker_popover(
         let name_w = (right_edge - name_l - 4.0).max(40.0);
         draw_text(
             rt,
-            &cat.name,
+            cat.display_name(is_en),
             &fonts.ui_small,
             rect_f(name_l, ry, name_w, row_h),
             if is_active || is_hov {
@@ -1871,7 +2016,7 @@ pub fn draw_category_picker_popover(
     let div_y = ry + 4.0;
     draw_h_divider(rt, px + 8.0, px + pop_w - 8.0, div_y, theme.grid);
 
-    // Footer action 1: `+ 管理自定义分类…`
+    // Footer action 1: `+ 管理自定义分类…` / `+ Manage Categories…`
     let foot_y = ry + div_h;
     let foot_r = rect_f(px + 5.0, foot_y, pop_w - 10.0, foot_h);
     let foot_hov = ui.is_hovered(&foot_r);
@@ -1880,14 +2025,14 @@ pub fn draw_category_picker_popover(
     }
     draw_text(
         rt,
-        "+ 管理自定义分类…",
+        tr(is_en, "+ 管理自定义分类…", "+ Manage Categories…"),
         &fonts.ui_small,
         rect_f(foot_r.left + 8.0, foot_y, foot_r.right - foot_r.left - 12.0, foot_h),
         theme.accent,
     );
     hits.push(foot_r, HitId::CatPickerManage);
 
-    // Footer action 2 (TodayApp only): quiet muted `忽略此应用` (zero per-row button clutter!)
+    // Footer action 2 (TodayApp only): quiet muted `忽略此应用` / `Ignore This App` (zero per-row button clutter!)
     if show_ignore_app {
         let ign_y = foot_y + foot_h;
         let ign_r = rect_f(px + 5.0, ign_y, pop_w - 10.0, ignore_h);
@@ -1897,7 +2042,7 @@ pub fn draw_category_picker_popover(
         }
         draw_text(
             rt,
-            "忽略此应用",
+            tr(is_en, "忽略此应用", "Ignore This App"),
             &fonts.ui_small,
             rect_f(ign_r.left + 8.0, ign_y, ign_r.right - ign_r.left - 12.0, ignore_h),
             if ign_hov { theme.danger } else { theme.muted },
@@ -1958,6 +2103,7 @@ pub fn draw_project_picker_popover(
         return;
     };
 
+    let is_en = snapshot.config.language.is_en();
     let is_merge = matches!(picker.target, ProjectPickerTarget::MergeSource(_));
     let merge_src = match &picker.target {
         ProjectPickerTarget::MergeSource(s) => Some(s.as_str()),
@@ -2032,7 +2178,11 @@ pub fn draw_project_picker_popover(
 
     let mut cur_y = py + pad_t;
     if let Some(src) = merge_src {
-        let hdr_txt = format!("合并「{}」到：", redactor.project(src));
+        let hdr_txt = if is_en {
+            format!("Merge \"{}\" into:", redactor.project(src))
+        } else {
+            format!("合并「{}」到：", redactor.project(src))
+        };
         draw_text(
             rt,
             &hdr_txt,
@@ -2056,9 +2206,9 @@ pub fn draw_project_picker_popover(
         draw_text(
             rt,
             if is_merge {
-                "暂无其他可合并的目标项目"
+                tr(is_en, "暂无其他可合并的目标项目", "No other target projects")
             } else {
-                "暂无已有项目，可下方新建"
+                tr(is_en, "暂无已有项目，可下方新建", "No projects yet — create one below")
             },
             &fonts.ui_micro_center,
             list_vp,
@@ -2144,7 +2294,7 @@ pub fn draw_project_picker_popover(
             let edit_r = rect_f(in_r.left + 6.0, in_r.top + 3.0, (in_r.right - in_r.left - 12.0).max(50.0), 20.0);
             ui.proj_picker_new_edit_rect = if privacy_mode { None } else { Some(edit_r) };
             let txt = if ui.proj_picker_new_text.is_empty() {
-                "输入新项目名…"
+                tr(is_en, "输入新项目名…", "New project name…")
             } else {
                 ui.proj_picker_new_text.as_str()
             };
@@ -2159,7 +2309,7 @@ pub fn draw_project_picker_popover(
                     theme.text
                 },
             );
-            draw_primary_button(rt, fonts, theme, ok_r, "确定", ui.is_hovered(&ok_r));
+            draw_primary_button(rt, fonts, theme, ok_r, tr(is_en, "确定", "OK"), ui.is_hovered(&ok_r));
             hits.push(ok_r, HitId::ProjPickerConfirmNew);
         } else {
             ui.proj_picker_new_edit_rect = None;
@@ -2170,7 +2320,7 @@ pub fn draw_project_picker_popover(
             }
             draw_text(
                 rt,
-                "+ 新建并归属项目…",
+                tr(is_en, "+ 新建并归属项目…", "+ New Project…"),
                 &fonts.ui_small,
                 rect_f(new_r.left + 8.0, fy, new_r.right - new_r.left - 12.0, new_h),
                 theme.accent,
@@ -2185,9 +2335,13 @@ pub fn draw_project_picker_popover(
             fill_round_rect(rt, clr_r, 5.0, theme.danger_soft);
         }
         let clr_lbl = match picker.target {
-            ProjectPickerTarget::Segment { .. } => "清除此段项目归属",
-            ProjectPickerTarget::RuleEditor => "自动提取（不指定）",
-            _ => "不关联项目",
+            ProjectPickerTarget::Segment { .. } => {
+                tr(is_en, "清除此段项目归属", "Clear Segment Project")
+            }
+            ProjectPickerTarget::RuleEditor => {
+                tr(is_en, "自动提取（不指定）", "Auto-detect (None)")
+            }
+            _ => tr(is_en, "不关联项目", "No Project"),
         };
         draw_text(
             rt,
@@ -2608,16 +2762,17 @@ pub fn draw_share_focus_card_dash(
         theme.text,
     );
 
+    let is_en = card.language.is_en();
     let show_sensitive_badge = !card.privacy_mode && card.sensitive_redacted_count > 0;
     let right_end = x + w - pad;
     let date_r = if card.privacy_mode {
-        let badge_w = 56.0;
+        let badge_w = if is_en { 66.0 } else { 56.0 };
         let badge_r = rect_f(right_end - badge_w, top_y + 1.0, badge_w, 17.0);
         draw_pill_badge(
             rt,
             fonts,
             badge_r,
-            "已脱敏",
+            tr(is_en, "已脱敏", "Redacted"),
             theme.amber_soft,
             theme.amber_text,
             Some(theme.amber.with_alpha(0.6)),
@@ -2629,8 +2784,12 @@ pub fn draw_share_focus_card_dash(
             18.0,
         )
     } else if show_sensitive_badge {
-        let badge_txt = format!("已匿名 {} 项", card.sensitive_redacted_count);
-        let badge_w = 72.0;
+        let badge_txt = if is_en {
+            format!("{} masked", card.sensitive_redacted_count)
+        } else {
+            format!("已匿名 {} 项", card.sensitive_redacted_count)
+        };
+        let badge_w = 76.0;
         let badge_r = rect_f(right_end - badge_w, top_y + 1.0, badge_w, 17.0);
         draw_pill_badge(
             rt,
@@ -2674,7 +2833,7 @@ pub fn draw_share_focus_card_dash(
     // Col A: Active Time
     draw_text(
         rt,
-        "活跃时长",
+        tr(is_en, "活跃时长", "ACTIVE TIME"),
         &fonts.ui_micro,
         rect_f(x + pad, hero_y, 120.0, 12.0),
         theme.muted,
@@ -2686,9 +2845,14 @@ pub fn draw_share_focus_card_dash(
         rect_f(x + pad, hero_y + 14.0, 145.0, 30.0),
         theme.text,
     );
+    let deep_sub = if is_en {
+        format!("Deep focus {}", fmt_duration(card.deep_focus_secs))
+    } else {
+        format!("深度专注 {}", fmt_duration(card.deep_focus_secs))
+    };
     draw_text(
         rt,
-        &format!("深度专注 {}", fmt_duration(card.deep_focus_secs)),
+        &deep_sub,
         &fonts.ui_micro,
         rect_f(x + pad, hero_y + 46.0, 155.0, 13.0),
         theme.accent,
@@ -2698,7 +2862,7 @@ pub fn draw_share_focus_card_dash(
     let col_b_x = x + pad + cw * 0.40;
     draw_text(
         rt,
-        "最长连续专注",
+        tr(is_en, "最长连续专注", "LONGEST DEEP"),
         &fonts.ui_micro,
         rect_f(col_b_x, hero_y, 120.0, 12.0),
         theme.muted,
@@ -2756,9 +2920,9 @@ pub fn draw_share_focus_card_dash(
     );
     draw_text(
         rt,
-        "深度占比",
+        tr(is_en, "深度占比", "Deep Share"),
         &fonts.ui_micro_center,
-        rect_f(dial_cx - 32.0, hero_y + 51.0, 64.0, 12.0),
+        rect_f(dial_cx - 36.0, hero_y + 51.0, 72.0, 12.0),
         theme.sub,
     );
 
@@ -2887,8 +3051,7 @@ pub fn draw_share_focus_card_dash(
     // 5. Top 3 Projects Horizontal Bars (respecting live custom category colors + defensive redaction!)
     let proj_y = y + 178.0;
     let safe_projects: Vec<(String, Category, u32, u8)> = if card.privacy_mode && !card.redacted {
-        let mut redactor =
-            daydial_core::privacy::Redactor::new(true, daydial_core::model::LanguageMode::Auto);
+        let mut redactor = daydial_core::privacy::Redactor::new(true, card.language);
         card.top_projects
             .iter()
             .take(3)
@@ -2945,11 +3108,19 @@ pub fn draw_share_focus_card_dash(
         theme.accent
     };
     fill_circle(rt, x + pad + 3.0, foot_y + 14.0, 2.5, foot_dot);
-    let colophon = format!(
-        "DAYDIAL · 深度 {} · 切换 {} 次",
-        fmt_duration(card.deep_focus_secs),
-        card.context_switches
-    );
+    let colophon = if is_en {
+        format!(
+            "DAYDIAL · Deep {} · {} switches",
+            fmt_duration(card.deep_focus_secs),
+            card.context_switches
+        )
+    } else {
+        format!(
+            "DAYDIAL · 深度 {} · 切换 {} 次",
+            fmt_duration(card.deep_focus_secs),
+            card.context_switches
+        )
+    };
     let repo_w = 176.0_f32.min(cw * 0.42);
     let left_w = (cw - 11.0 - repo_w - 8.0).max(40.0);
     draw_text(

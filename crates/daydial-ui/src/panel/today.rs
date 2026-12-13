@@ -32,7 +32,7 @@ use crate::widgets::{
     draw_inset_well, draw_pill_badge, draw_play_icon, draw_primary_button,
     draw_scrollbar, draw_secondary_button, draw_toggle_switch,
     draw_tooltip_card, fmt_countdown_mmss, fmt_duration, fmt_duration_badge, fmt_sod_hhmm,
-    fmt_sod_range, fmt_weekday_zh, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry,
+    fmt_sod_range, fmt_weekday, tr, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry,
     PanelUiState, ProjectPickerState, ProjectPickerTarget, TooltipLine,
 };
 
@@ -315,6 +315,7 @@ pub fn render(
     let ribbon_h = if bh < 500.0 { 108.0 } else { 118.0 };
     let kpi_rect = rect_f(body.left, body.top, bw, kpi_h);
 
+    let is_en = snapshot.config.language.is_en();
     let mut redactor = make_seeded_redactor(snapshot, ui.period_scope, privacy_mode);
 
     // --- Week / Month / Custom Aggregated Rollup Mode (`日 · 周 · 月 · 区间` toggle) ---
@@ -363,6 +364,7 @@ pub fn render(
             theme,
             ribbon_rect,
             period,
+            is_en,
             ui,
             hits,
         );
@@ -382,6 +384,7 @@ pub fn render(
             &period.projects,
             &snapshot.rules,
             &mut redactor,
+            is_en,
             ui,
             hits,
         );
@@ -457,6 +460,7 @@ pub fn render(
             e_unix.saturating_sub(s_unix).clamp(0, u32::MAX as i64) as u32,
             s_sod,
             e_sod,
+            is_en,
             ui,
             hits,
         );
@@ -525,6 +529,7 @@ pub fn render(
             &snapshot.day.projects,
             &snapshot.rules,
             &mut redactor,
+            is_en,
             ui,
             hits,
         );
@@ -568,6 +573,7 @@ pub fn render(
                     blk,
                     ov,
                     is_pinned,
+                    is_en,
                     &mut redactor,
                     ui,
                     hits,
@@ -607,18 +613,25 @@ fn draw_today_insight_strip(
     };
     fill_circle(rt, r.left + 11.0, cy, 3.0, dot_col);
 
+    let is_en = snapshot.config.language.is_en();
     let mut right_limit = r.right - 10.0;
     let fs = &snapshot.day.focus_sessions;
     if fs.completed_rounds > 0 {
         let badge_txt = if fs.total_distractions > 0 {
-            format!(
-                "专注 {} 轮 · 分心 {} 次",
-                fs.completed_rounds, fs.total_distractions
-            )
+            if is_en {
+                format!("{} sprints · {} distract", fs.completed_rounds, fs.total_distractions)
+            } else {
+                format!(
+                    "专注 {} 轮 · 分心 {} 次",
+                    fs.completed_rounds, fs.total_distractions
+                )
+            }
+        } else if is_en {
+            format!("{} sprints · 0 distract", fs.completed_rounds)
         } else {
             format!("专注 {} 轮 · 零分心", fs.completed_rounds)
         };
-        let bw = (factories.measure_text_width(&badge_txt, &fonts.ui_micro) + 14.0).clamp(88.0, 148.0);
+        let bw = (factories.measure_text_width(&badge_txt, &fonts.ui_micro) + 14.0).clamp(88.0, 168.0);
         let br = rect_f(right_limit - bw, r.top + 3.0, bw, 18.0);
         draw_pill_badge(
             rt,
@@ -675,10 +688,15 @@ fn draw_custom_range_controls(
         _ => 14,
     };
 
-    // Left quick presets: `近 7 天 | 近 14 天 | 近 30 天`
+    let is_en = snapshot.config.language.is_en();
+    // Left quick presets: `近 7 天 | 近 14 天 | 近 30 天` / `Last 7d | Last 14d | Last 30d`
     let mut px = r.left + 8.0;
     let py = r.top + 3.0;
-    for (days, lbl) in [(7u32, "近 7 天"), (14, "近 14 天"), (30, "近 30 天")] {
+    for (days, lbl) in [
+        (7u32, tr(is_en, "近 7 天", "Last 7d")),
+        (14, tr(is_en, "近 14 天", "Last 14d")),
+        (30, tr(is_en, "近 30 天", "Last 30d")),
+    ] {
         let pw = (factories.measure_text_width(lbl, &fonts.ui_micro) + 14.0).max(52.0);
         let pr = rect_f(px, py, pw, 22.0);
         let act = span_days == days;
@@ -752,12 +770,19 @@ fn draw_historical_empty_card(
     hits: &mut HitRegistry,
 ) {
     draw_card(rt, r, 10.0, theme);
+    let is_en = snapshot.config.language.is_en();
     let cw = r.right - r.left;
     let ch = r.bottom - r.top;
     let mid_y = r.top + (ch - 96.0).max(20.0) * 0.44;
 
-    let wd = fmt_weekday_zh(&snapshot.date);
-    let title = if wd.is_empty() {
+    let wd = fmt_weekday(&snapshot.date, is_en);
+    let title = if is_en {
+        if wd.is_empty() {
+            format!("No tracked activity on {}", snapshot.date)
+        } else {
+            format!("{} · {wd} — No tracked activity", snapshot.date)
+        }
+    } else if wd.is_empty() {
         format!("{} 暂无活动记录", snapshot.date)
     } else {
         format!("{} · {wd} 暂无活动记录", snapshot.date)
@@ -771,23 +796,51 @@ fn draw_historical_empty_card(
     );
     draw_text(
         rt,
-        "该日未运行后台记录，或主要为线下会议、纸质阅读等脱离屏幕的工作。",
+        tr(
+            is_en,
+            "该日未运行后台记录，或主要为线下会议、纸质阅读等脱离屏幕的工作。",
+            "Background tracking wasn't active on this date, or your work was offline (meetings, reading, whiteboard).",
+        ),
         &fonts.ui_small,
         rect_f(r.left + 24.0, mid_y + 28.0, cw - 48.0, 20.0),
         theme.muted,
     );
 
     let btn_y = mid_y + 62.0;
-    let log_r = rect_f(r.left + 24.0, btn_y, 126.0, 30.0);
-    let today_r = rect_f(log_r.right + 10.0, btn_y, 112.0, 30.0);
-    draw_primary_button(rt, fonts, theme, log_r, "+ 补录离线活动", ui.is_hovered(&log_r));
-    draw_secondary_button(rt, fonts, theme, today_r, "回到今日 (T)", ui.is_hovered(&today_r));
+    let log_w = if is_en { 134.0 } else { 126.0 };
+    let today_w = if is_en { 128.0 } else { 112.0 };
+    let log_r = rect_f(r.left + 24.0, btn_y, log_w, 30.0);
+    let today_r = rect_f(log_r.right + 10.0, btn_y, today_w, 30.0);
+    draw_primary_button(
+        rt,
+        fonts,
+        theme,
+        log_r,
+        tr(is_en, "+ 补录离线活动", "+ Log Offline"),
+        ui.is_hovered(&log_r),
+    );
+    draw_secondary_button(
+        rt,
+        fonts,
+        theme,
+        today_r,
+        tr(is_en, "回到今日 (T)", "Back to Today (T)"),
+        ui.is_hovered(&today_r),
+    );
     hits.push(log_r, HitId::ToggleOfflineLog);
     hits.push(today_r, HitId::EmptyJumpToday);
 
     if !snapshot.is_demo {
-        let demo_r = rect_f(today_r.right + 10.0, btn_y, 116.0, 30.0);
-        draw_secondary_button(rt, fonts, theme, demo_r, "查看演示数据 ›", ui.is_hovered(&demo_r));
+        let demo_w = if is_en { 128.0 } else { 116.0 };
+        let demo_r = rect_f(today_r.right + 10.0, btn_y, demo_w, 30.0);
+        draw_secondary_button(
+            rt,
+            fonts,
+            theme,
+            demo_r,
+            tr(is_en, "查看演示数据 ›", "Try Demo Data ›"),
+            ui.is_hovered(&demo_r),
+        );
         hits.push(demo_r, HitId::EmptyOpenDemo);
     }
 }
@@ -802,6 +855,7 @@ fn draw_afk_return_banner(
     dur_secs: u32,
     start_sod: u32,
     end_sod: u32,
+    is_en: bool,
     ui: &PanelUiState,
     hits: &mut HitRegistry,
 ) {
@@ -809,13 +863,22 @@ fn draw_afk_return_banner(
     stroke_round_rect(rt, r, 7.0, theme.amber.with_alpha(0.45), 0.9);
     fill_circle(rt, r.left + 14.0, r.top + (r.bottom - r.top) * 0.5, 3.0, theme.amber);
 
-    let msg = format!(
-        "刚才离开 {}（{}）· 要补录为离线活动吗？",
-        fmt_duration(dur_secs),
-        fmt_sod_range(start_sod, end_sod)
-    );
+    let msg = if is_en {
+        format!(
+            "Away for {} ({}) · Log as an offline session?",
+            fmt_duration(dur_secs),
+            fmt_sod_range(start_sod, end_sod)
+        )
+    } else {
+        format!(
+            "刚才离开 {}（{}）· 要补录为离线活动吗？",
+            fmt_duration(dur_secs),
+            fmt_sod_range(start_sod, end_sod)
+        )
+    };
     let close_r = rect_f(r.right - 28.0, r.top + 4.0, 22.0, 22.0);
-    let log_w = (factories.measure_text_width("+ 补录", &fonts.ui_micro) + 16.0).max(52.0);
+    let log_lbl = tr(is_en, "+ 补录", "+ Log Offline");
+    let log_w = (factories.measure_text_width(log_lbl, &fonts.ui_micro) + 16.0).max(52.0);
     let log_r = rect_f(close_r.left - 6.0 - log_w, r.top + 4.0, log_w, 22.0);
 
     draw_text(
@@ -831,7 +894,7 @@ fn draw_afk_return_banner(
         rt,
         fonts,
         log_r,
-        "+ 补录",
+        log_lbl,
         if log_hov { theme.accent } else { theme.accent_soft },
         if log_hov {
             if theme.is_dark { ColorF::rgb(12, 18, 16) } else { ColorF::rgb(255, 255, 255) }
@@ -868,13 +931,23 @@ fn draw_hero_right_controls(
     ui: &PanelUiState,
     hits: &mut HitRegistry,
 ) {
-    // Top row: borderless `日  周  月  区间` text selector right-aligned
-    let scopes = [
-        (PeriodScope::Day, "日", 24.0_f32),
-        (PeriodScope::Week, "周", 24.0_f32),
-        (PeriodScope::Month, "月", 24.0_f32),
-        (PeriodScope::Custom, "区间", 34.0_f32),
-    ];
+    let is_en = snapshot.config.language.is_en();
+    // Top row: borderless `日  周  月  区间` / `Day  Week  Month  Range` text selector right-aligned
+    let scopes = if is_en {
+        [
+            (PeriodScope::Day, "Day", 32.0_f32),
+            (PeriodScope::Week, "Week", 40.0_f32),
+            (PeriodScope::Month, "Month", 44.0_f32),
+            (PeriodScope::Custom, "Range", 44.0_f32),
+        ]
+    } else {
+        [
+            (PeriodScope::Day, "日", 24.0_f32),
+            (PeriodScope::Week, "周", 24.0_f32),
+            (PeriodScope::Month, "月", 24.0_f32),
+            (PeriodScope::Custom, "区间", 34.0_f32),
+        ]
+    };
     let gap = 3.0;
     let total_w: f32 = scopes.iter().map(|s| s.2).sum::<f32>() + gap * (scopes.len() - 1) as f32;
     let mut sx = r.right - total_w;
@@ -935,14 +1008,24 @@ fn draw_hero_right_controls(
         hits.push(stop_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::Stop));
 
         let (mid_lbl, mid_cmd) = match phase {
-            FocusTimerPhase::Focusing => (Some("暂停"), Some(FocusTimerIpcCmd::TogglePause)),
-            FocusTimerPhase::Paused => (Some("继续"), Some(FocusTimerIpcCmd::TogglePause)),
+            FocusTimerPhase::Focusing => (
+                Some(tr(is_en, "暂停", "Pause")),
+                Some(FocusTimerIpcCmd::TogglePause),
+            ),
+            FocusTimerPhase::Paused => (
+                Some(tr(is_en, "继续", "Resume")),
+                Some(FocusTimerIpcCmd::TogglePause),
+            ),
             FocusTimerPhase::FocusDone => (Some("+5m"), Some(FocusTimerIpcCmd::ExtendFocus(5))),
             FocusTimerPhase::Breaking | FocusTimerPhase::Idle => (None, None),
         };
         let mut right_edge = stop_r.left - 4.0;
         if let (Some(lbl), Some(cmd)) = (mid_lbl, mid_cmd) {
-            let mw = 38.0;
+            let mw = if is_en && cmd == FocusTimerIpcCmd::TogglePause {
+                48.0
+            } else {
+                38.0
+            };
             let mid_r = rect_f(right_edge - mw, btn_y, mw, btn_h);
             let hov = ui.is_hovered(&mid_r);
             fill_round_rect(rt, mid_r, 6.0, if hov { theme.hover } else { theme.surface_subtle });
@@ -959,19 +1042,31 @@ fn draw_hero_right_controls(
                 theme.accent,
             ),
             FocusTimerPhase::Paused => (
-                format!("暂停 {}", fmt_countdown_mmss(rem_secs)),
+                if is_en {
+                    format!("Paused {}", fmt_countdown_mmss(rem_secs))
+                } else {
+                    format!("暂停 {}", fmt_countdown_mmss(rem_secs))
+                },
                 theme.amber_soft,
                 theme.amber_text,
             ),
             FocusTimerPhase::Breaking => (
-                format!("休息 {}", fmt_countdown_mmss(rem_secs)),
+                if is_en {
+                    format!("Break {}", fmt_countdown_mmss(rem_secs))
+                } else {
+                    format!("休息 {}", fmt_countdown_mmss(rem_secs))
+                },
                 theme.accent_soft,
                 theme.accent,
             ),
-            FocusTimerPhase::FocusDone => ("专注完成".to_string(), theme.accent_soft, theme.accent),
+            FocusTimerPhase::FocusDone => (
+                tr(is_en, "专注完成", "Sprint Done").to_string(),
+                theme.accent_soft,
+                theme.accent,
+            ),
             FocusTimerPhase::Idle => (String::new(), theme.accent_soft, theme.accent),
         };
-        let pw = (factories.measure_text_width(&pill_txt, &fonts.mono_small) + 18.0).clamp(58.0, 92.0);
+        let pw = (factories.measure_text_width(&pill_txt, &fonts.mono_small) + 18.0).clamp(58.0, 108.0);
         let pill_r = rect_f(right_edge - pw, btn_y, pw, btn_h);
         fill_round_rect(rt, pill_r, 6.0, pill_bg);
         stroke_round_rect(rt, pill_r, 6.0, pill_fg.with_alpha(0.45), 0.9);
@@ -981,7 +1076,7 @@ fn draw_hero_right_controls(
     } else {
         let quick_mins = snapshot.config.hotkeys.quick_focus_mins.clamp(1, 180);
         let caret_w = 22.0;
-        let main_w = 90.0;
+        let main_w = if is_en { 96.0 } else { 90.0 };
         let total_btn_w = main_w + caret_w;
         let full_r = rect_f(r.right - total_btn_w, btn_y, total_btn_w, btn_h);
         let main_r = rect_f(full_r.left, btn_y, main_w, btn_h);
@@ -1010,9 +1105,14 @@ fn draw_hero_right_controls(
             1.0,
         );
         draw_play_icon(factories, rt, main_r.left + 13.0, btn_y + btn_h * 0.5, theme.accent);
+        let focus_lbl = if is_en {
+            format!("Focus {quick_mins}m")
+        } else {
+            format!("专注 {quick_mins}m")
+        };
         draw_text(
             rt,
-            &format!("专注 {quick_mins}m"),
+            &focus_lbl,
             &fonts.ui_small_center,
             rect_f(main_r.left + 20.0, btn_y, main_w - 22.0, btn_h),
             theme.accent,
@@ -1039,10 +1139,11 @@ fn draw_period_kpi_strip(
     ui: &PanelUiState,
     hits: &mut HitRegistry,
 ) -> Option<RowTooltip> {
+    let is_en = snapshot.config.language.is_en();
     let deep_min_mins = deep_focus_min_secs.max(60).div_ceil(60);
     let grace_secs = snapshot.config.collector.deep_focus_grace_secs;
     // Open-canvas borderless editorial typography (NO boxed card walls or vertical dividers)
-    let right_reserve = 160.0;
+    let right_reserve = if is_en { 176.0 } else { 160.0 };
     let x0 = r.left + 2.0;
     let col_step = (((r.right - r.left) - right_reserve) / 3.0).clamp(155.0, 244.0);
     let x1 = x0 + col_step;
@@ -1054,10 +1155,10 @@ fn draw_period_kpi_strip(
 
     // Metric 1: Period Active Total
     let lbl1 = match period.scope {
-        PeriodScope::Week => "该周活跃",
-        PeriodScope::Month => "该月活跃",
-        PeriodScope::Custom => "区间活跃",
-        PeriodScope::Day => "周期活跃",
+        PeriodScope::Week => tr(is_en, "该周活跃", "This Week"),
+        PeriodScope::Month => tr(is_en, "该月活跃", "This Month"),
+        PeriodScope::Custom => tr(is_en, "区间活跃", "Range Active"),
+        PeriodScope::Day => tr(is_en, "周期活跃", "Active"),
     };
     draw_text(rt, lbl1, &fonts.ui_small, rect_f(x0, lbl_y, col_step - 14.0, 16.0), theme.muted);
     draw_text(
@@ -1068,9 +1169,13 @@ fn draw_period_kpi_strip(
         if period.active_secs > 0 { theme.text } else { theme.muted },
     );
     let sub1 = if period.days_count > 0 {
-        format!("活跃 {} / {} 天", period.active_days, period.days_count)
+        if is_en {
+            format!("Active {} / {}d", period.active_days, period.days_count)
+        } else {
+            format!("活跃 {} / {} 天", period.active_days, period.days_count)
+        }
     } else {
-        "暂无记录".to_string()
+        tr(is_en, "暂无记录", "No records yet").to_string()
     };
     draw_text(rt, &sub1, &fonts.ui_small, rect_f(x0, sub_y, col_step - 14.0, 16.0), theme.sub);
 
@@ -1082,7 +1187,7 @@ fn draw_period_kpi_strip(
     }
     draw_text(
         rt,
-        "深度专注  ⓘ",
+        tr(is_en, "深度专注  ⓘ", "Deep Focus  ⓘ"),
         &fonts.ui_small,
         rect_f(x1, lbl_y, col_step - 14.0, 16.0),
         if m2_hov { theme.accent } else { theme.muted },
@@ -1100,14 +1205,32 @@ fn draw_period_kpi_strip(
         if let Some(prev_deep) = period.prev_period_deep_secs {
             let diff = period.deep_focus_secs as i64 - prev_deep as i64;
             if diff == 0 {
-                format!("占活跃 {deep_pct}% · 持平上期")
+                if is_en {
+                    format!("{deep_pct}% share · flat vs prev")
+                } else {
+                    format!("占活跃 {deep_pct}% · 持平上期")
+                }
             } else {
                 let sign = if diff > 0 { "+" } else { "-" };
-                format!("占活跃 {deep_pct}% · 较上期 {sign}{}", fmt_duration(diff.unsigned_abs() as u32))
+                if is_en {
+                    format!(
+                        "{deep_pct}% share · {sign}{} vs prev",
+                        fmt_duration(diff.unsigned_abs() as u32)
+                    )
+                } else {
+                    format!(
+                        "占活跃 {deep_pct}% · 较上期 {sign}{}",
+                        fmt_duration(diff.unsigned_abs() as u32)
+                    )
+                }
             }
+        } else if is_en {
+            format!("{deep_pct}% share · Avg {}", fmt_duration(avg_deep))
         } else {
             format!("占活跃 {}% · 日均 {}", deep_pct, fmt_duration(avg_deep))
         }
+    } else if is_en {
+        format!("Blocks ≥{deep_min_mins}m count as deep")
     } else {
         format!("单段 ≥{deep_min_mins}m 计入深度")
     };
@@ -1122,7 +1245,7 @@ fn draw_period_kpi_strip(
     }
     draw_text(
         rt,
-        "最长连续",
+        tr(is_en, "最长连续", "Longest Block"),
         &fonts.ui_small,
         rect_f(x2, lbl_y, c3_w, 16.0),
         if m3_hov { theme.accent } else { theme.muted },
@@ -1142,7 +1265,14 @@ fn draw_period_kpi_strip(
                 .unwrap_or_else(|| format!(" · {}", fmt_sod_range(b.start_sod, b.end_sod)));
             (b.focus_secs, format!("{date_part}{proj_part}"))
         }
-        None => (0, format!("暂无 ≥{deep_min_mins}m 段 · 悬停看规则")),
+        None => (
+            0,
+            if is_en {
+                format!("No ≥{deep_min_mins}m block · hover for rules")
+            } else {
+                format!("暂无 ≥{deep_min_mins}m 段 · 悬停看规则")
+            },
+        ),
     };
     let longest_val = if longest_secs > 0 {
         fmt_duration_badge(longest_secs)
@@ -1171,6 +1301,7 @@ fn draw_period_kpi_strip(
                 period.deep_focus_secs,
                 None,
                 None,
+                is_en,
             ),
         })
     } else {
@@ -1185,6 +1316,7 @@ fn draw_period_bars_card(
     theme: &Theme,
     r: D2D_RECT_F,
     period: &PeriodSummary,
+    is_en: bool,
     ui: &PanelUiState,
     hits: &mut HitRegistry,
 ) -> Option<RowTooltip> {
@@ -1200,30 +1332,40 @@ fn draw_period_bars_card(
     let cw = r.right - r.left;
     let hy = r.top + 9.0;
     let title = match period.scope {
-        PeriodScope::Week => "该周每日专注分布",
-        PeriodScope::Month => "该月每日专注分布",
-        PeriodScope::Day | PeriodScope::Custom => "每日专注分布",
+        PeriodScope::Week => tr(is_en, "该周每日专注分布", "Weekly Daily Focus"),
+        PeriodScope::Month => tr(is_en, "该月每日专注分布", "Monthly Daily Focus"),
+        PeriodScope::Day | PeriodScope::Custom => tr(is_en, "每日专注分布", "Daily Focus Breakdown"),
     };
-    draw_text(rt, title, &fonts.ui_section, rect_f(r.left + 16.0, hy, 130.0, 22.0), theme.text);
+    let title_w = if is_en { 164.0 } else { 130.0 };
+    draw_text(rt, title, &fonts.ui_section, rect_f(r.left + 16.0, hy, title_w, 22.0), theme.text);
 
     if !period.start_date.is_empty() && !period.end_date.is_empty() && cw >= 620.0 {
         draw_text(
             rt,
             &format!("{} – {}", period.start_date, period.end_date),
             &fonts.mono_small,
-            rect_f(r.left + 148.0, hy + 2.0, 170.0, 18.0),
+            rect_f(r.left + 18.0 + title_w, hy + 2.0, 170.0, 18.0),
             theme.muted,
         );
     }
 
     // Symmetrical 3-dot legend right-aligned in card header
     let leg_y = hy + 4.0;
-    let items = [
-        (theme.accent, "深度", 40.0),
-        (theme.cat_engineering.with_alpha(0.65), "常规", 40.0),
-        (theme.danger, "分心", 36.0),
-    ];
-    let mut lx = r.right - 16.0 - (40.0 + 40.0 + 36.0 + 8.0);
+    let items: [(ColorF, &str, f32); 3] = if is_en {
+        [
+            (theme.accent, "Deep", 44.0),
+            (theme.cat_engineering.with_alpha(0.65), "Normal", 54.0),
+            (theme.danger, "Distract", 54.0),
+        ]
+    } else {
+        [
+            (theme.accent, "深度", 40.0),
+            (theme.cat_engineering.with_alpha(0.65), "常规", 40.0),
+            (theme.danger, "分心", 36.0),
+        ]
+    };
+    let tot_leg_w: f32 = items.iter().map(|i| i.2).sum::<f32>() + 8.0;
+    let mut lx = r.right - 16.0 - tot_leg_w;
     for (col, lbl, w_it) in items {
         fill_circle(rt, lx + 3.0, leg_y + 6.0, 3.0, col);
         draw_text(
@@ -1248,9 +1390,11 @@ fn draw_period_bars_card(
     if period.daily_bars.is_empty() || period.active_secs == 0 {
         draw_inset_well(rt, plot, 6.0, theme);
         let empty_msg = match period.scope {
-            PeriodScope::Week => "该周暂无活动记录",
-            PeriodScope::Month => "该月暂无活动记录",
-            PeriodScope::Day | PeriodScope::Custom => "暂无活动记录",
+            PeriodScope::Week => tr(is_en, "该周暂无活动记录", "No activity tracked this week"),
+            PeriodScope::Month => tr(is_en, "该月暂无活动记录", "No activity tracked this month"),
+            PeriodScope::Day | PeriodScope::Custom => {
+                tr(is_en, "暂无活动记录", "No activity tracked in this range")
+            }
         };
         draw_text(rt, empty_msg, &fonts.ui_small_center, plot, theme.muted);
         return None;
@@ -1373,9 +1517,23 @@ fn draw_period_bars_card(
             } else {
                 theme.muted
             };
+            let x_lbl: &str = if is_en {
+                match bar.label.as_str() {
+                    "周一" => "Mon",
+                    "周二" => "Tue",
+                    "周三" => "Wed",
+                    "周四" => "Thu",
+                    "周五" => "Fri",
+                    "周六" => "Sat",
+                    "周日" => "Sun",
+                    other => other,
+                }
+            } else {
+                &bar.label
+            };
             draw_text(
                 rt,
-                &bar.label,
+                x_lbl,
                 &fonts.mono_small_center,
                 rect_f(cx - 16.0, plot.bottom + 5.0, 32.0, 14.0),
                 lbl_col,
@@ -1383,7 +1541,7 @@ fn draw_period_bars_card(
         }
 
         if is_hov {
-            let wd = fmt_weekday_zh(&bar.date);
+            let wd = fmt_weekday(&bar.date, is_en);
             let title_line = if wd.is_empty() {
                 bar.date.clone()
             } else {
@@ -1394,20 +1552,29 @@ fn draw_period_bars_card(
                 vec![
                     TooltipLine::title(title_line),
                     TooltipLine::mono(
-                        format!(
-                            "活跃 {} · 深度 {} ({}%)",
-                            fmt_duration(bar.active_secs),
-                            fmt_duration(bar.deep_secs),
-                            dp
-                        ),
+                        if is_en {
+                            format!(
+                                "Active {} · Deep {} ({}%)",
+                                fmt_duration(bar.active_secs),
+                                fmt_duration(bar.deep_secs),
+                                dp
+                            )
+                        } else {
+                            format!(
+                                "活跃 {} · 深度 {} ({}%)",
+                                fmt_duration(bar.active_secs),
+                                fmt_duration(bar.deep_secs),
+                                dp
+                            )
+                        },
                         Some(theme.accent),
                     ),
-                    TooltipLine::muted("点击查看当日详情"),
+                    TooltipLine::muted(tr(is_en, "点击查看当日详情", "Click to view day")),
                 ]
             } else {
                 vec![
                     TooltipLine::title(title_line),
-                    TooltipLine::muted("当日无活动记录"),
+                    TooltipLine::muted(tr(is_en, "当日无活动记录", "No activity on this day")),
                 ]
             };
             tip = Some(RowTooltip {
@@ -1438,6 +1605,7 @@ fn draw_ready_empty_card(
 ) {
     draw_card(rt, r, 10.0, theme);
 
+    let is_en = snapshot.config.language.is_en();
     let cw = r.right - r.left;
     let ch = r.bottom - r.top;
     let pad = 22.0;
@@ -1454,25 +1622,25 @@ fn draw_ready_empty_card(
     draw_text(
         rt,
         if !connected {
-            "暂无后台采集状态"
+            tr(is_en, "暂无后台采集状态", "Background collector offline")
         } else if is_paused {
-            "已暂停记录"
+            tr(is_en, "已暂停记录", "Tracking paused")
         } else {
-            "仪器就绪 · 无感记录中"
+            tr(is_en, "仪器就绪 · 无感记录中", "Ready · Quietly Tracking")
         },
         &fonts.ui_section,
-        rect_f(r.left + pad + 16.0, r.top + 11.0, 220.0, 22.0),
+        rect_f(r.left + pad + 16.0, r.top + 11.0, 240.0, 22.0),
         theme.text,
     );
 
-    let demo_w = 112.0;
+    let demo_w = if is_en { 126.0 } else { 112.0 };
     let demo_r = rect_f(r.right - pad - demo_w, r.top + 10.0, demo_w, 24.0);
     draw_secondary_button(
         rt,
         fonts,
         theme,
         demo_r,
-        "查看演示数据 ›",
+        tr(is_en, "查看演示数据 ›", "Try Demo Data ›"),
         ui.is_hovered(&demo_r),
     );
     hits.push(demo_r, HitId::EmptyOpenDemo);
@@ -1490,17 +1658,36 @@ fn draw_ready_empty_card(
         .as_ref()
         .and_then(|l| l.current_segment.as_ref())
     {
-        _ if !connected => "请检查 DayDial 托盘图标，确认后台正在运行".to_owned(),
-        _ if is_paused => "从托盘菜单恢复记录后，时间轴会继续更新".to_owned(),
+        _ if !connected => tr(
+            is_en,
+            "请检查 DayDial 托盘图标，确认后台正在运行",
+            "Check the DayDial tray icon to ensure the background daemon is running",
+        )
+        .to_owned(),
+        _ if is_paused => tr(
+            is_en,
+            "从托盘菜单恢复记录后，时间轴会继续更新",
+            "Resume tracking from the system tray menu to continue updating the timeline",
+        )
+        .to_owned(),
         Some(seg) if !seg.name.is_empty() => {
             let shown = if privacy_mode {
                 redactor.app_display_name(&seg.name, seg.dom.as_deref())
             } else {
                 seg.name.clone()
             };
-            format!("正在观察：{shown}")
+            if is_en {
+                format!("Observing: {shown}")
+            } else {
+                format!("正在观察：{shown}")
+            }
         }
-        _ => "等待首个窗口切换，几秒后自动呈现时间轴".to_string(),
+        _ => tr(
+            is_en,
+            "等待首个窗口切换，几秒后自动呈现时间轴",
+            "Waiting for your first window switch — timeline appears automatically in seconds",
+        )
+        .to_string(),
     };
     let hb_r = rect_f(lx, mid_y, inner_w, 38.0);
     draw_inset_well(rt, hb_r, 7.0, theme);
@@ -1518,20 +1705,25 @@ fn draw_ready_empty_card(
     let is_msix = !snapshot.is_demo && crate::platform::is_packaged_msix();
     draw_text(
         rt,
-        "开机自动启动",
+        tr(is_en, "开机自动启动", "Launch at Sign-in"),
         &fonts.ui_reg_semi,
-        rect_f(lx + 4.0, auto_y + 8.0, 120.0, 20.0),
+        rect_f(lx + 4.0, auto_y + 8.0, 140.0, 20.0),
         theme.text,
     );
+    let sub_x = if is_en { lx + 136.0 } else { lx + 108.0 };
     if is_msix {
-        let btn_w = 104.0;
+        let btn_w = if is_en { 118.0 } else { 104.0 };
         let btn_r = rect_f(lx + inner_w - btn_w - 4.0, auto_y + 6.0, btn_w, 24.0);
         let btn_hov = ui.is_hovered(&btn_r);
         draw_text(
             rt,
-            "商店版在 Windows「启动应用」中管理",
+            tr(
+                is_en,
+                "商店版在 Windows「启动应用」中管理",
+                "Managed in Windows Startup Apps (Store edition)",
+            ),
             &fonts.ui_micro,
-            rect_f(lx + 108.0, auto_y + 9.0, (btn_r.left - 10.0 - (lx + 108.0)).max(80.0), 18.0),
+            rect_f(sub_x, auto_y + 9.0, (btn_r.left - 10.0 - sub_x).max(80.0), 18.0),
             theme.muted,
         );
         if btn_hov {
@@ -1539,7 +1731,7 @@ fn draw_ready_empty_card(
         }
         draw_text(
             rt,
-            "前往启动设置 ›",
+            tr(is_en, "前往启动设置 ›", "Startup Apps ›"),
             &fonts.ui_small_right,
             rect_f(btn_r.left, btn_r.top, btn_w - 4.0, 24.0),
             if btn_hov { theme.accent } else { theme.sub },
@@ -1551,9 +1743,13 @@ fn draw_ready_empty_card(
         let sw_r = rect_f(lx + inner_w - sw_w - 4.0, auto_y + 9.0, sw_w, sw_h);
         draw_text(
             rt,
-            "静默驻留系统托盘，随时点开复盘",
+            tr(
+                is_en,
+                "静默驻留系统托盘，随时点开复盘",
+                "Runs silently in the system tray — review anytime",
+            ),
             &fonts.ui_micro,
-            rect_f(lx + 108.0, auto_y + 9.0, (sw_r.left - 12.0 - (lx + 108.0)).max(80.0), 18.0),
+            rect_f(sub_x, auto_y + 9.0, (sw_r.left - 12.0 - sub_x).max(80.0), 18.0),
             theme.muted,
         );
         draw_toggle_switch(
@@ -1569,11 +1765,19 @@ fn draw_ready_empty_card(
     // Quiet 3-keycap hint footer
     let foot_y = r.bottom - 38.0;
     draw_h_divider(rt, r.left + 1.0, r.right - 1.0, foot_y, theme.border);
-    let hints: [(&str, &str); 3] = [
-        ("P", "一键脱敏"),
-        ("点托盘", "快速开关面板"),
-        ("1–4", "切换视图"),
-    ];
+    let hints: [(&str, &str); 3] = if is_en {
+        [
+            ("P", "1-key Privacy"),
+            ("Tray", "Quick Popover"),
+            ("1–4", "Switch Tabs"),
+        ]
+    } else {
+        [
+            ("P", "一键脱敏"),
+            ("点托盘", "快速开关面板"),
+            ("1–4", "切换视图"),
+        ]
+    };
     let mut hx = r.left + pad;
     let hy = foot_y + 9.0;
     for (cap, desc) in hints {
@@ -1597,9 +1801,15 @@ fn draw_ready_empty_card(
     }
 }
 
-fn fmt_grace_plain_zh(grace_secs: u32) -> String {
+fn fmt_grace_plain(grace_secs: u32, is_en: bool) -> String {
     if grace_secs >= 60 && grace_secs.is_multiple_of(60) {
-        format!("{} 分钟", grace_secs / 60)
+        if is_en {
+            format!("{} min", grace_secs / 60)
+        } else {
+            format!("{} 分钟", grace_secs / 60)
+        }
+    } else if is_en {
+        format!("{grace_secs}s")
     } else {
         format!("{grace_secs} 秒")
     }
@@ -1612,13 +1822,14 @@ fn fmt_hhmm_sod(sod: u32) -> String {
 }
 
 /// Inspects `day.timeline` when `day.deep_focus_secs == 0` to find the user's closest near-miss
-/// focus stretch and explain in plain Chinese why it stopped short of `deep_focus_min_secs`.
+/// focus stretch and explain in plain language why it stopped short of `deep_focus_min_secs`.
 fn diagnose_best_near_deep_stretch(
     day: &DaySummary,
     rules: &RulesConfig,
     min_secs: u32,
     grace_secs: u32,
     is_today: bool,
+    is_en: bool,
     redactor: &mut Redactor,
 ) -> Option<(u32, String)> {
     use daydial_core::model::FocusRole;
@@ -1738,7 +1949,14 @@ fn diagnose_best_near_deep_stretch(
     let rem_mins = min_secs.saturating_sub(focus_secs).div_ceil(60).max(1);
 
     let detail = if is_today && Some(last_f) == last_active_idx {
-        format!("今日最接近：{win} 已攒 {}（正在进行，再坚持 {rem_mins}m 达标）", fmt_duration(focus_secs))
+        if is_en {
+            format!(
+                "Closest today: {} in {win} (in progress, {rem_mins}m more to qualify)",
+                fmt_duration(focus_secs)
+            )
+        } else {
+            format!("今日最接近：{win} 已攒 {}（正在进行，再坚持 {rem_mins}m 达标）", fmt_duration(focus_secs))
+        }
     } else if last_f + 1 < tl.len() {
         let next = &tl[last_f + 1];
         let gap = next.start_sod.saturating_sub(e_sod);
@@ -1748,12 +1966,21 @@ fn diagnose_best_near_deep_stretch(
             } else {
                 gap
             };
-            format!(
-                "今日最接近：{}（{win}），差 {rem_mins}m · {} 锁屏/离开 {} 中断",
-                fmt_duration(focus_secs),
-                fmt_hhmm_sod(e_sod),
-                fmt_duration(away_dur.max(60))
-            )
+            if is_en {
+                format!(
+                    "Closest today: {} ({win}), {rem_mins}m short · away {} at {}",
+                    fmt_duration(focus_secs),
+                    fmt_duration(away_dur.max(60)),
+                    fmt_hhmm_sod(e_sod)
+                )
+            } else {
+                format!(
+                    "今日最接近：{}（{win}），差 {rem_mins}m · {} 锁屏/离开 {} 中断",
+                    fmt_duration(focus_secs),
+                    fmt_hhmm_sod(e_sod),
+                    fmt_duration(away_dur.max(60))
+                )
+            }
         } else {
             let mut detour = next.duration_secs;
             let mut m = last_f + 2;
@@ -1762,14 +1989,30 @@ fn diagnose_best_near_deep_stretch(
                 m += 1;
             }
             let app_lbl = redactor.app_display_name(&next.app_name, next.domain.as_deref());
-            format!(
-                "今日最接近：{}（{win}），{} 切去 {} {} 超出宽限",
-                fmt_duration(focus_secs),
-                fmt_hhmm_sod(next.start_sod),
-                app_lbl,
-                fmt_duration(detour)
-            )
+            if is_en {
+                format!(
+                    "Closest today: {} ({win}), switched to {} for {} at {} (over grace)",
+                    fmt_duration(focus_secs),
+                    app_lbl,
+                    fmt_duration(detour),
+                    fmt_hhmm_sod(next.start_sod)
+                )
+            } else {
+                format!(
+                    "今日最接近：{}（{win}），{} 切去 {} {} 超出宽限",
+                    fmt_duration(focus_secs),
+                    fmt_hhmm_sod(next.start_sod),
+                    app_lbl,
+                    fmt_duration(detour)
+                )
+            }
         }
+    } else if is_en {
+        format!(
+            "Closest today: {} ({win}), {rem_mins}m short of {}m threshold",
+            fmt_duration(focus_secs),
+            min_secs.div_ceil(60)
+        )
     } else {
         format!(
             "今日最接近：{}（{win}），差 {rem_mins}m 满 {}m 门槛",
@@ -1787,9 +2030,47 @@ fn build_deep_focus_rule_tooltip_lines(
     deep_focus_secs: u32,
     blocks_count: Option<usize>,
     near_miss_line: Option<String>,
+    is_en: bool,
 ) -> Vec<TooltipLine> {
-    let grace_txt = fmt_grace_plain_zh(grace_secs);
-    let away_txt = fmt_grace_plain_zh(60u32.min(grace_secs));
+    let grace_txt = fmt_grace_plain(grace_secs, is_en);
+    let away_txt = fmt_grace_plain(60u32.min(grace_secs), is_en);
+    if is_en {
+        let title = if deep_focus_secs > 0 {
+            match blocks_count {
+                Some(cnt) => format!(
+                    "Deep Focus Qualified · {} total ({cnt} blocks)",
+                    fmt_duration(deep_focus_secs)
+                ),
+                None => format!("Period Deep Focus · {} total", fmt_duration(deep_focus_secs)),
+            }
+        } else {
+            "How Deep Focus triggers (automatic, no timer needed)".to_string()
+        };
+        let mut lines = vec![
+            TooltipLine::title(title),
+            TooltipLine::text(
+                "1. Deep work apps: Coding / Writing (same-project docs & AI lookups stay bridged, core ≥50%)",
+            ),
+            TooltipLine::text(format!(
+                "2. Sustained stretch: ≥{deep_min_mins} min continuous effective focus (≥85% focus density)"
+            )),
+            TooltipLine::text(format!(
+                "3. Brief detours allowed: window switches ≤{grace_txt} & lock/away ≤{away_txt} keep block intact"
+            )),
+        ];
+        if let Some(near) = near_miss_line {
+            lines.push(TooltipLine::mono(near, None));
+        } else if deep_focus_secs > 0 {
+            lines.push(TooltipLine::muted(
+                "Qualifying stretches show an emerald crown stripe along the timeline",
+            ));
+        }
+        lines.push(TooltipLine::muted(
+            "Tip: Press 3 (Settings) to tune min block length (15/20/25m) & switch grace (90s/3m/5m)",
+        ));
+        return lines;
+    }
+
     let title = if deep_focus_secs > 0 {
         match blocks_count {
             Some(cnt) => format!("深度专注已触发 · 共 {}（{cnt} 段）", fmt_duration(deep_focus_secs)),
@@ -1834,10 +2115,11 @@ fn draw_kpi_strip(
     ui: &PanelUiState,
     hits: &mut HitRegistry,
 ) -> Option<RowTooltip> {
+    let is_en = snapshot.config.language.is_en();
     let deep_min_mins = deep_focus_min_secs.max(60).div_ceil(60);
     let grace_secs = snapshot.config.collector.deep_focus_grace_secs;
     // Open-canvas editorial hero metrics (zero box walls, generous horizontal rhythm)
-    let right_reserve = 160.0;
+    let right_reserve = if is_en { 176.0 } else { 160.0 };
     let x0 = r.left + 2.0;
     let col_step = (((r.right - r.left) - right_reserve) / 3.0).clamp(155.0, 244.0);
     let x1 = x0 + col_step;
@@ -1855,6 +2137,7 @@ fn draw_kpi_strip(
             deep_focus_min_secs.max(60),
             grace_secs,
             is_today,
+            is_en,
             redactor,
         )
     } else {
@@ -1862,7 +2145,13 @@ fn draw_kpi_strip(
     };
 
     // Metric 1: Active Time
-    draw_text(rt, "活跃时长", &fonts.ui_small, rect_f(x0, lbl_y, col_step - 14.0, 16.0), theme.muted);
+    draw_text(
+        rt,
+        tr(is_en, "活跃时长", "Active"),
+        &fonts.ui_small,
+        rect_f(x0, lbl_y, col_step - 14.0, 16.0),
+        theme.muted,
+    );
     draw_text(
         rt,
         &fmt_duration(day.active_secs),
@@ -1873,13 +2162,25 @@ fn draw_kpi_strip(
     let sub1 = if let Some(delta) = day.prev_day_delta_secs {
         let abs_s = delta.unsigned_abs();
         let sign = if delta >= 0 { "+" } else { "-" };
-        format!("较前日 {sign}{}", fmt_duration(abs_s))
+        if is_en {
+            format!("{sign}{} vs prev day", fmt_duration(abs_s))
+        } else {
+            format!("较前日 {sign}{}", fmt_duration(abs_s))
+        }
     } else if day.away_secs > 0 {
-        format!("离开 {}", fmt_duration(day.away_secs))
+        if is_en {
+            format!("Away {}", fmt_duration(day.away_secs))
+        } else {
+            format!("离开 {}", fmt_duration(day.away_secs))
+        }
     } else if day.active_secs > 0 {
-        format!("{} 次切屏", day.context_switches)
+        if is_en {
+            format!("{} switches", day.context_switches)
+        } else {
+            format!("{} 次切屏", day.context_switches)
+        }
     } else {
-        "暂无记录".to_string()
+        tr(is_en, "暂无记录", "No activity yet").to_string()
     };
     draw_text(rt, &sub1, &fonts.ui_small, rect_f(x0, sub_y, col_step - 14.0, 16.0), theme.sub);
 
@@ -1891,7 +2192,7 @@ fn draw_kpi_strip(
     }
     draw_text(
         rt,
-        "深度专注  ⓘ",
+        tr(is_en, "深度专注  ⓘ", "Deep Focus  ⓘ"),
         &fonts.ui_small,
         rect_f(x1, lbl_y, col_step - 14.0, 16.0),
         if m2_hov { theme.accent } else { theme.muted },
@@ -1913,14 +2214,32 @@ fn draw_kpi_strip(
         if let Some(prev_deep) = day.prev_day_deep_secs {
             let diff = day.deep_focus_secs as i64 - prev_deep as i64;
             if diff == 0 {
-                format!("占活跃 {deep_pct}% · 持平前日")
+                if is_en {
+                    format!("{deep_pct}% of active · = prev day")
+                } else {
+                    format!("占活跃 {deep_pct}% · 持平前日")
+                }
             } else {
                 let sign = if diff > 0 { "+" } else { "-" };
-                format!("占活跃 {deep_pct}% · 较前日 {sign}{}", fmt_duration(diff.unsigned_abs() as u32))
+                if is_en {
+                    format!(
+                        "{deep_pct}% · {sign}{} vs prev",
+                        fmt_duration(diff.unsigned_abs() as u32)
+                    )
+                } else {
+                    format!(
+                        "占活跃 {deep_pct}% · 较前日 {sign}{}",
+                        fmt_duration(diff.unsigned_abs() as u32)
+                    )
+                }
             }
+        } else if is_en {
+            format!("{}% of active · {} blocks", deep_pct, day.deep_blocks.len())
         } else {
             format!("占活跃 {}% · {} 段", deep_pct, day.deep_blocks.len())
         }
+    } else if is_en {
+        format!("Blocks ≥{deep_min_mins}m count as deep")
     } else {
         format!("单段 ≥{deep_min_mins}m 计入深度")
     };
@@ -1935,7 +2254,7 @@ fn draw_kpi_strip(
     }
     draw_text(
         rt,
-        "最长连续",
+        tr(is_en, "最长连续", "Longest Block"),
         &fonts.ui_small,
         rect_f(x2, lbl_y, c3_w, 16.0),
         if m3_hov { theme.accent } else { theme.muted },
@@ -1953,7 +2272,13 @@ fn draw_kpi_strip(
         }
         None => {
             if let Some((best_s, _)) = &near_miss {
-                (0, format!("最接近 {} · 悬停看原因", fmt_duration(*best_s)))
+                if is_en {
+                    (0, format!("Best {} · hover for why", fmt_duration(*best_s)))
+                } else {
+                    (0, format!("最接近 {} · 悬停看原因", fmt_duration(*best_s)))
+                }
+            } else if is_en {
+                (0, format!("No ≥{deep_min_mins}m block · hover rules"))
             } else {
                 (0, format!("暂无 ≥{deep_min_mins}m 段 · 悬停看规则"))
             }
@@ -1986,6 +2311,7 @@ fn draw_kpi_strip(
                 day.deep_focus_secs,
                 Some(day.deep_blocks.len()),
                 near_miss.map(|(_, line)| line),
+                is_en,
             ),
         })
     } else {
@@ -2007,6 +2333,7 @@ fn draw_timeline_ribbon(
 ) -> (Option<ScrubberOverlay>, Option<RowTooltip>) {
     draw_card(rt, r, 10.0, theme);
 
+    let is_en = snapshot.config.language.is_en();
     let day = &snapshot.day;
     let cw = r.right - r.left;
     let rh = r.bottom - r.top;
@@ -2015,16 +2342,17 @@ fn draw_timeline_ribbon(
 
     // --- Header Row (`y_in = 12..32`) ---
     let hy = r.top + 12.0;
+    let title_w = if is_en { 66.0 } else { 52.0 };
     draw_text(
         rt,
-        "时间轴",
+        tr(is_en, "时间轴", "Timeline"),
         &fonts.ui_section,
-        rect_f(r.left + 18.0, hy, 52.0, 20.0),
+        rect_f(r.left + 18.0, hy, title_w, 20.0),
         theme.text,
     );
 
     let range_lbl = if ui.timeline_24h {
-        "全天 00:00–24:00".to_string()
+        tr(is_en, "全天 00:00–24:00", "24h 00:00–24:00").to_string()
     } else {
         format!(
             "{:02}:00–{:02}:00",
@@ -2033,7 +2361,7 @@ fn draw_timeline_ribbon(
         )
     };
     let range_w = if ui.timeline_24h { 104.0 } else { 80.0 };
-    let range_r = rect_f(r.left + 72.0, hy, range_w, 20.0);
+    let range_r = rect_f(r.left + 18.0 + title_w + 2.0, hy, range_w, 20.0);
     let range_hov = ui.is_hovered(&range_r);
     if range_hov {
         fill_round_rect(rt, range_r, 5.0, theme.hover);
@@ -2047,8 +2375,9 @@ fn draw_timeline_ribbon(
     );
     hits.push(range_r, HitId::TimelineRangeToggle);
 
-    // Whisper-quiet `+ 补录` button next to the time range toggle (append-only offline activity)
-    let log_btn_r = rect_f(range_r.right + 6.0, hy, 50.0, 20.0);
+    // Whisper-quiet `+ 补录` / `+ Log Offline` button next to the time range toggle
+    let log_w = if is_en { 78.0 } else { 50.0 };
+    let log_btn_r = rect_f(range_r.right + 6.0, hy, log_w, 20.0);
     let log_hov = ui.is_hovered(&log_btn_r);
     if log_hov {
         fill_round_rect(rt, log_btn_r, 5.0, theme.accent_soft);
@@ -2058,7 +2387,7 @@ fn draw_timeline_ribbon(
     }
     draw_text(
         rt,
-        "+ 补录",
+        tr(is_en, "+ 补录", "+ Log Offline"),
         &fonts.ui_micro_center,
         log_btn_r,
         if log_hov { theme.accent } else { theme.sub },
@@ -2083,7 +2412,7 @@ fn draw_timeline_ribbon(
         let def = resolve_category(rules, cat, None);
         legend_entries.push((
             def.id.clone(),
-            def.short_name.clone(),
+            def.display_short_name(is_en).to_string(),
             theme.palette_color(&def.color_key),
             theme.palette_soft(&def.color_key),
             HitId::TimelineCategoryFilter(cat),
@@ -2103,7 +2432,7 @@ fn draw_timeline_ribbon(
         if used_today && legend_entries.len() < 7 {
             legend_entries.push((
                 def.id.clone(),
-                def.short_name.clone(),
+                def.display_short_name(is_en).to_string(),
                 theme.palette_color(&def.color_key),
                 theme.palette_soft(&def.color_key),
                 HitId::Custom(HIT_TIMELINE_CUSTOM_CAT, cat_idx),
@@ -2176,9 +2505,13 @@ fn draw_timeline_ribbon(
         let today_str = Local::now().format("%Y-%m-%d").to_string();
         let is_today = snapshot.date == today_str;
         let msg = if is_today && !snapshot.is_demo {
-            "等待首个活动片段，正常切换窗口后将自动呈现专注时间轴"
+            tr(
+                is_en,
+                "等待首个活动片段，正常切换窗口后将自动呈现专注时间轴",
+                "Waiting for your first activity segment — switch windows normally to populate your timeline",
+            )
         } else {
-            "该日暂无活动记录"
+            tr(is_en, "该日暂无活动记录", "No activity recorded on this day")
         };
         draw_text(
             rt,
@@ -2513,17 +2846,33 @@ fn draw_timeline_ribbon(
             top_acts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
             let mut lines = vec![
-                TooltipLine::title(format!(
-                    "{} · 区间 {}",
-                    fmt_sod_range(sel_s, sel_e),
-                    fmt_duration(span_secs)
-                )),
-                TooltipLine::mono(
+                TooltipLine::title(if is_en {
                     format!(
-                        "活跃 {} · 深度 {}",
-                        fmt_duration(active_in_span),
-                        fmt_duration(deep_in_span)
-                    ),
+                        "{} · Span {}",
+                        fmt_sod_range(sel_s, sel_e),
+                        fmt_duration(span_secs)
+                    )
+                } else {
+                    format!(
+                        "{} · 区间 {}",
+                        fmt_sod_range(sel_s, sel_e),
+                        fmt_duration(span_secs)
+                    )
+                }),
+                TooltipLine::mono(
+                    if is_en {
+                        format!(
+                            "Active {} · Deep {}",
+                            fmt_duration(active_in_span),
+                            fmt_duration(deep_in_span)
+                        )
+                    } else {
+                        format!(
+                            "活跃 {} · 深度 {}",
+                            fmt_duration(active_in_span),
+                            fmt_duration(deep_in_span)
+                        )
+                    },
                     Some(theme.accent),
                 ),
             ];
@@ -2559,6 +2908,7 @@ fn draw_scrubber_overlay(
     blk: &TimelineBlock,
     ov: ScrubberOverlay,
     is_pinned: bool,
+    is_en: bool,
     redactor: &mut Redactor,
     ui: &PanelUiState,
     hits: &mut HitRegistry,
@@ -2583,8 +2933,14 @@ fn draw_scrubber_overlay(
         .map(|n| redactor.note(n));
     let has_note = note_disp.is_some();
 
-    let box_w = if is_pinned { 342.0_f32 } else { 276.0_f32 }
-        .min((body.right - body.left - 16.0).max(240.0));
+    let box_w = if is_pinned {
+        if is_en { 354.0_f32 } else { 342.0_f32 }
+    } else if is_en {
+        292.0_f32
+    } else {
+        276.0_f32
+    }
+    .min((body.right - body.left - 16.0).max(240.0));
     let box_h = 70.0
         + if has_note { 17.0 } else { 0.0 }
         + if is_pinned { 28.0 } else { 0.0 };
@@ -2600,7 +2956,7 @@ fn draw_scrubber_overlay(
     };
     let tx = (ov.anchor_x - box_w * 0.5)
         .clamp(body.left + 8.0, (body.right - box_w - 8.0).max(body.left + 8.0));
-    let tr = rect_f(tx, ty, box_w, box_h);
+    let tip_rect = rect_f(tx, ty, box_w, box_h);
 
     // Ambient shadow + opaque crisp T4 floating card (zero underlying text bleed-through)
     fill_round_rect(
@@ -2609,11 +2965,11 @@ fn draw_scrubber_overlay(
         8.0,
         ColorF::rgba(0, 0, 0, 0.28 * theme.shadow_alpha),
     );
-    fill_round_rect(rt, tr, 8.0, theme.surface);
-    fill_round_rect(rt, tr, 8.0, theme.tooltip_bg);
+    fill_round_rect(rt, tip_rect, 8.0, theme.surface);
+    fill_round_rect(rt, tip_rect, 8.0, theme.tooltip_bg);
     stroke_round_rect(
         rt,
-        tr,
+        tip_rect,
         8.0,
         if is_pinned { theme.accent.with_alpha(0.45) } else { theme.border },
         1.0,
@@ -2622,12 +2978,12 @@ fn draw_scrubber_overlay(
     // Hit-shield FIRST when pinned so clicks on whitespace inside the floating card never
     // fall through to underlying timeline/KPI/card controls.
     if is_pinned {
-        hits.push(tr, HitId::ScrubberShield);
+        hits.push(tip_rect, HitId::ScrubberShield);
     }
 
     // Close button on pinned popover
     let close_reserve = if is_pinned {
-        let close_r = rect_f(tr.right - 24.0, tr.top + 7.0, 18.0, 18.0);
+        let close_r = rect_f(tip_rect.right - 24.0, tip_rect.top + 7.0, 18.0, 18.0);
         let close_hov = ui.is_hovered(&close_r);
         if close_hov {
             fill_round_rect(rt, close_r, 4.0, theme.hover);
@@ -2652,22 +3008,22 @@ fn draw_scrubber_overlay(
         fmt_duration(blk.duration_secs)
     );
     let badge: Option<(&str, ColorF, ColorF)> = if blk.is_manual {
-        Some(("离线补录", theme.amber_soft, theme.amber_text))
+        Some((tr(is_en, "离线补录", "Offline"), theme.amber_soft, theme.amber_text))
     } else if blk.is_deep_focus {
-        Some(("深度专注", theme.accent_soft, theme.accent))
+        Some((tr(is_en, "深度专注", "Deep Focus"), theme.accent_soft, theme.accent))
     } else if blk.state.is_passive_or_meeting() {
-        Some(("会议/影音", theme.surface_subtle, theme.sub))
+        Some((tr(is_en, "会议/影音", "Media/Meet"), theme.surface_subtle, theme.sub))
     } else if blk.is_distraction {
-        Some(("分心打断", theme.danger_soft, theme.danger))
+        Some((tr(is_en, "分心打断", "Distraction"), theme.danger_soft, theme.danger))
     } else {
         None
     };
     let badge_reserve = if let Some((btxt, bg, fg)) = badge {
-        let bw = 56.0;
+        let bw = if is_en { 66.0 } else { 56.0 };
         draw_pill_badge(
             rt,
             fonts,
-            rect_f(tr.right - 10.0 - close_reserve - bw, tr.top + 9.0, bw, 16.0),
+            rect_f(tip_rect.right - 10.0 - close_reserve - bw, tip_rect.top + 9.0, bw, 16.0),
             btxt,
             bg,
             fg,
@@ -2682,8 +3038,8 @@ fn draw_scrubber_overlay(
         &line1,
         &fonts.ui_section,
         rect_f(
-            tr.left + 12.0,
-            tr.top + 8.0,
+            tip_rect.left + 12.0,
+            tip_rect.top + 8.0,
             (box_w - 24.0 - badge_reserve - close_reserve).max(90.0),
             18.0,
         ),
@@ -2697,9 +3053,9 @@ fn draw_scrubber_overlay(
     let cat_fg = theme.palette_text(&cat_def.color_key);
 
     if is_pinned {
-        let pill_lbl = format!("{} ▾", cat_def.short_name);
-        let pill_w = (factories.measure_text_width(&pill_lbl, &fonts.ui_micro) + 14.0).clamp(48.0, 82.0);
-        let pill_r = rect_f(tr.right - 10.0 - pill_w, tr.top + 28.0, pill_w, 17.0);
+        let pill_lbl = format!("{} ▾", cat_def.display_short_name(is_en));
+        let pill_w = (factories.measure_text_width(&pill_lbl, &fonts.ui_micro) + 14.0).clamp(48.0, 86.0);
+        let pill_r = rect_f(tip_rect.right - 10.0 - pill_w, tip_rect.top + 28.0, pill_w, 17.0);
         let pill_hov = ui.is_hovered(&pill_r);
         draw_pill_badge(
             rt,
@@ -2719,25 +3075,25 @@ fn draw_scrubber_overlay(
 
         let left_lbl = match blk.project.as_deref().filter(|s| !s.is_empty()) {
             Some(p) => redactor.project(p),
-            None => cat_def.name.clone(),
+            None => cat_def.display_name(is_en).to_string(),
         };
         draw_text(
             rt,
             &left_lbl,
             &fonts.ui_small,
-            rect_f(tr.left + 12.0, tr.top + 28.0, (pill_r.left - 8.0 - (tr.left + 12.0)).max(60.0), 17.0),
+            rect_f(tip_rect.left + 12.0, tip_rect.top + 28.0, (pill_r.left - 8.0 - (tip_rect.left + 12.0)).max(60.0), 17.0),
             theme.text,
         );
     } else {
         let line2 = match blk.project.as_deref().filter(|s| !s.is_empty()) {
-            Some(p) => format!("{} · {}", redactor.project(p), cat_def.name),
-            None => cat_def.name.clone(),
+            Some(p) => format!("{} · {}", redactor.project(p), cat_def.display_name(is_en)),
+            None => cat_def.display_name(is_en).to_string(),
         };
         draw_text(
             rt,
             &line2,
             &fonts.ui_small,
-            rect_f(tr.left + 12.0, tr.top + 28.0, box_w - 24.0, 16.0),
+            rect_f(tip_rect.left + 12.0, tip_rect.top + 28.0, box_w - 24.0, 16.0),
             theme.text,
         );
     }
@@ -2754,18 +3110,23 @@ fn draw_scrubber_overlay(
         rt,
         &line3,
         &fonts.mono_small,
-        rect_f(tr.left + 12.0, tr.top + 48.0, box_w - 24.0, 15.0),
+        rect_f(tip_rect.left + 12.0, tip_rect.top + 48.0, box_w - 24.0, 15.0),
         theme.sub,
     );
 
     // Optional Line 4: Segment manual note (strictly redacted in Privacy Mode!)
-    let mut cur_y = tr.top + 66.0;
+    let mut cur_y = tip_rect.top + 66.0;
     if let Some(ref note_txt) = note_disp {
+        let note_line = if is_en {
+            format!("Note: {note_txt}")
+        } else {
+            format!("备注：{note_txt}")
+        };
         draw_text(
             rt,
-            &format!("备注：{note_txt}"),
+            &note_line,
             &fonts.ui_micro,
-            rect_f(tr.left + 12.0, cur_y, box_w - 24.0, 15.0),
+            rect_f(tip_rect.left + 12.0, cur_y, box_w - 24.0, 15.0),
             theme.accent,
         );
         cur_y += 17.0;
@@ -2773,10 +3134,10 @@ fn draw_scrubber_overlay(
 
     // Pinned Footer Actions: Per-Segment Category (`改分类 ▾`), Project (`改项目 ▾`), Manual Edit/Undo, Note
     if is_pinned {
-        draw_h_divider(rt, tr.left + 10.0, tr.right - 10.0, cur_y + 1.0, theme.border.with_alpha(0.75));
+        draw_h_divider(rt, tip_rect.left + 10.0, tip_rect.right - 10.0, cur_y + 1.0, theme.border.with_alpha(0.75));
         let fy = cur_y + 5.0;
 
-        let mut fx = tr.left + 8.0;
+        let mut fx = tip_rect.left + 8.0;
         let seg_cat_r = rect_f(fx, fy, 68.0, 20.0);
         let seg_cat_hov = ui.is_hovered(&seg_cat_r);
         if seg_cat_hov {
@@ -2784,7 +3145,7 @@ fn draw_scrubber_overlay(
         }
         draw_text(
             rt,
-            "仅改分类 ▾",
+            crate::widgets::tr(is_en, "仅改分类 ▾", "Category ▾"),
             &fonts.ui_micro_center,
             seg_cat_r,
             if seg_cat_hov { theme.text } else { theme.sub },
@@ -2800,7 +3161,7 @@ fn draw_scrubber_overlay(
         }
         draw_text(
             rt,
-            "改项目 ▾",
+            crate::widgets::tr(is_en, "改项目 ▾", "Project ▾"),
             &fonts.ui_micro_center,
             seg_proj_r,
             if seg_proj_hov { theme.text } else { theme.sub },
@@ -2809,9 +3170,13 @@ fn draw_scrubber_overlay(
         hits.push(seg_proj_r, HitId::TodayPopoverSegmentProject);
         fx = seg_proj_r.right + 3.0;
 
-        let note_lbl = if has_note { "改备注" } else { "+ 备注" };
-        let note_w = 48.0;
-        let note_r = rect_f(tr.right - 8.0 - note_w, fy, note_w, 20.0);
+        let note_lbl = if has_note {
+            crate::widgets::tr(is_en, "改备注", "Edit Note")
+        } else {
+            crate::widgets::tr(is_en, "+ 备注", "+ Note")
+        };
+        let note_w = if is_en { 56.0 } else { 48.0 };
+        let note_r = rect_f(tip_rect.right - 8.0 - note_w, fy, note_w, 20.0);
         let note_hov = ui.is_hovered(&note_r);
         if note_hov {
             fill_round_rect(rt, note_r, 4.0, theme.accent_soft);
@@ -2834,7 +3199,7 @@ fn draw_scrubber_overlay(
                 }
                 draw_text(
                     rt,
-                    "编辑",
+                    crate::widgets::tr(is_en, "编辑", "Edit"),
                     &fonts.ui_micro_center,
                     edit_r,
                     if edit_hov { theme.accent } else { theme.sub },
@@ -2852,7 +3217,11 @@ fn draw_scrubber_overlay(
             }
             draw_text(
                 rt,
-                if pending { "确认撤销" } else { "撤销" },
+                if pending {
+                    crate::widgets::tr(is_en, "确认撤销", "Confirm")
+                } else {
+                    crate::widgets::tr(is_en, "撤销", "Undo")
+                },
                 &fonts.ui_micro_center,
                 undo,
                 if pending || undo_hov { theme.danger } else { theme.sub },
@@ -2869,6 +3238,13 @@ const OFFLINE_PRESETS: [(&str, Category, &str); 4] = [
     ("白板讨论", Category::DesignWriting, "design_writing"),
 ];
 
+const OFFLINE_PRESETS_EN: [&str; 4] = [
+    "In-person Meet",
+    "Phone Call",
+    "Paper Reading",
+    "Whiteboard",
+];
+
 /// Floating modal sheet for append-only offline activity logging (`annotations/YYYY-MM-DD.jsonl`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_offline_log_modal(
@@ -2883,6 +3259,7 @@ pub fn render_offline_log_modal(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    let is_en = snapshot.config.language.is_en();
     let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.50 } else { 0.22 });
     fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
 
@@ -2905,18 +3282,23 @@ pub fn render_offline_log_modal(
 
     let pad = 18.0;
     // Header
+    let hdr_w = if is_en { 156.0 } else { 120.0 };
     draw_text(
         rt,
-        if is_edit { "编辑离线活动" } else { "补录离线活动" },
+        if is_edit {
+            tr(is_en, "编辑离线活动", "Edit Offline Activity")
+        } else {
+            tr(is_en, "补录离线活动", "Log Offline Activity")
+        },
         &fonts.ui_section,
-        rect_f(card.left + pad, card.top + 14.0, 120.0, 22.0),
+        rect_f(card.left + pad, card.top + 14.0, hdr_w, 22.0),
         theme.text,
     );
     draw_text(
         rt,
         &snapshot.date,
         &fonts.mono_small,
-        rect_f(card.left + pad + 104.0, card.top + 16.0, 96.0, 18.0),
+        rect_f(card.left + pad + if is_en { 158.0 } else { 104.0 }, card.top + 16.0, 96.0, 18.0),
         theme.muted,
     );
     let close_r = rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0);
@@ -2936,10 +3318,11 @@ pub fn render_offline_log_modal(
     // Row 1: 4 Quick Presets
     let mut px = card.left + pad;
     let py = card.top + 46.0;
-    for (idx, (lbl, _, _)) in OFFLINE_PRESETS.iter().enumerate() {
+    for (idx, (lbl_zh, _, _)) in OFFLINE_PRESETS.iter().enumerate() {
+        let lbl = if is_en { OFFLINE_PRESETS_EN[idx] } else { *lbl_zh };
         let pw = (factories.measure_text_width(lbl, &fonts.ui_micro) + 16.0).max(58.0);
         let pr = rect_f(px, py, pw, 22.0);
-        let act = ui.offline_log_title.trim() == *lbl;
+        let act = ui.offline_log_title.trim() == lbl || ui.offline_log_title.trim() == *lbl_zh;
         let hov = ui.is_hovered(&pr);
         draw_pill_badge(
             rt,
@@ -2973,7 +3356,11 @@ pub fn render_offline_log_modal(
     if ui.offline_log_title.is_empty() {
         draw_text(
             rt,
-            "输入活动标题，如：客户方案讨论 / 纸质书阅读…",
+            tr(
+                is_en,
+                "输入活动标题，如：客户方案讨论 / 纸质书阅读…",
+                "Activity title, e.g. Architecture review / Paper reading…",
+            ),
             &fonts.ui_small,
             edit_r,
             theme.muted,
@@ -3025,7 +3412,13 @@ pub fn render_offline_log_modal(
     // Row 3b: Quick Duration Chips (`15m | 30m | 45m | 60m`)
     let cur_dur = ui.offline_log_end_sod.saturating_sub(ui.offline_log_start_sod);
     let dur_y = card.top + 150.0;
-    draw_text(rt, "快速时长", &fonts.ui_micro, rect_f(card.left + pad, dur_y + 1.0, 52.0, 20.0), theme.muted);
+    draw_text(
+        rt,
+        tr(is_en, "快速时长", "Duration"),
+        &fonts.ui_micro,
+        rect_f(card.left + pad, dur_y + 1.0, 52.0, 20.0),
+        theme.muted,
+    );
     let mut dx = card.left + pad + 56.0;
     for mins in [15u32, 30, 45, 60] {
         let dr = rect_f(dx, dur_y, 38.0, 22.0);
@@ -3046,33 +3439,48 @@ pub fn render_offline_log_modal(
 
     // Row 4: Category & Project Pills
     let cy4 = card.top + 184.0;
-    draw_text(rt, "分类", &fonts.ui_micro, rect_f(card.left + pad, cy4 + 1.0, 30.0, 22.0), theme.muted);
+    let cat_lbl_w = if is_en { 48.0 } else { 30.0 };
+    draw_text(
+        rt,
+        tr(is_en, "分类", "Category"),
+        &fonts.ui_micro,
+        rect_f(card.left + pad, cy4 + 1.0, cat_lbl_w, 22.0),
+        theme.muted,
+    );
     let cdef = resolve_category(&snapshot.rules, ui.offline_log_cat, ui.offline_log_cat_id.as_deref());
     let c_col = theme.palette_color(&cdef.color_key);
     let c_soft = theme.palette_soft(&cdef.color_key);
     let c_fg = theme.palette_text(&cdef.color_key);
-    let cat_r = rect_f(card.left + pad + 34.0, cy4, 118.0, 24.0);
+    let cat_r = rect_f(card.left + pad + cat_lbl_w + 4.0, cy4, 118.0, 24.0);
     draw_pill_badge(
         rt,
         fonts,
         cat_r,
-        &format!("{} ▾", cdef.name),
+        &format!("{} ▾", cdef.display_name(is_en)),
         c_soft,
         c_fg,
         Some(c_col.with_alpha(0.55)),
     );
     hits.push(cat_r, HitId::OfflineLogCycleCat);
 
-    let proj_lbl_x = cat_r.right + 16.0;
-    draw_text(rt, "项目", &fonts.ui_micro, rect_f(proj_lbl_x, cy4 + 1.0, 30.0, 22.0), theme.muted);
+    let proj_lbl_x = cat_r.right + 14.0;
+    let proj_lbl_w = if is_en { 40.0 } else { 30.0 };
+    draw_text(
+        rt,
+        tr(is_en, "项目", "Project"),
+        &fonts.ui_micro,
+        rect_f(proj_lbl_x, cy4 + 1.0, proj_lbl_w, 22.0),
+        theme.muted,
+    );
     let mut redactor = make_seeded_redactor(snapshot, PeriodScope::Day, privacy_mode);
     let has_proj = !ui.offline_log_project.trim().is_empty();
     let proj_txt = if has_proj {
         format!("{} ▾", redactor.project(ui.offline_log_project.trim()))
     } else {
-        "未关联项目 ▾".to_string()
+        tr(is_en, "未关联项目 ▾", "No Project ▾").to_string()
     };
-    let proj_r = rect_f(proj_lbl_x + 34.0, cy4, (card.right - pad - (proj_lbl_x + 34.0)).max(110.0), 24.0);
+    let proj_x = proj_lbl_x + proj_lbl_w + 4.0;
+    let proj_r = rect_f(proj_x, cy4, (card.right - pad - proj_x).max(100.0), 24.0);
     let proj_hov = ui.is_hovered(&proj_r);
     draw_pill_badge(
         rt,
@@ -3088,9 +3496,22 @@ pub fn render_offline_log_modal(
 
     let overlaps = overlaps_recording(snapshot, ui);
     let hint = if overlaps {
-        format!("时长 {} · 与已有活动重叠，保存将覆盖该时段的统计，可撤销", fmt_duration(cur_dur))
+        if is_en {
+            format!(
+                "Duration {} · Overlaps recorded activity; saving overrides this window (undoable)",
+                fmt_duration(cur_dur)
+            )
+        } else {
+            format!("时长 {} · 与已有活动重叠，保存将覆盖该时段的统计，可撤销", fmt_duration(cur_dur))
+        }
     } else if is_edit {
-        format!("时长 {} · 保存后原离线补录段将被替换为新内容", fmt_duration(cur_dur))
+        if is_en {
+            format!("Duration {} · Saving replaces the original offline entry", fmt_duration(cur_dur))
+        } else {
+            format!("时长 {} · 保存后原离线补录段将被替换为新内容", fmt_duration(cur_dur))
+        }
+    } else if is_en {
+        format!("Duration {} · Click the block on the timeline later to edit or undo", fmt_duration(cur_dur))
     } else {
         format!("时长 {} · 保存后可在时间轴中点选编辑或撤销", fmt_duration(cur_dur))
     };
@@ -3103,16 +3524,24 @@ pub fn render_offline_log_modal(
     );
     draw_h_divider(rt, card.left + 1.0, card.right - 1.0, card.bottom - 50.0, theme.border);
 
-    let save_r = rect_f(card.right - pad - 92.0, card.bottom - 38.0, 92.0, 28.0);
-    let cancel_r = rect_f(save_r.left - 8.0 - 60.0, card.bottom - 38.0, 60.0, 28.0);
-    draw_secondary_button(rt, fonts, theme, cancel_r, "取消", ui.is_hovered(&cancel_r));
+    let save_w = if is_en { 104.0 } else { 92.0 };
+    let save_r = rect_f(card.right - pad - save_w, card.bottom - 38.0, save_w, 28.0);
+    let cancel_r = rect_f(save_r.left - 8.0 - 64.0, card.bottom - 38.0, 64.0, 28.0);
+    draw_secondary_button(
+        rt,
+        fonts,
+        theme,
+        cancel_r,
+        tr(is_en, "取消", "Cancel"),
+        ui.is_hovered(&cancel_r),
+    );
     let confirmed = ui.pending_overlap == Some((ui.offline_log_start_sod as i64, ui.offline_log_end_sod as i64));
     let save_text = if overlaps && confirmed {
-        "确认覆盖"
+        tr(is_en, "确认覆盖", "Overwrite")
     } else if is_edit {
-        "保存修改"
+        tr(is_en, "保存修改", "Save Changes")
     } else {
-        "保存补录"
+        tr(is_en, "保存补录", "Save Entry")
     };
     draw_primary_button(rt, fonts, theme, save_r, save_text, ui.is_hovered(&save_r));
     hits.push(cancel_r, HitId::OfflineLogCancel);
@@ -3128,6 +3557,7 @@ pub fn render_segment_note_modal(
     width_dip: f32,
     height_dip: f32,
     privacy_mode: bool,
+    is_en: bool,
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
@@ -3151,15 +3581,16 @@ pub fn render_segment_note_modal(
     stroke_round_rect(rt, card, 12.0, theme.border, 1.0);
 
     let pad = 18.0;
+    let hdr_w = if is_en { 108.0 } else { 76.0 };
     draw_text(
         rt,
-        "时段备注",
+        tr(is_en, "时段备注", "Segment Note"),
         &fonts.ui_section,
-        rect_f(card.left + pad, card.top + 14.0, 76.0, 22.0),
+        rect_f(card.left + pad, card.top + 14.0, hdr_w, 22.0),
         theme.text,
     );
     let label_disp = if privacy_mode {
-        "隐私脱敏已开启"
+        tr(is_en, "隐私脱敏已开启", "Redaction Active")
     } else {
         ui.seg_note_label.as_str()
     };
@@ -3167,7 +3598,12 @@ pub fn render_segment_note_modal(
         rt,
         label_disp,
         &fonts.mono_small,
-        rect_f(card.left + pad + 76.0, card.top + 16.0, card_w - pad * 2.0 - 104.0, 18.0),
+        rect_f(
+            card.left + pad + hdr_w,
+            card.top + 16.0,
+            card_w - pad * 2.0 - hdr_w - 28.0,
+            18.0,
+        ),
         if privacy_mode { theme.amber_text } else { theme.muted },
     );
     let close_r = rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0);
@@ -3203,7 +3639,11 @@ pub fn render_segment_note_modal(
         ui.seg_note_edit_rect = None;
         draw_text(
             rt,
-            "隐私模式下已隐藏备注内容（请先按 P 关闭脱敏）",
+            tr(
+                is_en,
+                "隐私模式下已隐藏备注内容（请先按 P 关闭脱敏）",
+                "Note hidden while Redact Mode is active (press P to disable)",
+            ),
             &fonts.ui_small,
             edit_r,
             theme.amber_text,
@@ -3213,7 +3653,11 @@ pub fn render_segment_note_modal(
         if ui.seg_note_text.is_empty() {
             draw_text(
                 rt,
-                "记录本段工作要点或说明（留空保存可清除）…",
+                tr(
+                    is_en,
+                    "记录本段工作要点或说明（留空保存可清除）…",
+                    "Add a note for this segment (leave blank and save to clear)…",
+                ),
                 &fonts.ui_small,
                 edit_r,
                 theme.muted,
@@ -3226,13 +3670,34 @@ pub fn render_segment_note_modal(
     draw_h_divider(rt, card.left + 1.0, card.right - 1.0, card.bottom - 48.0, theme.border);
     if privacy_mode {
         let close_btn = rect_f(card.right - pad - 72.0, card.bottom - 37.0, 72.0, 27.0);
-        draw_secondary_button(rt, fonts, theme, close_btn, "关闭", ui.is_hovered(&close_btn));
+        draw_secondary_button(
+            rt,
+            fonts,
+            theme,
+            close_btn,
+            tr(is_en, "关闭", "Close"),
+            ui.is_hovered(&close_btn),
+        );
         hits.push(close_btn, HitId::SegmentNoteCancel);
     } else {
-        let save_r = rect_f(card.right - pad - 88.0, card.bottom - 37.0, 88.0, 27.0);
-        let cancel_r = rect_f(save_r.left - 8.0 - 58.0, card.bottom - 37.0, 58.0, 27.0);
-        draw_secondary_button(rt, fonts, theme, cancel_r, "取消", ui.is_hovered(&cancel_r));
-        draw_primary_button(rt, fonts, theme, save_r, "保存备注", ui.is_hovered(&save_r));
+        let save_r = rect_f(card.right - pad - 92.0, card.bottom - 37.0, 92.0, 27.0);
+        let cancel_r = rect_f(save_r.left - 8.0 - 62.0, card.bottom - 37.0, 62.0, 27.0);
+        draw_secondary_button(
+            rt,
+            fonts,
+            theme,
+            cancel_r,
+            tr(is_en, "取消", "Cancel"),
+            ui.is_hovered(&cancel_r),
+        );
+        draw_primary_button(
+            rt,
+            fonts,
+            theme,
+            save_r,
+            tr(is_en, "保存备注", "Save Note"),
+            ui.is_hovered(&save_r),
+        );
         hits.push(cancel_r, HitId::SegmentNoteCancel);
         hits.push(save_r, HitId::SegmentNoteSave);
     }
@@ -3251,8 +3716,9 @@ pub fn render_focus_launcher_popover(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    let is_en = snapshot.config.language.is_en();
     let active = active_daemon_timer(snapshot);
-    let card_w = 236.0;
+    let card_w = 244.0;
     let card_h = if active.is_some() { 196.0 } else { 154.0 };
     let anchor = FOCUS_BTN_ANCHOR
         .with(|a| *a.borrow())
@@ -3275,18 +3741,23 @@ pub fn render_focus_launcher_popover(
     let mut y = card.top + 10.0;
     draw_text(
         rt,
-        "专注倒计时",
+        tr(is_en, "专注倒计时", "Focus Timer"),
         &fonts.ui_reg_semi,
         rect_f(card.left + pad, y, 120.0, 18.0),
         theme.text,
     );
     let fs = &snapshot.day.focus_sessions;
     if fs.completed_rounds > 0 {
+        let rounds_lbl = if is_en {
+            format!("{} today", fs.completed_rounds)
+        } else {
+            format!("今日 {} 轮", fs.completed_rounds)
+        };
         draw_text(
             rt,
-            &format!("今日 {} 轮", fs.completed_rounds),
+            &rounds_lbl,
             &fonts.mono_small_right,
-            rect_f(card.right - pad - 80.0, y + 1.0, 80.0, 16.0),
+            rect_f(card.right - pad - 88.0, y + 1.0, 88.0, 16.0),
             theme.accent,
         );
     }
@@ -3294,10 +3765,34 @@ pub fn render_focus_launcher_popover(
 
     if let Some((phase, rem_secs, _tot, dist)) = active {
         let status_txt = match phase {
-            FocusTimerPhase::Focusing => format!("专注中 · {} · 分心 {} 次", fmt_countdown_mmss(rem_secs), dist),
-            FocusTimerPhase::Paused => format!("已暂停 · 剩余 {}", fmt_countdown_mmss(rem_secs)),
-            FocusTimerPhase::Breaking => format!("休息中 · 剩余 {}", fmt_countdown_mmss(rem_secs)),
-            FocusTimerPhase::FocusDone => format!("本轮完成 · 分心 {} 次", dist),
+            FocusTimerPhase::Focusing => {
+                if is_en {
+                    format!("Focusing · {} · {} distract", fmt_countdown_mmss(rem_secs), dist)
+                } else {
+                    format!("专注中 · {} · 分心 {} 次", fmt_countdown_mmss(rem_secs), dist)
+                }
+            }
+            FocusTimerPhase::Paused => {
+                if is_en {
+                    format!("Paused · {} left", fmt_countdown_mmss(rem_secs))
+                } else {
+                    format!("已暂停 · 剩余 {}", fmt_countdown_mmss(rem_secs))
+                }
+            }
+            FocusTimerPhase::Breaking => {
+                if is_en {
+                    format!("Break · {} left", fmt_countdown_mmss(rem_secs))
+                } else {
+                    format!("休息中 · 剩余 {}", fmt_countdown_mmss(rem_secs))
+                }
+            }
+            FocusTimerPhase::FocusDone => {
+                if is_en {
+                    format!("Round done · {} distract", dist)
+                } else {
+                    format!("本轮完成 · 分心 {} 次", dist)
+                }
+            }
             FocusTimerPhase::Idle => String::new(),
         };
         let box_r = rect_f(card.left + pad, y, card_w - pad * 2.0, 38.0);
@@ -3315,20 +3810,22 @@ pub fn render_focus_launcher_popover(
             if phase == FocusTimerPhase::Paused { theme.amber_text } else { theme.accent },
         );
         let btn_y = box_r.top + 18.0;
-        let b1 = rect_f(box_r.left + 6.0, btn_y, 58.0, 17.0);
-        let b2 = rect_f(b1.right + 4.0, btn_y, 58.0, 17.0);
+        let b1 = rect_f(box_r.left + 6.0, btn_y, 64.0, 17.0);
+        let b2 = rect_f(b1.right + 4.0, btn_y, 56.0, 17.0);
         let b3 = rect_f(box_r.right - 50.0, btn_y, 44.0, 17.0);
         let (b1_lbl, b1_cmd) = match phase {
-            FocusTimerPhase::Focusing => ("暂停", FocusTimerIpcCmd::TogglePause),
-            FocusTimerPhase::Paused => ("继续", FocusTimerIpcCmd::TogglePause),
-            FocusTimerPhase::FocusDone => ("休息 5m", FocusTimerIpcCmd::StartBreak(5)),
-            FocusTimerPhase::Breaking | FocusTimerPhase::Idle => ("重开 25m", FocusTimerIpcCmd::StartFocus(25)),
+            FocusTimerPhase::Focusing => (tr(is_en, "暂停", "Pause"), FocusTimerIpcCmd::TogglePause),
+            FocusTimerPhase::Paused => (tr(is_en, "继续", "Resume"), FocusTimerIpcCmd::TogglePause),
+            FocusTimerPhase::FocusDone => (tr(is_en, "休息 5m", "Break 5m"), FocusTimerIpcCmd::StartBreak(5)),
+            FocusTimerPhase::Breaking | FocusTimerPhase::Idle => {
+                (tr(is_en, "重开 25m", "Start 25m"), FocusTimerIpcCmd::StartFocus(25))
+            }
         };
         draw_secondary_button(rt, fonts, theme, b1, b1_lbl, ui.is_hovered(&b1));
         hits.push(b1, HitId::FocusTimerCmd(b1_cmd));
-        draw_secondary_button(rt, fonts, theme, b2, "+5 分钟", ui.is_hovered(&b2));
+        draw_secondary_button(rt, fonts, theme, b2, tr(is_en, "+5 分钟", "+5 min"), ui.is_hovered(&b2));
         hits.push(b2, HitId::FocusTimerCmd(FocusTimerIpcCmd::ExtendFocus(5)));
-        draw_secondary_button(rt, fonts, theme, b3, "结束", ui.is_hovered(&b3));
+        draw_secondary_button(rt, fonts, theme, b3, tr(is_en, "结束", "Stop"), ui.is_hovered(&b3));
         hits.push(b3, HitId::FocusTimerCmd(FocusTimerIpcCmd::Stop));
         y = box_r.bottom + 8.0;
     }
@@ -3338,22 +3835,34 @@ pub fn render_focus_launcher_popover(
     let mut px = card.left + pad;
     for mins in [25u32, 45, 60] {
         let br = rect_f(px, y, btn_w, 26.0);
-        draw_secondary_button(rt, fonts, theme, br, &format!("{mins} 分钟"), ui.is_hovered(&br));
+        let preset_lbl = if is_en {
+            format!("{mins} min")
+        } else {
+            format!("{mins} 分钟")
+        };
+        draw_secondary_button(rt, fonts, theme, br, &preset_lbl, ui.is_hovered(&br));
         hits.push(br, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(mins)));
         px += btn_w + 6.0;
     }
     y += 34.0;
 
-    // Custom duration stepper: `-5` [35m] `+5` [开始]
-    draw_text(rt, "自定义", &fonts.ui_micro, rect_f(card.left + pad, y + 3.0, 38.0, 20.0), theme.muted);
-    let m_r = rect_f(card.left + pad + 40.0, y, 26.0, 24.0);
+    // Custom duration stepper: `-5` [35m] `+5` [开始 / Start]
+    let cust_w = if is_en { 44.0 } else { 38.0 };
+    draw_text(
+        rt,
+        tr(is_en, "自定义", "Custom"),
+        &fonts.ui_micro,
+        rect_f(card.left + pad, y + 3.0, cust_w, 20.0),
+        theme.muted,
+    );
+    let m_r = rect_f(card.left + pad + cust_w + 2.0, y, 26.0, 24.0);
     let val_r = rect_f(m_r.right + 3.0, y, 42.0, 24.0);
     let p_r = rect_f(val_r.right + 3.0, y, 26.0, 24.0);
     let go_r = rect_f(p_r.right + 6.0, y, (card.right - pad - (p_r.right + 6.0)).max(44.0), 24.0);
     draw_secondary_button(rt, fonts, theme, m_r, "-5", ui.is_hovered(&m_r));
     draw_text(rt, &format!("{}m", ui.focus_custom_mins), &fonts.mono_small_center, val_r, theme.text);
     draw_secondary_button(rt, fonts, theme, p_r, "+5", ui.is_hovered(&p_r));
-    draw_primary_button(rt, fonts, theme, go_r, "开始", ui.is_hovered(&go_r));
+    draw_primary_button(rt, fonts, theme, go_r, tr(is_en, "开始", "Start"), ui.is_hovered(&go_r));
     hits.push(m_r, HitId::FocusCustomMinsDelta(-5));
     hits.push(p_r, HitId::FocusCustomMinsDelta(5));
     hits.push(go_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(ui.focus_custom_mins)));
@@ -3361,7 +3870,14 @@ pub fn render_focus_launcher_popover(
 
     // Quick break row
     let brk_r = rect_f(card.left + pad, y, card_w - pad * 2.0, 24.0);
-    draw_secondary_button(rt, fonts, theme, brk_r, "发起 5 分钟短暂休息", ui.is_hovered(&brk_r));
+    draw_secondary_button(
+        rt,
+        fonts,
+        theme,
+        brk_r,
+        tr(is_en, "发起 5 分钟短暂休息", "Start 5-minute break"),
+        ui.is_hovered(&brk_r),
+    );
     hits.push(brk_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartBreak(5)));
 }
 
@@ -3384,6 +3900,7 @@ pub fn render_project_dossier_modal(
     let Some(ref raw_dossier) = ui.dossier_data else {
         return;
     };
+    let is_en = snapshot.config.language.is_en();
     let mut redactor = make_seeded_redactor(snapshot, PeriodScope::Day, privacy_mode);
     let dossier = redactor.redact_project_dossier(raw_dossier);
 
@@ -3421,11 +3938,16 @@ pub fn render_project_dossier_modal(
         let wr = rect_f(wx - 44.0, card.top + 15.0, 44.0, 22.0);
         let act = ui.dossier_window_days == days;
         let hov = ui.is_hovered(&wr);
+        let day_lbl = if is_en {
+            format!("{days}d")
+        } else {
+            format!("{days}天")
+        };
         draw_pill_badge(
             rt,
             fonts,
             wr,
-            &format!("{days}天"),
+            &day_lbl,
             if act { theme.accent_soft } else if hov { theme.hover } else { theme.surface_subtle },
             if act { theme.accent } else { theme.sub },
             Some(if act { theme.accent.with_alpha(0.55) } else { theme.border }),
@@ -3435,7 +3957,11 @@ pub fn render_project_dossier_modal(
     }
 
     let title_max_w = (wx - 12.0 - (card.left + pad)).max(120.0);
-    let title_txt = format!("{} · 投入档案", dossier.project_name);
+    let title_txt = if is_en {
+        format!("{} · Dossier", dossier.project_name)
+    } else {
+        format!("{} · 投入档案", dossier.project_name)
+    };
     let title_w = factories.measure_text_width(&title_txt, &fonts.ui_brand).min(title_max_w);
     draw_text(
         rt,
@@ -3444,20 +3970,29 @@ pub fn render_project_dossier_modal(
         rect_f(card.left + pad, card.top + 13.0, title_w + 4.0, 24.0),
         theme.text,
     );
-    if dossier.sensitive && card.left + pad + title_w + 136.0 < wx {
+    let sens_w = if is_en { 142.0 } else { 122.0 };
+    if dossier.sensitive && card.left + pad + title_w + sens_w + 14.0 < wx {
         draw_pill_badge(
             rt,
             fonts,
-            rect_f(card.left + pad + title_w + 10.0, card.top + 16.0, 122.0, 18.0),
-            "敏感 · 导出自动匿名",
+            rect_f(card.left + pad + title_w + 10.0, card.top + 16.0, sens_w, 18.0),
+            tr(is_en, "敏感 · 导出自动匿名", "Sensitive · Auto-masked"),
             theme.amber_soft,
             theme.amber_text,
             Some(theme.amber.with_alpha(0.45)),
         );
     }
+    let span_sub = if is_en {
+        format!(
+            "{} to {} · Last {} days",
+            dossier.start_date, dossier.end_date, dossier.window_days
+        )
+    } else {
+        format!("{} 至 {} · 近 {} 天汇总", dossier.start_date, dossier.end_date, dossier.window_days)
+    };
     draw_text(
         rt,
-        &format!("{} 至 {} · 近 {} 天汇总", dossier.start_date, dossier.end_date, dossier.window_days),
+        &span_sub,
         &fonts.mono_small,
         rect_f(card.left + pad, card.top + 38.0, card_w - pad * 2.0, 16.0),
         theme.muted,
@@ -3469,10 +4004,30 @@ pub fn render_project_dossier_modal(
     let col_w = ((card_w - pad * 2.0) / 4.0).floor();
     let deep_pct = pct_u8(dossier.deep_secs, dossier.total_secs);
     let metrics = [
-        ("累计投入", fmt_duration(dossier.total_secs), theme.text),
-        ("深度专注", format!("{} ({deep_pct}%)", fmt_duration(dossier.deep_secs)), theme.accent),
-        ("活跃天数", format!("{} / {} 天", dossier.active_days, dossier.window_days), theme.text),
-        ("活跃日均", fmt_duration(dossier.avg_active_day_secs), theme.text),
+        (
+            tr(is_en, "累计投入", "Total Time"),
+            fmt_duration(dossier.total_secs),
+            theme.text,
+        ),
+        (
+            tr(is_en, "深度专注", "Deep Focus"),
+            format!("{} ({deep_pct}%)", fmt_duration(dossier.deep_secs)),
+            theme.accent,
+        ),
+        (
+            tr(is_en, "活跃天数", "Active Days"),
+            if is_en {
+                format!("{} / {}d", dossier.active_days, dossier.window_days)
+            } else {
+                format!("{} / {} 天", dossier.active_days, dossier.window_days)
+            },
+            theme.text,
+        ),
+        (
+            tr(is_en, "活跃日均", "Daily Avg"),
+            fmt_duration(dossier.avg_active_day_secs),
+            theme.text,
+        ),
     ];
     for (i, (lbl, val, col)) in metrics.iter().enumerate() {
         let mx = card.left + pad + i as f32 * col_w;
@@ -3486,7 +4041,13 @@ pub fn render_project_dossier_modal(
     let chart_r = rect_f(card.left + pad, chart_top, card_w - pad * 2.0, chart_h);
     draw_inset_well(rt, chart_r, 8.0, theme);
     if dossier.daily_series.is_empty() || dossier.total_secs == 0 {
-        draw_text(rt, "该窗口内暂无投入记录", &fonts.ui_small_center, chart_r, theme.muted);
+        draw_text(
+            rt,
+            tr(is_en, "该窗口内暂无投入记录", "No activity in this window"),
+            &fonts.ui_small_center,
+            chart_r,
+            theme.muted,
+        );
     } else {
         let max_s = dossier.daily_series.iter().map(|d| d.total_secs).max().unwrap_or(1).max(1) as f32;
         let plot = rect_f(chart_r.left + 12.0, chart_r.top + 10.0, chart_r.right - chart_r.left - 24.0, chart_h - 28.0);
@@ -3519,10 +4080,22 @@ pub fn render_project_dossier_modal(
     let apps_r = rect_f(card.left + pad, body_top, left_w, body_h);
     let notes_r = rect_f(apps_r.right + col_gap, body_top, right_w, body_h);
 
-    draw_text(rt, "主要使用软件", &fonts.ui_reg_semi, rect_f(apps_r.left, apps_r.top, left_w, 18.0), theme.text);
+    draw_text(
+        rt,
+        tr(is_en, "主要使用软件", "Top Apps"),
+        &fonts.ui_reg_semi,
+        rect_f(apps_r.left, apps_r.top, left_w, 18.0),
+        theme.text,
+    );
     let mut ay = apps_r.top + 24.0;
     if dossier.apps.is_empty() {
-        draw_text(rt, "暂无软件分布", &fonts.ui_small, rect_f(apps_r.left, ay, left_w, 20.0), theme.muted);
+        draw_text(
+            rt,
+            tr(is_en, "暂无软件分布", "No app breakdown"),
+            &fonts.ui_small,
+            rect_f(apps_r.left, ay, left_w, 20.0),
+            theme.muted,
+        );
     } else {
         for app in dossier.apps.iter().take(6) {
             if ay + 24.0 > apps_r.bottom {
@@ -3543,9 +4116,14 @@ pub fn render_project_dossier_modal(
         }
     }
 
+    let notes_hdr = if is_en {
+        format!("Recent Notes ({})", dossier.recent_notes.len())
+    } else {
+        format!("历史备注 ({})", dossier.recent_notes.len())
+    };
     draw_text(
         rt,
-        &format!("历史备注 ({})", dossier.recent_notes.len()),
+        &notes_hdr,
         &fonts.ui_reg_semi,
         rect_f(notes_r.left, notes_r.top, right_w, 18.0),
         theme.text,
@@ -3553,7 +4131,17 @@ pub fn render_project_dossier_modal(
     let notes_vp = rect_f(notes_r.left, notes_r.top + 24.0, right_w, (body_h - 24.0).max(40.0));
     if dossier.recent_notes.is_empty() {
         draw_inset_well(rt, notes_vp, 7.0, theme);
-        draw_text(rt, "暂无时段备注 · 可在时间轴点选片段添加", &fonts.ui_micro_center, notes_vp, theme.muted);
+        draw_text(
+            rt,
+            tr(
+                is_en,
+                "暂无时段备注 · 可在时间轴点选片段添加",
+                "No segment notes yet · click a timeline block to add one",
+            ),
+            &fonts.ui_micro_center,
+            notes_vp,
+            theme.muted,
+        );
     } else {
         let item_h = 38.0;
         let content_h = dossier.recent_notes.len() as f32 * item_h;
@@ -3597,6 +4185,7 @@ fn draw_projects_card(
     projects: &[ProjectBreakdown],
     rules: &RulesConfig,
     redactor: &mut Redactor,
+    is_en: bool,
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) -> Option<RowTooltip> {
@@ -3607,18 +4196,19 @@ fn draw_projects_card(
 
     draw_text(
         rt,
-        "项目",
+        tr(is_en, "项目", "Projects"),
         &fonts.ui_section,
-        rect_f(r.left + 18.0, r.top + 10.0, 74.0, 20.0),
+        rect_f(r.left + 18.0, r.top + 10.0, 96.0, 20.0),
         theme.text,
     );
 
-    // Quiet borderless text sort toggle (`时长  深度`)
-    let s1_r = rect_f(r.right - 16.0 - 68.0, r.top + 10.0, 32.0, 20.0);
-    let s2_r = rect_f(r.right - 16.0 - 32.0, r.top + 10.0, 32.0, 20.0);
+    // Quiet borderless text sort toggle (`时长  深度` / `Time  Deep`)
+    let s_w = if is_en { 38.0 } else { 32.0 };
+    let s2_r = rect_f(r.right - 16.0 - s_w, r.top + 10.0, s_w, 20.0);
+    let s1_r = rect_f(s2_r.left - 4.0 - s_w, r.top + 10.0, s_w, 20.0);
     for (sr, lbl, active, val) in [
-        (s1_r, "时长", !ui.project_sort_deep, false),
-        (s2_r, "深度", ui.project_sort_deep, true),
+        (s1_r, tr(is_en, "时长", "Time"), !ui.project_sort_deep, false),
+        (s2_r, tr(is_en, "深度", "Deep"), ui.project_sort_deep, true),
     ] {
         let hov = ui.is_hovered(&sr);
         draw_text(
@@ -3648,7 +4238,7 @@ fn draw_projects_card(
     if projects.is_empty() {
         draw_text(
             rt,
-            "暂无项目投入记录",
+            tr(is_en, "暂无项目投入记录", "No project activity recorded"),
             &fonts.ui_small_center,
             vp,
             theme.muted,
@@ -3727,7 +4317,7 @@ fn draw_projects_card(
 
         let pct_w = 30.0;
         let dur_w = 50.0;
-        let dossier_w = 34.0;
+        let dossier_w = if is_en { 46.0 } else { 34.0 };
         let right_edge = rr.right - 8.0;
         let dossier_r = rect_f(right_edge - dossier_w, rr.top + 5.0, dossier_w, 18.0);
         let dossier_hov = mouse_in_vp && ui.is_hovered(&dossier_r);
@@ -3741,7 +4331,7 @@ fn draw_projects_card(
         }
         draw_text(
             rt,
-            "档案",
+            tr(is_en, "档案", "Dossier"),
             &fonts.ui_micro_center,
             dossier_r,
             if dossier_hov {
@@ -3825,18 +4415,32 @@ fn draw_projects_card(
             let mut lines = vec![
                 TooltipLine::title(disp_name.clone()),
                 TooltipLine::mono(
-                    format!(
-                        "总计 {} ({}%) · 深度 {} · {} 次切换",
-                        dur_str,
-                        proj.share_pct,
-                        fmt_duration(proj.deep_secs),
-                        proj.switches
-                    ),
+                    if is_en {
+                        format!(
+                            "Total {} ({}%) · Deep {} · {} switches",
+                            dur_str,
+                            proj.share_pct,
+                            fmt_duration(proj.deep_secs),
+                            proj.switches
+                        )
+                    } else {
+                        format!(
+                            "总计 {} ({}%) · 深度 {} · {} 次切换",
+                            dur_str,
+                            proj.share_pct,
+                            fmt_duration(proj.deep_secs),
+                            proj.switches
+                        )
+                    },
                     Some(theme.accent),
                 ),
             ];
             if !scrubbed.is_empty() {
-                lines.push(TooltipLine::muted(format!("来源：{}", scrubbed.join(" · "))));
+                lines.push(TooltipLine::muted(if is_en {
+                    format!("Sources: {}", scrubbed.join(" · "))
+                } else {
+                    format!("来源：{}", scrubbed.join(" · "))
+                }));
             }
             let (mx, my) = ui.mouse_dip.unwrap_or((rr.left + 120.0, rr.top + 20.0));
             hover_tip = Some(RowTooltip {
@@ -3900,24 +4504,28 @@ fn draw_apps_card(
     draw_card(rt, r, 12.0, theme);
     TODAY_APP_PILL_RECTS.with(|m| m.borrow_mut().clear());
 
+    let is_en = snapshot.config.language.is_en();
     let cw = r.right - r.left;
     let header_h = 36.0;
 
+    let hdr_w = if is_en { 96.0 } else { 56.0 };
     draw_text(
         rt,
-        "应用",
+        tr(is_en, "应用", "Apps & Sites"),
         &fonts.ui_section,
-        rect_f(r.left + 18.0, r.top + 10.0, 56.0, 20.0),
+        rect_f(r.left + 18.0, r.top + 10.0, hdr_w, 20.0),
         theme.text,
     );
 
-    // Quiet borderless text sort toggle (`时长  打断`)
-    let sort_left = r.right - 16.0 - 68.0;
-    let s1_r = rect_f(sort_left, r.top + 10.0, 32.0, 20.0);
-    let s2_r = rect_f(r.right - 16.0 - 32.0, r.top + 10.0, 32.0, 20.0);
+    // Quiet borderless text sort toggle (`时长  打断` / `Time  Interrupts`)
+    let s1_w = if is_en { 36.0 } else { 32.0 };
+    let s2_w = if is_en { 62.0 } else { 32.0 };
+    let s2_r = rect_f(r.right - 16.0 - s2_w, r.top + 10.0, s2_w, 20.0);
+    let sort_left = s2_r.left - 4.0 - s1_w;
+    let s1_r = rect_f(sort_left, r.top + 10.0, s1_w, 20.0);
     for (sr, lbl, active, val) in [
-        (s1_r, "时长", !ui.app_sort_interrupts, false),
-        (s2_r, "打断", ui.app_sort_interrupts, true),
+        (s1_r, tr(is_en, "时长", "Time"), !ui.app_sort_interrupts, false),
+        (s2_r, tr(is_en, "打断", "Interrupts"), ui.app_sort_interrupts, true),
     ] {
         let hov = ui.is_hovered(&sr);
         draw_text(
@@ -3938,7 +4546,7 @@ fn draw_apps_card(
 
     // Active Filter Pill ONLY when a filter is active (zero inert header clutter!)
     let custom_filter_id = current_custom_cat_filter();
-    let filter_x = r.left + 64.0;
+    let filter_x = r.left + if is_en { 112.0 } else { 64.0 };
     let filter_max_w = (sort_left - filter_x - 8.0).max(0.0);
     if let Some(sel_p) = ui.selected_project.as_deref() {
         let lbl = format!("{} ×", redactor.project(sel_p));
@@ -3959,7 +4567,7 @@ fn draw_apps_card(
         }
     } else if let Some(ref cid) = custom_filter_id {
         let def = resolve_category(rules, Category::from_id(cid), Some(cid));
-        let lbl = format!("{} ×", def.short_name);
+        let lbl = format!("{} ×", def.display_short_name(is_en));
         let pw = (factories.measure_text_width(&lbl, &fonts.ui_micro) + 16.0)
             .clamp(56.0, filter_max_w.max(56.0));
         if filter_max_w >= 56.0 {
@@ -3978,7 +4586,7 @@ fn draw_apps_card(
         }
     } else if let Some(cat) = ui.timeline_cat_filter {
         let def = resolve_category(rules, cat, None);
-        let lbl = format!("{} ×", def.short_name);
+        let lbl = format!("{} ×", def.display_short_name(is_en));
         let pw = (factories.measure_text_width(&lbl, &fonts.ui_micro) + 16.0)
             .clamp(56.0, filter_max_w.max(56.0));
         if filter_max_w >= 56.0 {
@@ -4005,12 +4613,17 @@ fn draw_apps_card(
         fill_round_rect(rt, tip_r, 6.0, theme.accent_soft);
         draw_text(
             rt,
-            "检测到浏览器未拆分站点 · 开启仅读主机名",
+            tr(
+                is_en,
+                "检测到浏览器未拆分站点 · 开启仅读主机名",
+                "Unsplit browser detected · Enable hostname-only split",
+            ),
             &fonts.ui_micro,
-            rect_f(tip_r.left + 10.0, tip_r.top, cw - 110.0, 26.0),
+            rect_f(tip_r.left + 10.0, tip_r.top, cw - 116.0, 26.0),
             theme.sub,
         );
-        let en_r = rect_f(tip_r.right - 66.0, tip_r.top + 3.0, 40.0, 20.0);
+        let en_w = if is_en { 46.0 } else { 40.0 };
+        let en_r = rect_f(tip_r.right - 26.0 - en_w, tip_r.top + 3.0, en_w, 20.0);
         let en_hov = ui.is_hovered(&en_r);
         fill_round_rect(
             rt,
@@ -4024,7 +4637,7 @@ fn draw_apps_card(
         );
         draw_text(
             rt,
-            "开启",
+            tr(is_en, "开启", "Enable"),
             &fonts.ui_micro_center,
             en_r,
             if en_hov { theme.surface } else { theme.accent },
@@ -4099,9 +4712,9 @@ fn draw_apps_card(
                 || ui.timeline_cat_filter.is_some()
                 || custom_filter_id.is_some()
             {
-                "当前筛选条件下无应用记录"
+                tr(is_en, "当前筛选条件下无应用记录", "No apps match the current filter")
             } else {
-                "暂无应用活动记录"
+                tr(is_en, "暂无应用活动记录", "No app activity recorded")
             },
             &fonts.ui_small_center,
             vp,
@@ -4230,9 +4843,9 @@ fn draw_apps_card(
         let mut pill_r_opt: Option<D2D_RECT_F> = None;
         let mut pill_hov = false;
         if is_hov || is_picker_target || is_selected {
-            let pill_lbl = format!("{} ▾", cat_def.short_name);
+            let pill_lbl = format!("{} ▾", cat_def.display_short_name(is_en));
             let pill_w = (factories.measure_text_width(&pill_lbl, &fonts.ui_micro) + 14.0)
-                .clamp(46.0, if row_w < 410.0 { 62.0 } else { 74.0 });
+                .clamp(46.0, if row_w < 410.0 { 66.0 } else { 78.0 });
             let pill_x = dur_x - pill_w - 8.0;
             let pill_r = rect_f(pill_x, rr.top + 5.0, pill_w, 18.0);
             pill_hov = mouse_in_vp && ui.is_hovered(&pill_r);
@@ -4307,10 +4920,18 @@ fn draw_apps_card(
             let detail = if let Some(day) = day_for_drilldown {
                 let (cnt, spans) = summarize_app_spans(day, &app.app_exe, app.domain.as_deref(), project, 3);
                 if !spans.is_empty() {
-                    format!("{cnt} 段 · {spans}")
+                    if is_en {
+                        format!("{cnt} spans · {spans}")
+                    } else {
+                        format!("{cnt} 段 · {spans}")
+                    }
+                } else if is_en {
+                    format!("{} · {} switches", cat_def.display_name(is_en), app.usage(project).1)
                 } else {
                     format!("{} · {} 次切入", cat_def.name, app.usage(project).1)
                 }
+            } else if is_en {
+                format!("{} · {} switches", cat_def.display_name(is_en), app.usage(project).1)
             } else {
                 format!("{} · {} 次切入", cat_def.name, app.usage(project).1)
             };
@@ -4332,12 +4953,21 @@ fn draw_apps_card(
             {
                 lines.push(TooltipLine::mono(app.top_hint.clone(), Some(theme.text)));
             }
-            lines.push(TooltipLine::muted(format!(
-                "{} · {} · {} 次切入",
-                cat_def.name,
-                fmt_duration(app.usage(project).0),
-                app.usage(project).1
-            )));
+            lines.push(TooltipLine::muted(if is_en {
+                format!(
+                    "{} · {} · {} switches",
+                    cat_def.display_name(is_en),
+                    fmt_duration(app.usage(project).0),
+                    app.usage(project).1
+                )
+            } else {
+                format!(
+                    "{} · {} · {} 次切入",
+                    cat_def.name,
+                    fmt_duration(app.usage(project).0),
+                    app.usage(project).1
+                )
+            }));
             let (mx, my) = ui.mouse_dip.unwrap_or((rr.left + 120.0, rr.top + 16.0));
             hover_tip = Some(RowTooltip {
                 anchor_x: mx,
@@ -4650,8 +5280,16 @@ pub fn handle_click_with_privacy(
             PanelAction::None
         }
         HitId::TodayPopoverSegmentProject => {
+            let is_en = snapshot.config.language.is_en();
             if privacy_mode {
-                return PanelAction::ShowToast("隐私模式下不可修改归属项目，请先按 P 关闭脱敏".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "隐私模式下不可修改归属项目，请先按 P 关闭脱敏",
+                        "Disable Redact Mode (P) before changing segment project",
+                    )
+                    .into(),
+                );
             }
             if let Some(idx) = ui.pinned_timeline_idx {
                 if let Some(blk) = snapshot.day.timeline.get(idx) {
@@ -4679,8 +5317,16 @@ pub fn handle_click_with_privacy(
             PanelAction::None
         }
         HitId::EditOffline => {
+            let is_en = snapshot.config.language.is_en();
             if privacy_mode {
-                return PanelAction::ShowToast("请先关闭脱敏再编辑离线活动".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "请先关闭脱敏再编辑离线活动",
+                        "Disable Redact Mode (P) before editing offline entries",
+                    )
+                    .into(),
+                );
             }
             if let Some(blk) = ui
                 .pinned_timeline_idx
@@ -4693,13 +5339,21 @@ pub fn handle_click_with_privacy(
             PanelAction::None
         }
         HitId::TodayPopoverSegmentNote => {
+            let is_en = snapshot.config.language.is_en();
             if privacy_mode {
                 ui.seg_note_open = false;
                 ui.seg_note_label.clear();
                 ui.seg_note_text.clear();
                 ui.seg_note_edit_rect = None;
                 ui.seg_note_card_bounds = None;
-                return PanelAction::ShowToast("隐私模式下不可编辑时段备注，请先按 P 关闭脱敏".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "隐私模式下不可编辑时段备注，请先按 P 关闭脱敏",
+                        "Disable Redact Mode (P) before editing segment notes",
+                    )
+                    .into(),
+                );
             }
             if let Some(idx) = ui.pinned_timeline_idx {
                 if let Some(blk) = snapshot.day.timeline.get(idx) {
@@ -4721,6 +5375,7 @@ pub fn handle_click_with_privacy(
             PanelAction::None
         }
         HitId::UndoOffline if !privacy_mode => {
+            let is_en = snapshot.config.language.is_en();
             let Some(blk) = ui.pinned_timeline_idx.and_then(|i| snapshot.day.timeline.get(i))
                 .filter(|b| b.is_manual) else { return PanelAction::None };
             let span = (blk.start_unix, blk.end_unix);
@@ -4729,11 +5384,26 @@ pub fn handle_click_with_privacy(
                 PanelAction::UndoOffline { start: span.0, end: span.1 }
             } else {
                 ui.pending_offline_undo = Some(span);
-                PanelAction::ShowToast("再次点击确认撤销本段补录，恢复原时段".into())
+                PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "再次点击确认撤销本段补录，恢复原时段",
+                        "Click Undo again to remove this offline entry",
+                    )
+                    .into(),
+                )
             }
         }
         HitId::ToggleOfflineLog | HitId::AfkReturnLog | HitId::OfflineLogSave if privacy_mode => {
-            PanelAction::ShowToast("请先关闭脱敏再补录".into())
+            let is_en = snapshot.config.language.is_en();
+            PanelAction::ShowToast(
+                tr(
+                    is_en,
+                    "请先关闭脱敏再补录",
+                    "Disable Redact Mode (P) before logging offline activity",
+                )
+                .into(),
+            )
         }
         HitId::ToggleOfflineLog => {
             open_offline_log_sheet(snapshot, ui, None);
@@ -4749,8 +5419,14 @@ pub fn handle_click_with_privacy(
             PanelAction::Redraw
         }
         HitId::OfflineLogPreset(idx) => {
+            let is_en = snapshot.config.language.is_en();
             if let Some((lbl, cat, cid)) = OFFLINE_PRESETS.get(*idx as usize) {
-                ui.offline_log_title = (*lbl).to_string();
+                let preset_lbl = if is_en {
+                    OFFLINE_PRESETS_EN.get(*idx as usize).copied().unwrap_or(*lbl)
+                } else {
+                    *lbl
+                };
+                ui.offline_log_title = preset_lbl.to_string();
                 ui.offline_log_cat = *cat;
                 ui.offline_log_cat_id = Some((*cid).to_string());
             }
@@ -4805,8 +5481,16 @@ pub fn handle_click_with_privacy(
             PanelAction::Redraw
         }
         HitId::OfflineLogCycleProject => {
+            let is_en = snapshot.config.language.is_en();
             if privacy_mode {
-                return PanelAction::ShowToast("请先关闭脱敏再关联项目".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "请先关闭脱敏再关联项目",
+                        "Disable Redact Mode (P) before linking a project",
+                    )
+                    .into(),
+                );
             }
             let anchor = OFFLINE_PROJ_ANCHOR
                 .with(|a| *a.borrow())
@@ -4833,6 +5517,7 @@ pub fn handle_click_with_privacy(
             PanelAction::Redraw
         }
         HitId::OfflineLogSave => {
+            let is_en = snapshot.config.language.is_en();
             let Ok(d) = NaiveDate::parse_from_str(&snapshot.date, "%Y-%m-%d") else {
                 ui.offline_log_open = false;
                 ui.offline_log_edit_orig = None;
@@ -4842,18 +5527,27 @@ pub fn handle_click_with_privacy(
             let start_unix = d0 + ui.offline_log_start_sod as i64;
             let end_unix = d0 + ui.offline_log_end_sod as i64;
             if end_unix <= start_unix {
-                return PanelAction::ShowToast("结束时间必须晚于开始时间".into());
+                return PanelAction::ShowToast(
+                    tr(is_en, "结束时间必须晚于开始时间", "End time must be after start time").into(),
+                );
             }
             let span = (ui.offline_log_start_sod as i64, ui.offline_log_end_sod as i64);
             if overlaps_recording(snapshot, ui) && ui.pending_overlap != Some(span) {
                 ui.pending_overlap = Some(span);
-                return PanelAction::ShowToast("与已有活动重叠，请再次确认覆盖".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "与已有活动重叠，请再次确认覆盖",
+                        "Overlaps recorded activity — click Overwrite to confirm",
+                    )
+                    .into(),
+                );
             }
             ui.pending_overlap = None;
             let title = {
                 let t = ui.offline_log_title.trim();
                 if t.is_empty() {
-                    "离线活动".to_string()
+                    tr(is_en, "离线活动", "Offline Activity").to_string()
                 } else {
                     t.to_string()
                 }
@@ -5548,5 +6242,200 @@ mod tests {
         render_shot(&factories, &fonts, &mut v, &snap, 880.0, 580.0, 96.0, "w2-dossier-min.png");
         v.privacy_mode = true;
         render_shot(&factories, &fonts, &mut v, &snap, 1040.0, 680.0, 144.0, "w2-dossier-priv.png");
+    }
+
+    #[test]
+    fn english_language_mode_renders_all_tabs_popover_modals_and_share_exports_cleanly() {
+        use crate::panel::popover::{POPOVER_H_DIP, POPOVER_W_DIP};
+        use crate::widgets::{ProjectsRightMode, SettingsCardMode};
+        use daydial_core::demo::{build_demo_project_dossier_with_rules, build_demo_range_summary};
+        use daydial_core::model::{
+            DaemonRuntimeState, FocusTimerPhase, LanguageMode, PeriodScope, PurgePreview,
+            ReportScope, ReportVerbosity, SearchHit,
+        };
+        use daydial_core::privacy::Redactor;
+        use daydial_core::report::generate_snapshot_report;
+
+        let factories = D2DFactories::new().expect("d2d init");
+        let fonts = Fonts::new(&factories).expect("fonts init");
+        let anchor = default_demo_date();
+        let mut snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        snap.config.language = LanguageMode::En;
+        snap.period_custom = Some(build_demo_range_summary(
+            anchor - chrono::Duration::days(13),
+            anchor,
+            &snap.rules,
+        ));
+        snap.daemon_runtime = Some(DaemonRuntimeState {
+            timer_phase: FocusTimerPhase::Focusing,
+            timer_remaining_secs: 900,
+            timer_total_secs: 1500,
+            timer_distractions: 1,
+            updated_at: chrono::Local::now().timestamp(),
+            ..DaemonRuntimeState::default()
+        });
+
+        // 1. All 4 Dashboard tabs across Light/Dark + Normal/Privacy + Default/Min dimensions
+        for theme in [ThemeMode::Paper, ThemeMode::Obsidian] {
+            for privacy in [false, true] {
+                for tab in DashboardTab::ALL {
+                    let mut v = PanelView::new(tab, theme, privacy);
+                    v.is_en = true;
+                    render_shot(
+                        &factories,
+                        &fonts,
+                        &mut v,
+                        &snap,
+                        1040.0,
+                        680.0,
+                        144.0,
+                        "en-tab-default.png",
+                    );
+                    render_shot(
+                        &factories,
+                        &fonts,
+                        &mut v,
+                        &snap,
+                        840.0,
+                        540.0,
+                        96.0,
+                        "en-tab-min.png",
+                    );
+                }
+            }
+        }
+
+        // 2. Period scopes (Week, Month, Custom) + Today modals (Scrubber, Offline, Note, Focus, Dossier) + Search
+        let mut v_today = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+        v_today.is_en = true;
+        for scope in [PeriodScope::Week, PeriodScope::Month, PeriodScope::Custom] {
+            v_today.ui.period_scope = scope;
+            render_shot(&factories, &fonts, &mut v_today, &snap, 1040.0, 680.0, 144.0, "en-period.png");
+        }
+        v_today.ui.period_scope = PeriodScope::Day;
+        v_today.ui.pinned_timeline_idx = Some(0);
+        v_today.ui.focus_popover_open = true;
+        render_shot(&factories, &fonts, &mut v_today, &snap, 1040.0, 680.0, 144.0, "en-focus-pop.png");
+        v_today.ui.focus_popover_open = false;
+
+        super::open_offline_log_sheet(&snap, &mut v_today.ui, None);
+        render_shot(&factories, &fonts, &mut v_today, &snap, 1040.0, 680.0, 144.0, "en-offline.png");
+        v_today.ui.offline_log_open = false;
+
+        v_today.ui.seg_note_open = true;
+        v_today.ui.seg_note_label = "10:00–11:15 · VS Code · daydial-rs".into();
+        render_shot(&factories, &fonts, &mut v_today, &snap, 1040.0, 680.0, 144.0, "en-note.png");
+        v_today.ui.seg_note_open = false;
+
+        v_today.ui.dossier_open = true;
+        v_today.ui.dossier_project = "daydial-rs".into();
+        v_today.ui.dossier_data = Some(build_demo_project_dossier_with_rules(
+            "daydial-rs",
+            anchor,
+            30,
+            &snap.rules,
+        ));
+        render_shot(&factories, &fonts, &mut v_today, &snap, 1040.0, 680.0, 144.0, "en-dossier.png");
+        v_today.ui.dossier_open = false;
+
+        v_today.ui.search_open = true;
+        v_today.ui.search_query = "daydial".into();
+        v_today.ui.search_hits.push(SearchHit {
+            date: snap.date.clone(),
+            start_unix: 100,
+            end_unix: 1900,
+            duration_secs: 1800,
+            app: "Code.exe".into(),
+            display_name: "VS Code".into(),
+            domain: None,
+            project: Some("daydial-rs".into()),
+            title: "panel/today.rs - daydial-rs".into(),
+            note: Some("Bilingual UI polish".into()),
+            is_manual: false,
+        });
+        render_shot(&factories, &fonts, &mut v_today, &snap, 1040.0, 680.0, 144.0, "en-search.png");
+
+        // 3. Preferences Advanced Studio modes + Project Editor + Purge modal in English
+        let mut v_pref = PanelView::new(DashboardTab::Projects, ThemeMode::Obsidian, false);
+        v_pref.is_en = true;
+        v_pref.ui.settings_advanced_open = true;
+        for (right_mode, card_mode) in [
+            (ProjectsRightMode::Rules, SettingsCardMode::Collector),
+            (ProjectsRightMode::Categories, SettingsCardMode::Capsule),
+        ] {
+            v_pref.ui.projects_right_mode = right_mode;
+            v_pref.ui.settings_card_mode = card_mode;
+            render_shot(&factories, &fonts, &mut v_pref, &snap, 1040.0, 680.0, 144.0, "en-adv.png");
+        }
+        v_pref.ui.proj_editor_open = true;
+        render_shot(&factories, &fonts, &mut v_pref, &snap, 1040.0, 680.0, 144.0, "en-proj-ed.png");
+        v_pref.ui.proj_editor_open = false;
+        v_pref.ui.purge_modal_open = true;
+        v_pref.ui.purge_preview = Some(PurgePreview {
+            files: 3,
+            segments: 24,
+            total_secs: 5400,
+        });
+        render_shot(&factories, &fonts, &mut v_pref, &snap, 1040.0, 680.0, 144.0, "en-purge.png");
+
+        // 4. 416×544 Tray Popover in English (Apps & Projects tabs + Privacy)
+        for privacy in [false, true] {
+            let mut pop = PanelView::new_popover(ThemeMode::Paper, privacy);
+            pop.is_en = true;
+            pop.ui.popover_show_projects = false;
+            render_shot(
+                &factories,
+                &fonts,
+                &mut pop,
+                &snap,
+                POPOVER_W_DIP,
+                POPOVER_H_DIP,
+                144.0,
+                "en-pop-apps.png",
+            );
+            pop.ui.popover_show_projects = true;
+            render_shot(
+                &factories,
+                &fonts,
+                &mut pop,
+                &snap,
+                POPOVER_W_DIP,
+                POPOVER_H_DIP,
+                144.0,
+                "en-pop-projs.png",
+            );
+        }
+
+        // 5. English 3× PNG Focus Card export + English Markdown report generation
+        let card_out = std::env::temp_dir().join(format!("daydial_en_card_{}.png", std::process::id()));
+        PanelView::export_focus_card_png(
+            &factories,
+            &fonts,
+            &snap,
+            ReportScope::Daily,
+            ThemeMode::Obsidian,
+            true,
+            card_out.clone(),
+        )
+        .expect("export English 3x PNG Focus Card");
+        let png_bytes = std::fs::read(&card_out).expect("read exported English PNG");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let _ = std::fs::remove_file(&card_out);
+
+        let mut redactor_en = Redactor::for_export(false, LanguageMode::En, &snap.rules);
+        let md_en = generate_snapshot_report(
+            &snap,
+            ReportScope::Daily,
+            ReportVerbosity::Detailed,
+            &mut redactor_en,
+            LanguageMode::En,
+        );
+        assert!(md_en.contains("Focus Report"));
+        assert!(md_en.contains("Active") && md_en.contains("Deep Focus"));
+        assert!(md_en.contains("### Top Projects"));
+        assert!(
+            !md_en.contains("Q4-架构设计"),
+            "sensitive demo project must remain masked in English Markdown report"
+        );
     }
 }

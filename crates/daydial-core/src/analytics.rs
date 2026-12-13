@@ -3579,7 +3579,7 @@ pub fn build_focus_card_data_in_lang(
     privacy_mode: bool,
     lang: LanguageMode,
 ) -> FocusCardData {
-    let mut raw_card = build_unredacted_focus_card_data(day, rhythm, scope);
+    let mut raw_card = build_unredacted_focus_card_data(day, rhythm, scope, lang);
     if privacy_mode {
         let mut redactor = Redactor::new(true, lang);
         let names: Vec<&str> = day.projects.iter().map(|p| p.name.as_str()).collect();
@@ -3593,6 +3593,7 @@ fn build_unredacted_focus_card_data(
     day: &DaySummary,
     rhythm: &RhythmSummary,
     scope: ReportScope,
+    lang: LanguageMode,
 ) -> FocusCardData {
     let mut default_colors = BTreeMap::new();
     for (id, color) in [
@@ -3608,7 +3609,11 @@ fn build_unredacted_focus_card_data(
 
     match scope {
         ReportScope::Daily => {
-            let date_label = format_date_with_weekday_zh(&day.date);
+            let date_label = if lang.is_en() {
+                format_date_with_weekday_en(&day.date)
+            } else {
+                format_date_with_weekday_zh(&day.date)
+            };
             let deep_pct = deep_ratio_pct(day.deep_focus_secs, day.active_secs);
             let (longest_deep_secs, longest_deep_window) = match &day.longest_deep {
                 Some(b) => (b.focus_secs, format_time_window(b.start_sod, b.end_sod)),
@@ -3647,6 +3652,7 @@ fn build_unredacted_focus_card_data(
                 top_projects,
                 top_project_category_ids,
                 category_colors: default_colors,
+                language: lang,
             }
         }
         ReportScope::Weekly | ReportScope::Custom => {
@@ -3654,7 +3660,7 @@ fn build_unredacted_focus_card_data(
 
             if recent.is_empty() {
                 let mut fallback =
-                    build_unredacted_focus_card_data(day, rhythm, ReportScope::Daily);
+                    build_unredacted_focus_card_data(day, rhythm, ReportScope::Daily, lang);
                 fallback.scope = scope;
                 fallback.is_custom_range = scope == ReportScope::Custom;
                 fallback
@@ -3760,6 +3766,7 @@ fn build_unredacted_focus_card_data(
                     top_projects,
                     top_project_category_ids,
                     category_colors: default_colors,
+                    language: lang,
                 }
             }
         }
@@ -3855,7 +3862,7 @@ pub fn build_focus_card_data_with_rules_in_lang(
     privacy_mode: bool,
     lang: LanguageMode,
 ) -> FocusCardData {
-    let mut card = build_unredacted_focus_card_data(day, rhythm, scope);
+    let mut card = build_unredacted_focus_card_data(day, rhythm, scope, lang);
     apply_card_category_colors(&mut card, rules);
     let mut redactor = Redactor::for_export(privacy_mode, lang, rules);
     if redactor.has_active_redaction() {
@@ -3887,6 +3894,23 @@ pub fn format_date_with_weekday_zh(date_str: &str) -> String {
             chrono::Weekday::Fri => "周五",
             chrono::Weekday::Sat => "周六",
             chrono::Weekday::Sun => "周日",
+        };
+        format!("{date_str} · {wk}")
+    } else {
+        date_str.to_string()
+    }
+}
+
+pub fn format_date_with_weekday_en(date_str: &str) -> String {
+    if let Ok(d) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+        let wk = match d.weekday() {
+            chrono::Weekday::Mon => "Mon",
+            chrono::Weekday::Tue => "Tue",
+            chrono::Weekday::Wed => "Wed",
+            chrono::Weekday::Thu => "Thu",
+            chrono::Weekday::Fri => "Fri",
+            chrono::Weekday::Sat => "Sat",
+            chrono::Weekday::Sun => "Sun",
         };
         format!("{date_str} · {wk}")
     } else {

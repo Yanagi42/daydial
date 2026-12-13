@@ -17,7 +17,7 @@ use crate::panel::PanelAction;
 use crate::theme::{ColorF, Theme};
 use crate::widgets::{
     draw_h_divider, draw_inset_well, draw_pill_badge, draw_scrollbar, draw_search_icon,
-    fmt_duration, HitId, HitRegistry, PanelUiState,
+    fmt_duration, tr, HitId, HitRegistry, PanelUiState,
 };
 
 fn fmt_unix_hhmm(unix: i64) -> String {
@@ -45,6 +45,7 @@ pub fn render(
     width_dip: f32,
     height_dip: f32,
     privacy_mode: bool,
+    is_en: bool,
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
@@ -121,7 +122,11 @@ pub fn render(
     if ui.search_query.is_empty() {
         draw_text(
             rt,
-            "搜索历史应用、标题、项目、域名或备注…",
+            tr(
+                is_en,
+                "搜索历史应用、标题、项目、域名或备注…",
+                "Search apps, titles, projects, domains, or notes…",
+            ),
             &fonts.ui_small,
             edit_r,
             theme.muted,
@@ -133,7 +138,11 @@ pub fn render(
     // --- Row 2: Scope Chips (`30天` | `90天` | `全部`) + Hit Summary ---
     let scope_y = card.top + 52.0;
     let mut sx = card.left + pad;
-    for (days, label) in [(30u32, "近 30 天"), (90, "近 90 天"), (0, "全部历史")] {
+    for (days, label) in [
+        (30u32, tr(is_en, "近 30 天", "Last 30d")),
+        (90, tr(is_en, "近 90 天", "Last 90d")),
+        (0, tr(is_en, "全部历史", "All History")),
+    ] {
         let cw = (factories.measure_text_width(label, &fonts.ui_micro) + 16.0).max(52.0);
         let sr = rect_f(sx, scope_y, cw, 22.0);
         let act = ui.search_days == days;
@@ -174,12 +183,19 @@ pub fn render(
         .fold(0u32, |acc, h| acc.saturating_add(h.duration_secs));
     let status_txt = if ui.search_query.trim().is_empty() {
         if privacy_mode {
-            "脱敏模式 · 结果已匿名".to_string()
+            tr(is_en, "脱敏模式 · 结果已匿名", "Redacted · aliases only").to_string()
         } else {
-            "输入关键词 · 点击结果跳转日期".to_string()
+            tr(
+                is_en,
+                "输入关键词 · 点击结果跳转日期",
+                "Type to search · click row to jump",
+            )
+            .to_string()
         }
     } else if total_hits == 0 {
-        "0 条匹配".to_string()
+        tr(is_en, "0 条匹配", "0 matches").to_string()
+    } else if is_en {
+        format!("{total_hits} hits · {}", fmt_duration(total_secs))
     } else {
         format!("共 {total_hits} 条 · 合计 {}", fmt_duration(total_secs))
     };
@@ -207,14 +223,22 @@ pub fn render(
     if ui.search_query.trim().is_empty() {
         draw_text(
             rt,
-            "跨天检索本地历史活动 · 支持应用名、窗口标题、项目、域名与手动备注",
+            tr(
+                is_en,
+                "跨天检索本地历史活动 · 支持应用名、窗口标题、项目、域名与手动备注",
+                "Search local history across days by app, window title, project, domain, or note",
+            ),
             &fonts.ui_small_center,
             rect_f(vp.left + 16.0, vp.top + view_h * 0.36, vp.right - vp.left - 32.0, 22.0),
             theme.muted,
         );
         draw_text(
             rt,
-            "Esc 关闭 · 点击任意条目立即跳转至该日时间轴",
+            tr(
+                is_en,
+                "Esc 关闭 · 点击任意条目立即跳转至该日时间轴",
+                "Esc to close · Click any result to jump straight to that day's timeline",
+            ),
             &fonts.ui_micro_center,
             rect_f(vp.left + 16.0, vp.top + view_h * 0.36 + 24.0, vp.right - vp.left - 32.0, 18.0),
             theme.muted.with_alpha(0.75),
@@ -225,14 +249,18 @@ pub fn render(
     if ui.search_hits.is_empty() {
         draw_text(
             rt,
-            "未找到匹配记录",
+            tr(is_en, "未找到匹配记录", "No matching activity found"),
             &fonts.ui_reg_center,
             rect_f(vp.left + 16.0, vp.top + view_h * 0.36, vp.right - vp.left - 32.0, 22.0),
             theme.sub,
         );
         draw_text(
             rt,
-            "可尝试更短的关键词，或点击上方「全部历史」扩大范围",
+            tr(
+                is_en,
+                "可尝试更短的关键词，或点击上方「全部历史」扩大范围",
+                "Try a shorter keyword or click \"All History\" above to widen the range",
+            ),
             &fonts.ui_micro_center,
             rect_f(vp.left + 16.0, vp.top + view_h * 0.36 + 24.0, vp.right - vp.left - 32.0, 18.0),
             theme.muted,
@@ -287,18 +315,19 @@ pub fn render(
 
         let mut tx = rr.left + 10.0 + dt_w + 6.0;
         let max_tx = dur_r.left - 8.0;
-        if hit.is_manual && tx + 38.0 < max_tx {
-            let mr = rect_f(tx, rr.top + 7.0, 32.0, 16.0);
+        let off_w = if is_en { 46.0 } else { 32.0 };
+        if hit.is_manual && tx + off_w + 6.0 < max_tx {
+            let mr = rect_f(tx, rr.top + 7.0, off_w, 16.0);
             draw_pill_badge(
                 rt,
                 fonts,
                 mr,
-                "离线",
+                tr(is_en, "离线", "Offline"),
                 theme.amber_soft,
                 theme.amber_text,
                 Some(theme.amber.with_alpha(0.45)),
             );
-            tx += 38.0;
+            tx += off_w + 6.0;
         }
         if let Some(proj) = hit.project.as_deref().filter(|p| !p.trim().is_empty()) {
             let pw = (factories.measure_text_width(proj, &fonts.ui_micro) + 12.0).clamp(36.0, 110.0);
@@ -327,9 +356,12 @@ pub fn render(
         }
 
         // Line 2: Window title + optional manual note
+        let note_pfx = tr(is_en, "备注", "Note");
         let line2 = match hit.note.as_deref().filter(|n| !n.trim().is_empty()) {
-            Some(note) if !hit.title.trim().is_empty() => format!("{}  ·  备注: {}", hit.title, note),
-            Some(note) => format!("备注: {note}"),
+            Some(note) if !hit.title.trim().is_empty() => {
+                format!("{}  ·  {note_pfx}: {}", hit.title, note)
+            }
+            Some(note) => format!("{note_pfx}: {note}"),
             None => hit.title.clone(),
         };
         draw_text(

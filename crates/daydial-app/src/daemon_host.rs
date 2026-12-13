@@ -26,7 +26,7 @@ use daydial_ui::capsule::{
 use daydial_ui::platform::{
     clamp_pos_to_monitor_work, compact_heap_and_trim_working_set, compute_dock_pos,
     compute_top_peek_pos, copy_text_to_clipboard, dpi_for_point, enable_dpi_awareness,
-    get_monitors, is_autostart_enabled, is_packaged_msix, is_pill_top_docked,
+    get_monitors, is_autostart_enabled, is_os_ui_english, is_packaged_msix, is_pill_top_docked,
     monitor_index_and_desc_for_point, monitor_index_and_desc_for_point_in_list,
     monitor_work_center, open_external_url, open_folder_in_explorer,
     reclamp_capsule_to_monitor_with_index, register_global_hotkey, register_taskbar_created_msg,
@@ -261,6 +261,15 @@ fn write_duration_into(buf: &mut String, secs: u32) {
     }
 }
 
+#[inline]
+const fn tr(is_en: bool, zh: &'static str, en: &'static str) -> &'static str {
+    if is_en {
+        en
+    } else {
+        zh
+    }
+}
+
 fn format_tray_tip_into(
     buf: &mut String,
     capsule: &LiveCapsuleState,
@@ -268,37 +277,52 @@ fn format_tray_tip_into(
     privacy_mode: bool,
     now: Instant,
 ) {
+    let is_en = capsule.language.is_en();
     buf.clear();
     buf.push_str("DayDial · ");
     match focus_timer.phase {
         FocusTimerPhase::Focusing => {
             let rem = focus_timer.remaining_secs(now);
-            let _ = write!(buf, "专注剩余 {:02}:{:02}", rem / 60, rem % 60);
+            if is_en {
+                let _ = write!(buf, "Focus {:02}:{:02} left", rem / 60, rem % 60);
+            } else {
+                let _ = write!(buf, "专注剩余 {:02}:{:02}", rem / 60, rem % 60);
+            }
         }
         FocusTimerPhase::Paused => {
             let rem = focus_timer.remaining_secs(now);
-            let _ = write!(buf, "专注已暂停 {:02}:{:02}", rem / 60, rem % 60);
+            if is_en {
+                let _ = write!(buf, "Focus paused {:02}:{:02}", rem / 60, rem % 60);
+            } else {
+                let _ = write!(buf, "专注已暂停 {:02}:{:02}", rem / 60, rem % 60);
+            }
         }
-        FocusTimerPhase::FocusDone => buf.push_str("本轮专注已达成"),
+        FocusTimerPhase::FocusDone => {
+            buf.push_str(tr(is_en, "本轮专注已达成", "Focus sprint complete"));
+        }
         FocusTimerPhase::Breaking => {
             let rem = focus_timer.remaining_secs(now);
-            let _ = write!(buf, "休息剩余 {:02}:{:02}", rem / 60, rem % 60);
+            if is_en {
+                let _ = write!(buf, "Break {:02}:{:02} left", rem / 60, rem % 60);
+            } else {
+                let _ = write!(buf, "休息剩余 {:02}:{:02}", rem / 60, rem % 60);
+            }
         }
         FocusTimerPhase::Idle => {
             if privacy_mode {
-                buf.push_str("隐私脱敏已开启");
+                buf.push_str(tr(is_en, "隐私脱敏已开启", "Redaction active"));
             } else if capsule.tracking_paused {
-                buf.push_str("已暂停记录");
+                buf.push_str(tr(is_en, "已暂停记录", "Tracking paused"));
             } else if capsule.label.is_empty() {
-                buf.push_str("后台记录中");
+                buf.push_str(tr(is_en, "后台记录中", "Tracking in background"));
             } else {
                 buf.push_str(&capsule.label);
             }
         }
     }
-    buf.push_str(" · 今日 ");
+    buf.push_str(tr(is_en, " · 今日 ", " · Today "));
     write_duration_into(buf, capsule.today_active_secs);
-    buf.push_str(" (深度 ");
+    buf.push_str(tr(is_en, " (深度 ", " (Deep "));
     write_duration_into(buf, capsule.today_deep_secs);
     buf.push(')');
 }
@@ -1257,6 +1281,7 @@ fn show_context_menu_outside_borrow() {
             ContextMenuState {
                 theme_mode: d.config.theme,
                 privacy_mode: d.config.privacy_mode,
+                language: d.config.language,
                 autostart: if d.demo {
                     d.config.autostart
                 } else {
@@ -1298,6 +1323,7 @@ impl DaemonState {
             demo: self.demo,
             theme: Some(self.config.theme),
             privacy: Some(self.config.privacy_mode),
+            lang: if self.demo { Some(self.config.language) } else { None },
             portable: self.portable,
             data_dir: Some(self.store.dir().root.clone()),
             allow_multiple: self.allow_multiple,
@@ -1325,6 +1351,7 @@ impl DaemonState {
     fn rendered_capsule(&self, now: Instant) -> LiveCapsuleState {
         let mut st = self.capsule.clone();
         st.privacy_mode = self.config.privacy_mode;
+        st.language = self.config.language;
         if st.today_deep_goal_secs == 0 {
             st.today_deep_goal_secs = self.config.collector.daily_deep_goal_secs;
         }
@@ -1930,6 +1957,8 @@ impl DaemonState {
             TrayIconKind::Active
         };
         let desired_icon = self.ensure_icon(desired_kind);
+        self.capsule.language = self.config.language;
+        let is_en = self.config.language.is_en();
         format_tray_tip_into(
             &mut self.tray_tip_scratch,
             &self.capsule,
@@ -1939,10 +1968,18 @@ impl DaemonState {
         );
         if recording_failed {
             self.tray_tip_scratch.clear();
-            self.tray_tip_scratch.push_str("DayDial · 采集或写入异常，记录可能不完整。请检查数据目录并重启。");
+            self.tray_tip_scratch.push_str(tr(
+                is_en,
+                "DayDial · 采集或写入异常，记录可能不完整。请检查数据目录并重启。",
+                "DayDial · Recording/write error. Check data folder permissions and restart.",
+            ));
         } else if self.config_save_failed {
             self.tray_tip_scratch.clear();
-            self.tray_tip_scratch.push_str("DayDial · 设置未保存。请检查数据目录权限和可用空间。");
+            self.tray_tip_scratch.push_str(tr(
+                is_en,
+                "DayDial · 设置未保存。请检查数据目录权限和可用空间。",
+                "DayDial · Settings not saved. Check data folder permissions and disk space.",
+            ));
         }
         let tip_changed = self.tray_tip_scratch != self.last_tray_tip;
         if let Some(tray) = &mut self.tray {
@@ -2038,17 +2075,40 @@ impl DaemonState {
                     copy_text_to_clipboard(&md)
                 };
                 if let Some(tray) = &self.tray {
+                    let is_en = self.config.language.is_en();
                     if copied {
                         let body = if self.demo {
-                            "已复制演示数据今日 Markdown 日报到剪贴板"
+                            tr(
+                                is_en,
+                                "已复制演示数据今日 Markdown 日报到剪贴板",
+                                "Copied demo daily Markdown report to clipboard",
+                            )
                         } else if self.config.privacy_mode {
-                            "已复制脱敏版今日 Markdown 日报到剪贴板"
+                            tr(
+                                is_en,
+                                "已复制脱敏版今日 Markdown 日报到剪贴板",
+                                "Copied redacted daily Markdown report to clipboard",
+                            )
                         } else {
-                            "已复制今日 Markdown 日报到剪贴板（敏感项目已自动匿名）"
+                            tr(
+                                is_en,
+                                "已复制今日 Markdown 日报到剪贴板（敏感项目已自动匿名）",
+                                "Copied today's Markdown report to clipboard (sensitive projects redacted)",
+                            )
                         };
-                        tray.show_balloon("DayDial · 已复制日报", body);
+                        tray.show_balloon(
+                            tr(is_en, "DayDial · 已复制日报", "DayDial · Report Copied"),
+                            body,
+                        );
                     } else {
-                        tray.show_balloon("DayDial", "复制到剪贴板失败，请稍后重试");
+                        tray.show_balloon(
+                            "DayDial",
+                            tr(
+                                is_en,
+                                "复制到剪贴板失败，请稍后重试",
+                                "Failed to copy to clipboard. Please try again.",
+                            ),
+                        );
                     }
                 }
                 compact_heap_and_trim_working_set();
@@ -2386,6 +2446,7 @@ unsafe extern "system" fn capsule_wndproc(
                     d.capsule = c.latest_capsule();
                     d.capsule.panel_open = prev_open;
                     d.capsule.privacy_mode = d.config.privacy_mode;
+                    d.capsule.language = d.config.language;
                 }
                 d.nudge_snooze.clear_if_recovered(
                     d.capsule.distraction_streak_secs,
@@ -2440,6 +2501,7 @@ unsafe extern "system" fn capsule_wndproc(
                     return;
                 }
                 d.config = d.store.load_config_synced(is_autostart_enabled());
+                d.config.language = d.config.language.resolve(is_os_ui_english());
                 if let Some(c) = &d.collector {
                     c.reload_config(d.config.clone());
                 }
@@ -2449,6 +2511,7 @@ unsafe extern "system" fn capsule_wndproc(
                     d.stop_top_auto_hide_timer();
                 }
                 d.capsule.privacy_mode = d.config.privacy_mode;
+                d.capsule.language = d.config.language;
                 d.sync_global_hotkeys();
                 d.check_retention_if_needed();
                 d.sync_tray_icon_and_tip();
@@ -2651,6 +2714,7 @@ unsafe extern "system" fn capsule_wndproc(
                     d.capsule = c.latest_capsule();
                     d.capsule.panel_open = prev_open;
                     d.capsule.privacy_mode = d.config.privacy_mode;
+                    d.capsule.language = d.config.language;
                 }
                 d.nudge_snooze.clear_if_recovered(
                     d.capsule.distraction_streak_secs,
@@ -3060,6 +3124,11 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
     if opts.no_ui {
         config.capsule.visible = false;
     }
+    config.language = opts
+        .lang
+        .unwrap_or(config.language)
+        .resolve(is_os_ui_english());
+    let init_lang = config.language;
     let open_panel_on_launch =
         opts.popover || opts.demo || (!opts.silent && !opts.no_ui && !opts.allow_multiple);
     let rules = store.load_rules();
@@ -3180,7 +3249,10 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             config,
             collector,
             renderer: CapsuleRenderer::new(),
-            capsule: LiveCapsuleState::default(),
+            capsule: LiveCapsuleState {
+                language: init_lang,
+                ..LiveCapsuleState::default()
+            },
             focus_timer: FocusTimerState::default(),
             nudge_snooze: NudgeSnoozeState::default(),
             capsule_shown: false,
@@ -3853,6 +3925,24 @@ mod tests {
         timer.start_focus(25, now);
         format_tray_tip_into(&mut buf, &cap, &timer, false, now);
         assert_eq!(buf, "DayDial · 专注剩余 25:00 · 今日 1h 54m (深度 1h 01m)");
+
+        // English (`LanguageMode::En`) tray tooltip formatting
+        cap.language = daydial_core::model::LanguageMode::En;
+        let mut timer_en = FocusTimerState::default();
+        format_tray_tip_into(&mut buf, &cap, &timer_en, false, now);
+        assert_eq!(buf, "DayDial · daydial · Today 1h 54m (Deep 1h 01m)");
+
+        format_tray_tip_into(&mut buf, &cap, &timer_en, true, now);
+        assert_eq!(buf, "DayDial · Redaction active · Today 1h 54m (Deep 1h 01m)");
+
+        cap.tracking_paused = true;
+        format_tray_tip_into(&mut buf, &cap, &timer_en, false, now);
+        assert_eq!(buf, "DayDial · Tracking paused · Today 1h 54m (Deep 1h 01m)");
+        cap.tracking_paused = false;
+
+        timer_en.start_focus(25, now);
+        format_tray_tip_into(&mut buf, &cap, &timer_en, false, now);
+        assert_eq!(buf, "DayDial · Focus 25:00 left · Today 1h 54m (Deep 1h 01m)");
     }
 
     #[test]

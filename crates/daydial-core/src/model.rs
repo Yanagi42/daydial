@@ -190,6 +190,52 @@ impl Category {
         }
     }
 
+    /// Concise English UI category label (`Coding`, `Writing`, `Research`, `Chat`, `Media & Meet`, `Other`).
+    pub const fn ui_label_en(self) -> &'static str {
+        match self {
+            Self::DeepFocus => "Deep Focus",
+            Self::Engineering => "Coding",
+            Self::DesignWriting => "Writing",
+            Self::ResearchWeb => "Research",
+            Self::CommsChat => "Chat",
+            Self::MediaMeeting => "Media & Meet",
+            Self::Uncategorized => "Other",
+            Self::IdleAfk => "Idle / AFK",
+        }
+    }
+
+    /// Compact English badge/legend tag (`Deep`, `Code`, `Write`, `Web`, `Chat`, `Media`, `Other`, `Idle`).
+    pub const fn short_en(self) -> &'static str {
+        match self {
+            Self::DeepFocus => "Deep",
+            Self::Engineering => "Code",
+            Self::DesignWriting => "Write",
+            Self::ResearchWeb => "Web",
+            Self::CommsChat => "Chat",
+            Self::MediaMeeting => "Media",
+            Self::Uncategorized => "Other",
+            Self::IdleAfk => "Idle",
+        }
+    }
+
+    #[inline]
+    pub const fn ui_label(self, is_en: bool) -> &'static str {
+        if is_en {
+            self.ui_label_en()
+        } else {
+            self.label_zh()
+        }
+    }
+
+    #[inline]
+    pub const fn short_label(self, is_en: bool) -> &'static str {
+        if is_en {
+            self.short_en()
+        } else {
+            self.short_zh()
+        }
+    }
+
     /// True if this category counts toward focus work & deep-focus blocks.
     pub const fn is_focus(self) -> bool {
         matches!(
@@ -261,6 +307,40 @@ impl FocusRole {
         }
     }
 
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Deep => "Counts as Deep Focus",
+            Self::Neutral => "Normal Active",
+            Self::Distraction => "Distraction",
+        }
+    }
+
+    pub const fn short_en(self) -> &'static str {
+        match self {
+            Self::Deep => "Deep",
+            Self::Neutral => "Normal",
+            Self::Distraction => "Distract",
+        }
+    }
+
+    #[inline]
+    pub const fn label(self, is_en: bool) -> &'static str {
+        if is_en {
+            self.label_en()
+        } else {
+            self.label_zh()
+        }
+    }
+
+    #[inline]
+    pub const fn short_label(self, is_en: bool) -> &'static str {
+        if is_en {
+            self.short_en()
+        } else {
+            self.short_zh()
+        }
+    }
+
     pub const fn next(self) -> Self {
         match self {
             Self::Deep => Self::Neutral,
@@ -281,6 +361,36 @@ pub struct CategoryDef {
     pub focus_role: FocusRole,
     #[serde(default)]
     pub builtin: bool,
+}
+
+impl CategoryDef {
+    /// Localized display name: translates unmodified built-in categories into idiomatic English
+    /// when `is_en` is `true`, while preserving any user-customized category names.
+    pub fn display_name(&self, is_en: bool) -> &str {
+        if is_en && self.builtin {
+            if let Some(cat) = Category::from_builtin_id(&self.id) {
+                if self.name.trim() == cat.label_zh() {
+                    return cat.ui_label_en();
+                }
+            }
+        }
+        &self.name
+    }
+
+    /// Localized compact badge/legend label: translates unmodified built-in categories into
+    /// idiomatic short English tags when `is_en` is `true`, preserving user customizations.
+    pub fn display_short_name(&self, is_en: bool) -> &str {
+        if is_en && self.builtin {
+            if let Some(cat) = Category::from_builtin_id(&self.id) {
+                if self.name.trim() == cat.label_zh()
+                    && self.short_name.trim() == cat.short_zh()
+                {
+                    return cat.short_en();
+                }
+            }
+        }
+        &self.short_name
+    }
 }
 
 /// Collector activity & AFK state recorded per segment.
@@ -418,6 +528,25 @@ impl DockAnchor {
             Self::BottomLeft => "左下角",
         }
     }
+
+    pub const fn menu_label_en(self) -> &'static str {
+        match self {
+            Self::TopCenter => "Top Center (Dynamic Island)",
+            Self::TopRight => "Top Right (Avoid Window Controls)",
+            Self::TopLeft => "Top Left",
+            Self::BottomRight => "Bottom Right",
+            Self::BottomLeft => "Bottom Left",
+        }
+    }
+
+    #[inline]
+    pub const fn menu_label(self, is_en: bool) -> &'static str {
+        if is_en {
+            self.menu_label_en()
+        } else {
+            self.menu_label_zh()
+        }
+    }
 }
 
 /// UI/Report language selection.
@@ -428,6 +557,34 @@ pub enum LanguageMode {
     Auto,
     Zh,
     En,
+}
+
+impl LanguageMode {
+    /// Returns `true` when explicit English UI/report mode is active.
+    ///
+    /// `LanguageMode::Auto` resolves deterministically to `false` in pure model/test
+    /// contexts; interactive Win32 hosts resolve `Auto` against the OS UI locale via
+    /// [`LanguageMode::resolve`] at startup/reload.
+    #[inline]
+    pub const fn is_en(self) -> bool {
+        matches!(self, Self::En)
+    }
+
+    /// Resolves `LanguageMode::Auto` against the detected OS UI language (`os_is_en`),
+    /// preserving explicit `LanguageMode::Zh` and `LanguageMode::En`.
+    #[inline]
+    pub const fn resolve(self, os_is_en: bool) -> Self {
+        match self {
+            Self::Auto => {
+                if os_is_en {
+                    Self::En
+                } else {
+                    Self::Zh
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 /// Dashboard view tabs (`1`..`4`).
@@ -469,6 +626,24 @@ impl DashboardTab {
             Self::Rhythm => "节律",
             Self::Projects => "项目与规则",
             Self::Share => "报告与分享",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Today => "Activity",
+            Self::Rhythm => "Rhythm",
+            Self::Projects => "Settings",
+            Self::Share => "Share",
+        }
+    }
+
+    #[inline]
+    pub const fn label(self, is_en: bool) -> &'static str {
+        if is_en {
+            self.label_en()
+        } else {
+            self.label_zh()
         }
     }
 }
@@ -718,6 +893,22 @@ impl CapsuleDisplayMode {
             Self::CurrentActivity => "当前专注",
         }
     }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::DailyGoal => "Goal Progress",
+            Self::CurrentActivity => "Current Streak",
+        }
+    }
+
+    #[inline]
+    pub const fn label(self, is_en: bool) -> &'static str {
+        if is_en {
+            self.label_en()
+        } else {
+            self.label_zh()
+        }
+    }
 }
 
 /// Active user-started countdown phase hosted by the floating Focus Pill.
@@ -771,6 +962,7 @@ pub struct LiveCapsuleState {
     pub tracking_paused: bool,
     pub panel_open: bool,
     pub recent_away_span: Option<(i64, i64)>,
+    pub language: LanguageMode,
 }
 
 fn default_distraction_alert_mins() -> u32 {
@@ -1390,6 +1582,7 @@ pub struct FocusCardData {
     pub top_project_category_ids: Vec<Option<String>>,
     /// Map of `category_id -> color_key` (e.g. `"cat-study" -> "teal"`) for rendering custom colors.
     pub category_colors: BTreeMap<String, String>,
+    pub language: LanguageMode,
 }
 
 impl FocusCardData {
@@ -1442,6 +1635,15 @@ impl PeriodScope {
             Self::Week => "Week",
             Self::Month => "Month",
             Self::Custom => "Range",
+        }
+    }
+
+    #[inline]
+    pub const fn label(self, is_en: bool) -> &'static str {
+        if is_en {
+            self.label_en()
+        } else {
+            self.label_zh()
         }
     }
 }

@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 use std::fmt::Write as _;
 
 use crate::analytics::{deep_ratio_pct, format_hhmm};
-use crate::model::{Category, FocusCardData, LanguageMode, ReportScope, ThemeMode};
+use crate::model::{Category, FocusCardData, ReportScope, ThemeMode};
 use crate::privacy::Redactor;
 use crate::report::{format_duration, format_duration_badge};
 
@@ -132,9 +132,11 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
         &PALETTE_OBSIDIAN
     };
 
+    let is_en = card.language.is_en();
+
     // Defensive zero-leak enforcement if caller set `privacy_mode = true` on unredacted data
     let safe_projects: Vec<(String, Category, u32, u8)> = if card.privacy_mode && !card.redacted {
-        let mut redactor = Redactor::new(true, LanguageMode::Auto);
+        let mut redactor = Redactor::new(true, card.language);
         card.top_projects
             .iter()
             .take(3)
@@ -229,19 +231,25 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
     );
 
     if card.privacy_mode {
+        let priv_badge = if is_en { "REDACTED · P" } else { "已脱敏 · P" };
         let _ = write!(
             svg,
             r#"  <rect x="576" y="36" width="104" height="24" rx="12" fill="{amber_soft}" stroke="{amber}" stroke-width="1"/>
   <circle cx="590" cy="48" r="3" fill="{amber}"/>
-  <text x="634" y="52" fill="{amber_text}" font-family="{ui}" font-size="10.5" font-weight="600" text-anchor="middle">已脱敏 · P</text>
+  <text x="634" y="52" fill="{amber_text}" font-family="{ui}" font-size="10" font-weight="600" text-anchor="middle">{priv_badge}</text>
 "#,
             amber_soft = p.amber_soft,
             amber = p.amber,
             amber_text = p.amber_text,
             ui = ui_font,
+            priv_badge = priv_badge,
         );
     } else if show_sensitive_badge {
-        let badge_txt = format!("已匿名 {} 个敏感项目", card.sensitive_redacted_count);
+        let badge_txt = if is_en {
+            format!("{} SENSITIVE MASKED", card.sensitive_redacted_count)
+        } else {
+            format!("已匿名 {} 个敏感项目", card.sensitive_redacted_count)
+        };
         let _ = write!(
             svg,
             r#"  <rect x="536" y="36" width="144" height="24" rx="12" fill="{amber_soft}" stroke="{amber}" stroke-width="1"/>
@@ -284,23 +292,44 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
     };
 
     let active_sub = if !card.deep_blocks.is_empty() {
-        format!("含 {} 段深度专注", card.deep_blocks.len())
+        if is_en {
+            let n = card.deep_blocks.len();
+            if n == 1 {
+                "1 deep focus block".to_string()
+            } else {
+                format!("{n} deep focus blocks")
+            }
+        } else {
+            format!("含 {} 段深度专注", card.deep_blocks.len())
+        }
     } else if card.deep_focus_secs > 0 {
-        format!("深度专注 {deep_str}")
+        if is_en {
+            format!("Deep focus {deep_str}")
+        } else {
+            format!("深度专注 {deep_str}")
+        }
+    } else if is_en {
+        "No 25m+ deep block yet".to_string()
     } else {
         "暂无达标深度块".to_string()
     };
 
     // Col 1: Active Time
+    let col1_hdr = if is_en {
+        "ACTIVE TIME"
+    } else {
+        "活跃时长 · ACTIVE TIME"
+    };
     let _ = write!(
         svg,
-        r#"  <text x="42" y="101" fill="{muted}" font-family="{ui}" font-size="10.5" font-weight="500">活跃时长 · ACTIVE TIME</text>
+        r#"  <text x="42" y="101" fill="{muted}" font-family="{ui}" font-size="10.5" font-weight="500">{col1_hdr}</text>
   <text x="42" y="137" fill="{text}" font-family="{mono}" font-size="31" font-weight="600">{active}</text>
   <text x="42" y="159" fill="{sub_col}" font-family="{ui}" font-size="12" font-weight="500">{active_sub}</text>
   <line x1="248" y1="92" x2="248" y2="164" stroke="{grid}" stroke-width="1"/>
 "#,
         muted = p.muted,
         ui = ui_font,
+        col1_hdr = col1_hdr,
         text = p.text,
         mono = mono_font,
         active = escape_xml(&active_str),
@@ -315,15 +344,21 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
     } else {
         p.text
     };
+    let col2_hdr = if is_en {
+        "LONGEST DEEP BLOCK"
+    } else {
+        "最长连续专注 · LONGEST DEEP"
+    };
     let _ = write!(
         svg,
-        r#"  <text x="270" y="101" fill="{muted}" font-family="{ui}" font-size="10.5" font-weight="500">最长连续专注 · LONGEST DEEP</text>
+        r#"  <text x="270" y="101" fill="{muted}" font-family="{ui}" font-size="10.5" font-weight="500">{col2_hdr}</text>
   <text x="270" y="137" fill="{lcol}" font-family="{mono}" font-size="31" font-weight="600">{longest}</text>
   <text x="270" y="159" fill="{sub}" font-family="{mono}" font-size="12">{win}</text>
   <line x1="484" y1="92" x2="484" y2="164" stroke="{grid}" stroke-width="1"/>
 "#,
         muted = p.muted,
         ui = ui_font,
+        col2_hdr = col2_hdr,
         lcol = longest_color,
         mono = mono_font,
         longest = escape_xml(&longest_str),
@@ -341,15 +376,21 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
     let dash_offset = circ * (1.0 - frac);
     let ring_col = if deep_pct > 0 { p.accent } else { p.muted };
     let ring_font_size = if deep_pct >= 100 { "16.5" } else { "18.5" };
+    let deep_share_lbl = if is_en { "Deep Share" } else { "深度占比" };
+    let sw_lbl = if is_en {
+        format!("{} switches", card.context_switches)
+    } else {
+        format!("切换 {} 次", card.context_switches)
+    };
 
     let _ = write!(
         svg,
         r#"  <circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="none" stroke="{grid}" stroke-width="5.5"/>
   <circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="none" stroke="{rcol}" stroke-width="5.5" stroke-linecap="round" stroke-dasharray="{circ:.2}" stroke-dashoffset="{off:.2}" transform="rotate(-90 {cx:.1} {cy:.1})"/>
   <text x="{cx:.1}" y="{pct_y:.1}" fill="{text}" font-family="{mono}" font-size="{rfsize}" font-weight="700" text-anchor="middle">{deep_pct}%</text>
-  <text x="580" y="110" fill="{muted}" font-family="{ui}" font-size="10.5">深度占比</text>
+  <text x="580" y="110" fill="{muted}" font-family="{ui}" font-size="10.5">{deep_share_lbl}</text>
   <text x="580" y="133" fill="{dcol}" font-family="{mono}" font-size="15" font-weight="600">{deep}</text>
-  <text x="580" y="153" fill="{sub}" font-family="{mono}" font-size="11">切换 {sw} 次</text>
+  <text x="580" y="153" fill="{sub}" font-family="{mono}" font-size="11">{sw_lbl}</text>
 "#,
         cx = cx,
         cy = cy,
@@ -365,10 +406,11 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
         deep_pct = deep_pct,
         muted = p.muted,
         ui = ui_font,
+        deep_share_lbl = deep_share_lbl,
         dcol = if card.deep_focus_secs > 0 { p.accent } else { p.text },
         deep = escape_xml(&deep_str),
         sub = p.sub,
-        sw = card.context_switches,
+        sw_lbl = escape_xml(&sw_lbl),
     );
 
     // ------------------------------------------------------------------------
@@ -379,28 +421,44 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
     // ------------------------------------------------------------------------
     // Top 3 Projects Horizontal Bar Chart (x=40..680, y=288..414)
     // ------------------------------------------------------------------------
+    let proj_hdr = if is_en {
+        "TOP PROJECTS"
+    } else {
+        "主要项目投入 · TOP PROJECTS"
+    };
+    let proj_meta = if is_en {
+        format!("Deep {deep_pct}% · {} switches", card.context_switches)
+    } else {
+        format!("深度占比 {deep_pct}% · 切换 {} 次", card.context_switches)
+    };
     let _ = write!(
         svg,
-        r#"  <text x="40" y="302" fill="{sub}" font-family="{ui}" font-size="11" font-weight="600">主要项目投入 · TOP PROJECTS</text>
-  <text x="680" y="302" fill="{muted}" font-family="{mono}" font-size="10.5" text-anchor="end">深度占比 {pct}% · 切换 {sw} 次</text>
+        r#"  <text x="40" y="302" fill="{sub}" font-family="{ui}" font-size="11" font-weight="600">{proj_hdr}</text>
+  <text x="680" y="302" fill="{muted}" font-family="{mono}" font-size="10.5" text-anchor="end">{proj_meta}</text>
 "#,
         sub = p.sub,
         ui = ui_font,
+        proj_hdr = proj_hdr,
         muted = p.muted,
         mono = mono_font,
-        pct = deep_pct,
-        sw = card.context_switches,
+        proj_meta = escape_xml(&proj_meta),
     );
 
     if safe_projects.is_empty() {
+        let empty_proj = if is_en {
+            "No project attribution recorded"
+        } else {
+            "暂无项目归属记录"
+        };
         let _ = writeln!(
             svg,
             r#"  <rect x="40" y="320" width="640" height="78" rx="8" fill="{well}" stroke="{border}" stroke-width="0.8"/>
-  <text x="360" y="363" fill="{muted}" font-family="{ui}" font-size="12" text-anchor="middle">暂无项目归属记录</text>"#,
+  <text x="360" y="363" fill="{muted}" font-family="{ui}" font-size="12" text-anchor="middle">{empty_proj}</text>"#,
             well = p.well,
             border = p.border,
             muted = p.muted,
             ui = ui_font,
+            empty_proj = empty_proj,
         );
     } else {
         let max_secs = safe_projects
@@ -458,10 +516,17 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
     } else {
         p.accent
     };
-    let footer_left = format!(
-        "DAYDIAL · 深度 {deep_str} · 切换 {} 次",
-        card.context_switches
-    );
+    let footer_left = if is_en {
+        format!(
+            "DAYDIAL · Deep {deep_str} · {} switches",
+            card.context_switches
+        )
+    } else {
+        format!(
+            "DAYDIAL · 深度 {deep_str} · 切换 {} 次",
+            card.context_switches
+        )
+    };
 
     let _ = write!(
         svg,
@@ -476,12 +541,23 @@ pub fn render_focus_card_svg(card: &FocusCardData, theme: ThemeMode) -> String {
         fleft = escape_xml(&footer_left),
     );
     let footer_right = if card.privacy_mode {
-        "已脱敏 · GitHub · Yanagi42/daydial".to_string()
+        if is_en {
+            "Redacted · GitHub · Yanagi42/daydial".to_string()
+        } else {
+            "已脱敏 · GitHub · Yanagi42/daydial".to_string()
+        }
     } else if show_sensitive_badge {
-        format!(
-            "已匿名 {} 个敏感项目 · GitHub · Yanagi42/daydial",
-            card.sensitive_redacted_count
-        )
+        if is_en {
+            format!(
+                "{} sensitive masked · GitHub · Yanagi42/daydial",
+                card.sensitive_redacted_count
+            )
+        } else {
+            format!(
+                "已匿名 {} 个敏感项目 · GitHub · Yanagi42/daydial",
+                card.sensitive_redacted_count
+            )
+        }
     } else {
         "GitHub · Yanagi42/daydial".to_string()
     };
@@ -687,11 +763,17 @@ fn draw_timeline_ribbon(
     let _ = writeln!(svg, "  </g>");
 
     if !card.timeline_blocks.iter().any(|b| !b.state.is_away() && !b.category.is_idle()) {
+        let empty_tl = if card.language.is_en() {
+            "No timeline activity recorded"
+        } else {
+            "当日暂无时间轴记录"
+        };
         let _ = writeln!(
             svg,
-            r#"  <text x="360" y="237" fill="{muted}" font-family="{ui}" font-size="11" text-anchor="middle">当日暂无时间轴记录</text>"#,
+            r#"  <text x="360" y="237" fill="{muted}" font-family="{ui}" font-size="11" text-anchor="middle">{empty_tl}</text>"#,
             muted = p.muted,
             ui = ui_font,
+            empty_tl = empty_tl,
         );
     }
 
@@ -831,6 +913,7 @@ mod tests {
                 Some("design_writing".into()),
             ],
             category_colors: std::collections::BTreeMap::new(),
+            language: crate::model::LanguageMode::Auto,
         }
     }
 
@@ -907,6 +990,7 @@ mod tests {
             top_projects: Vec::new(),
             top_project_category_ids: Vec::new(),
             category_colors: std::collections::BTreeMap::new(),
+            language: crate::model::LanguageMode::Auto,
         };
         let svg = render_focus_card_svg(&empty, ThemeMode::Paper);
         assert!(svg.contains("WEEKLY"));
@@ -978,5 +1062,68 @@ mod tests {
         let dash_pos = svg.find(r#"stroke-dasharray="3 3""#).expect("dashed midline");
         let bar_pos = svg.find(r#"width="44.0""#).expect("capped bar");
         assert!(dash_pos < bar_pos, "dashed midline must be drawn before bars");
+    }
+
+    #[test]
+    fn bilingual_language_resolution_category_labels_and_english_svg_focus_card() {
+        use crate::model::{CategoryDef, FocusRole, LanguageMode};
+        use crate::privacy::Redactor;
+        use crate::rules::default_categories;
+
+        // 1. LanguageMode::is_en & resolve(os_is_en)
+        assert!(LanguageMode::En.is_en());
+        assert!(!LanguageMode::Zh.is_en());
+        assert!(!LanguageMode::Auto.is_en(), "un-resolved Auto stays deterministic in unit tests");
+        assert_eq!(LanguageMode::Auto.resolve(true), LanguageMode::En);
+        assert_eq!(LanguageMode::Auto.resolve(false), LanguageMode::Zh);
+        assert_eq!(LanguageMode::En.resolve(false), LanguageMode::En);
+        assert_eq!(LanguageMode::Zh.resolve(true), LanguageMode::Zh);
+
+        // 2. Built-in unmodified categories map cleanly to English while preserving custom/renamed ones
+        let cats = default_categories();
+        let eng = cats.iter().find(|c| c.id == "engineering").unwrap();
+        assert_eq!(eng.display_name(false), "工程与代码");
+        assert_eq!(eng.display_name(true), "Coding");
+        assert_eq!(eng.display_short_name(true), "Code");
+
+        let mut renamed_builtin = eng.clone();
+        renamed_builtin.name = "Rust Core".into();
+        renamed_builtin.short_name = "Rust".into();
+        assert_eq!(renamed_builtin.display_name(true), "Rust Core");
+        assert_eq!(renamed_builtin.display_short_name(true), "Rust");
+
+        let custom_cat = CategoryDef {
+            id: "cat-study".into(),
+            name: "论文精读".into(),
+            short_name: "论文".into(),
+            color_key: "indigo".into(),
+            focus_role: FocusRole::Deep,
+            builtin: false,
+        };
+        assert_eq!(custom_cat.display_name(true), "论文精读");
+        assert_eq!(custom_cat.display_short_name(true), "论文");
+
+        // 3. English SVG Focus Card (normal + sensitive mask + global Privacy Mode)
+        let mut card_en = sample_card(false);
+        card_en.language = LanguageMode::En;
+        card_en.date_label = "2026-12-01 · Tue".into();
+        card_en.sensitive_redacted_count = 1;
+        let svg_en = render_focus_card_svg(&card_en, ThemeMode::Paper);
+        assert!(svg_en.contains("ACTIVE TIME"));
+        assert!(svg_en.contains("LONGEST DEEP BLOCK"));
+        assert!(svg_en.contains("Deep Share"));
+        assert!(svg_en.contains("TOP PROJECTS"));
+        assert!(svg_en.contains("1 SENSITIVE MASKED"));
+        assert!(svg_en.contains("1 sensitive masked · GitHub · Yanagi42/daydial"));
+        assert!(!svg_en.contains("活跃时长"));
+
+        let mut redactor_en = Redactor::new(true, LanguageMode::En);
+        let card_priv_en = redactor_en.redact_focus_card(&sample_card(false));
+        assert_eq!(card_priv_en.language, LanguageMode::En);
+        let svg_priv_en = render_focus_card_svg(&card_priv_en, ThemeMode::Obsidian);
+        assert!(svg_priv_en.contains("REDACTED · P"));
+        assert!(svg_priv_en.contains("Project Alpha"));
+        assert!(svg_priv_en.contains("Redacted · GitHub · Yanagi42/daydial"));
+        assert!(!svg_priv_en.contains("daydial-rs"));
     }
 }

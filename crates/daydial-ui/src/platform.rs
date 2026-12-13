@@ -79,9 +79,61 @@ const ERROR_SUCCESS_I32: i32 = 0;
 const ERROR_INSUFFICIENT_BUFFER_I32: i32 = 122;
 
 type GetCurrentPackageFullNameFn = unsafe extern "system" fn(*mut u32, *mut u16) -> i32;
+type GetUserDefaultUILanguageFn = unsafe extern "system" fn() -> u16;
 
 pub(crate) const fn is_msix_package_error_code(code: i32) -> bool {
     matches!(code, ERROR_SUCCESS_I32 | ERROR_INSUFFICIENT_BUFFER_I32)
+}
+
+/// Pure classifier mapping a Win32 `LANGID` (`GetUserDefaultUILanguage`) to whether English UI
+/// should be selected under `LanguageMode::Auto`.
+///
+/// Per Win32 `winnt.h`, `PRIMARYLANGID(lgid)` is `lgid & 0x03ff` and `LANG_CHINESE` is `0x04`
+/// (covering `zh-CN` `0x0804`, `zh-TW` `0x0404`, `zh-HK` `0x0c04`, `zh-SG` `0x1004`, `zh-MO` `0x1404`).
+/// Any non-zero non-Chinese OS UI language defaults to English (`true`).
+#[inline]
+pub const fn is_win32_lang_id_non_chinese(lang_id: u16) -> bool {
+    lang_id != 0 && (lang_id & 0x03ff) != 0x04
+}
+
+/// Detects whether the current Windows user's display language is non-Chinese so interactive
+/// `LanguageMode::Auto` hosts automatically present the English UI on international systems.
+///
+/// Dynamically resolves `GetUserDefaultUILanguage` from `kernel32.dll` (`LOAD_LIBRARY_SEARCH_SYSTEM32`)
+/// and caches the result for process lifetime with zero new static IAT imports.
+pub fn is_os_ui_english() -> bool {
+    static OS_IS_EN: OnceLock<bool> = OnceLock::new();
+    *OS_IS_EN.get_or_init(|| {
+        // SAFETY:
+        // Operation: `LoadLibraryExW` (`kernel32.dll`), `GetProcAddress` (`GetUserDefaultUILanguage`),
+        // `transmute` to `GetUserDefaultUILanguageFn`, zero-argument invocation, and `FreeLibrary`.
+        // Contract (Win32 `winnls.h` `GetUserDefaultUILanguage`):
+        //   `LANGID WINAPI GetUserDefaultUILanguage(void)` takes no parameters, dereferences no caller
+        //   pointers, is thread-safe, and returns the current user's UI `LANGID` (`u16`).
+        // Premises: `w!("kernel32.dll")` and `s!("GetUserDefaultUILanguage")` are `'static`
+        // NUL-terminated literals; `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts lookup to System32;
+        // `proc_fn` is checked non-null via `Option::Some` before transmuting; `FreeLibrary` runs
+        // only after `func()` returns so `hmod` stays live across the call.
+        // Still holds: `hmod` is local and unaliased across the call.
+        // Postcondition: returns `true` iff Windows reports a non-zero non-Chinese user UI `LANGID`,
+        // and releases the `LoadLibraryExW` refcount cleanly.
+        unsafe {
+            let Ok(hmod) = LoadLibraryExW(w!("kernel32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            else {
+                return false;
+            };
+            let is_en = match GetProcAddress(hmod, s!("GetUserDefaultUILanguage")) {
+                Some(proc_fn) => {
+                    let func: GetUserDefaultUILanguageFn =
+                        transmute::<usize, GetUserDefaultUILanguageFn>(proc_fn as usize);
+                    is_win32_lang_id_non_chinese(func())
+                }
+                None => false,
+            };
+            let _ = FreeLibrary(hmod);
+            is_en
+        }
+    })
 }
 
 /// Detects whether the current process is running with MSIX / Microsoft Store package identity.
@@ -1879,6 +1931,22 @@ mod tests {
         assert!(!is_msix_package_error_code(87)); // ERROR_INVALID_PARAMETER
         // Cargo unit tests run outside an MSIX package identity.
         assert!(!is_packaged_msix());
+    }
+
+    #[test]
+    fn win32_ui_lang_id_classifier_maps_chinese_and_non_chinese_locales() {
+        // Simplified & Traditional Chinese locales stay Chinese under Auto
+        assert!(!is_win32_lang_id_non_chinese(0x0000)); // unknown fallback
+        assert!(!is_win32_lang_id_non_chinese(0x0804)); // zh-CN
+        assert!(!is_win32_lang_id_non_chinese(0x0404)); // zh-TW
+        assert!(!is_win32_lang_id_non_chinese(0x0c04)); // zh-HK
+        assert!(!is_win32_lang_id_non_chinese(0x1004)); // zh-SG
+        // English & international locales resolve to English under Auto
+        assert!(is_win32_lang_id_non_chinese(0x0409)); // en-US
+        assert!(is_win32_lang_id_non_chinese(0x0809)); // en-GB
+        assert!(is_win32_lang_id_non_chinese(0x0411)); // ja-JP
+        assert!(is_win32_lang_id_non_chinese(0x0407)); // de-DE
+        let _ = is_os_ui_english();
     }
 
     #[test]

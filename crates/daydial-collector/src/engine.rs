@@ -2326,6 +2326,7 @@ impl CollectorEngine {
             tracking_paused: self.paused,
             panel_open: false,
             recent_away_span: self.recent_away_span,
+            language: self.config.language,
         };
 
         sink.on_live_update(&live, &capsule);

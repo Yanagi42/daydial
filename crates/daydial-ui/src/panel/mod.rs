@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Days, Local, NaiveDate};
 use daydial_core::analytics::period_calendar_frame;
 use daydial_core::model::{
-    AppConfig, Category, DashboardSnapshot, DashboardTab, PeriodScope, ProjectMeta, ReportScope,
-    RulesConfig, ThemeMode,
+    AppConfig, Category, DashboardSnapshot, DashboardTab, LanguageMode, PeriodScope, ProjectMeta,
+    ReportScope, RulesConfig, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::generate_snapshot_report;
@@ -42,9 +42,9 @@ use crate::widgets::{
     build_focus_card_data, draw_category_picker_popover, draw_chevron, draw_collapse_icon,
     draw_daydial_brand_mark, draw_export_icon, draw_h_divider, draw_lock_icon,
     draw_project_picker_popover, draw_search_icon, draw_settings_icon, draw_share_focus_card,
-    draw_theme_icon, draw_toast_banner, draw_tooltip_card, fmt_custom_range_zh, fmt_period_nav_zh,
-    CategoryPickerTarget, HitId, HitRegistry, PanelUiState, ProjectPickerTarget, ProjectsRightMode,
-    TooltipLine,
+    draw_theme_icon, draw_toast_banner, draw_tooltip_card, fmt_custom_range, fmt_period_nav,
+    month_short_en, tr, CategoryPickerTarget, HitId, HitRegistry, PanelUiState,
+    ProjectPickerTarget, ProjectsRightMode, TooltipLine,
 };
 
 // ============================================================================
@@ -175,6 +175,7 @@ pub struct PanelView {
     last_primary_tab: DashboardTab,
     pub privacy_mode: bool,
     pub theme_mode: ThemeMode,
+    pub is_en: bool,
     pub toast_text: Option<String>,
     pub hovered_timeline_idx: Option<usize>,
     pub hovered_heatmap_date: Option<String>,
@@ -197,6 +198,7 @@ impl PanelView {
             last_primary_tab: last_primary,
             privacy_mode,
             theme_mode,
+            is_en: false,
             toast_text: None,
             hovered_timeline_idx: None,
             hovered_heatmap_date: None,
@@ -320,11 +322,13 @@ impl PanelView {
         snapshot: &DashboardSnapshot,
     ) {
         self.last_size_dip = (width_dip, height_dip);
+        self.is_en = snapshot.config.language.is_en();
         self.sync_hover_in();
         self.hits.clear();
 
         let theme = theme_for(self.theme_mode);
         let privacy_mode = self.privacy_mode;
+        let is_en = self.is_en;
         let active_tab = self.active_tab;
         let mode = self.mode;
 
@@ -445,6 +449,7 @@ impl PanelView {
                         width_dip,
                         height_dip,
                         privacy_mode,
+                        is_en,
                         &mut self.ui,
                         &mut self.hits,
                     );
@@ -477,6 +482,7 @@ impl PanelView {
                         width_dip,
                         height_dip,
                         privacy_mode,
+                        is_en,
                         &mut self.ui,
                         &mut self.hits,
                     );
@@ -590,6 +596,7 @@ impl PanelView {
         w: f32,
         snapshot: &DashboardSnapshot,
     ) -> Option<(f32, f32, &'static str)> {
+        let is_en = snapshot.config.language.is_en();
         let h = HEADER_H_DIP;
         let mut tip: Option<(f32, f32, &'static str)> = None;
 
@@ -628,12 +635,20 @@ impl PanelView {
             theme.text,
         );
 
-        // --- 2 Primary Borderless Text Tabs (`今日` · `节律`) ---
-        // Secondary surfaces (`报告与分享`, `规则与设置`) live quietly as icons on the right!
+        // --- 2 Primary Borderless Text Tabs (`记录/Activity` · `节律/Rhythm`) ---
+        // Secondary surfaces (`报告与分享/Share`, `规则与设置/Settings`) live quietly as icons on the right!
         let mut tx = PAD_X_DIP + 108.0;
         for (tab, lbl, tw) in [
-            (DashboardTab::Today, "记录", 44.0_f32),
-            (DashboardTab::Rhythm, "节律", 44.0),
+            (
+                DashboardTab::Today,
+                tr(is_en, "记录", "Activity"),
+                if is_en { 62.0_f32 } else { 44.0_f32 },
+            ),
+            (
+                DashboardTab::Rhythm,
+                tr(is_en, "节律", "Rhythm"),
+                if is_en { 56.0 } else { 44.0 },
+            ),
         ] {
             let tr = rect_f(tx, 10.0, tw, 28.0);
             let act = self.active_tab == tab;
@@ -681,7 +696,11 @@ impl PanelView {
         let col_hov = self.ui.is_hovered(&col_r);
         if col_hov {
             fill_round_rect(rt, col_r, 6.0, theme.hover);
-            tip = Some((col_r.left + icon_sz * 0.5, h + 4.0, "收起为托盘轻浮窗"));
+            tip = Some((
+                col_r.left + icon_sz * 0.5,
+                h + 4.0,
+                tr(is_en, "收起为托盘轻浮窗", "Collapse to Tray Popover"),
+            ));
         }
         draw_collapse_icon(
             factories,
@@ -706,7 +725,11 @@ impl PanelView {
             tip = Some((
                 set_r.left + icon_sz * 0.5,
                 h + 4.0,
-                if set_act { "返回上一页" } else { "偏好设置与规则 (3)" },
+                if set_act {
+                    tr(is_en, "返回上一页", "Back to Previous Tab")
+                } else {
+                    tr(is_en, "偏好设置与规则 (3)", "Settings & Rules (3)")
+                },
             ));
         }
         let set_cutout = if set_act {
@@ -746,7 +769,11 @@ impl PanelView {
             tip = Some((
                 exp_r.left + icon_sz * 0.5,
                 h + 4.0,
-                if exp_act { "返回上一页" } else { "报告与分享 (4)" },
+                if exp_act {
+                    tr(is_en, "返回上一页", "Back to Previous Tab")
+                } else {
+                    tr(is_en, "报告与分享 (4)", "Share & Reports (4)")
+                },
             ));
         }
         draw_export_icon(
@@ -773,7 +800,11 @@ impl PanelView {
             tip = Some((
                 th_r.left + icon_sz * 0.5,
                 h + 4.0,
-                if theme.is_dark { "切换浅色 (D)" } else { "切换深色 (D)" },
+                if theme.is_dark {
+                    tr(is_en, "切换浅色 (D)", "Light Theme (D)")
+                } else {
+                    tr(is_en, "切换深色 (D)", "Dark Theme (D)")
+                },
             ));
         }
         draw_theme_icon(
@@ -785,17 +816,56 @@ impl PanelView {
             if th_hov { theme.hover } else { theme.bg },
         );
         self.hits.push(th_r, HitId::ToggleTheme);
+        rx -= icon_sz + 4.0;
+
+        // 4b. Quick 1-click Language Toggle (`EN` / `中`, `28×28`)
+        let lang_r = rect_f(rx - icon_sz, btn_y, icon_sz, btn_h);
+        let lang_hov = self.ui.is_hovered(&lang_r);
+        if lang_hov {
+            fill_round_rect(rt, lang_r, 6.0, theme.hover);
+            tip = Some((
+                lang_r.left + icon_sz * 0.5,
+                h + 4.0,
+                tr(is_en, "Switch to English", "切换为中文"),
+            ));
+        }
+        draw_text(
+            rt,
+            tr(is_en, "EN", "中"),
+            if is_en {
+                &fonts.ui_small_center
+            } else {
+                &fonts.mono_small_center
+            },
+            lang_r,
+            if lang_hov { theme.text } else { theme.sub },
+        );
+        self.hits.push(lang_r, HitId::ToggleLanguage);
         rx -= icon_sz + 6.0;
 
         // 5. Privacy toggle (P).
-        let priv_w = if self.privacy_mode { 84.0 } else { 38.0 };
+        let priv_w = if self.privacy_mode {
+            if is_en { 92.0 } else { 84.0 }
+        } else if is_en {
+            50.0
+        } else {
+            38.0
+        };
         let priv_r = rect_f(rx - priv_w, btn_y, priv_w, btn_h);
         let priv_hov = self.ui.is_hovered(&priv_r);
         if priv_hov {
             tip = Some((
                 priv_r.left + priv_w * 0.5,
                 h + 4.0,
-                if self.privacy_mode { "关闭脱敏 (P)" } else { "开启脱敏 (P) · 不改变采集内容" },
+                if self.privacy_mode {
+                    tr(is_en, "关闭脱敏 (P)", "Disable Redaction (P)")
+                } else {
+                    tr(
+                        is_en,
+                        "开启脱敏 (P) · 不改变采集内容",
+                        "Redact Screen & Exports (P)",
+                    )
+                },
             ));
         }
         if self.privacy_mode {
@@ -811,9 +881,9 @@ impl PanelView {
             );
             draw_text(
                 rt,
-                "已脱敏",
+                tr(is_en, "已脱敏", "Redacted"),
                 &fonts.ui_small_center,
-                rect_f(priv_r.left + 22.0, btn_y, 56.0, btn_h),
+                rect_f(priv_r.left + 22.0, btn_y, priv_w - 26.0, btn_h),
                 theme.amber_text,
             );
         } else {
@@ -822,7 +892,7 @@ impl PanelView {
             }
             draw_text(
                 rt,
-                "脱敏",
+                tr(is_en, "脱敏", "Redact"),
                 &fonts.ui_micro_center,
                 priv_r,
                 if priv_hov { theme.text } else { theme.sub },
@@ -841,7 +911,11 @@ impl PanelView {
             fill_round_rect(rt, srch_r, 6.0, theme.hover);
         }
         if srch_hov {
-            tip = Some((srch_r.left + icon_sz * 0.5, h + 4.0, "搜索历史活动 (Ctrl+F)"));
+            tip = Some((
+                srch_r.left + icon_sz * 0.5,
+                h + 4.0,
+                tr(is_en, "搜索历史活动 (Ctrl+F)", "Search History (Ctrl+F)"),
+            ));
         }
         draw_search_icon(
             factories,
@@ -871,15 +945,19 @@ impl PanelView {
                     snapshot.rhythm.anchor_date.as_str()
                 };
                 let lbl = if let Ok(d) = NaiveDate::parse_from_str(anchor, "%Y-%m-%d") {
-                    format!("近 20 周 · 截至 {}月{}日", d.month(), d.day())
+                    if is_en {
+                        format!("Last 20 Weeks · Thru {} {}", month_short_en(d.month()), d.day())
+                    } else {
+                        format!("近 20 周 · 截至 {}月{}日", d.month(), d.day())
+                    }
                 } else {
-                    "近 20 周节律".to_string()
+                    tr(is_en, "近 20 周节律", "20-Week Rhythm").to_string()
                 };
                 draw_text(
                     rt,
                     &lbl,
                     &fonts.ui_small_center,
-                    rect_f(center_x - 90.0, btn_y, 180.0, btn_h),
+                    rect_f(center_x - 104.0, btn_y, 208.0, btn_h),
                     theme.muted,
                 );
             } else {
@@ -933,9 +1011,9 @@ impl PanelView {
                         .as_deref()
                         .or_else(|| snapshot.period_custom.as_ref().map(|p| p.end_date.as_str()))
                         .unwrap_or(snapshot.date.as_str());
-                    fmt_custom_range_zh(s, e, nav_w < 156.0)
+                    fmt_custom_range(s, e, nav_w < 156.0, is_en)
                 } else {
-                    fmt_period_nav_zh(eff_scope, &snapshot.date, &today_str, nav_w < 156.0)
+                    fmt_period_nav(eff_scope, &snapshot.date, &today_str, nav_w < 156.0, is_en)
                 };
                 draw_text(
                     rt,
@@ -1203,11 +1281,13 @@ impl PanelView {
         cat_id: &str,
         snapshot: &DashboardSnapshot,
     ) -> PanelAction {
+        let is_en = snapshot.config.language.is_en();
         let mut rules = snapshot.rules.clone();
         ensure_builtin_categories(&mut rules);
         let fallback_cat = Category::from_builtin_id(cat_id).unwrap_or(Category::Uncategorized);
         let resolved = resolve_category(&rules, fallback_cat, Some(cat_id));
         let assign_cat = Category::from_builtin_id(&resolved.id).unwrap_or(Category::Uncategorized);
+        let cat_disp = resolved.display_name(is_en);
 
         match target {
             CategoryPickerTarget::TodayApp {
@@ -1223,9 +1303,15 @@ impl PanelView {
                     Some(&resolved.id),
                 );
                 let msg = if self.privacy_mode {
-                    format!("已更新该项分类为「{}」", resolved.name)
+                    if is_en {
+                        format!("Updated category to \"{cat_disp}\"")
+                    } else {
+                        format!("已更新该项分类为「{cat_disp}」")
+                    }
+                } else if is_en {
+                    format!("Assigned \"{display_name}\" to \"{cat_disp}\"")
                 } else {
-                    format!("已将「{}」归类为「{}」", display_name, resolved.name)
+                    format!("已将「{display_name}」归类为「{cat_disp}」")
                 };
                 self.set_toast(msg);
             }
@@ -1247,9 +1333,15 @@ impl PanelView {
                     });
                 }
                 let msg = if self.privacy_mode {
-                    format!("已更新项目分类为「{}」", resolved.name)
+                    if is_en {
+                        format!("Updated project category to \"{cat_disp}\"")
+                    } else {
+                        format!("已更新项目分类为「{cat_disp}」")
+                    }
+                } else if is_en {
+                    format!("Assigned project \"{proj_name}\" to \"{cat_disp}\"")
                 } else {
-                    format!("已将项目「{}」归类为「{}」", proj_name, resolved.name)
+                    format!("已将项目「{proj_name}」归类为「{cat_disp}」")
                 };
                 self.set_toast(msg);
             }
@@ -1259,7 +1351,11 @@ impl PanelView {
                     r.category_id = Some(resolved.id.clone());
                     r.enabled = true;
                 }
-                self.set_toast(format!("已将规则分类更新为「{}」", resolved.name));
+                self.set_toast(if is_en {
+                    format!("Updated rule category to \"{cat_disp}\"")
+                } else {
+                    format!("已将规则分类更新为「{cat_disp}」")
+                });
             }
             CategoryPickerTarget::Segment {
                 date,
@@ -1269,7 +1365,11 @@ impl PanelView {
             } => {
                 self.ui.close_cat_picker();
                 self.ui.pinned_timeline_idx = None;
-                self.set_toast(format!("已仅将此段改类为「{}」", resolved.name));
+                self.set_toast(if is_en {
+                    format!("Reclassified this segment to \"{cat_disp}\"")
+                } else {
+                    format!("已仅将此段改类为「{cat_disp}」")
+                });
                 return PanelAction::SaveSegmentOverride {
                     date,
                     start_unix,
@@ -1292,6 +1392,7 @@ impl PanelView {
         target: ProjectPickerTarget,
         project_opt: Option<String>,
     ) -> PanelAction {
+        let is_en = self.is_en;
         self.ui.close_proj_picker();
         match target {
             ProjectPickerTarget::Segment {
@@ -1304,14 +1405,16 @@ impl PanelView {
                     Some(p) if !p.trim().is_empty() => {
                         let clean = p.trim().to_string();
                         if self.privacy_mode {
-                            self.set_toast("已更新此段归属项目");
+                            self.set_toast(tr(is_en, "已更新此段归属项目", "Updated segment project"));
+                        } else if is_en {
+                            self.set_toast(format!("Assigned this segment to \"{clean}\""));
                         } else {
                             self.set_toast(format!("已仅将此段归属到「{clean}」"));
                         }
                         clean
                     }
                     _ => {
-                        self.set_toast("已清除此段项目归属");
+                        self.set_toast(tr(is_en, "已清除此段项目归属", "Cleared segment project"));
                         String::new()
                     }
                 };
@@ -1346,6 +1449,8 @@ impl PanelView {
     }
 
     pub fn on_click(&mut self, x_dip: f32, y_dip: f32, snapshot: &DashboardSnapshot) -> PanelAction {
+        self.is_en = snapshot.config.language.is_en();
+        let is_en = self.is_en;
         let hit_opt = self.hits.hit_test(x_dip, y_dip).cloned();
 
         // Topmost modal intercept: Floating Project Picker Popover
@@ -1359,7 +1464,11 @@ impl PanelView {
                 }
                 Some(HitId::ProjPickerToggleNew) => {
                     if self.privacy_mode {
-                        self.set_toast("隐私模式下不可新建项目名，请先按 P 关闭脱敏");
+                        self.set_toast(tr(
+                            is_en,
+                            "隐私模式下不可新建项目名，请先按 P 关闭脱敏",
+                            "Disable Redaction (P) before creating a new project",
+                        ));
                         return PanelAction::Redraw;
                     }
                     self.ui.proj_picker_new_mode = true;
@@ -1369,7 +1478,7 @@ impl PanelView {
                 Some(HitId::ProjPickerConfirmNew) => {
                     let name = self.ui.proj_picker_new_text.trim().to_string();
                     if name.is_empty() {
-                        self.set_toast("请输入项目名称");
+                        self.set_toast(tr(is_en, "请输入项目名称", "Please enter a project name"));
                         return PanelAction::Redraw;
                     }
                     return self.apply_proj_picker_selection(picker.target, Some(name));
@@ -1416,7 +1525,14 @@ impl PanelView {
                         let mut rules = snapshot.rules.clone();
                         add_ignored_app(&mut rules, &app_exe);
                         let msg = if self.privacy_mode {
-                            "已忽略该应用，不再计入统计".to_string()
+                            tr(
+                                is_en,
+                                "已忽略该应用，不再计入统计",
+                                "App ignored — excluded from future tracking",
+                            )
+                            .to_string()
+                        } else if is_en {
+                            format!("Ignored \"{display_name}\" — excluded from tracking")
                         } else {
                             format!("已忽略「{}」，不再计入统计", display_name)
                         };
@@ -1670,7 +1786,11 @@ impl PanelView {
                 let mut cfg = snapshot.config.clone();
                 cfg.collector.enable_browser_uia = true;
                 self.ui.browser_uia_tip_dismissed = true;
-                self.set_toast("已开启浏览器站点域名识别（仅记录主机名）");
+                self.set_toast(tr(
+                    is_en,
+                    "已开启浏览器站点域名识别（仅记录主机名）",
+                    "Browser site detection enabled (hostname only)",
+                ));
                 return PanelAction::SaveConfig(cfg);
             }
             HitId::DismissBrowserUiaPrompt => {
@@ -1742,6 +1862,42 @@ impl PanelView {
                 self.theme_mode = self.theme_mode.toggle();
                 return PanelAction::ToggleTheme;
             }
+            HitId::ToggleLanguage => {
+                self.ui.close_cat_picker();
+                self.ui.close_proj_picker();
+                self.ui.close_focus_popover();
+                let mut cfg = snapshot.config.clone();
+                let next = if cfg.language.is_en() {
+                    LanguageMode::Zh
+                } else {
+                    LanguageMode::En
+                };
+                cfg.language = next;
+                self.is_en = next.is_en();
+                self.set_toast(if next.is_en() {
+                    "Switched UI language to English"
+                } else {
+                    "界面语言已切换为中文"
+                });
+                return PanelAction::SaveConfig(cfg);
+            }
+            HitId::SetLanguage(mode) => {
+                if snapshot.config.language == *mode {
+                    return PanelAction::Redraw;
+                }
+                self.ui.close_cat_picker();
+                self.ui.close_proj_picker();
+                self.ui.close_focus_popover();
+                let mut cfg = snapshot.config.clone();
+                cfg.language = *mode;
+                self.is_en = mode.is_en();
+                self.set_toast(if mode.is_en() {
+                    "Switched UI language to English"
+                } else {
+                    "界面语言已切换为中文"
+                });
+                return PanelAction::SaveConfig(cfg);
+            }
             HitId::ToggleSearch => {
                 self.ui.close_cat_picker();
                 self.ui.close_proj_picker();
@@ -1796,9 +1952,13 @@ impl PanelView {
             PanelAction::CopyMarkdown(md) => {
                 self.ui.copied_flash_until = Some(Instant::now() + Duration::from_millis(2200));
                 let msg = if self.privacy_mode {
-                    "已复制 Markdown 报告（已脱敏）"
+                    tr(
+                        is_en,
+                        "已复制 Markdown 报告（已脱敏）",
+                        "Copied Markdown report (redacted)",
+                    )
                 } else {
-                    "已复制 Markdown 报告"
+                    tr(is_en, "已复制 Markdown 报告", "Copied Markdown report")
                 };
                 self.set_toast_styled(msg, self.privacy_mode);
                 PanelAction::CopyMarkdown(md)
@@ -1879,6 +2039,7 @@ impl PanelView {
     }
 
     pub fn on_key_down(&mut self, vk: u16, ctrl: bool, snapshot: &DashboardSnapshot) -> PanelAction {
+        self.is_en = snapshot.config.language.is_en();
         // Esc always peels off ONLY the single topmost popover/modal/editor layer so underlying
         // unsaved forms (e.g. OfflineLog beneath ProjectPicker) are never destroyed.
         if !ctrl && vk == VK_ESCAPE {
@@ -2137,18 +2298,27 @@ impl PanelView {
     }
 
     fn toggle_privacy_action(&mut self) -> PanelAction {
+        let is_en = self.is_en;
         self.privacy_mode = !self.privacy_mode;
         self.ui.close_cat_picker();
         if self.privacy_mode {
             self.ui.close_sensitive_editors();
-            self.set_toast_styled("已开启脱敏 · 面板与导出已匿名", true);
+            self.set_toast_styled(
+                tr(
+                    is_en,
+                    "已开启脱敏 · 面板与导出已匿名",
+                    "Redaction ON · screen & exports anonymized",
+                ),
+                true,
+            );
         } else {
-            self.set_toast_styled("已关闭脱敏", false);
+            self.set_toast_styled(tr(is_en, "已关闭脱敏", "Redaction OFF"), false);
         }
         PanelAction::TogglePrivacy
     }
 
     fn copy_markdown_action(&mut self, snapshot: &DashboardSnapshot) -> PanelAction {
+        let is_en = snapshot.config.language.is_en();
         let mut redactor =
             Redactor::for_export(self.privacy_mode, snapshot.config.language, &snapshot.rules);
         let scope = if self.active_tab == DashboardTab::Today {
@@ -2177,11 +2347,19 @@ impl PanelView {
         };
         self.ui.copied_flash_until = Some(Instant::now() + Duration::from_millis(2200));
         let msg = if self.privacy_mode {
-            "已复制 Markdown 报告（已脱敏）"
+            tr(
+                is_en,
+                "已复制 Markdown 报告（已脱敏）",
+                "Copied Markdown report (redacted)",
+            )
         } else if redactor.sensitive_count() > 0 {
-            "已复制 Markdown 报告（敏感项目已自动匿名）"
+            tr(
+                is_en,
+                "已复制 Markdown 报告（敏感项目已自动匿名）",
+                "Copied Markdown report (sensitive projects masked)",
+            )
         } else {
-            "已复制 Markdown 报告"
+            tr(is_en, "已复制 Markdown 报告", "Copied Markdown report")
         };
         self.set_toast_styled(msg, self.privacy_mode);
         PanelAction::CopyMarkdown(md)
@@ -2190,11 +2368,13 @@ impl PanelView {
     /// Commits the currently open inline/modal text editor when the user presses Enter
     /// inside `panel_host`'s native Win32 `EDIT` control.
     pub fn on_inline_edit_enter(&mut self, snapshot: &DashboardSnapshot) -> PanelAction {
+        self.is_en = snapshot.config.language.is_en();
+        let is_en = self.is_en;
         if let Some(picker) = self.ui.proj_picker.clone() {
             if self.ui.proj_picker_new_mode {
                 let name = self.ui.proj_picker_new_text.trim().to_string();
                 if name.is_empty() {
-                    self.set_toast("请输入项目名称");
+                    self.set_toast(tr(is_en, "请输入项目名称", "Please enter a project name"));
                     return PanelAction::Redraw;
                 }
                 return self.apply_proj_picker_selection(picker.target, Some(name));
@@ -2308,7 +2488,7 @@ impl PanelView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::widgets::{CategoryPickerState, CategoryPickerTarget};
+    use crate::widgets::{fmt_period_nav_zh, CategoryPickerState, CategoryPickerTarget};
     use daydial_core::demo::build_demo_snapshot;
 
     #[test]

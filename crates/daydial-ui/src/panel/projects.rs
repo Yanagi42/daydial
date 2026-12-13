@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use daydial_core::model::{
     CapsuleDisplayMode, Category, CategoryDef, DashboardSnapshot, DomainSource, FocusRole,
-    MatchRule, ProjectMeta, CATEGORY_COLOR_KEYS,
+    LanguageMode, MatchRule, ProjectMeta, CATEGORY_COLOR_KEYS,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::rules::{
@@ -24,13 +24,13 @@ use crate::d2d::{
 };
 use crate::panel::PanelAction;
 use crate::platform::FocusTimerIpcCmd;
-use crate::theme::{palette_label_zh, ColorF, Theme};
+use crate::theme::{palette_label, ColorF, Theme};
 use crate::widgets::{
     draw_card, draw_ghost_button, draw_h_divider, draw_inset_well, draw_lock_icon, draw_pill_badge,
     draw_primary_button, draw_scrollbar, draw_secondary_button, draw_segmented_control,
-    draw_toggle_switch, draw_tooltip_card, fmt_duration, CategoryPickerState, CategoryPickerTarget,
-    HitId, HitRegistry, PanelUiState, ProjectPickerState, ProjectPickerTarget, ProjectsRightMode,
-    SettingsCardMode, TooltipLine,
+    draw_toggle_switch, draw_tooltip_card, fmt_duration, tr, CategoryPickerState,
+    CategoryPickerTarget, HitId, HitRegistry, PanelUiState, ProjectPickerState,
+    ProjectPickerTarget, ProjectsRightMode, SettingsCardMode, TooltipLine,
 };
 
 const GUTTER: f32 = 12.0;
@@ -39,6 +39,8 @@ const HIT_RULE_ROW_EDIT: u32 = 301;
 /// because uninstalling a Microsoft Store (MSIX) app removes its redirected `LocalCache` folder.
 pub(crate) const STORE_UNINSTALL_BACKUP_HINT_ZH: &str =
     "Microsoft Store 版卸载会清除应用沙箱目录，卸载前请先打包备份或导出";
+pub(crate) const STORE_UNINSTALL_BACKUP_HINT_EN: &str =
+    "Microsoft Store uninstall clears the app sandbox — export a ZIP backup first";
 
 thread_local! {
     /// Cached screen rects of rendered category/project pills for exact Floating Picker anchoring.
@@ -140,7 +142,17 @@ fn rule_effective_distraction(rules: &daydial_core::model::RulesConfig, rule: &M
     })
 }
 
+#[cfg(test)]
 fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Redactor) -> String {
+    format_rule_pattern_lang(rule, privacy_mode, false, redactor)
+}
+
+fn format_rule_pattern_lang(
+    rule: &MatchRule,
+    privacy_mode: bool,
+    is_en: bool,
+    redactor: &mut Redactor,
+) -> String {
     let base = if !rule.match_domain.is_empty() {
         let first = &rule.match_domain[0];
         let shown = if privacy_mode && !rule.builtin {
@@ -150,25 +162,41 @@ fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Reda
         };
         if !rule.match_title_contains.is_empty() {
             let t = if privacy_mode && !rule.builtin {
-                "<已脱敏>".to_string()
+                tr(is_en, "<已脱敏>", "<redacted>").to_string()
             } else {
                 rule.match_title_contains[0].clone()
             };
             format!("{shown} · {t}")
         } else if rule.match_domain.len() > 1 {
-            format!("域名 {shown} +{}", rule.match_domain.len() - 1)
+            if is_en {
+                format!("domain {shown} +{}", rule.match_domain.len() - 1)
+            } else {
+                format!("域名 {shown} +{}", rule.match_domain.len() - 1)
+            }
         } else if let Some(re_body) =
             strip_regex_prefix(first).filter(|_| !(privacy_mode && !rule.builtin))
         {
-            format!("域名正则 {re_body}")
+            if is_en {
+                format!("domain re: {re_body}")
+            } else {
+                format!("域名正则 {re_body}")
+            }
+        } else if is_en {
+            format!("domain {shown}")
         } else {
             format!("域名 {shown}")
         }
     } else if !rule.match_title_contains.is_empty() {
         if privacy_mode && !rule.builtin {
-            "标题 <已脱敏关键词>".to_string()
+            tr(is_en, "标题 <已脱敏关键词>", "title <redacted>").to_string()
         } else if let Some(re_body) = strip_regex_prefix(&rule.match_title_contains[0]) {
-            format!("正则 /{re_body}/")
+            if is_en {
+                format!("regex /{re_body}/")
+            } else {
+                format!("正则 /{re_body}/")
+            }
+        } else if is_en {
+            format!("title \"{}\"", rule.match_title_contains[0])
         } else {
             format!("标题 \"{}\"", rule.match_title_contains[0])
         }
@@ -176,12 +204,16 @@ fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Reda
         let first = &rule.match_app[0];
         if privacy_mode && !rule.builtin {
             if strip_regex_prefix(first).is_some() {
-                "应用正则 <已脱敏>".to_string()
+                tr(is_en, "应用正则 <已脱敏>", "app re: <redacted>").to_string()
             } else {
-                "应用 <已脱敏>".to_string()
+                tr(is_en, "应用 <已脱敏>", "app <redacted>").to_string()
             }
         } else if let Some(re_body) = strip_regex_prefix(first) {
-            format!("应用正则 /{re_body}/")
+            if is_en {
+                format!("app re: /{re_body}/")
+            } else {
+                format!("应用正则 /{re_body}/")
+            }
         } else if rule.match_app.len() > 1 {
             format!("{first} +{}", rule.match_app.len() - 1)
         } else {
@@ -196,7 +228,11 @@ fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Reda
         || !rule.exclude_title_contains.is_empty();
     if has_ex {
         if privacy_mode && !rule.builtin {
-            format!("{base} · 排除 <已脱敏>")
+            if is_en {
+                format!("{base} · excl <redacted>")
+            } else {
+                format!("{base} · 排除 <已脱敏>")
+            }
         } else {
             let ex = rule
                 .exclude_title_contains
@@ -205,7 +241,11 @@ fn format_rule_pattern(rule: &MatchRule, privacy_mode: bool, redactor: &mut Reda
                 .or_else(|| rule.exclude_app.first())
                 .map(String::as_str)
                 .unwrap_or("");
-            format!("{base} · 排除 {ex}")
+            if is_en {
+                format!("{base} · excl {ex}")
+            } else {
+                format!("{base} · 排除 {ex}")
+            }
         }
     } else {
         base
@@ -337,7 +377,7 @@ struct ParsedRuleInput {
 /// - Regex patterns: `re:<regex>` (default title regex) or `app:re:...` / `dom:re:...`
 /// - Exclusions prefixed with `!` (e.g. `youtube.com !教程 !re:vlog|music`, `!app:msedge.exe`)
 /// - Backward-compatible bare `.exe` (app), `a.b` (domain), and title keyword rules
-fn parse_rule_editor_input(raw: &str) -> Result<ParsedRuleInput, String> {
+fn parse_rule_editor_input(raw: &str, is_en: bool) -> Result<ParsedRuleInput, String> {
     let mut out = ParsedRuleInput::default();
     let mut main_tokens: Vec<&str> = Vec::new();
     let mut ex_tokens: Vec<&str> = Vec::new();
@@ -353,7 +393,12 @@ fn parse_rule_editor_input(raw: &str) -> Result<ParsedRuleInput, String> {
     }
 
     if main_tokens.is_empty() {
-        return Err("请先输入主匹配条件，再附加 !排除项".to_string());
+        return Err(tr(
+            is_en,
+            "请先输入主匹配条件，再附加 !排除项",
+            "Enter a primary match pattern before !exclusion clauses",
+        )
+        .to_string());
     }
 
     let route_target = |tok: &str,
@@ -380,9 +425,19 @@ fn parse_rule_editor_input(raw: &str) -> Result<ParsedRuleInput, String> {
             (2u8, tok)
         };
         if val.is_empty() {
-            return Err(format!("规则条件为空：{tok}"));
+            return Err(if is_en {
+                format!("Empty rule clause: {tok}")
+            } else {
+                format!("规则条件为空：{tok}")
+            });
         }
-        validate_rule_pattern(val).map_err(|e| format!("正则语法无效：{e}"))?;
+        validate_rule_pattern(val).map_err(|e| {
+            if is_en {
+                format!("Invalid regex syntax: {e}")
+            } else {
+                format!("正则语法无效：{e}")
+            }
+        })?;
         match bucket {
             0 => apps.push(val.to_string()),
             1 => doms.push(val.to_string()),
@@ -500,8 +555,17 @@ fn uia_status_caption(
     privacy_mode: bool,
     redactor: &mut Redactor,
 ) -> (String, bool) {
+    let is_en = snapshot.config.language.is_en();
     if !snapshot.config.collector.enable_browser_uia {
-        return ("仅提取主机名，不记录 URL 路径与参数".to_string(), false);
+        return (
+            tr(
+                is_en,
+                "仅提取主机名，不记录 URL 路径与参数",
+                "Extracts hostname only — never records URL paths or query params",
+            )
+            .to_string(),
+            false,
+        );
     }
     if let Some(dom) = find_recent_uia_domain(snapshot) {
         let shown = if privacy_mode {
@@ -509,9 +573,24 @@ fn uia_status_caption(
         } else {
             dom
         };
-        return (format!("最近地址栏识别: {shown}（仅主机名）"), true);
+        return (
+            if is_en {
+                format!("Latest detected host: {shown} (hostname only)")
+            } else {
+                format!("最近地址栏识别: {shown}（仅主机名）")
+            },
+            true,
+        );
     }
-    ("切回浏览器停留 ≥2s 后显示识别到的主机名".to_string(), false)
+    (
+        tr(
+            is_en,
+            "切回浏览器停留 ≥2s 后显示识别到的主机名",
+            "Focus a browser window for ≥2s to verify hostname detection",
+        )
+        .to_string(),
+        false,
+    )
 }
 
 struct HoverTooltip {
@@ -578,16 +657,18 @@ pub fn render(
         return;
     }
 
-    // Advanced Studio Back Bar (`‹ 返回偏好设置`)
+    let is_en = snapshot.config.language.is_en();
+    // Advanced Studio Back Bar (`‹ 返回偏好设置` / `‹ Back to Settings`)
     let back_h = 26.0;
-    let back_r = rect_f(body.left, body.top, 118.0, back_h);
+    let back_w = if is_en { 132.0 } else { 118.0 };
+    let back_r = rect_f(body.left, body.top, back_w, back_h);
     let back_hov = ui.is_hovered(&back_r);
     if back_hov {
         fill_round_rect(rt, back_r, 6.0, theme.hover);
     }
     draw_text(
         rt,
-        "‹ 返回偏好设置",
+        tr(is_en, "‹ 返回偏好设置", "‹ Back to Settings"),
         &fonts.ui_small_center,
         back_r,
         if back_hov { theme.text } else { theme.sub },
@@ -686,6 +767,7 @@ fn draw_calm_preferences(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    let is_en = snapshot.config.language.is_en();
     let bw = body.right - body.left;
     let col_w = (bw - 18.0).min(680.0).max(320.0);
     let x0 = body.left + ((bw - col_w) * 0.5).floor();
@@ -693,19 +775,26 @@ fn draw_calm_preferences(
     let toggle_w = 36.0;
     let toggle_h = 19.0;
 
-    // Sticky top header bar (`偏好设置` + `管理分类与规则 ›`)
+    // Sticky top header bar (`偏好设置 / Settings` + `管理分类与规则 › / Categories & Rules ›`)
     let hy = body.top + 2.0;
-    draw_text(rt, "偏好设置", &fonts.ui_brand, rect_f(x0 + 2.0, hy, 120.0, 24.0), theme.text);
-    let adv_r = rect_f(x0 + col_w - 132.0, hy, 132.0, 24.0);
+    draw_text(
+        rt,
+        tr(is_en, "偏好设置", "Settings"),
+        &fonts.ui_brand,
+        rect_f(x0 + 2.0, hy, 140.0, 24.0),
+        theme.text,
+    );
+    let adv_w = if is_en { 148.0 } else { 132.0 };
+    let adv_r = rect_f(x0 + col_w - adv_w, hy, adv_w, 24.0);
     let adv_hov = ui.is_hovered(&adv_r);
     if adv_hov {
         fill_round_rect(rt, adv_r, 6.0, theme.hover);
     }
     draw_text(
         rt,
-        "管理分类与规则 ›",
+        tr(is_en, "管理分类与规则 ›", "Categories & Rules ›"),
         &fonts.ui_small_right,
-        rect_f(adv_r.left, adv_r.top, 126.0, 24.0),
+        rect_f(adv_r.left, adv_r.top, adv_w - 6.0, 24.0),
         if adv_hov { theme.accent } else { theme.sub },
     );
     hits.push(adv_r, HitId::SettingsAdvancedMode(true));
@@ -722,13 +811,15 @@ fn draw_calm_preferences(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let c1_h = 274.0_f32;
-    let c2_h = 198.0_f32 + if snapshot.config.hotkeys.enabled { 34.0 } else { 0.0 }
+    let c1_off = 42.0_f32;
+    let c1_h = 274.0_f32 + c1_off;
+    let c2_h = 198.0_f32
+        + if snapshot.config.hotkeys.enabled { 34.0 } else { 0.0 }
         + if hotkey_warn.is_some() { 28.0 } else { 0.0 };
     let c3_h = 92.0_f32;
     let c4_h = 204.0_f32;
-    let foot_h = 28.0_f32;
-    let total_content_h = c1_h + 12.0 + c2_h + 12.0 + c3_h + 12.0 + c4_h + 12.0 + foot_h + 12.0;
+    let foot_h = 58.0_f32;
+    let total_content_h = c1_h + 12.0 + c2_h + 12.0 + c3_h + 12.0 + c4_h + 10.0 + foot_h + 12.0;
     let max_scroll = (total_content_h - vp_h).max(0.0);
     ui.preferences_scroll = ui.preferences_scroll.clamp(0.0, max_scroll);
 
@@ -753,22 +844,81 @@ fn draw_calm_preferences(
     push_clip(rt, vp);
     let mut y = vp.top + 2.0 - ui.preferences_scroll;
 
-    // --- Card 1: 常规与采集 ---
+    // --- Card 1: 常规与采集 / General & Collection ---
     let c1 = rect_f(x0, y, col_w, c1_h);
     draw_card(rt, c1, 12.0, theme);
 
+    // Row 0: UI Language (`中文` | `English`)
+    let lang_y = c1.top + 10.0;
+    let lang_lbl_w = if is_en { 88.0 } else { 80.0 };
+    draw_text(
+        rt,
+        tr(is_en, "界面语言", "Language"),
+        &fonts.ui_reg_semi,
+        rect_f(x0 + pad, lang_y + 2.0, lang_lbl_w, 20.0),
+        theme.text,
+    );
+    let lang_seg_w = 132.0;
+    let lang_r = rect_f(x0 + col_w - pad - lang_seg_w, lang_y, lang_seg_w, 24.0);
+    draw_text(
+        rt,
+        tr(
+            is_en,
+            "面板、托盘、浮条与报告语言",
+            "UI, tray menu, floating pill & report language",
+        ),
+        &fonts.ui_micro,
+        rect_f(
+            x0 + pad + lang_lbl_w + 16.0,
+            lang_y + 4.0,
+            (lang_r.left - 12.0 - (x0 + pad + lang_lbl_w + 16.0)).max(60.0),
+            16.0,
+        ),
+        theme.muted,
+    );
+    let lsegs = draw_segmented_control(
+        rt,
+        fonts,
+        theme,
+        lang_r,
+        &["中文", "English"],
+        usize::from(is_en),
+        if mouse_in_vp { ui.mouse_dip } else { None },
+    );
+    if lsegs.len() == 2 {
+        push_vp_hit(hits, lsegs[0], HitId::SetLanguage(LanguageMode::Zh));
+        push_vp_hit(hits, lsegs[1], HitId::SetLanguage(LanguageMode::En));
+    }
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 42.0, theme.grid);
+
     // Row 1: Autostart
-    let r0_y = c1.top + 12.0;
+    let r0_y = c1.top + c1_off + 12.0;
     let is_msix = !snapshot.is_demo && crate::platform::is_packaged_msix();
-    draw_text(rt, "开机自动启动", &fonts.ui_reg_semi, rect_f(x0 + pad, r0_y, 120.0, 18.0), theme.text);
+    let r0_lbl_w = if is_en { 132.0 } else { 104.0 };
+    draw_text(
+        rt,
+        tr(is_en, "开机自动启动", "Launch at Sign-in"),
+        &fonts.ui_reg_semi,
+        rect_f(x0 + pad, r0_y, r0_lbl_w, 18.0),
+        theme.text,
+    );
     if is_msix {
-        let link_w = 104.0;
+        let link_w = 110.0;
         let link_r = rect_f(x0 + col_w - pad - link_w, r0_y - 2.0, link_w, 22.0);
         draw_text(
             rt,
-            "商店版在 Windows「启动应用」中管理",
+            tr(
+                is_en,
+                "商店版在 Windows「启动应用」中管理",
+                "Managed in Windows Startup Apps",
+            ),
             &fonts.ui_micro,
-            rect_f(x0 + pad + 104.0, r0_y + 1.0, (link_r.left - 8.0 - (x0 + pad + 104.0)).max(80.0), 16.0),
+            rect_f(
+                x0 + pad + r0_lbl_w + 8.0,
+                r0_y + 1.0,
+                (link_r.left - 8.0 - (x0 + pad + r0_lbl_w + 8.0)).max(80.0),
+                16.0,
+            ),
             theme.muted,
         );
         if hov(&link_r) {
@@ -776,7 +926,7 @@ fn draw_calm_preferences(
         }
         draw_text(
             rt,
-            "前往启动设置 ›",
+            tr(is_en, "前往启动设置 ›", "Startup Apps ›"),
             &fonts.ui_small_right,
             rect_f(link_r.left, link_r.top, link_w - 4.0, 22.0),
             if hov(&link_r) { theme.accent } else { theme.sub },
@@ -785,21 +935,36 @@ fn draw_calm_preferences(
     } else {
         draw_text(
             rt,
-            "登录后静默驻留托盘，无需手动开启",
+            tr(
+                is_en,
+                "登录后静默驻留托盘，无需手动开启",
+                "Silently runs in system tray after sign-in",
+            ),
             &fonts.ui_micro,
-            rect_f(x0 + pad + 104.0, r0_y + 1.0, col_w - pad * 2.0 - 154.0, 16.0),
+            rect_f(
+                x0 + pad + r0_lbl_w + 8.0,
+                r0_y + 1.0,
+                col_w - pad * 2.0 - r0_lbl_w - 58.0,
+                16.0,
+            ),
             theme.muted,
         );
         let sw0 = rect_f(x0 + col_w - pad - toggle_w, r0_y, toggle_w, toggle_h);
         draw_toggle_switch(rt, sw0, snapshot.config.autostart, hov(&sw0), theme);
         push_vp_hit(hits, sw0, HitId::SettingsToggleAutostart);
     }
-    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 42.0, theme.grid);
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + c1_off + 42.0, theme.grid);
 
     // Row 2: Browser UIA Hostname
     let (uia_sub, uia_live) = uia_status_caption(snapshot, privacy_mode, redactor);
-    let r1_y = c1.top + 50.0;
-    draw_text(rt, "浏览器站点域名识别", &fonts.ui_reg_semi, rect_f(x0 + pad, r1_y, 240.0, 18.0), theme.text);
+    let r1_y = c1.top + c1_off + 50.0;
+    draw_text(
+        rt,
+        tr(is_en, "浏览器站点域名识别", "Browser Site Split (Hostname Only)"),
+        &fonts.ui_reg_semi,
+        rect_f(x0 + pad, r1_y, 290.0, 18.0),
+        theme.text,
+    );
     draw_text(
         rt,
         &uia_sub,
@@ -810,40 +975,69 @@ fn draw_calm_preferences(
     let sw1 = rect_f(x0 + col_w - pad - toggle_w, r1_y + 6.0, toggle_w, toggle_h);
     draw_toggle_switch(rt, sw1, snapshot.config.collector.enable_browser_uia, hov(&sw1), theme);
     push_vp_hit(hits, sw1, HitId::ToggleBrowserUia);
-    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 90.0, theme.grid);
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + c1_off + 90.0, theme.grid);
 
     // Row 3: Record Window Titles
-    let r2_y = c1.top + 100.0;
-    draw_text(rt, "记录窗口标题", &fonts.ui_reg, rect_f(x0 + pad, r2_y, 100.0, 20.0), theme.text);
+    let r2_y = c1.top + c1_off + 100.0;
+    let r2_lbl_w = if is_en { 150.0 } else { 100.0 };
     draw_text(
         rt,
-        "关闭后仅在内存识别项目，落盘自动置空",
+        tr(is_en, "记录窗口标题", "Record Window Titles"),
+        &fonts.ui_reg,
+        rect_f(x0 + pad, r2_y, r2_lbl_w, 20.0),
+        theme.text,
+    );
+    draw_text(
+        rt,
+        tr(
+            is_en,
+            "关闭后仅在内存识别项目，落盘自动置空",
+            "When off, titles stay in RAM only and are blank on disk",
+        ),
         &fonts.ui_micro,
-        rect_f(x0 + pad + 104.0, r2_y + 2.0, col_w - pad * 2.0 - 156.0, 16.0),
+        rect_f(
+            x0 + pad + r2_lbl_w + 6.0,
+            r2_y + 2.0,
+            col_w - pad * 2.0 - r2_lbl_w - 56.0,
+            16.0,
+        ),
         theme.muted,
     );
     let sw2 = rect_f(x0 + col_w - pad - toggle_w, r2_y + 1.0, toggle_w, toggle_h);
     draw_toggle_switch(rt, sw2, snapshot.config.collector.record_window_titles, hov(&sw2), theme);
     push_vp_hit(hits, sw2, HitId::SettingsToggleRecordTitles);
-    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 132.0, theme.grid);
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + c1_off + 132.0, theme.grid);
 
     // Row 4: Media / Meeting AFK Guard
-    let r3_y = c1.top + 142.0;
-    draw_text(rt, "影音与会议防误判离开", &fonts.ui_reg, rect_f(x0 + pad, r3_y, 260.0, 20.0), theme.text);
+    let r3_y = c1.top + c1_off + 142.0;
+    draw_text(
+        rt,
+        tr(is_en, "影音与会议防误判离开", "Media & Meeting AFK Guard"),
+        &fonts.ui_reg,
+        rect_f(x0 + pad, r3_y, 280.0, 20.0),
+        theme.text,
+    );
     let sw3 = rect_f(x0 + col_w - pad - toggle_w, r3_y + 1.0, toggle_w, toggle_h);
     draw_toggle_switch(rt, sw3, snapshot.config.collector.media_afk_guard, hov(&sw3), theme);
     push_vp_hit(hits, sw3, HitId::ToggleMediaAfkGuard);
-    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 174.0, theme.grid);
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + c1_off + 174.0, theme.grid);
 
     // Row 5: Daily Deep Goal (left) + AFK Timeout (right)
-    let r4_y = c1.top + 186.0;
-    draw_text(rt, "每日深度目标", &fonts.ui_reg, rect_f(x0 + pad, r4_y, 92.0, 24.0), theme.text);
+    let r4_y = c1.top + c1_off + 186.0;
+    let r4_lbl_w = if is_en { 108.0 } else { 92.0 };
+    draw_text(
+        rt,
+        tr(is_en, "每日深度目标", "Daily Deep Goal"),
+        &fonts.ui_reg,
+        rect_f(x0 + pad, r4_y, r4_lbl_w, 24.0),
+        theme.text,
+    );
     let goal_idx = match snapshot.config.collector.daily_deep_goal_secs {
         0..=5400 => 0,
         5401..=9000 => 1,
         _ => 2,
     };
-    let goal_r = rect_f(x0 + pad + 96.0, r4_y, 126.0, 24.0);
+    let goal_r = rect_f(x0 + pad + r4_lbl_w + 4.0, r4_y, 126.0, 24.0);
     let gsegs = draw_segmented_control(
         rt,
         fonts,
@@ -859,8 +1053,15 @@ fn draw_calm_preferences(
         push_vp_hit(hits, gsegs[2], HitId::SettingsDeepGoal(10800));
     }
 
-    let afk_lbl_x = x0 + col_w - pad - 126.0 - 68.0;
-    draw_text(rt, "离开超时", &fonts.ui_reg, rect_f(afk_lbl_x, r4_y, 64.0, 24.0), theme.text);
+    let afk_lbl_w = if is_en { 84.0 } else { 64.0 };
+    let afk_lbl_x = x0 + col_w - pad - 126.0 - afk_lbl_w - 4.0;
+    draw_text(
+        rt,
+        tr(is_en, "离开超时", "Idle Timeout"),
+        &fonts.ui_reg,
+        rect_f(afk_lbl_x, r4_y, afk_lbl_w, 24.0),
+        theme.text,
+    );
     let afk_idx = match snapshot.config.collector.idle_timeout_secs {
         0..=239 => 0,
         240..=449 => 1,
@@ -881,17 +1082,23 @@ fn draw_calm_preferences(
         push_vp_hit(hits, asegs[1], HitId::SetAfkTimeout(300));
         push_vp_hit(hits, asegs[2], HitId::SetAfkTimeout(600));
     }
-    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 222.0, theme.grid);
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + c1_off + 222.0, theme.grid);
 
     // Row 6: Deep Focus Min Duration (left) + Switch Grace Period (right)
-    let r5_y = c1.top + 234.0;
-    draw_text(rt, "深度达标门槛", &fonts.ui_reg, rect_f(x0 + pad, r5_y, 92.0, 24.0), theme.text);
+    let r5_y = c1.top + c1_off + 234.0;
+    draw_text(
+        rt,
+        tr(is_en, "深度达标门槛", "Min Deep Block"),
+        &fonts.ui_reg,
+        rect_f(x0 + pad, r5_y, r4_lbl_w, 24.0),
+        theme.text,
+    );
     let min_idx = match snapshot.config.collector.deep_focus_min_secs {
         0..=1049 => 0,
         1050..=1349 => 1,
         _ => 2,
     };
-    let min_r = rect_f(x0 + pad + 96.0, r5_y, 126.0, 24.0);
+    let min_r = rect_f(x0 + pad + r4_lbl_w + 4.0, r5_y, 126.0, 24.0);
     let msegs = draw_segmented_control(
         rt,
         fonts,
@@ -907,8 +1114,15 @@ fn draw_calm_preferences(
         push_vp_hit(hits, msegs[2], HitId::SettingsDeepMinSecs(1500));
     }
 
-    let gr_lbl_x = x0 + col_w - pad - 126.0 - 68.0;
-    draw_text(rt, "切屏宽限", &fonts.ui_reg, rect_f(gr_lbl_x, r5_y, 64.0, 24.0), theme.text);
+    let gr_lbl_w = if is_en { 88.0 } else { 64.0 };
+    let gr_lbl_x = x0 + col_w - pad - 126.0 - gr_lbl_w - 4.0;
+    draw_text(
+        rt,
+        tr(is_en, "切屏宽限", "Switch Grace"),
+        &fonts.ui_reg,
+        rect_f(gr_lbl_x, r5_y, gr_lbl_w, 24.0),
+        theme.text,
+    );
     let gr_idx = match snapshot.config.collector.deep_focus_grace_secs {
         0..=134 => 0,
         135..=239 => 1,
@@ -932,16 +1146,26 @@ fn draw_calm_preferences(
 
     y = c1.bottom + 12.0;
 
-    // --- Card 2: 桌面浮条与全局快捷键 ---
+    // --- Card 2: 桌面浮条与全局快捷键 / Floating Pill & Global Hotkeys ---
     let c2 = rect_f(x0, y, col_w, c2_h);
     draw_card(rt, c2, 12.0, theme);
 
     let cap = &snapshot.config.capsule;
     let f1_y = c2.top + 14.0;
-    draw_text(rt, "常驻桌面浮条", &fonts.ui_reg_semi, rect_f(x0 + pad, f1_y, 140.0, 18.0), theme.text);
     draw_text(
         rt,
-        "关闭时保持桌面清净，仅专注计时与软提醒时自动露头",
+        tr(is_en, "常驻桌面浮条", "Floating Focus Pill"),
+        &fonts.ui_reg_semi,
+        rect_f(x0 + pad, f1_y, 180.0, 18.0),
+        theme.text,
+    );
+    draw_text(
+        rt,
+        tr(
+            is_en,
+            "关闭时保持桌面清净，仅专注计时与软提醒时自动露头",
+            "When off, stays hidden except during focus sprints & gentle nudges",
+        ),
         &fonts.ui_micro,
         rect_f(x0 + pad, f1_y + 18.0, col_w - pad * 2.0 - 52.0, 14.0),
         theme.muted,
@@ -952,19 +1176,27 @@ fn draw_calm_preferences(
     draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c2.top + 54.0, theme.grid);
 
     let f2_y = c2.top + 66.0;
-    draw_text(rt, "分心提醒", &fonts.ui_reg, rect_f(x0 + pad, f2_y, 68.0, 24.0), theme.text);
+    let dist_lbl_w = if is_en { 96.0 } else { 68.0 };
+    draw_text(
+        rt,
+        tr(is_en, "分心提醒", "Distract Nudge"),
+        &fonts.ui_reg,
+        rect_f(x0 + pad, f2_y, dist_lbl_w, 24.0),
+        theme.text,
+    );
     let dist_idx = match cap.auto_surface_distraction_mins {
         0 => 0,
         1..=20 => 1,
         _ => 2,
     };
-    let d_r = rect_f(x0 + pad + 72.0, f2_y, 132.0, 24.0);
+    let d_r = rect_f(x0 + pad + dist_lbl_w + 4.0, f2_y, 132.0, 24.0);
+    let off_lbl = tr(is_en, "关", "Off");
     let dsegs = draw_segmented_control(
         rt,
         fonts,
         theme,
         d_r,
-        &["关", "15m", "25m"],
+        &[off_lbl, "15m", "25m"],
         dist_idx,
         if mouse_in_vp { ui.mouse_dip } else { None },
     );
@@ -974,8 +1206,15 @@ fn draw_calm_preferences(
         push_vp_hit(hits, dsegs[2], HitId::SettingsDistractionNudge(25));
     }
 
-    let str_lbl_x = x0 + col_w - pad - 132.0 - 68.0;
-    draw_text(rt, "久坐护眼", &fonts.ui_reg, rect_f(str_lbl_x, f2_y, 64.0, 24.0), theme.text);
+    let str_lbl_w = if is_en { 92.0 } else { 64.0 };
+    let str_lbl_x = x0 + col_w - pad - 132.0 - str_lbl_w - 4.0;
+    draw_text(
+        rt,
+        tr(is_en, "久坐护眼", "Stretch Nudge"),
+        &fonts.ui_reg,
+        rect_f(str_lbl_x, f2_y, str_lbl_w, 24.0),
+        theme.text,
+    );
     let str_idx = match cap.auto_surface_stretch_mins {
         0 => 0,
         1..=75 => 1,
@@ -987,7 +1226,7 @@ fn draw_calm_preferences(
         fonts,
         theme,
         s_r,
-        &["关", "60m", "90m"],
+        &[off_lbl, "60m", "90m"],
         str_idx,
         if mouse_in_vp { ui.mouse_dip } else { None },
     );
@@ -999,7 +1238,17 @@ fn draw_calm_preferences(
     draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c2.top + 102.0, theme.grid);
 
     let f3_y = c2.top + 114.0;
-    draw_text(rt, "暂停或脱敏时自动露头提示", &fonts.ui_reg, rect_f(x0 + pad, f3_y, 260.0, 20.0), theme.text);
+    draw_text(
+        rt,
+        tr(
+            is_en,
+            "暂停或脱敏时自动露头提示",
+            "Auto-show pill while paused or redacted",
+        ),
+        &fonts.ui_reg,
+        rect_f(x0 + pad, f3_y, 320.0, 20.0),
+        theme.text,
+    );
     let sw_tmp = rect_f(x0 + col_w - pad - toggle_w, f3_y + 1.0, toggle_w, toggle_h);
     draw_toggle_switch(rt, sw_tmp, cap.auto_surface_temp_states, hov(&sw_tmp), theme);
     push_vp_hit(hits, sw_tmp, HitId::SettingsToggleTempSurface);
@@ -1008,12 +1257,28 @@ fn draw_calm_preferences(
     // Row 4: Global Hotkeys toggle + specs + live conflict warning banner
     let hk = &snapshot.config.hotkeys;
     let f4_y = c2.top + 156.0;
-    draw_text(rt, "全局快捷键", &fonts.ui_reg_semi, rect_f(x0 + pad, f4_y, 92.0, 18.0), theme.text);
+    let hk_lbl_w = if is_en { 104.0 } else { 92.0 };
     draw_text(
         rt,
-        "任意应用前台一键开关脱敏或启停专注（不钩取普通按键）",
+        tr(is_en, "全局快捷键", "Global Hotkeys"),
+        &fonts.ui_reg_semi,
+        rect_f(x0 + pad, f4_y, hk_lbl_w, 18.0),
+        theme.text,
+    );
+    draw_text(
+        rt,
+        tr(
+            is_en,
+            "任意应用前台一键开关脱敏或启停专注（不钩取普通按键）",
+            "Toggle redaction or focus sprint from any app (zero keystroke hooks)",
+        ),
         &fonts.ui_micro,
-        rect_f(x0 + pad + 92.0, f4_y + 1.0, col_w - pad * 2.0 - 144.0, 16.0),
+        rect_f(
+            x0 + pad + hk_lbl_w + 4.0,
+            f4_y + 1.0,
+            col_w - pad * 2.0 - hk_lbl_w - 56.0,
+            16.0,
+        ),
         theme.muted,
     );
     let sw_hk = rect_f(x0 + col_w - pad - toggle_w, f4_y, toggle_w, toggle_h);
@@ -1022,8 +1287,12 @@ fn draw_calm_preferences(
 
     let mut hk_y = f4_y + 28.0;
     if hk.enabled {
-        let p_lbl = format!("脱敏: {} ▾", hk.toggle_privacy);
-        let p_w = (factories.measure_text_width(&p_lbl, &fonts.mono_small) + 16.0).clamp(112.0, 168.0);
+        let p_lbl = if is_en {
+            format!("Redact: {} ▾", hk.toggle_privacy)
+        } else {
+            format!("脱敏: {} ▾", hk.toggle_privacy)
+        };
+        let p_w = (factories.measure_text_width(&p_lbl, &fonts.mono_small) + 16.0).clamp(112.0, 178.0);
         let p_r = rect_f(x0 + pad, hk_y, p_w, 22.0);
         draw_pill_badge(
             rt,
@@ -1036,8 +1305,12 @@ fn draw_calm_preferences(
         );
         push_vp_hit(hits, p_r, HitId::SettingsCycleHotkeyPrivacy);
 
-        let f_lbl = format!("专注: {} ▾", hk.quick_focus);
-        let f_w = (factories.measure_text_width(&f_lbl, &fonts.mono_small) + 16.0).clamp(112.0, 168.0);
+        let f_lbl = if is_en {
+            format!("Focus: {} ▾", hk.quick_focus)
+        } else {
+            format!("专注: {} ▾", hk.quick_focus)
+        };
+        let f_w = (factories.measure_text_width(&f_lbl, &fonts.mono_small) + 16.0).clamp(112.0, 178.0);
         let f_r = rect_f(p_r.right + 8.0, hk_y, f_w, 22.0);
         draw_pill_badge(
             rt,
@@ -1076,9 +1349,14 @@ fn draw_calm_preferences(
         let wr = rect_f(x0 + pad, hk_y, col_w - pad * 2.0, 22.0);
         fill_round_rect(rt, wr, 5.0, theme.amber_soft);
         stroke_round_rect(rt, wr, 5.0, theme.amber.with_alpha(0.45), 0.8);
+        let warn_txt = if is_en {
+            format!("Hotkey conflict: {warn}")
+        } else {
+            format!("快捷键冲突：{warn}")
+        };
         draw_text(
             rt,
-            &format!("快捷键冲突：{warn}"),
+            &warn_txt,
             &fonts.ui_micro,
             rect_f(wr.left + 8.0, wr.top, wr.right - wr.left - 16.0, 22.0),
             theme.amber_text,
@@ -1087,7 +1365,7 @@ fn draw_calm_preferences(
 
     y = c2.bottom + 12.0;
 
-    // --- Card 3: 规则、分类与忽略应用 ---
+    // --- Card 3: 规则、分类与忽略应用 / Categories, Rules & Ignored Apps ---
     let c3 = rect_f(x0, y, col_w, c3_h);
     draw_card(rt, c3, 12.0, theme);
 
@@ -1095,17 +1373,31 @@ fn draw_calm_preferences(
     if hov(&row_a) {
         fill_round_rect(rt, row_a, 7.0, theme.hover);
     }
-    draw_text(rt, "自定义分类、归类规则与项目", &fonts.ui_reg_semi, rect_f(x0 + pad, row_a.top + 9.0, 260.0, 20.0), theme.text);
-    let rule_summary = format!(
-        "{} 条规则 · {} 个分类 ›",
-        snapshot.rules.rules.len(),
-        snapshot.rules.categories.len().max(6)
+    draw_text(
+        rt,
+        tr(is_en, "自定义分类、归类规则与项目", "Custom Categories, Rules & Projects"),
+        &fonts.ui_reg_semi,
+        rect_f(x0 + pad, row_a.top + 9.0, 290.0, 20.0),
+        theme.text,
     );
+    let rule_summary = if is_en {
+        format!(
+            "{} rules · {} categories ›",
+            snapshot.rules.rules.len(),
+            snapshot.rules.categories.len().max(6)
+        )
+    } else {
+        format!(
+            "{} 条规则 · {} 个分类 ›",
+            snapshot.rules.rules.len(),
+            snapshot.rules.categories.len().max(6)
+        )
+    };
     draw_text(
         rt,
         &rule_summary,
         &fonts.ui_small_right,
-        rect_f(x0 + col_w - pad - 180.0, row_a.top + 9.0, 180.0, 20.0),
+        rect_f(x0 + col_w - pad - 196.0, row_a.top + 9.0, 196.0, 20.0),
         if hov(&row_a) { theme.accent } else { theme.sub },
     );
     push_vp_hit(hits, row_a, HitId::SettingsAdvancedMode(true));
@@ -1114,17 +1406,29 @@ fn draw_calm_preferences(
 
     // Row 2: Ignored Apps chips directly accessible from main Preferences
     let ig_y = c3.top + 58.0;
-    draw_text(rt, "已忽略应用", &fonts.ui_reg, rect_f(x0 + pad, ig_y, 78.0, 22.0), theme.text);
+    let ig_lbl_w = if is_en { 90.0 } else { 78.0 };
+    draw_text(
+        rt,
+        tr(is_en, "已忽略应用", "Ignored Apps"),
+        &fonts.ui_reg,
+        rect_f(x0 + pad, ig_y, ig_lbl_w, 22.0),
+        theme.text,
+    );
+    let ig_x = x0 + pad + ig_lbl_w + 4.0;
     if ignored_apps.is_empty() {
         draw_text(
             rt,
-            "暂无（可在「今日」应用分类下拉菜单中一键忽略）",
+            tr(
+                is_en,
+                "暂无（可在「今日」应用分类下拉菜单中一键忽略）",
+                "None (ignore any app from its category menu in Activity)",
+            ),
             &fonts.ui_micro,
-            rect_f(x0 + pad + 82.0, ig_y + 2.0, col_w - pad * 2.0 - 82.0, 18.0),
+            rect_f(ig_x, ig_y + 2.0, col_w - pad - ig_lbl_w - 24.0, 18.0),
             theme.muted,
         );
     } else {
-        let mut cx = x0 + pad + 82.0;
+        let mut cx = ig_x;
         let max_x = x0 + col_w - pad;
         let mut shown = 0usize;
         let offset = ui.ignored_offset % ignored_apps.len().max(1);
@@ -1134,7 +1438,11 @@ fn draw_calm_preferences(
                 .or_else(|| exe.strip_suffix(".EXE"))
                 .unwrap_or(exe);
             let disp = if privacy_mode {
-                format!("应用-{} ×", (shown + offset) % ignored_apps.len() + 1)
+                if is_en {
+                    format!("App-{} ×", (shown + offset) % ignored_apps.len() + 1)
+                } else {
+                    format!("应用-{} ×", (shown + offset) % ignored_apps.len() + 1)
+                }
             } else {
                 format!("{short} ×")
             };
@@ -1143,7 +1451,13 @@ fn draw_calm_preferences(
             let reserve_more = if remaining > 0 { 62.0 } else { 0.0 };
             if cx + w_chip + reserve_more > max_x && shown > 0 {
                 let more = rect_f(cx, ig_y, max_x - cx, 22.0);
-                draw_text(rt, "下一组 ›", &fonts.ui_micro_center, more, theme.accent);
+                draw_text(
+                    rt,
+                    tr(is_en, "下一组 ›", "Next ›"),
+                    &fonts.ui_micro_center,
+                    more,
+                    theme.accent,
+                );
                 push_vp_hit(hits, more, HitId::SettingsNextIgnored((offset + shown) % ignored_apps.len()));
                 break;
             }
@@ -1166,13 +1480,19 @@ fn draw_calm_preferences(
 
     y = c3.bottom + 12.0;
 
-    // --- Card 4: 数据管理、保留期与本地备份 ---
+    // --- Card 4: 数据管理、保留期与本地备份 / Data Hygiene, Retention & Local Backup ---
     let c4 = rect_f(x0, y, col_w, c4_h);
     draw_card(rt, c4, 12.0, theme);
 
     // Row 1: Auto Retention Policy (`永不 | 90天 | 180天 | 365天`) + Preview Purge button
     let d1_y = c4.top + 14.0;
-    draw_text(rt, "自动保留期", &fonts.ui_reg_semi, rect_f(x0 + pad, d1_y, 82.0, 24.0), theme.text);
+    draw_text(
+        rt,
+        tr(is_en, "自动保留期", "Auto-Purge Logs"),
+        &fonts.ui_reg_semi,
+        rect_f(x0 + pad, d1_y, 124.0, 24.0),
+        theme.text,
+    );
     let ret_days = snapshot.config.collector.retention_days;
     let ret_idx = match ret_days {
         0 => 0,
@@ -1182,13 +1502,23 @@ fn draw_calm_preferences(
     };
     let ret_seg_w = 216.0;
     let ret_btn_w = if ret_days > 0 { 84.0 } else { 0.0 };
-    let ret_r = rect_f(x0 + col_w - pad - ret_btn_w - if ret_days > 0 { 8.0 } else { 0.0 } - ret_seg_w, d1_y, ret_seg_w, 24.0);
+    let ret_r = rect_f(
+        x0 + col_w - pad - ret_btn_w - if ret_days > 0 { 8.0 } else { 0.0 } - ret_seg_w,
+        d1_y,
+        ret_seg_w,
+        24.0,
+    );
     let rsegs = draw_segmented_control(
         rt,
         fonts,
         theme,
         ret_r,
-        &["永不", "90天", "180天", "365天"],
+        &[
+            tr(is_en, "永不", "Never"),
+            tr(is_en, "90天", "90d"),
+            tr(is_en, "180天", "180d"),
+            tr(is_en, "365天", "365d"),
+        ],
         ret_idx,
         if mouse_in_vp { ui.mouse_dip } else { None },
     );
@@ -1200,38 +1530,72 @@ fn draw_calm_preferences(
     }
     if ret_days > 0 {
         let pr = rect_f(x0 + col_w - pad - ret_btn_w, d1_y, ret_btn_w, 24.0);
-        draw_secondary_button(rt, fonts, theme, pr, "预览清理", hov(&pr));
+        draw_secondary_button(rt, fonts, theme, pr, tr(is_en, "预览清理", "Preview"), hov(&pr));
         push_vp_hit(hits, pr, HitId::OpenRetentionPurgePreview);
     }
     draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c4.top + 48.0, theme.grid);
 
     // Row 2: Per-App History Purge
     let d2_y = c4.top + 56.0;
-    draw_text(rt, "按应用清理历史数据", &fonts.ui_reg, rect_f(x0 + pad, d2_y, 160.0, 20.0), theme.text);
     draw_text(
         rt,
-        "预览受影响天数与时长后再二次确认删除",
+        tr(is_en, "按应用清理历史数据", "Purge History by App"),
+        &fonts.ui_reg,
+        rect_f(x0 + pad, d2_y, 200.0, 20.0),
+        theme.text,
+    );
+    draw_text(
+        rt,
+        tr(
+            is_en,
+            "预览受影响天数与时长后再二次确认删除",
+            "Preview affected days & hours before permanent deletion",
+        ),
         &fonts.ui_micro,
         rect_f(x0 + pad, d2_y + 19.0, col_w - pad * 2.0 - 120.0, 14.0),
         theme.muted,
     );
     let purge_btn = rect_f(x0 + col_w - pad - 104.0, d2_y + 4.0, 104.0, 26.0);
-    draw_secondary_button(rt, fonts, theme, purge_btn, "选择应用清理", hov(&purge_btn));
+    draw_secondary_button(
+        rt,
+        fonts,
+        theme,
+        purge_btn,
+        tr(is_en, "选择应用清理", "Purge App…"),
+        hov(&purge_btn),
+    );
     push_vp_hit(hits, purge_btn, HitId::OpenAppPurgeModal);
     draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c4.top + 96.0, theme.grid);
 
     // Row 3: One-Click Local ZIP Backup
     let d3_y = c4.top + 104.0;
-    draw_text(rt, "一键打包本地备份", &fonts.ui_reg, rect_f(x0 + pad, d3_y, 150.0, 20.0), theme.text);
     draw_text(
         rt,
-        "打包配置、规则、历史事件与离线补录为本地 .zip（不联网）",
+        tr(is_en, "一键打包本地备份", "Export Local Backup"),
+        &fonts.ui_reg,
+        rect_f(x0 + pad, d3_y, 200.0, 20.0),
+        theme.text,
+    );
+    draw_text(
+        rt,
+        tr(
+            is_en,
+            "打包配置、规则、历史事件与离线补录为本地 .zip（不联网）",
+            "Bundle config, rules, events & offline logs into a local .zip",
+        ),
         &fonts.ui_micro,
         rect_f(x0 + pad, d3_y + 19.0, col_w - pad * 2.0 - 124.0, 14.0),
         theme.muted,
     );
     let bak_btn = rect_f(x0 + col_w - pad - 108.0, d3_y + 4.0, 108.0, 26.0);
-    draw_primary_button(rt, fonts, theme, bak_btn, "备份数据 (.zip)", hov(&bak_btn));
+    draw_primary_button(
+        rt,
+        fonts,
+        theme,
+        bak_btn,
+        tr(is_en, "备份数据 (.zip)", "Export ZIP"),
+        hov(&bak_btn),
+    );
     push_vp_hit(hits, bak_btn, HitId::BackupLocalData);
     draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c4.top + 144.0, theme.grid);
 
@@ -1240,67 +1604,109 @@ fn draw_calm_preferences(
     if hov(&row_b) {
         fill_round_rect(rt, row_b, 7.0, theme.hover);
     }
-    draw_text(rt, "本地数据目录", &fonts.ui_reg, rect_f(x0 + pad, row_b.top + 6.0, 104.0, 18.0), theme.text);
+    let dir_lbl_w = if is_en { 120.0 } else { 104.0 };
+    draw_text(
+        rt,
+        tr(is_en, "本地数据目录", "Local Data Folder"),
+        &fonts.ui_reg,
+        rect_f(x0 + pad, row_b.top + 6.0, dir_lbl_w, 18.0),
+        theme.text,
+    );
     let dir_txt = redactor.path(&snapshot.data_dir_display);
     draw_text(
         rt,
         &dir_txt,
         &fonts.mono_small,
-        rect_f(x0 + pad + 104.0, row_b.top + 7.0, col_w - 244.0, 17.0),
+        rect_f(
+            x0 + pad + dir_lbl_w,
+            row_b.top + 7.0,
+            col_w - pad * 2.0 - dir_lbl_w - 104.0,
+            17.0,
+        ),
         theme.muted,
     );
     draw_text(
         rt,
-        STORE_UNINSTALL_BACKUP_HINT_ZH,
+        tr(is_en, STORE_UNINSTALL_BACKUP_HINT_ZH, STORE_UNINSTALL_BACKUP_HINT_EN),
         &fonts.ui_micro,
-        rect_f(x0 + pad, row_b.top + 27.0, col_w - pad * 2.0 - 94.0, 16.0),
+        rect_f(x0 + pad, row_b.top + 27.0, col_w - pad * 2.0 - 102.0, 16.0),
         theme.muted,
     );
     draw_text(
         rt,
-        "打开目录 ›",
+        tr(is_en, "打开目录 ›", "Open Folder ›"),
         &fonts.ui_small_right,
-        rect_f(x0 + col_w - pad - 88.0, row_b.top + 15.0, 88.0, 20.0),
+        rect_f(x0 + col_w - pad - 96.0, row_b.top + 15.0, 96.0, 20.0),
         if hov(&row_b) { theme.accent } else { theme.sub },
     );
     push_vp_hit(hits, row_b, HitId::OpenDataDir);
 
-    // --- Quiet Open-Source Colophon Footer ---
+    // --- Subtle Star Funnel Pill + Quiet Open-Source Colophon Footer ---
     let foot_y = c4.bottom + 10.0;
-    let issues_w = 72.0;
-    let repo_w = 96.0;
-    let issues_r = rect_f(x0 + col_w - issues_w, foot_y, issues_w, 24.0);
-    let repo_r = rect_f(issues_r.left - 8.0 - repo_w, foot_y, repo_w, 24.0);
-    let meta_w = (repo_r.left - 12.0 - (x0 + 4.0)).max(120.0);
-    let meta_txt = format!("DayDial v{} · MIT 开源 · 本地零联网", env!("CARGO_PKG_VERSION"));
+    let star_r = rect_f(x0, foot_y, col_w, 28.0);
+    let star_hov = hov(&star_r);
+    fill_round_rect(
+        rt,
+        star_r,
+        8.0,
+        if star_hov {
+            theme.accent_soft
+        } else {
+            theme.surface_subtle
+        },
+    );
+    stroke_round_rect(
+        rt,
+        star_r,
+        8.0,
+        if star_hov {
+            theme.accent.with_alpha(0.50)
+        } else {
+            theme.border.with_alpha(0.75)
+        },
+        0.85,
+    );
+    draw_text(
+        rt,
+        tr(
+            is_en,
+            "★ 免费纯本地开源 · 觉得好用欢迎去 GitHub 点星支持 ›",
+            "★ Free & local-only open source · Star DayDial on GitHub ›",
+        ),
+        &fonts.ui_small_center,
+        star_r,
+        if star_hov { theme.accent } else { theme.sub },
+    );
+    push_vp_hit(hits, star_r, HitId::OpenGithubRepo);
+
+    let meta_y = star_r.bottom + 6.0;
+    let issues_w = if is_en { 80.0 } else { 72.0 };
+    let issues_r = rect_f(x0 + col_w - issues_w, meta_y, issues_w, 22.0);
+    let meta_w = (issues_r.left - 12.0 - (x0 + 4.0)).max(140.0);
+    let meta_txt = if is_en {
+        format!(
+            "DayDial v{} · MIT License · 100% Local & Zero Network",
+            env!("CARGO_PKG_VERSION")
+        )
+    } else {
+        format!("DayDial v{} · MIT 开源 · 本地零联网", env!("CARGO_PKG_VERSION"))
+    };
     draw_text(
         rt,
         &meta_txt,
         &fonts.ui_micro,
-        rect_f(x0 + 4.0, foot_y + 4.0, meta_w, 16.0),
+        rect_f(x0 + 4.0, meta_y + 3.0, meta_w, 16.0),
         theme.muted,
     );
-
-    if hov(&repo_r) {
-        fill_round_rect(rt, repo_r, 6.0, theme.hover);
-    }
-    draw_text(
-        rt,
-        "GitHub 开源 ›",
-        &fonts.ui_small_right,
-        rect_f(repo_r.left, repo_r.top, repo_w - 4.0, 24.0),
-        if hov(&repo_r) { theme.accent } else { theme.sub },
-    );
-    push_vp_hit(hits, repo_r, HitId::OpenGithubRepo);
 
     if hov(&issues_r) {
         fill_round_rect(rt, issues_r, 6.0, theme.hover);
     }
     draw_text(
         rt,
-        "问题反馈 ›",
+        tr(is_en, "问题反馈 ›", "Feedback ›"),
         &fonts.ui_small_right,
-        rect_f(issues_r.left, issues_r.top, issues_w - 4.0, 24.0),
+        rect_f(issues_r.left, issues_r.top, issues_w - 4.0, 22.0),
         if hov(&issues_r) { theme.accent } else { theme.sub },
     );
     push_vp_hit(hits, issues_r, HitId::OpenGithubIssues);
@@ -1336,15 +1742,16 @@ fn draw_projects_gallery(
     PROJECT_PILL_RECTS.with(|m| m.borrow_mut().clear());
     PROJECT_MERGE_RECTS.with(|m| m.borrow_mut().clear());
 
+    let is_en = snapshot.config.language.is_en();
     let cw = r.right - r.left;
     let header_h = 38.0;
     let rows = collect_projects_view(snapshot);
 
     draw_text(
         rt,
-        "已识别项目",
+        tr(is_en, "已识别项目", "Detected Projects"),
         &fonts.ui_section,
-        rect_f(r.left + 16.0, r.top + 8.0, 120.0, 22.0),
+        rect_f(r.left + 16.0, r.top + 8.0, 150.0, 22.0),
         theme.text,
     );
 
@@ -1355,7 +1762,7 @@ fn draw_projects_gallery(
         fonts,
         theme,
         add_r,
-        "+ 新建",
+        tr(is_en, "+ 新建", "+ New"),
         ui.proj_editor_open,
         ui.is_hovered(&add_r),
     );
@@ -1376,7 +1783,11 @@ fn draw_projects_gallery(
     if rows.is_empty() {
         draw_text(
             rt,
-            "使用编辑器或设计工具后将自动聚合跨应用项目，或点击「+ 新建」手动创建",
+            tr(
+                is_en,
+                "使用编辑器或设计工具后将自动聚合跨应用项目，或点击「+ 新建」手动创建",
+                "Projects auto-aggregate from editors & tools, or click '+ New' to create one",
+            ),
             &fonts.ui_small_center,
             vp,
             theme.muted,
@@ -1462,9 +1873,17 @@ fn draw_projects_gallery(
             hits.push(lh, HitId::ProjectToggleSensitive(idx));
             if lock_hov {
                 let tip_txt = if row.sensitive {
-                    "敏感项目 · 即使未开全局脱敏，导出分享卡/日报/数据时也会自动匿名（点击取消）"
+                    tr(
+                        is_en,
+                        "敏感项目 · 即使未开全局脱敏，导出分享卡/日报/数据时也会自动匿名（点击取消）",
+                        "Sensitive project · Auto-masked on card/report/data exports even when global Redact is off (click to unlock)",
+                    )
                 } else {
-                    "点击锁定为敏感项目（即使未开全局脱敏，导出分享卡/日报/数据时也会自动匿名）"
+                    tr(
+                        is_en,
+                        "点击锁定为敏感项目（即使未开全局脱敏，导出分享卡/日报/数据时也会自动匿名）",
+                        "Lock as sensitive project (auto-masked on all card/report/data exports)",
+                    )
                 };
                 lock_tip = Some(HoverTooltip {
                     anchor_x: lock_r.left,
@@ -1484,9 +1903,9 @@ fn draw_projects_gallery(
             theme.sub,
         );
 
-        let cat_lbl = format!("{} ▾", cat_def.short_name);
+        let cat_lbl = format!("{} ▾", cat_def.display_short_name(is_en));
         let cat_w = (factories.measure_text_width(&cat_lbl, &fonts.ui_micro) + 14.0)
-            .clamp(46.0, 72.0);
+            .clamp(46.0, 76.0);
         let cat_r = rect_f(dur_x - 4.0 - cat_w, rr.top + 7.0, cat_w, 18.0);
         let is_picker_open = matches!(
             &ui.cat_picker,
@@ -1540,9 +1959,12 @@ fn draw_projects_gallery(
 
         // Line 2 Right: Compact Action Links (`档案` · `编辑` · `合并 ▾`)
         let act_y = rr.top + 28.0;
-        let merge_r = rect_f(rr.right - 6.0 - 44.0, act_y, 44.0, 17.0);
-        let edit_r = rect_f(merge_r.left - 3.0 - 30.0, act_y, 30.0, 17.0);
-        let dos_r = rect_f(edit_r.left - 3.0 - 30.0, act_y, 30.0, 17.0);
+        let merge_w = if is_en { 48.0 } else { 44.0 };
+        let edit_w = 30.0;
+        let dos_w = if is_en { 44.0 } else { 30.0 };
+        let merge_r = rect_f(rr.right - 6.0 - merge_w, act_y, merge_w, 17.0);
+        let edit_r = rect_f(merge_r.left - 3.0 - edit_w, act_y, edit_w, 17.0);
+        let dos_r = rect_f(edit_r.left - 3.0 - dos_w, act_y, dos_w, 17.0);
 
         let draw_mini = |r_btn: D2D_RECT_F, txt: &str| {
             let h = mouse_in_vp && ui.is_hovered(&r_btn);
@@ -1557,9 +1979,9 @@ fn draw_projects_gallery(
                 if h { theme.accent } else { theme.muted },
             );
         };
-        draw_mini(dos_r, "档案");
-        draw_mini(edit_r, "编辑");
-        draw_mini(merge_r, "合并▾");
+        draw_mini(dos_r, tr(is_en, "档案", "Dossier"));
+        draw_mini(edit_r, tr(is_en, "编辑", "Edit"));
+        draw_mini(merge_r, tr(is_en, "合并▾", "Merge▾"));
         PROJECT_MERGE_RECTS.with(|m| {
             m.borrow_mut().insert(idx, merge_r);
         });
@@ -1583,13 +2005,15 @@ fn draw_projects_gallery(
         }
         let meta_line = if privacy_mode {
             if scrubbed_sources.is_empty() {
-                "隐私脱敏已生效".to_string()
+                tr(is_en, "隐私脱敏已生效", "Redaction active").to_string()
             } else {
                 scrubbed_sources.join(" · ")
             }
         } else if row.sensitive {
             if scrubbed_sources.is_empty() {
-                "敏感 · 导出自动匿名".to_string()
+                tr(is_en, "敏感 · 导出自动匿名", "Sensitive · Auto-masked").to_string()
+            } else if is_en {
+                format!("Auto-masked · {}", scrubbed_sources.join(" · "))
             } else {
                 format!("导出匿名 · {}", scrubbed_sources.join(" · "))
             }
@@ -1636,13 +2060,14 @@ fn draw_privacy_settings_card(
 ) {
     draw_card(rt, r, 10.0, theme);
 
+    let is_en = snapshot.config.language.is_en();
     let cw = r.right - r.left;
     let pad = 16.0;
     let header_h = 34.0;
     let footer_h = 28.0;
 
     // Header: Clean 2-way segmented switcher (`采集设置` | `浮条与提醒`)
-    let tab_w = 162.0;
+    let tab_w = if is_en { 184.0 } else { 162.0 };
     let tab_r = rect_f(r.left + pad, r.top + 6.0, tab_w, 22.0);
     let tab_idx = match ui.settings_card_mode {
         SettingsCardMode::Collector => 0,
@@ -1653,7 +2078,10 @@ fn draw_privacy_settings_card(
         fonts,
         theme,
         tab_r,
-        &["采集设置", "浮条与提醒"],
+        &[
+            tr(is_en, "采集设置", "Collection"),
+            tr(is_en, "浮条与提醒", "Pill & Nudges"),
+        ],
         tab_idx,
         ui.mouse_dip,
     );
@@ -1662,9 +2090,9 @@ fn draw_privacy_settings_card(
         hits.push(tab_segs[1], HitId::SettingsCardMode(SettingsCardMode::Capsule));
     }
     let pill_badge = if snapshot.config.capsule.visible {
-        "常驻开启"
+        tr(is_en, "常驻开启", "Always On")
     } else {
-        "仅托盘"
+        tr(is_en, "仅托盘", "Tray Only")
     };
     draw_text(
         rt,
@@ -1698,7 +2126,7 @@ fn draw_privacy_settings_card(
         let r1_y = (r.top + header_h + outer_pad).floor();
         draw_text(
             rt,
-            "常驻桌面浮条",
+            tr(is_en, "常驻桌面浮条", "Floating Focus Pill"),
             &fonts.ui_reg_semi,
             rect_f(r.left + pad, r1_y, left_w, 18.0),
             theme.text,
@@ -1708,7 +2136,11 @@ fn draw_privacy_settings_card(
         hits.push(vis_r, HitId::SettingsToggleCapsuleVisible);
         draw_text(
             rt,
-            "默认仅驻留托盘，计时与提醒时自动露头",
+            tr(
+                is_en,
+                "默认仅驻留托盘，计时与提醒时自动露头",
+                "Tray-only at rest; surfaces for focus sprints & nudges",
+            ),
             &fonts.ui_micro,
             rect_f(r.left + pad, r1_y + 18.0, cap_w, 15.0),
             theme.muted,
@@ -1723,10 +2155,10 @@ fn draw_privacy_settings_card(
 
         // Row 2: Pinned Capsule Display Mode (`目标进度` | `当前专注`)
         let r2_y = (r1_y + h1 + row_gap).floor();
-        let mode_w = 136.0;
+        let mode_w = if is_en { 148.0 } else { 136.0 };
         draw_text(
             rt,
-            "常驻显示视角",
+            tr(is_en, "常驻显示视角", "Pill Display"),
             &fonts.ui_small,
             rect_f(r.left + pad, r2_y + 1.0, (cw - pad * 2.0 - mode_w - 8.0).max(80.0), 19.0),
             theme.text,
@@ -1741,7 +2173,10 @@ fn draw_privacy_settings_card(
             fonts,
             theme,
             mode_r,
-            &["目标进度", "当前专注"],
+            &[
+                tr(is_en, "目标进度", "Daily Goal"),
+                tr(is_en, "当前专注", "Current App"),
+            ],
             mode_idx,
             ui.mouse_dip,
         );
@@ -1766,9 +2201,10 @@ fn draw_privacy_settings_card(
         // Row 3: Distraction Auto-Surface Nudge (`关 | 15m | 25m`)
         let r3_y = (r2_y + h2 + row_gap).floor();
         let seg_w = 116.0;
+        let off_lbl = tr(is_en, "关", "Off");
         draw_text(
             rt,
-            "分心超时提醒",
+            tr(is_en, "分心超时提醒", "Distraction Nudge"),
             &fonts.ui_small,
             rect_f(r.left + pad, r3_y + 1.0, (cw - pad * 2.0 - seg_w - 8.0).max(80.0), 19.0),
             theme.text,
@@ -1786,7 +2222,7 @@ fn draw_privacy_settings_card(
             fonts,
             theme,
             d_r,
-            &["关", "15m", "25m"],
+            &[off_lbl, "15m", "25m"],
             d_idx,
             ui.mouse_dip,
         );
@@ -1807,7 +2243,7 @@ fn draw_privacy_settings_card(
         let r4_y = (r3_y + h3 + row_gap).floor();
         draw_text(
             rt,
-            "久坐用屏提醒",
+            tr(is_en, "久坐用屏提醒", "Stretch Nudge"),
             &fonts.ui_small,
             rect_f(r.left + pad, r4_y + 1.0, (cw - pad * 2.0 - seg_w - 8.0).max(80.0), 19.0),
             theme.text,
@@ -1825,7 +2261,7 @@ fn draw_privacy_settings_card(
             fonts,
             theme,
             s_r,
-            &["关", "60m", "90m"],
+            &[off_lbl, "60m", "90m"],
             s_idx,
             ui.mouse_dip,
         );
@@ -1846,7 +2282,7 @@ fn draw_privacy_settings_card(
         let r5_y = (r4_y + h4 + row_gap).floor();
         draw_text(
             rt,
-            "暂停 / 脱敏时自动露头",
+            tr(is_en, "暂停 / 脱敏时自动露头", "Show while paused / redacted"),
             &fonts.ui_small,
             rect_f(r.left + pad, r5_y, left_w, 20.0),
             theme.text,
@@ -1857,7 +2293,7 @@ fn draw_privacy_settings_card(
 
         // Footer: Quick Focus Sprint Launchers + Open Data Dir
         draw_h_divider(rt, r.left + 1.0, r.right - 1.0, foot_top, theme.border);
-        let open_w = 62.0;
+        let open_w = if is_en { 72.0 } else { 62.0 };
         let open_r = rect_f(r.right - pad - open_w, foot_top + 3.0, open_w, 22.0);
         let open_hov = ui.is_hovered(&open_r);
         if open_hov {
@@ -1865,33 +2301,34 @@ fn draw_privacy_settings_card(
         }
         draw_text(
             rt,
-            "打开目录 ›",
+            tr(is_en, "打开目录 ›", "Open Dir ›"),
             &fonts.ui_small_center,
             open_r,
             if open_hov { theme.accent } else { theme.sub },
         );
         hits.push(open_r, HitId::OpenDataDir);
 
-        let b1 = rect_f(r.left + pad, foot_top + 4.0, 68.0, 20.0);
+        let b_w = if is_en { 74.0 } else { 68.0 };
+        let b1 = rect_f(r.left + pad, foot_top + 4.0, b_w, 20.0);
         let b1_hov = ui.is_hovered(&b1);
         draw_pill_badge(
             rt,
             fonts,
             b1,
-            "25m 专注",
+            tr(is_en, "25m 专注", "25m Focus"),
             if b1_hov { theme.accent } else { theme.accent_soft },
             if b1_hov { theme.surface } else { theme.accent },
             Some(theme.accent.with_alpha(0.45)),
         );
         hits.push(b1, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(25)));
 
-        let b2 = rect_f(b1.right + 6.0, foot_top + 4.0, 68.0, 20.0);
+        let b2 = rect_f(b1.right + 6.0, foot_top + 4.0, b_w, 20.0);
         let b2_hov = ui.is_hovered(&b2);
         draw_pill_badge(
             rt,
             fonts,
             b2,
-            "45m 专注",
+            tr(is_en, "45m 专注", "45m Focus"),
             if b2_hov { theme.hover } else { theme.surface_subtle },
             if b2_hov { theme.text } else { theme.sub },
             Some(theme.border),
@@ -1926,7 +2363,7 @@ fn draw_privacy_settings_card(
     let r1_y = (r.top + header_h + outer_pad).floor();
     draw_text(
         rt,
-        "浏览器地址栏域名识别",
+        tr(is_en, "浏览器地址栏域名识别", "Browser Hostname Split"),
         &fonts.ui_reg_semi,
         rect_f(r.left + pad, r1_y, left_w, 18.0),
         theme.text,
@@ -1958,20 +2395,26 @@ fn draw_privacy_settings_card(
 
     // Row 2: Record Window Titles toggle (optional title-less privacy hygiene!)
     let r2_y = (r1_y + h1 + row_gap).floor();
+    let rec_lbl_w = if is_en { 130.0 } else { 82.0 };
     draw_text(
         rt,
-        "记录窗口标题",
+        tr(is_en, "记录窗口标题", "Record Window Titles"),
         &fonts.ui_small,
-        rect_f(r.left + pad, r2_y, 82.0, 20.0),
+        rect_f(r.left + pad, r2_y, rec_lbl_w, 20.0),
         theme.text,
     );
     let rec_titles = snapshot.config.collector.record_window_titles;
-    if !rec_titles && left_w >= 156.0 {
+    if !rec_titles && left_w >= rec_lbl_w + 74.0 {
         draw_text(
             rt,
-            "关闭时仅记应用名",
+            tr(is_en, "关闭时仅记应用名", "App names only"),
             &fonts.ui_micro,
-            rect_f(r.left + pad + 84.0, r2_y + 1.0, (left_w - 84.0).max(60.0), 18.0),
+            rect_f(
+                r.left + pad + rec_lbl_w + 4.0,
+                r2_y + 1.0,
+                (left_w - rec_lbl_w - 4.0).max(60.0),
+                18.0,
+            ),
             theme.muted,
         );
     }
@@ -1991,7 +2434,7 @@ fn draw_privacy_settings_card(
     let r3_y = (r2_y + h2 + row_gap).floor();
     draw_text(
         rt,
-        "影音与会议防误判离开",
+        tr(is_en, "影音与会议防误判离开", "Media & Meeting AFK Guard"),
         &fonts.ui_small,
         rect_f(r.left + pad, r3_y, left_w, 20.0),
         theme.text,
@@ -2019,7 +2462,7 @@ fn draw_privacy_settings_card(
     let seg_w = 112.0;
     draw_text(
         rt,
-        "每日深度目标",
+        tr(is_en, "每日深度目标", "Daily Deep Goal"),
         &fonts.ui_small,
         rect_f(
             r.left + pad,
@@ -2065,7 +2508,7 @@ fn draw_privacy_settings_card(
     let r5_y = (r4_y + h4 + row_gap).floor();
     draw_text(
         rt,
-        "离开超时",
+        tr(is_en, "离开超时", "Idle Timeout"),
         &fonts.ui_small,
         rect_f(
             r.left + pad,
@@ -2109,14 +2552,15 @@ fn draw_privacy_settings_card(
             theme.grid,
         );
         let r6_y = (r5_y + h5 + row_gap).floor();
+        let ig_w = if is_en { 50.0 } else { 42.0 };
         draw_text(
             rt,
-            "已忽略",
+            tr(is_en, "已忽略", "Ignored"),
             &fonts.ui_micro,
-            rect_f(r.left + pad, r6_y + 2.0, 42.0, 17.0),
+            rect_f(r.left + pad, r6_y + 2.0, ig_w, 17.0),
             theme.muted,
         );
-        let mut cx = r.left + pad + 44.0;
+        let mut cx = r.left + pad + ig_w + 2.0;
         let max_x = r.right - pad;
         let mut shown = 0usize;
         let offset = ui.ignored_offset % ignored_apps.len().max(1);
@@ -2126,7 +2570,11 @@ fn draw_privacy_settings_card(
                 .or_else(|| exe.strip_suffix(".EXE"))
                 .unwrap_or(exe);
             let disp = if privacy_mode {
-                format!("应用-{} ×", (shown + offset) % ignored_apps.len() + 1)
+                if is_en {
+                    format!("App-{} ×", (shown + offset) % ignored_apps.len() + 1)
+                } else {
+                    format!("应用-{} ×", (shown + offset) % ignored_apps.len() + 1)
+                }
             } else {
                 format!("{short} ×")
             };
@@ -2135,7 +2583,13 @@ fn draw_privacy_settings_card(
             let reserve_more = if remaining > 0 { 62.0 } else { 0.0 };
             if cx + w_chip + reserve_more > max_x && shown > 0 {
                 let more = rect_f(cx, r6_y, max_x - cx, 22.0);
-                draw_text(rt, "下一组 ›", &fonts.ui_micro_center, more, theme.accent);
+                draw_text(
+                    rt,
+                    tr(is_en, "下一组 ›", "Next ›"),
+                    &fonts.ui_micro_center,
+                    more,
+                    theme.accent,
+                );
                 hits.push(more, HitId::SettingsNextIgnored((offset + shown) % ignored_apps.len()));
                 break;
             }
@@ -2159,7 +2613,7 @@ fn draw_privacy_settings_card(
     // Quiet Bottom Data Dir Footer
     draw_h_divider(rt, r.left + 1.0, r.right - 1.0, foot_top, theme.border);
     let dir_shown = redactor.path(&snapshot.data_dir_display);
-    let open_w = 62.0;
+    let open_w = if is_en { 72.0 } else { 62.0 };
     let open_r = rect_f(r.right - pad - open_w, foot_top + 3.0, open_w, 22.0);
     let open_hov = ui.is_hovered(&open_r);
     if open_hov {
@@ -2167,7 +2621,7 @@ fn draw_privacy_settings_card(
     }
     draw_text(
         rt,
-        "打开目录 ›",
+        tr(is_en, "打开目录 ›", "Open Dir ›"),
         &fonts.ui_small_center,
         open_r,
         if open_hov { theme.accent } else { theme.sub },
@@ -2203,11 +2657,12 @@ fn draw_rules_studio_card(
 ) {
     draw_card(rt, r, 10.0, theme);
 
+    let is_en = snapshot.config.language.is_en();
     let pad = 16.0;
     let header_h = 40.0;
 
     // Header Left: Clean 2-way segmented switcher (`规则列表` | `分类管理`)
-    let mode_w = 148.0;
+    let mode_w = if is_en { 156.0 } else { 148.0 };
     let mode_r = rect_f(r.left + pad, r.top + 8.0, mode_w, 24.0);
     let mode_idx = match ui.projects_right_mode {
         ProjectsRightMode::Rules => 0,
@@ -2218,7 +2673,10 @@ fn draw_rules_studio_card(
         fonts,
         theme,
         mode_r,
-        &["规则列表", "分类管理"],
+        &[
+            tr(is_en, "规则列表", "Rules"),
+            tr(is_en, "分类管理", "Categories"),
+        ],
         mode_idx,
         ui.mouse_dip,
     );
@@ -2231,7 +2689,7 @@ fn draw_rules_studio_card(
     }
 
     // Header Right CTA (`+ 添加规则` in Rules mode; `+ 新建分类` in Categories mode)
-    let add_w = 80.0;
+    let add_w = if is_en { 104.0 } else { 80.0 };
     let add_r = rect_f(r.right - pad - add_w, r.top + 8.0, add_w, 24.0);
     match ui.projects_right_mode {
         ProjectsRightMode::Rules => {
@@ -2241,9 +2699,9 @@ fn draw_rules_studio_card(
                 theme,
                 add_r,
                 if ui.rule_editor_open {
-                    "收起编辑"
+                    tr(is_en, "收起编辑", "Collapse")
                 } else {
-                    "+ 添加规则"
+                    tr(is_en, "+ 添加规则", "+ Add Rule")
                 },
                 ui.rule_editor_open,
                 ui.is_hovered(&add_r),
@@ -2271,9 +2729,9 @@ fn draw_rules_studio_card(
                 theme,
                 add_r,
                 if ui.cat_editor_open {
-                    "收起编辑"
+                    tr(is_en, "收起编辑", "Collapse")
                 } else {
-                    "+ 新建分类"
+                    tr(is_en, "+ 新建分类", "+ New Category")
                 },
                 ui.cat_editor_open,
                 ui.is_hovered(&add_r),
@@ -2310,12 +2768,13 @@ fn draw_rules_mode_body(
 ) {
     RULE_PILL_RECTS.with(|m| m.borrow_mut().clear());
     RULE_PROJ_ANCHOR.with(|a| *a.borrow_mut() = None);
+    let is_en = snapshot.config.language.is_en();
     let cw = r.right - r.left;
     let pad = 16.0;
 
     // Dynamic Filter Chip Row (`全部` + built-in & custom categories + right-pinned `分心`)
     let chip_y = r.top + header_h + 2.0;
-    let dist_w = 42.0;
+    let dist_w = if is_en { 56.0 } else { 42.0 };
     let dist_r = rect_f(r.right - pad - dist_w, chip_y, dist_w, 20.0);
     let dist_act = ui.rule_distraction_only;
     let dist_hov = ui.is_hovered(&dist_r);
@@ -2323,7 +2782,7 @@ fn draw_rules_mode_body(
         rt,
         fonts,
         dist_r,
-        "分心",
+        tr(is_en, "分心", "Distract"),
         if dist_act {
             theme.danger_soft
         } else if dist_hov {
@@ -2356,7 +2815,7 @@ fn draw_rules_mode_body(
         snapshot.rules.categories.clone()
     };
 
-    // "全部" chip
+    // "全部 / All" chip
     let all_r = rect_f(cx, chip_y, 38.0, 20.0);
     let all_act = !ui.rule_distraction_only && ui.rule_cat_filter.is_none() && ui.rule_cat_id_filter.is_none();
     let all_hov = ui.is_hovered(&all_r);
@@ -2364,7 +2823,7 @@ fn draw_rules_mode_body(
         rt,
         fonts,
         all_r,
-        "全部",
+        tr(is_en, "全部", "All"),
         if all_act { theme.accent_soft } else if all_hov { theme.hover } else { theme.surface_subtle },
         if all_act { theme.accent } else if all_hov { theme.text } else { theme.sub },
         if all_act { Some(theme.accent.with_alpha(0.55)) } else if all_hov { Some(theme.border) } else { None },
@@ -2374,7 +2833,8 @@ fn draw_rules_mode_body(
 
     // Built-in (excluding uncategorized) + all user custom categories
     for def in cats.iter().filter(|c| c.id != "uncategorized") {
-        let w_chip = (factories.measure_text_width(&def.short_name, &fonts.ui_micro) + 14.0).clamp(36.0, 68.0);
+        let short_lbl = def.display_short_name(is_en);
+        let w_chip = (factories.measure_text_width(short_lbl, &fonts.ui_micro) + 14.0).clamp(36.0, 72.0);
         if cx + w_chip > max_cx {
             break;
         }
@@ -2396,7 +2856,7 @@ fn draw_rules_mode_body(
         } else {
             (theme.surface_subtle, theme.sub, None)
         };
-        draw_pill_badge(rt, fonts, cr, &def.short_name, bg, fg, border);
+        draw_pill_badge(rt, fonts, cr, short_lbl, bg, fg, border);
         hits.push(cr, HitId::RuleFilterCatId(Some(def.id.clone())));
         cx += w_chip + 4.0;
     }
@@ -2418,19 +2878,20 @@ fn draw_rules_mode_body(
         );
 
         let r1_y = dr.top + 8.0;
+        let m_lbl_w = if is_en { 38.0 } else { 32.0 };
         draw_text(
             rt,
-            "匹配",
+            tr(is_en, "匹配", "Match"),
             &fonts.ui_micro,
-            rect_f(dr.left + 12.0, r1_y, 32.0, 24.0),
+            rect_f(dr.left + 12.0, r1_y, m_lbl_w, 24.0),
             theme.muted,
         );
 
-        let dist_w = 64.0;
+        let dist_w = if is_en { 72.0 } else { 64.0 };
         let cat_w = 96.0;
         let dist_r = rect_f(dr.right - 10.0 - dist_w, r1_y, dist_w, 24.0);
         let cat_r = rect_f(dist_r.left - 6.0 - cat_w, r1_y, cat_w, 24.0);
-        let input_x = dr.left + 44.0;
+        let input_x = dr.left + 12.0 + m_lbl_w + 2.0;
         let input_w = (cat_r.left - 8.0 - input_x).max(90.0);
         let input_r = rect_f(input_x, r1_y, input_w, 24.0);
 
@@ -2439,7 +2900,11 @@ fn draw_rules_mode_body(
         ui.rule_editor_edit_rect = Some(input_r);
 
         let pat_disp = if ui.rule_editor_pattern.trim().is_empty() {
-            "输入进程名 / 域名 / 关键词 (如 Code.exe)"
+            tr(
+                is_en,
+                "输入进程名 / 域名 / 关键词 (如 Code.exe)",
+                "App.exe / domain.com / keyword",
+            )
         } else {
             ui.rule_editor_pattern.as_str()
         };
@@ -2468,7 +2933,7 @@ fn draw_rules_mode_body(
             rt,
             fonts,
             cat_r,
-            &format!("{} ▾", edef.name),
+            &format!("{} ▾", edef.display_name(is_en)),
             ecat_soft,
             ecat_fg,
             Some(ecat_col.with_alpha(0.55)),
@@ -2490,9 +2955,9 @@ fn draw_rules_mode_body(
             fonts,
             dist_r,
             if ui.rule_editor_distraction {
-                "分心打断"
+                tr(is_en, "分心打断", "Distraction")
             } else {
-                "正常专注"
+                tr(is_en, "正常专注", "Normal")
             },
             d_bg,
             d_fg,
@@ -2502,26 +2967,26 @@ fn draw_rules_mode_body(
 
         // Drawer Row 2: Project Binding selector + short hint + Cancel / Save CTA
         let r2_y = dr.top + 40.0;
-        let save_w = 80.0;
-        let cancel_w = 52.0;
+        let save_w = 82.0;
+        let cancel_w = 56.0;
         let save_r = rect_f(dr.right - 10.0 - save_w, r2_y, save_w, 25.0);
         let cancel_r = rect_f(save_r.left - 6.0 - cancel_w, r2_y, cancel_w, 25.0);
 
         draw_text(
             rt,
-            "项目",
+            tr(is_en, "项目", "Project"),
             &fonts.ui_micro,
-            rect_f(dr.left + 12.0, r2_y + 1.0, 30.0, 23.0),
+            rect_f(dr.left + 12.0, r2_y + 1.0, m_lbl_w, 23.0),
             theme.muted,
         );
         let proj_pill_w = if cw < 500.0 { 104.0 } else { 120.0 };
-        let proj_pill_r = rect_f(dr.left + 44.0, r2_y + 1.0, proj_pill_w, 23.0);
+        let proj_pill_r = rect_f(input_x, r2_y + 1.0, proj_pill_w, 23.0);
         let proj_hov = ui.is_hovered(&proj_pill_r);
         let has_proj = !ui.rule_editor_project.trim().is_empty();
         let proj_disp = if has_proj {
             format!("{} ▾", redactor.project(ui.rule_editor_project.trim()))
         } else {
-            "自动提取 ▾".to_string()
+            tr(is_en, "自动提取 ▾", "Auto-detect ▾").to_string()
         };
         draw_pill_badge(
             rt,
@@ -2561,9 +3026,17 @@ fn draw_rules_mode_body(
             draw_text(
                 rt,
                 if hint_w >= 210.0 {
-                    "支持 .exe / 域名 / 标题 / re:正则 / !排除"
+                    tr(
+                        is_en,
+                        "支持 .exe / 域名 / 标题 / re:正则 / !排除",
+                        "Supports .exe / domain / title / re:regex / !excl",
+                    )
                 } else {
-                    ".exe / 域名 / re:正则 / !排除"
+                    tr(
+                        is_en,
+                        ".exe / 域名 / re:正则 / !排除",
+                        ".exe / domain / re: / !excl",
+                    )
                 },
                 &fonts.ui_micro,
                 rect_f(hint_x, r2_y + 1.0, hint_w, 23.0),
@@ -2575,7 +3048,7 @@ fn draw_rules_mode_body(
             fonts,
             theme,
             cancel_r,
-            "取消",
+            tr(is_en, "取消", "Cancel"),
             ui.is_hovered(&cancel_r),
         );
         draw_primary_button(
@@ -2583,7 +3056,7 @@ fn draw_rules_mode_body(
             fonts,
             theme,
             save_r,
-            "保存规则",
+            tr(is_en, "保存规则", "Save Rule"),
             ui.is_hovered(&save_r),
         );
         hits.push(cancel_r, HitId::RuleEditorCancel);
@@ -2599,7 +3072,7 @@ fn draw_rules_mode_body(
     // Table Column Layout (responsive for 1040 down to 880)
     let table_x = r.left + 12.0;
     let table_w = (cw - 24.0).max(260.0);
-    let col_act = 44.0;
+    let col_act = 48.0;
     let col_dist = 74.0;
     let col_proj = if table_w < 470.0 { 70.0 } else { 90.0 };
     let col_cat = if table_w < 470.0 { 88.0 } else { 108.0 };
@@ -2621,35 +3094,35 @@ fn draw_rules_mode_body(
     );
     draw_text(
         rt,
-        "匹配条件",
+        tr(is_en, "匹配条件", "Pattern"),
         &fonts.ui_micro,
         rect_f(x_pat, cur_y, col_pat, th_h),
         theme.muted,
     );
     draw_text(
         rt,
-        "所属分类",
+        tr(is_en, "所属分类", "Category"),
         &fonts.ui_micro,
         rect_f(x_cat, cur_y, col_cat, th_h),
         theme.muted,
     );
     draw_text(
         rt,
-        "关联项目",
+        tr(is_en, "关联项目", "Project"),
         &fonts.ui_micro,
         rect_f(x_proj, cur_y, col_proj, th_h),
         theme.muted,
     );
     draw_text(
         rt,
-        "分心标记",
+        tr(is_en, "分心标记", "Distract"),
         &fonts.ui_micro,
         rect_f(x_dist, cur_y, col_dist, th_h),
         theme.muted,
     );
     draw_text(
         rt,
-        "操作",
+        tr(is_en, "操作", "Action"),
         &fonts.ui_micro_center,
         rect_f(x_act, cur_y, col_act, th_h),
         theme.muted,
@@ -2713,7 +3186,7 @@ fn draw_rules_mode_body(
     if visible_rules.is_empty() {
         draw_text(
             rt,
-            "当前筛选条件下暂无规则",
+            tr(is_en, "当前筛选条件下暂无规则", "No rules match the current filter"),
             &fonts.ui_small_center,
             vp,
             theme.muted,
@@ -2741,9 +3214,9 @@ fn draw_rules_mode_body(
             let text_y = ry + (row_h - 22.0) * 0.5;
             let pill_y = ry + (row_h - 21.0) * 0.5;
 
-            // Col 1: Pattern + quiet unboxed `自定义` label on custom rules ONLY (clickable to edit!)
-            let tag_reserve = if rule.builtin { 6.0 } else { 42.0 };
-            let pat_txt = format_rule_pattern(rule, privacy_mode, redactor);
+            // Col 1: Pattern + quiet unboxed `自定义 / Custom` label on custom rules ONLY (clickable to edit!)
+            let tag_reserve = if rule.builtin { 6.0 } else { 46.0 };
+            let pat_txt = format_rule_pattern_lang(rule, privacy_mode, is_en, redactor);
             let pat_hit = rect_f(x_pat, ry + 4.0, col_pat - 6.0, row_h - 8.0);
             draw_text(
                 rt,
@@ -2755,9 +3228,9 @@ fn draw_rules_mode_body(
             if !rule.builtin {
                 draw_text(
                     rt,
-                    "自定义",
+                    tr(is_en, "自定义", "Custom"),
                     &fonts.ui_micro_right,
-                    rect_f(x_pat + col_pat - 42.0, text_y, 36.0, 22.0),
+                    rect_f(x_pat + col_pat - 46.0, text_y, 40.0, 22.0),
                     theme.muted,
                 );
             }
@@ -2775,9 +3248,9 @@ fn draw_rules_mode_body(
             let cat_soft = theme.palette_soft(&rdef.color_key);
             let cat_fg = theme.palette_text(&rdef.color_key);
             let cat_lbl = if col_cat < 98.0 {
-                format!("{} ▾", rdef.short_name)
+                format!("{} ▾", rdef.display_short_name(is_en))
             } else {
-                format!("{} ▾", rdef.name)
+                format!("{} ▾", rdef.display_name(is_en))
             };
             let cat_r = rect_f(x_cat, pill_y, col_cat - 8.0, 21.0);
             let is_picker_open = matches!(
@@ -2843,7 +3316,7 @@ fn draw_rules_mode_body(
                     rt,
                     fonts,
                     dist_r,
-                    "分心",
+                    tr(is_en, "分心", "Distract"),
                     theme.danger_soft,
                     theme.danger,
                     Some(theme.danger.with_alpha(if dist_hov { 0.85 } else { 0.50 })),
@@ -2854,7 +3327,7 @@ fn draw_rules_mode_body(
                 }
                 draw_text(
                     rt,
-                    "+ 分心",
+                    tr(is_en, "+ 分心", "+ Distract"),
                     &fonts.ui_micro_center,
                     dist_r,
                     if dist_hov { theme.text } else { theme.muted },
@@ -2890,7 +3363,11 @@ fn draw_rules_mode_body(
                 };
                 draw_text(
                     rt,
-                    if rule.builtin { "还原" } else { "删除" },
+                    if rule.builtin {
+                        tr(is_en, "还原", "Reset")
+                    } else {
+                        tr(is_en, "删除", "Delete")
+                    },
                     &fonts.ui_micro_center,
                     act_r,
                     act_fg,
@@ -2917,7 +3394,13 @@ fn draw_rules_mode_body(
     let total_cnt = snapshot.rules.rules.len();
     let custom_cnt = snapshot.rules.rules.iter().filter(|x| !x.builtin).count();
     let foot_txt = if custom_cnt > 0 {
-        format!("{total_cnt} 条规则 · 自定义 {custom_cnt} 条")
+        if is_en {
+            format!("{total_cnt} rules · {custom_cnt} custom")
+        } else {
+            format!("{total_cnt} 条规则 · 自定义 {custom_cnt} 条")
+        }
+    } else if is_en {
+        format!("{total_cnt} rules")
     } else {
         format!("{total_cnt} 条规则")
     };
@@ -2997,6 +3480,7 @@ fn draw_categories_mode_body(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    let is_en = snapshot.config.language.is_en();
     let cw = r.right - r.left;
     let pad = 16.0;
 
@@ -3028,11 +3512,12 @@ fn draw_categories_mode_body(
 
         // Row 1: Name Input + 3-way FocusRole segmented switcher
         let r1_y = dr.top + 8.0;
+        let n_lbl_w = if is_en { 36.0 } else { 30.0 };
         draw_text(
             rt,
-            "名称",
+            tr(is_en, "名称", "Name"),
             &fonts.ui_micro,
-            rect_f(dr.left + 12.0, r1_y, 30.0, 24.0),
+            rect_f(dr.left + 12.0, r1_y, n_lbl_w, 24.0),
             theme.muted,
         );
 
@@ -3048,7 +3533,11 @@ fn draw_categories_mode_body(
             fonts,
             theme,
             role_r,
-            &["深度专注", "常规活跃", "分心打断"],
+            &[
+                tr(is_en, "深度专注", "Deep"),
+                tr(is_en, "常规活跃", "Neutral"),
+                tr(is_en, "分心打断", "Distract"),
+            ],
             role_idx,
             ui.mouse_dip,
         );
@@ -3061,7 +3550,7 @@ fn draw_categories_mode_body(
             );
         }
 
-        let input_x = dr.left + 44.0;
+        let input_x = dr.left + 12.0 + n_lbl_w + 2.0;
         let input_w = (role_r.left - 8.0 - input_x).max(96.0);
         let input_r = rect_f(input_x, r1_y, input_w, 24.0);
         fill_round_rect(rt, input_r, 5.0, theme.surface);
@@ -3070,7 +3559,11 @@ fn draw_categories_mode_body(
         ui.rule_editor_edit_rect = Some(input_r);
 
         let name_disp = if ui.rule_editor_pattern.trim().is_empty() {
-            "输入分类名称，如：学习、论文、摸鱼"
+            tr(
+                is_en,
+                "输入分类名称，如：学习、论文、摸鱼",
+                "Category name, e.g. Study, Paper, Break",
+            )
         } else {
             ui.rule_editor_pattern.as_str()
         };
@@ -3090,13 +3583,13 @@ fn draw_categories_mode_body(
         let r2_y = dr.top + 40.0;
         draw_text(
             rt,
-            "色标",
+            tr(is_en, "色标", "Color"),
             &fonts.ui_micro,
-            rect_f(dr.left + 12.0, r2_y, 30.0, 24.0),
+            rect_f(dr.left + 12.0, r2_y, n_lbl_w, 24.0),
             theme.muted,
         );
 
-        let sw_start_x = dr.left + 53.0;
+        let sw_start_x = dr.left + 56.0;
         let sw_step = 26.0;
         let sw_cy = r2_y + 12.0;
         for (i, key) in CATEGORY_COLOR_KEYS.iter().enumerate() {
@@ -3124,11 +3617,15 @@ fn draw_categories_mode_body(
                 .find(|c| c.id.eq_ignore_ascii_case(eid))
                 .map(|c| c.builtin)
                 .unwrap_or(false);
-            if is_builtin { "编辑内置" } else { "编辑自定义" }
+            if is_builtin {
+                tr(is_en, "编辑内置", "Edit Built-in")
+            } else {
+                tr(is_en, "编辑自定义", "Edit Custom")
+            }
         } else {
-            "新建自定义"
+            tr(is_en, "新建自定义", "New Custom")
         };
-        let mode_tag_w = 66.0;
+        let mode_tag_w = if is_en { 78.0 } else { 66.0 };
         let mode_tag_r = rect_f(dr.right - 10.0 - mode_tag_w, r2_y + 3.0, mode_tag_w, 18.0);
         draw_pill_badge(
             rt,
@@ -3141,9 +3638,14 @@ fn draw_categories_mode_body(
         );
         let lbl_avail = mode_tag_r.left - 8.0 - meta_x;
         if lbl_avail >= 48.0 {
+            let sw_lbl = if is_en {
+                format!("Hue: {}", palette_label(&ui.cat_editor_color, true))
+            } else {
+                format!("色系: {}", palette_label(&ui.cat_editor_color, false))
+            };
             draw_text(
                 rt,
-                &format!("色系: {}", palette_label_zh(&ui.cat_editor_color)),
+                &sw_lbl,
                 &fonts.ui_micro,
                 rect_f(meta_x, r2_y, lbl_avail, 24.0),
                 theme.sub,
@@ -3152,15 +3654,27 @@ fn draw_categories_mode_body(
 
         // Row 3: FocusRole Explanation Micro-Hint + Cancel / Save CTA
         let r3_y = dr.top + 71.0;
-        let save_w = 80.0;
-        let cancel_w = 52.0;
+        let save_w = if is_en { 92.0 } else { 80.0 };
+        let cancel_w = 56.0;
         let save_r = rect_f(dr.right - 10.0 - save_w, r3_y, save_w, 25.0);
         let cancel_r = rect_f(save_r.left - 6.0 - cancel_w, r3_y, cancel_w, 25.0);
 
         let role_hint = match ui.cat_editor_role {
-            FocusRole::Deep => "深度专注：计入深度专注时长、占比与连续专注段",
-            FocusRole::Neutral => "常规活跃：计入活跃时长，不触发分心打断计数",
-            FocusRole::Distraction => "分心打断：计入分心打断统计并标红提示",
+            FocusRole::Deep => tr(
+                is_en,
+                "深度专注：计入深度专注时长、占比与连续专注段",
+                "Deep Focus: counts toward deep focus hours, share & streaks",
+            ),
+            FocusRole::Neutral => tr(
+                is_en,
+                "常规活跃：计入活跃时长，不触发分心打断计数",
+                "Neutral: counts toward active time without triggering distraction counts",
+            ),
+            FocusRole::Distraction => tr(
+                is_en,
+                "分心打断：计入分心打断统计并标红提示",
+                "Distraction: counts as context-switch distraction with coral highlight",
+            ),
         };
         draw_text(
             rt,
@@ -3179,7 +3693,7 @@ fn draw_categories_mode_body(
             fonts,
             theme,
             cancel_r,
-            "取消",
+            tr(is_en, "取消", "Cancel"),
             ui.is_hovered(&cancel_r),
         );
         draw_primary_button(
@@ -3187,7 +3701,7 @@ fn draw_categories_mode_body(
             fonts,
             theme,
             save_r,
-            "保存分类",
+            tr(is_en, "保存分类", "Save Category"),
             ui.is_hovered(&save_r),
         );
         hits.push(cancel_r, HitId::CategoryEditorCancel);
@@ -3223,28 +3737,28 @@ fn draw_categories_mode_body(
     );
     draw_text(
         rt,
-        "分类名称",
+        tr(is_en, "分类名称", "Category"),
         &fonts.ui_micro,
         rect_f(x_name, cur_y, col_name, th_h),
         theme.muted,
     );
     draw_text(
         rt,
-        "专注属性",
+        tr(is_en, "专注属性", "Focus Role"),
         &fonts.ui_micro,
         rect_f(x_role, cur_y, col_role, th_h),
         theme.muted,
     );
     draw_text(
         rt,
-        "关联规则",
+        tr(is_en, "关联规则", "Rules"),
         &fonts.ui_micro,
         rect_f(x_refs, cur_y, col_refs, th_h),
         theme.muted,
     );
     draw_text(
         rt,
-        "操作",
+        tr(is_en, "操作", "Action"),
         &fonts.ui_micro_center,
         rect_f(x_act, cur_y, col_act, th_h),
         theme.muted,
@@ -3311,12 +3825,12 @@ fn draw_categories_mode_body(
         let dot_col = theme.palette_color(&cat.color_key);
         fill_circle(rt, x_name + 7.0, ry + row_h * 0.5, 5.0, dot_col);
 
-        let tag_reserve = if cat.builtin { 6.0 } else { 42.0 };
+        let tag_reserve = if cat.builtin { 6.0 } else { 46.0 };
         let name_x = x_name + 19.0;
         let name_w = (x_name + col_name - tag_reserve - 4.0 - name_x).max(60.0);
         draw_text(
             rt,
-            &cat.name,
+            cat.display_name(is_en),
             &fonts.ui_reg_semi,
             rect_f(name_x, text_y, name_w, 22.0),
             theme.text,
@@ -3324,9 +3838,9 @@ fn draw_categories_mode_body(
         if !cat.builtin {
             draw_text(
                 rt,
-                "自定义",
+                tr(is_en, "自定义", "Custom"),
                 &fonts.ui_micro_right,
-                rect_f(x_name + col_name - 42.0, text_y, 36.0, 22.0),
+                rect_f(x_name + col_name - 46.0, text_y, 40.0, 22.0),
                 theme.muted,
             );
         }
@@ -3343,7 +3857,11 @@ fn draw_categories_mode_body(
             rt,
             fonts,
             role_r,
-            cat.focus_role.label_zh(),
+            if is_en {
+                cat.focus_role.short_label(true)
+            } else {
+                cat.focus_role.label_zh()
+            },
             rbg,
             rfg,
             rbd,
@@ -3355,7 +3873,13 @@ fn draw_categories_mode_body(
         // Col 3: Associated Rules & Projects Count
         let (rcnt, pcnt) = category_rule_ref_count(snapshot, cat);
         let refs_txt = if pcnt > 0 && col_refs >= 76.0 {
-            format!("{rcnt}条 · {pcnt}项")
+            if is_en {
+                format!("{rcnt}r · {pcnt}p")
+            } else {
+                format!("{rcnt}条 · {pcnt}项")
+            }
+        } else if is_en {
+            format!("{rcnt} rules")
         } else {
             format!("{rcnt} 条")
         };
@@ -3392,7 +3916,7 @@ fn draw_categories_mode_body(
         }
         draw_text(
             rt,
-            "编辑",
+            tr(is_en, "编辑", "Edit"),
             &fonts.ui_micro_center,
             edit_r,
             if is_editing {
@@ -3430,7 +3954,11 @@ fn draw_categories_mode_body(
             };
             draw_text(
                 rt,
-                if cat.builtin { "还原" } else { "删除" },
+                if cat.builtin {
+                    tr(is_en, "还原", "Reset")
+                } else {
+                    tr(is_en, "删除", "Delete")
+                },
                 &fonts.ui_micro_center,
                 act2_r,
                 act2_fg,
@@ -3462,7 +3990,13 @@ fn draw_categories_mode_body(
     draw_h_divider(rt, r.left + 1.0, r.right - 1.0, status_y, theme.border);
     let custom_cnt = cats.iter().filter(|c| !c.builtin).count();
     let foot_txt = if custom_cnt > 0 {
-        format!("{} 个分类 · 自定义 {custom_cnt} 个", cats.len())
+        if is_en {
+            format!("{} categories · {custom_cnt} custom", cats.len())
+        } else {
+            format!("{} 个分类 · 自定义 {custom_cnt} 个", cats.len())
+        }
+    } else if is_en {
+        format!("{} categories", cats.len())
     } else {
         format!("{} 个分类", cats.len())
     };
@@ -3488,6 +4022,7 @@ pub fn render_project_editor_modal(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    let is_en = snapshot.config.language.is_en();
     let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.52 } else { 0.24 });
     fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
 
@@ -3511,9 +4046,13 @@ pub fn render_project_editor_modal(
     let is_edit = ui.proj_editor_orig_name.is_some();
     draw_text(
         rt,
-        if is_edit { "编辑项目" } else { "新建项目" },
+        if is_edit {
+            tr(is_en, "编辑项目", "Edit Project")
+        } else {
+            tr(is_en, "新建项目", "New Project")
+        },
         &fonts.ui_section,
-        rect_f(card.left + pad, card.top + 14.0, 140.0, 22.0),
+        rect_f(card.left + pad, card.top + 14.0, 160.0, 22.0),
         theme.text,
     );
     let close_r = rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0);
@@ -3534,20 +4073,37 @@ pub fn render_project_editor_modal(
         ui.proj_editor_aliases_rect = None;
         draw_text(
             rt,
-            "隐私模式下不可创建或编辑项目元数据，请先按 P 关闭脱敏。",
+            tr(
+                is_en,
+                "隐私模式下不可创建或编辑项目元数据，请先按 P 关闭脱敏。",
+                "Disable Redact Mode (P) before creating or editing project metadata.",
+            ),
             &fonts.ui_small_center,
             rect_f(card.left + pad, card.top + 88.0, card_w - pad * 2.0, 48.0),
             theme.amber_text,
         );
         let btn_r = rect_f(card.right - pad - 76.0, card.bottom - 38.0, 76.0, 28.0);
-        draw_secondary_button(rt, fonts, theme, btn_r, "关闭", ui.is_hovered(&btn_r));
+        draw_secondary_button(
+            rt,
+            fonts,
+            theme,
+            btn_r,
+            tr(is_en, "关闭", "Close"),
+            ui.is_hovered(&btn_r),
+        );
         hits.push(btn_r, HitId::ProjectEditorCancel);
         return;
     }
 
     // Row 1: Project Name
     let y1 = card.top + 48.0;
-    draw_text(rt, "项目名称", &fonts.ui_micro, rect_f(card.left + pad, y1, 100.0, 16.0), theme.muted);
+    draw_text(
+        rt,
+        tr(is_en, "项目名称", "Project Name"),
+        &fonts.ui_micro,
+        rect_f(card.left + pad, y1, 140.0, 16.0),
+        theme.muted,
+    );
     let name_box = rect_f(card.left + pad, y1 + 18.0, card_w - pad * 2.0, 30.0);
     draw_inset_well(rt, name_box, 6.0, theme);
     stroke_round_rect(
@@ -3564,7 +4120,13 @@ pub fn render_project_editor_modal(
     let name_edit_r = rect_f(name_box.left + 8.0, name_box.top + 4.0, name_box.right - name_box.left - 16.0, 22.0);
     ui.proj_editor_name_rect = Some(name_edit_r);
     if ui.proj_editor_name.trim().is_empty() {
-        draw_text(rt, "例如：daydial-rs / 毕业论文", &fonts.ui_small, name_edit_r, theme.muted);
+        draw_text(
+            rt,
+            tr(is_en, "例如：daydial-rs / 毕业论文", "e.g. daydial-rs / Thesis"),
+            &fonts.ui_small,
+            name_edit_r,
+            theme.muted,
+        );
     } else {
         draw_text(rt, &ui.proj_editor_name, &fonts.ui_reg, name_edit_r, theme.text);
     }
@@ -3574,7 +4136,11 @@ pub fn render_project_editor_modal(
     let y2 = y1 + 56.0;
     draw_text(
         rt,
-        "归并别名（逗号分隔，自动归入此项目）",
+        tr(
+            is_en,
+            "归并别名（逗号分隔，自动归入此项目）",
+            "Aliases (comma-separated, auto-merged into this project)",
+        ),
         &fonts.ui_micro,
         rect_f(card.left + pad, y2, card_w - pad * 2.0, 16.0),
         theme.muted,
@@ -3595,7 +4161,13 @@ pub fn render_project_editor_modal(
     let alias_edit_r = rect_f(alias_box.left + 8.0, alias_box.top + 4.0, alias_box.right - alias_box.left - 16.0, 22.0);
     ui.proj_editor_aliases_rect = Some(alias_edit_r);
     if ui.proj_editor_aliases.trim().is_empty() {
-        draw_text(rt, "可选，例如：daydial, daydial-web", &fonts.ui_small, alias_edit_r, theme.muted);
+        draw_text(
+            rt,
+            tr(is_en, "可选，例如：daydial, daydial-web", "Optional, e.g. daydial, daydial-web"),
+            &fonts.ui_small,
+            alias_edit_r,
+            theme.muted,
+        );
     } else {
         draw_text(rt, &ui.proj_editor_aliases, &fonts.mono_small, alias_edit_r, theme.text);
     }
@@ -3603,14 +4175,21 @@ pub fn render_project_editor_modal(
 
     // Row 3: Category + Sensitive Project Lock
     let y3 = y2 + 60.0;
-    draw_text(rt, "分类", &fonts.ui_micro, rect_f(card.left + pad, y3 + 3.0, 32.0, 20.0), theme.muted);
+    let cat_lbl_w = if is_en { 48.0 } else { 32.0 };
+    draw_text(
+        rt,
+        tr(is_en, "分类", "Category"),
+        &fonts.ui_micro,
+        rect_f(card.left + pad, y3 + 3.0, cat_lbl_w, 20.0),
+        theme.muted,
+    );
     let cdef = resolve_category(&snapshot.rules, ui.proj_editor_cat, ui.proj_editor_cat_id.as_deref());
-    let cat_r = rect_f(card.left + pad + 34.0, y3, 114.0, 24.0);
+    let cat_r = rect_f(card.left + pad + cat_lbl_w + 4.0, y3, 114.0, 24.0);
     draw_pill_badge(
         rt,
         fonts,
         cat_r,
-        &format!("{} ▾", cdef.name),
+        &format!("{} ▾", cdef.display_name(is_en)),
         theme.palette_soft(&cdef.color_key),
         theme.palette_text(&cdef.color_key),
         Some(theme.palette_color(&cdef.color_key).with_alpha(0.50)),
@@ -3620,7 +4199,7 @@ pub fn render_project_editor_modal(
     let sens_sw_r = rect_f(card.right - pad - 36.0, y3 + 3.0, 36.0, 18.0);
     draw_text(
         rt,
-        "敏感项目（导出自动匿名）",
+        tr(is_en, "敏感项目（导出自动匿名）", "Sensitive (auto-mask exports)"),
         &fonts.ui_micro_right,
         rect_f(cat_r.right + 8.0, y3 + 3.0, (sens_sw_r.left - 8.0 - (cat_r.right + 8.0)).max(80.0), 18.0),
         if ui.proj_editor_sensitive { theme.amber_text } else { theme.sub },
@@ -3629,10 +4208,25 @@ pub fn render_project_editor_modal(
     hits.push(sens_sw_r, HitId::ProjectEditorToggleSensitive);
 
     draw_h_divider(rt, card.left + 1.0, card.right - 1.0, card.bottom - 50.0, theme.border);
-    let save_r = rect_f(card.right - pad - 92.0, card.bottom - 38.0, 92.0, 28.0);
-    let cancel_r = rect_f(save_r.left - 8.0 - 60.0, card.bottom - 38.0, 60.0, 28.0);
-    draw_secondary_button(rt, fonts, theme, cancel_r, "取消", ui.is_hovered(&cancel_r));
-    draw_primary_button(rt, fonts, theme, save_r, "保存项目", ui.is_hovered(&save_r));
+    let save_w = if is_en { 102.0 } else { 92.0 };
+    let save_r = rect_f(card.right - pad - save_w, card.bottom - 38.0, save_w, 28.0);
+    let cancel_r = rect_f(save_r.left - 8.0 - 64.0, card.bottom - 38.0, 64.0, 28.0);
+    draw_secondary_button(
+        rt,
+        fonts,
+        theme,
+        cancel_r,
+        tr(is_en, "取消", "Cancel"),
+        ui.is_hovered(&cancel_r),
+    );
+    draw_primary_button(
+        rt,
+        fonts,
+        theme,
+        save_r,
+        tr(is_en, "保存项目", "Save Project"),
+        ui.is_hovered(&save_r),
+    );
     hits.push(cancel_r, HitId::ProjectEditorCancel);
     hits.push(save_r, HitId::ProjectEditorSave);
 }
@@ -3650,6 +4244,7 @@ pub fn render_purge_modal(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    let is_en = snapshot.config.language.is_en();
     let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.54 } else { 0.24 });
     fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
 
@@ -3672,11 +4267,11 @@ pub fn render_purge_modal(
 
     let pad = 18.0;
     let title = if is_retention {
-        "按保留期清理历史数据"
+        tr(is_en, "按保留期清理历史数据", "Purge Logs by Retention Window")
     } else {
-        "按应用清理历史数据"
+        tr(is_en, "按应用清理历史数据", "Purge History by App")
     };
-    draw_text(rt, title, &fonts.ui_section, rect_f(card.left + pad, card.top + 14.0, 220.0, 22.0), theme.text);
+    draw_text(rt, title, &fonts.ui_section, rect_f(card.left + pad, card.top + 14.0, 280.0, 22.0), theme.text);
     let close_r = rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0);
     if ui.is_hovered(&close_r) {
         fill_round_rect(rt, close_r, 6.0, theme.hover);
@@ -3688,13 +4283,24 @@ pub fn render_purge_modal(
     if privacy_mode {
         draw_text(
             rt,
-            "隐私模式下已隐藏历史应用与清理入口，请先按 P 关闭脱敏。",
+            tr(
+                is_en,
+                "隐私模式下已隐藏历史应用与清理入口，请先按 P 关闭脱敏。",
+                "Recorded apps & purge tools are hidden while Redact Mode is active (press P).",
+            ),
             &fonts.ui_small_center,
             rect_f(card.left + pad, card.top + 78.0, card_w - pad * 2.0, 48.0),
             theme.amber_text,
         );
         let close_btn = rect_f(card.right - pad - 76.0, card.bottom - 38.0, 76.0, 28.0);
-        draw_secondary_button(rt, fonts, theme, close_btn, "关闭", ui.is_hovered(&close_btn));
+        draw_secondary_button(
+            rt,
+            fonts,
+            theme,
+            close_btn,
+            tr(is_en, "关闭", "Close"),
+            ui.is_hovered(&close_btn),
+        );
         hits.push(close_btn, HitId::PurgeClose);
         return;
     }
@@ -3703,7 +4309,11 @@ pub fn render_purge_modal(
     if !is_retention {
         draw_text(
             rt,
-            "选择要彻底清理历史记录的应用（展示近 30 天已记录进程）：",
+            tr(
+                is_en,
+                "选择要彻底清理历史记录的应用（展示近 30 天已记录进程）：",
+                "Select an app to permanently remove from local history (last 30 days):",
+            ),
             &fonts.ui_micro,
             rect_f(card.left + pad, preview_y, card_w - pad * 2.0, 16.0),
             theme.muted,
@@ -3711,7 +4321,13 @@ pub fn render_purge_modal(
         let list_vp = rect_f(card.left + pad, preview_y + 20.0, card_w - pad * 2.0, 134.0);
         draw_inset_well(rt, list_vp, 7.0, theme);
         if ui.recorded_apps.is_empty() {
-            draw_text(rt, "暂无可清理的已记录应用", &fonts.ui_small_center, list_vp, theme.muted);
+            draw_text(
+                rt,
+                tr(is_en, "暂无可清理的已记录应用", "No recorded apps found"),
+                &fonts.ui_small_center,
+                list_vp,
+                theme.muted,
+            );
         } else {
             let row_h = 26.0;
             let content_h = ui.recorded_apps.len() as f32 * row_h;
@@ -3801,37 +4417,90 @@ pub fn render_purge_modal(
     let (line_a, line_b) = if let Some(ref pv) = ui.purge_preview {
         if pv.files == 0 && pv.segments == 0 {
             (
-                "未发现匹配的待清理记录".to_string(),
-                "无需执行删除操作".to_string(),
+                tr(is_en, "未发现匹配的待清理记录", "No matching records found to purge")
+                    .to_string(),
+                tr(is_en, "无需执行删除操作", "No files will be modified").to_string(),
             )
         } else if is_retention {
-            (
-                format!(
-                    "将删除超过 {} 天的 {} 个历史文件（{} 条记录）",
-                    snapshot.config.collector.retention_days, pv.files, pv.segments
-                ),
-                format!("涉及累计时长 {} · 此操作不可撤销，建议先执行 ZIP 备份", fmt_duration(pv.total_secs)),
-            )
+            if is_en {
+                (
+                    format!(
+                        "Will delete {} files ({} segments) older than {} days",
+                        pv.files, pv.segments, snapshot.config.collector.retention_days
+                    ),
+                    format!(
+                        "Covers {} total · Irreversible — consider exporting a ZIP backup first",
+                        fmt_duration(pv.total_secs)
+                    ),
+                )
+            } else {
+                (
+                    format!(
+                        "将删除超过 {} 天的 {} 个历史文件（{} 条记录）",
+                        snapshot.config.collector.retention_days, pv.files, pv.segments
+                    ),
+                    format!(
+                        "涉及累计时长 {} · 此操作不可撤销，建议先执行 ZIP 备份",
+                        fmt_duration(pv.total_secs)
+                    ),
+                )
+            }
         } else {
             let app_lbl = ui
                 .purge_selected_app
                 .as_ref()
                 .map(|(exe, disp)| if disp.is_empty() { exe.as_str() } else { disp.as_str() })
                 .unwrap_or("");
-            (
-                format!("将从 {} 个文件中永久清除「{}」的 {} 条记录", pv.files, app_lbl, pv.segments),
-                format!("涉及累计时长 {} · 此操作不可撤销，建议先执行 ZIP 备份", fmt_duration(pv.total_secs)),
-            )
+            if is_en {
+                (
+                    format!(
+                        "Will permanently purge {} segments of '{}' across {} files",
+                        pv.segments, app_lbl, pv.files
+                    ),
+                    format!(
+                        "Covers {} total · Irreversible — consider exporting a ZIP backup first",
+                        fmt_duration(pv.total_secs)
+                    ),
+                )
+            } else {
+                (
+                    format!("将从 {} 个文件中永久清除「{}」的 {} 条记录", pv.files, app_lbl, pv.segments),
+                    format!(
+                        "涉及累计时长 {} · 此操作不可撤销，建议先执行 ZIP 备份",
+                        fmt_duration(pv.total_secs)
+                    ),
+                )
+            }
         }
     } else if is_retention {
-        (
-            format!("正在统计超过 {} 天的历史记录…", snapshot.config.collector.retention_days),
-            "统计完成后可确认执行清理".to_string(),
-        )
+        if is_en {
+            (
+                format!(
+                    "Scanning logs older than {} days…",
+                    snapshot.config.collector.retention_days
+                ),
+                "You can confirm deletion once the dry-run completes".to_string(),
+            )
+        } else {
+            (
+                format!("正在统计超过 {} 天的历史记录…", snapshot.config.collector.retention_days),
+                "统计完成后可确认执行清理".to_string(),
+            )
+        }
     } else {
         (
-            "请在上方列表点选一个应用查看清理影响范围".to_string(),
-            "系统会先执行只读预览，确认后再改写本地事件文件".to_string(),
+            tr(
+                is_en,
+                "请在上方列表点选一个应用查看清理影响范围",
+                "Select an app above to preview affected days & segments",
+            )
+            .to_string(),
+            tr(
+                is_en,
+                "系统会先执行只读预览，确认后再改写本地事件文件",
+                "Runs a read-only dry-run first before rewriting local JSONL files",
+            )
+            .to_string(),
         )
     };
     draw_text(
@@ -3850,12 +4519,20 @@ pub fn render_purge_modal(
     );
 
     draw_h_divider(rt, card.left + 1.0, card.right - 1.0, card.bottom - 50.0, theme.border);
-    let confirm_w = 112.0;
+    let confirm_w = if is_en { 124.0 } else { 112.0 };
     let confirm_r = rect_f(card.right - pad - confirm_w, card.bottom - 38.0, confirm_w, 28.0);
-    let cancel_r = rect_f(confirm_r.left - 8.0 - 62.0, card.bottom - 38.0, 62.0, 28.0);
-    draw_secondary_button(rt, fonts, theme, cancel_r, "取消", ui.is_hovered(&cancel_r));
+    let cancel_r = rect_f(confirm_r.left - 8.0 - 64.0, card.bottom - 38.0, 64.0, 28.0);
+    draw_secondary_button(
+        rt,
+        fonts,
+        theme,
+        cancel_r,
+        tr(is_en, "取消", "Cancel"),
+        ui.is_hovered(&cancel_r),
+    );
     hits.push(cancel_r, HitId::PurgeClose);
 
+    let confirm_lbl = tr(is_en, "确认永久清理", "Purge Permanently");
     if can_confirm {
         let hov = ui.is_hovered(&confirm_r);
         fill_round_rect(
@@ -3864,12 +4541,12 @@ pub fn render_purge_modal(
             7.0,
             if hov { theme.danger } else { theme.danger.with_alpha(0.88) },
         );
-        draw_text(rt, "确认永久清理", &fonts.ui_small_center, confirm_r, ColorF::rgb(255, 255, 255));
+        draw_text(rt, confirm_lbl, &fonts.ui_small_center, confirm_r, ColorF::rgb(255, 255, 255));
         hits.push(confirm_r, HitId::PurgeConfirm);
     } else {
         fill_round_rect(rt, confirm_r, 7.0, theme.surface_subtle);
         stroke_round_rect(rt, confirm_r, 7.0, theme.border, 0.8);
-        draw_text(rt, "确认永久清理", &fonts.ui_small_center, confirm_r, theme.muted);
+        draw_text(rt, confirm_lbl, &fonts.ui_small_center, confirm_r, theme.muted);
     }
 }
 
@@ -3905,7 +4582,22 @@ pub fn handle_click_with_privacy(
     privacy_mode: bool,
     ui: &mut PanelUiState,
 ) -> PanelAction {
+    let is_en = snapshot.config.language.is_en();
     match hit {
+        HitId::SetLanguage(mode) => {
+            let mut cfg = snapshot.config.clone();
+            cfg.language = *mode;
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::ToggleLanguage => {
+            let mut cfg = snapshot.config.clone();
+            cfg.language = if cfg.language.is_en() {
+                LanguageMode::Zh
+            } else {
+                LanguageMode::En
+            };
+            PanelAction::SaveConfig(cfg)
+        }
         HitId::SettingsAdvancedMode(open) => {
             if ui.settings_advanced_open != *open {
                 ui.settings_advanced_open = *open;
@@ -3924,7 +4616,14 @@ pub fn handle_click_with_privacy(
         }
         HitId::AddProject => {
             if privacy_mode {
-                return PanelAction::ShowToast("隐私模式下不可新建项目，请先按 P 关闭脱敏".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "隐私模式下不可新建项目，请先按 P 关闭脱敏",
+                        "Disable Redact Mode (P) before creating a project",
+                    )
+                    .into(),
+                );
             }
             ui.close_cat_picker();
             ui.close_proj_picker();
@@ -3941,7 +4640,14 @@ pub fn handle_click_with_privacy(
         }
         HitId::ProjectEdit(idx) => {
             if privacy_mode {
-                return PanelAction::ShowToast("隐私模式下不可编辑项目，请先按 P 关闭脱敏".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "隐私模式下不可编辑项目，请先按 P 关闭脱敏",
+                        "Disable Redact Mode (P) before editing a project",
+                    )
+                    .into(),
+                );
             }
             let rows = collect_projects_view(snapshot);
             let Some(row) = rows.get(*idx) else {
@@ -3980,7 +4686,14 @@ pub fn handle_click_with_privacy(
         }
         HitId::ProjectMergeStart(idx) => {
             if privacy_mode {
-                return PanelAction::ShowToast("隐私模式下不可合并项目，请先按 P 关闭脱敏".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "隐私模式下不可合并项目，请先按 P 关闭脱敏",
+                        "Disable Redact Mode (P) before merging projects",
+                    )
+                    .into(),
+                );
             }
             let rows = collect_projects_view(snapshot);
             let Some(row) = rows.get(*idx) else {
@@ -4040,7 +4753,9 @@ pub fn handle_click_with_privacy(
             }
             let name = ui.proj_editor_name.trim().to_string();
             if name.is_empty() {
-                return PanelAction::ShowToast("请输入项目名称".into());
+                return PanelAction::ShowToast(
+                    tr(is_en, "请输入项目名称", "Please enter a project name").into(),
+                );
             }
             let mut aliases: Vec<String> = Vec::new();
             for part in ui.proj_editor_aliases.split([',', '，', ';', '；']) {
@@ -4230,11 +4945,25 @@ pub fn handle_click_with_privacy(
         }
         HitId::OpenRetentionPurgePreview => {
             if privacy_mode {
-                return PanelAction::ShowToast("隐私模式下不可执行历史数据清理，请先按 P 关闭脱敏".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "隐私模式下不可执行历史数据清理，请先按 P 关闭脱敏",
+                        "Disable Redact Mode (P) before purging historical logs",
+                    )
+                    .into(),
+                );
             }
             let days = snapshot.config.collector.retention_days;
             if days == 0 {
-                return PanelAction::ShowToast("请先选择 90 / 180 / 365 天保留期".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "请先选择 90 / 180 / 365 天保留期",
+                        "Select a 90d / 180d / 365d retention window first",
+                    )
+                    .into(),
+                );
             }
             ui.close_cat_picker();
             ui.close_proj_picker();
@@ -4247,7 +4976,14 @@ pub fn handle_click_with_privacy(
         }
         HitId::OpenAppPurgeModal => {
             if privacy_mode {
-                return PanelAction::ShowToast("隐私模式下不可查看或清理历史应用数据，请先按 P 关闭脱敏".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "隐私模式下不可查看或清理历史应用数据，请先按 P 关闭脱敏",
+                        "Disable Redact Mode (P) before viewing or purging app history",
+                    )
+                    .into(),
+                );
             }
             ui.close_cat_picker();
             ui.close_proj_picker();
@@ -4350,7 +5086,12 @@ pub fn handle_click_with_privacy(
             if let Some(rule) = snapshot.rules.rules.get(*orig_idx) {
                 if privacy_mode && !rule.builtin {
                     return PanelAction::ShowToast(
-                        "隐私模式下不可编辑自定义规则，请先按 P 关闭脱敏".into(),
+                        tr(
+                            is_en,
+                            "隐私模式下不可编辑自定义规则，请先按 P 关闭脱敏",
+                            "Disable Redact Mode (P) before editing custom rules",
+                        )
+                        .into(),
                     );
                 }
                 ui.close_cat_picker();
@@ -4402,7 +5143,14 @@ pub fn handle_click_with_privacy(
         }
         HitId::RuleEditorCycleProject => {
             if privacy_mode {
-                return PanelAction::ShowToast("隐私模式下不可关联项目，请先按 P 关闭脱敏".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "隐私模式下不可关联项目，请先按 P 关闭脱敏",
+                        "Disable Redact Mode (P) before linking a project",
+                    )
+                    .into(),
+                );
             }
             let anchor = RULE_PROJ_ANCHOR
                 .with(|a| *a.borrow())
@@ -4432,9 +5180,16 @@ pub fn handle_click_with_privacy(
         HitId::RuleEditorSave => {
             let pat = ui.rule_editor_pattern.trim().to_string();
             if pat.is_empty() {
-                return PanelAction::ShowToast("请输入匹配条件（进程名 / 域名 / 关键词）".into());
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "请输入匹配条件（进程名 / 域名 / 关键词）",
+                        "Enter a match pattern (App.exe / domain.com / keyword)",
+                    )
+                    .into(),
+                );
             }
-            let parsed = match parse_rule_editor_input(&pat) {
+            let parsed = match parse_rule_editor_input(&pat, is_en) {
                 Ok(p) => p,
                 Err(msg) => return PanelAction::ShowToast(msg),
             };
@@ -4593,7 +5348,9 @@ pub fn handle_click_with_privacy(
         HitId::CategoryEditorSave => {
             let name = ui.rule_editor_pattern.trim().to_string();
             if name.is_empty() {
-                return PanelAction::ShowToast("请输入分类名称".into());
+                return PanelAction::ShowToast(
+                    tr(is_en, "请输入分类名称", "Please enter a category name").into(),
+                );
             }
             let mut next_rules = snapshot.rules.clone();
             ensure_builtin_categories(&mut next_rules);
@@ -5514,5 +6271,96 @@ mod tests {
         .expect("render advanced studio at 840x540");
         let _ = std::fs::remove_file(&out_adv);
         assert!(v.ui.projects_split_x > 300.0 && v.ui.projects_split_x < 500.0);
+    }
+
+    #[test]
+    fn bilingual_language_toggle_and_github_star_footer_pill_click_end_to_end() {
+        use daydial_core::model::{DashboardTab, LanguageMode};
+
+        let factories = crate::d2d::D2DFactories::new().expect("d2d init");
+        let fonts = crate::d2d::Fonts::new(&factories).expect("fonts init");
+        let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+        let mut v = crate::panel::PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+        v.ui.settings_advanced_open = false;
+
+        let out = std::env::temp_dir().join(format!("daydial_lang_star_{}.png", std::process::id()));
+
+        // 1. Render top of Calm Preferences in Chinese -> click "English" in Card 1 Language row
+        v.ui.preferences_scroll = 0.0;
+        crate::d2d::render_offscreen_png(&factories, 1040, 680, 96.0, &out, |rt| {
+            v.render_to_target(&factories, rt, &fonts, 1040.0, 680.0, &snap);
+        })
+        .expect("render calm preferences top (zh)");
+
+        let en_rect = v
+            .hits
+            .find_rect(|h| matches!(h, HitId::SetLanguage(LanguageMode::En)))
+            .expect("Card 1 Language [中文 | English] segmented control must register SetLanguage(En)");
+        let click_en = v.on_click(
+            (en_rect.left + en_rect.right) * 0.5,
+            (en_rect.top + en_rect.bottom) * 0.5,
+            &snap,
+        );
+        match click_en {
+            PanelAction::SaveConfig(cfg) => {
+                assert_eq!(cfg.language, LanguageMode::En);
+                assert!(v.is_en, "PanelView.is_en must flip immediately on click");
+                snap.config = cfg;
+            }
+            other => panic!("expected SaveConfig(LanguageMode::En), got {other:?}"),
+        }
+
+        // 2. Render top chrome in English -> click top-nav `EN / 中` toggle pill (`HitId::ToggleLanguage`)
+        crate::d2d::render_offscreen_png(&factories, 1040, 680, 96.0, &out, |rt| {
+            v.render_to_target(&factories, rt, &fonts, 1040.0, 680.0, &snap);
+        })
+        .expect("render calm preferences top (en)");
+        let nav_lang_rect = v
+            .hits
+            .find_rect(|h| matches!(h, HitId::ToggleLanguage))
+            .expect("Top chrome must expose ToggleLanguage button");
+        match v.on_click(
+            (nav_lang_rect.left + nav_lang_rect.right) * 0.5,
+            (nav_lang_rect.top + nav_lang_rect.bottom) * 0.5,
+            &snap,
+        ) {
+            PanelAction::SaveConfig(cfg) => {
+                assert_eq!(cfg.language, LanguageMode::Zh);
+                assert!(!v.is_en);
+                snap.config = cfg;
+            }
+            other => panic!("expected SaveConfig(LanguageMode::Zh) from ToggleLanguage, got {other:?}"),
+        }
+
+        // 3. Scroll to bottom of Calm Preferences in BOTH Zh and En -> verify subtle Star Funnel Pill
+        //    (`HitId::OpenGithubRepo`) is visible in hit registry and dispatches `PanelAction::OpenGithubRepo`!
+        for lang in [LanguageMode::Zh, LanguageMode::En] {
+            snap.config.language = lang;
+            v.is_en = lang.is_en();
+            v.ui.preferences_scroll = 9_999.0;
+            crate::d2d::render_offscreen_png(&factories, 1040, 680, 96.0, &out, |rt| {
+                v.render_to_target(&factories, rt, &fonts, 1040.0, 680.0, &snap);
+            })
+            .expect("render calm preferences bottom footer");
+
+            let star_rect = v
+                .hits
+                .find_rect(|h| matches!(h, HitId::OpenGithubRepo))
+                .unwrap_or_else(|| {
+                    panic!("Preferences footer must expose OpenGithubRepo star pill in {lang:?}")
+                });
+            let act = v.on_click(
+                (star_rect.left + star_rect.right) * 0.5,
+                (star_rect.top + star_rect.bottom) * 0.5,
+                &snap,
+            );
+            assert_eq!(
+                act,
+                PanelAction::OpenGithubRepo,
+                "clicking GitHub Star footer pill in {lang:?} must emit PanelAction::OpenGithubRepo"
+            );
+        }
+
+        let _ = std::fs::remove_file(&out);
     }
 }

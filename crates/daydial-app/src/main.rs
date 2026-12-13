@@ -22,7 +22,7 @@ use std::sync::Mutex;
 
 use chrono::Local;
 use daydial_core::storage::DataDir;
-use daydial_ui::platform::to_wide_null;
+use daydial_ui::platform::{is_os_ui_english, to_wide_null};
 use windows::core::PCWSTR;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
@@ -93,17 +93,33 @@ fn should_show_crash_dialog(opts: &AppOptions) -> bool {
 fn install_panic_hook(opts: &AppOptions) {
     let crash_dir = DataDir::resolve(opts.data_dir.clone(), opts.portable).root;
     let show_dialog = should_show_crash_dialog(opts);
+    let is_en = opts
+        .lang
+        .unwrap_or_default()
+        .resolve(is_os_ui_english())
+        .is_en();
     std::panic::set_hook(Box::new(move |info| {
         let bt = Backtrace::force_capture();
         let entry = format_panic_entry(info, &bt);
         let log_path = append_rolling_crash_log(&crash_dir, &entry)
             .unwrap_or_else(|_| crash_dir.join("crash.log"));
         if show_dialog {
-            let title = to_wide_null("DayDial 遇到意外错误");
-            let body = to_wide_null(&format!(
-                "DayDial 发生未预期的异常并即将退出。\n\n崩溃诊断已保存到：\n{}\n\n已记录的本地活动日志不会丢失，重新启动即可恢复。",
-                log_path.display()
-            ));
+            let title = to_wide_null(if is_en {
+                "DayDial Encountered an Unexpected Error"
+            } else {
+                "DayDial 遇到意外错误"
+            });
+            let body = to_wide_null(&if is_en {
+                format!(
+                    "DayDial hit an unexpected error and needs to exit.\n\nCrash diagnostics were saved to:\n{}\n\nYour recorded local activity logs are safe — simply relaunch DayDial to continue.",
+                    log_path.display()
+                )
+            } else {
+                format!(
+                    "DayDial 发生未预期的异常并即将退出。\n\n崩溃诊断已保存到：\n{}\n\n已记录的本地活动日志不会丢失，重新启动即可恢复。",
+                    log_path.display()
+                )
+            });
             // SAFETY: Both `title` and `body` are valid NUL-terminated UTF-16 buffers that
             // outlive the synchronous `MessageBoxW` call; `None` owner HWND is permitted by Win32.
             unsafe {

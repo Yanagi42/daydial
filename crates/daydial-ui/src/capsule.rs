@@ -10,8 +10,9 @@ use std::sync::OnceLock;
 
 use daydial_core::model::{
     CapsuleConfig, CapsuleDisplayMode, CapsuleStatus, Category, DockAnchor, FocusTimerPhase,
-    LiveCapsuleState, ThemeMode,
+    LanguageMode, LiveCapsuleState, ThemeMode,
 };
+use crate::widgets::tr;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -107,6 +108,7 @@ pub enum CapsuleAction {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ContextMenuState {
     pub theme_mode: ThemeMode,
+    pub language: LanguageMode,
     pub privacy_mode: bool,
     pub autostart: bool,
     pub is_packaged_msix: bool,
@@ -1173,44 +1175,47 @@ fn effective_status(state: &LiveCapsuleState) -> CapsuleStatus {
 }
 
 fn capsule_display_label_for(state: &LiveCapsuleState, mode: CapsuleDisplayMode) -> String {
+    let is_en = state.language.is_en();
     match effective_status(state) {
         CapsuleStatus::FocusTimer => match state.timer_phase {
-            FocusTimerPhase::Paused => "已暂停".to_string(),
-            _ => "专注中".to_string(),
+            FocusTimerPhase::Paused => tr(is_en, "已暂停", "Paused").to_string(),
+            _ => tr(is_en, "专注中", "Focusing").to_string(),
         },
         CapsuleStatus::FocusBreak => match state.timer_phase {
-            FocusTimerPhase::FocusDone => "专注完成".to_string(),
-            _ => "休息中".to_string(),
+            FocusTimerPhase::FocusDone => tr(is_en, "专注完成", "Sprint Done").to_string(),
+            _ => tr(is_en, "休息中", "Break").to_string(),
         },
-        CapsuleStatus::DistractionAlert => "分心提醒".to_string(),
-        CapsuleStatus::StretchAlert => "连续用屏".to_string(),
-        CapsuleStatus::Idle => "待机".to_string(),
+        CapsuleStatus::DistractionAlert => tr(is_en, "分心提醒", "Distracted").to_string(),
+        CapsuleStatus::StretchAlert => tr(is_en, "连续用屏", "Screen Time").to_string(),
+        CapsuleStatus::Idle => tr(is_en, "待机", "Idle").to_string(),
         CapsuleStatus::Paused => {
-            if state.label.starts_with("已暂停") {
+            if !is_en && state.label.starts_with("已暂停") {
+                state.label.clone()
+            } else if is_en && state.label.starts_with("Paused") {
                 state.label.clone()
             } else {
-                "已暂停".to_string()
+                tr(is_en, "已暂停", "Paused").to_string()
             }
         }
         CapsuleStatus::PrivacyLocked => {
             if mode == CapsuleDisplayMode::DailyGoal {
                 if state.today_deep_secs > 0 {
-                    "今日深度".to_string()
+                    tr(is_en, "今日深度", "Daily Deep").to_string()
                 } else {
-                    "今日活跃".to_string()
+                    tr(is_en, "今日活跃", "Today Active").to_string()
                 }
             } else if state.redacted && !state.label.is_empty() {
                 state.label.clone()
             } else {
-                "项目 A".to_string()
+                tr(is_en, "项目 A", "Project Alpha").to_string()
             }
         }
         _ => {
             if mode == CapsuleDisplayMode::DailyGoal {
                 if state.today_deep_secs > 0 {
-                    "今日深度".to_string()
+                    tr(is_en, "今日深度", "Daily Deep").to_string()
                 } else {
-                    "今日活跃".to_string()
+                    tr(is_en, "今日活跃", "Today Active").to_string()
                 }
             } else if !state.label.is_empty() {
                 state.label.clone()
@@ -1234,14 +1239,19 @@ fn capsule_timer_str_for(
     mode: CapsuleDisplayMode,
     compact: bool,
 ) -> String {
+    let is_en = state.language.is_en();
     match effective_status(state) {
         CapsuleStatus::FocusTimer => fmt_countdown_mmss(state.timer_remaining_secs),
         CapsuleStatus::FocusBreak => match state.timer_phase {
             FocusTimerPhase::FocusDone => {
                 if state.timer_remaining_secs > 0 {
-                    format!("{}s收起", state.timer_remaining_secs)
+                    if is_en {
+                        format!("{}s", state.timer_remaining_secs)
+                    } else {
+                        format!("{}s收起", state.timer_remaining_secs)
+                    }
                 } else {
-                    "歇5m".to_string()
+                    tr(is_en, "歇5m", "Break 5m").to_string()
                 }
             }
             _ => fmt_countdown_mmss(state.timer_remaining_secs),
@@ -1641,12 +1651,19 @@ fn draw_top_peek_at(
 
 /// Builds the 3 pure-data lines for the delayed hover tooltip card (zero tutorial copy).
 fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
+    let is_en = state.language.is_en();
     let status = effective_status(state);
     let line1 = match status {
         CapsuleStatus::FocusTimer => {
             let mins = state.timer_total_secs.div_ceil(60).max(1);
             if state.timer_phase == FocusTimerPhase::Paused {
-                format!("专注已暂停 · {mins} 分钟冲刺")
+                if is_en {
+                    format!("Focus Paused · {mins}m Sprint")
+                } else {
+                    format!("专注已暂停 · {mins} 分钟冲刺")
+                }
+            } else if is_en {
+                format!("Focus Timer · {mins}m Sprint")
             } else {
                 format!("专注倒计时 · {mins} 分钟冲刺")
             }
@@ -1654,12 +1671,31 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
         CapsuleStatus::FocusBreak => match state.timer_phase {
             FocusTimerPhase::FocusDone => {
                 let mins = state.timer_total_secs.div_ceil(60).max(1);
-                format!("本轮 {mins} 分钟专注已达成")
+                if is_en {
+                    format!("{mins}-min Focus Sprint Complete")
+                } else {
+                    format!("本轮 {mins} 分钟专注已达成")
+                }
             }
-            _ => "休息倒计时 · 放松眼睛与肩颈".to_string(),
+            _ => tr(
+                is_en,
+                "休息倒计时 · 放松眼睛与肩颈",
+                "Break Timer · Rest eyes & shoulders",
+            )
+            .to_string(),
         },
-        CapsuleStatus::DistractionAlert => "分心超时提醒 · 切回工作自动收起".to_string(),
-        CapsuleStatus::StretchAlert => "久坐用屏提醒 · 离开电脑自动重置".to_string(),
+        CapsuleStatus::DistractionAlert => tr(
+            is_en,
+            "分心超时提醒 · 切回工作自动收起",
+            "Distraction Nudge · Auto-hides on return",
+        )
+        .to_string(),
+        CapsuleStatus::StretchAlert => tr(
+            is_en,
+            "久坐用屏提醒 · 离开电脑自动重置",
+            "Stretch Nudge · Resets when away",
+        )
+        .to_string(),
         _ if state.privacy_mode => {
             capsule_display_label_for(state, CapsuleDisplayMode::CurrentActivity)
         }
@@ -1671,16 +1707,29 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
         _ => capsule_display_label_for(state, CapsuleDisplayMode::CurrentActivity),
     };
     let since = if state.streak_start_hhmm.is_empty() {
-        "刚刚"
+        tr(is_en, "刚刚", "just now")
     } else {
         &state.streak_start_hhmm
     };
     let line2 = match status {
         CapsuleStatus::FocusTimer => {
             if state.timer_phase == FocusTimerPhase::Paused {
+                if is_en {
+                    format!(
+                        "Paused at {} · Right-click to resume",
+                        fmt_countdown_mmss(state.timer_remaining_secs)
+                    )
+                } else {
+                    format!(
+                        "已暂停 {} · 右键可继续或结束",
+                        fmt_countdown_mmss(state.timer_remaining_secs)
+                    )
+                }
+            } else if is_en {
                 format!(
-                    "已暂停 {} · 右键可继续或结束",
-                    fmt_countdown_mmss(state.timer_remaining_secs)
+                    "{} left · {} distractions",
+                    fmt_countdown_mmss(state.timer_remaining_secs),
+                    state.timer_distractions
                 )
             } else {
                 format!(
@@ -1693,59 +1742,141 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
         CapsuleStatus::FocusBreak => match state.timer_phase {
             FocusTimerPhase::FocusDone => {
                 if state.timer_remaining_secs > 0 {
-                    format!(
-                        "{}s 后自动收回托盘 · 右键可歇 5m",
-                        state.timer_remaining_secs
-                    )
+                    if is_en {
+                        format!(
+                            "Hiding in {}s · Right-click for 5m break",
+                            state.timer_remaining_secs
+                        )
+                    } else {
+                        format!(
+                            "{}s 后自动收回托盘 · 右键可歇 5m",
+                            state.timer_remaining_secs
+                        )
+                    }
                 } else if state.timer_distractions == 0 {
-                    "全程零分心 · 右键可开启 5 分钟休息".to_string()
+                    tr(
+                        is_en,
+                        "全程零分心 · 右键可开启 5 分钟休息",
+                        "Zero distractions · Right-click for 5m break",
+                    )
+                    .to_string()
+                } else if is_en {
+                    format!(
+                        "{} distractions · Right-click for 5m break",
+                        state.timer_distractions
+                    )
                 } else {
                     format!("本轮分心 {} 次 · 右键可开启 5 分钟休息", state.timer_distractions)
                 }
             }
-            _ => format!("休息剩余 {}", fmt_countdown_mmss(state.timer_remaining_secs)),
+            _ => {
+                if is_en {
+                    format!("Break left: {}", fmt_countdown_mmss(state.timer_remaining_secs))
+                } else {
+                    format!("休息剩余 {}", fmt_countdown_mmss(state.timer_remaining_secs))
+                }
+            }
         },
-        CapsuleStatus::DistractionAlert => format!(
-            "当前连续分心: {}（右键可暂缓 20m）",
-            fmt_capsule_dur(state.distraction_streak_secs)
-        ),
-        CapsuleStatus::StretchAlert => format!(
-            "已连续用屏: {}（起身活动一下吧）",
-            fmt_capsule_dur(state.continuous_screen_secs)
-        ),
-        CapsuleStatus::Idle => "当前状态: 离开 / 待机".to_string(),
-        CapsuleStatus::Paused => {
-            if state.streak_secs > 0 {
+        CapsuleStatus::DistractionAlert => {
+            if is_en {
                 format!(
-                    "当前状态: 已暂停（剩余 {} 自动恢复）",
-                    fmt_capsule_dur(state.streak_secs)
+                    "Distracted: {} (right-click to snooze 20m)",
+                    fmt_capsule_dur(state.distraction_streak_secs)
                 )
             } else {
-                "当前状态: 已手动暂停记录".to_string()
+                format!(
+                    "当前连续分心: {}（右键可暂缓 20m）",
+                    fmt_capsule_dur(state.distraction_streak_secs)
+                )
             }
         }
-        CapsuleStatus::MeetingMedia => format!(
-            "影音/会议保护: {} ({} 起)",
-            fmt_capsule_dur(state.streak_secs),
-            since
-        ),
-        _ => format!(
-            "当前连续专注: {} ({} 起)",
-            fmt_capsule_dur(state.streak_secs),
-            since
-        ),
+        CapsuleStatus::StretchAlert => {
+            if is_en {
+                format!(
+                    "Continuous screen: {} (time to stretch)",
+                    fmt_capsule_dur(state.continuous_screen_secs)
+                )
+            } else {
+                format!(
+                    "已连续用屏: {}（起身活动一下吧）",
+                    fmt_capsule_dur(state.continuous_screen_secs)
+                )
+            }
+        }
+        CapsuleStatus::Idle => tr(is_en, "当前状态: 离开 / 待机", "Status: Away / Idle").to_string(),
+        CapsuleStatus::Paused => {
+            if state.streak_secs > 0 {
+                if is_en {
+                    format!(
+                        "Status: Paused (auto-resumes in {})",
+                        fmt_capsule_dur(state.streak_secs)
+                    )
+                } else {
+                    format!(
+                        "当前状态: 已暂停（剩余 {} 自动恢复）",
+                        fmt_capsule_dur(state.streak_secs)
+                    )
+                }
+            } else {
+                tr(
+                    is_en,
+                    "当前状态: 已手动暂停记录",
+                    "Status: Tracking paused manually",
+                )
+                .to_string()
+            }
+        }
+        CapsuleStatus::MeetingMedia => {
+            if is_en {
+                format!(
+                    "Media/Meeting guard: {} (since {})",
+                    fmt_capsule_dur(state.streak_secs),
+                    since
+                )
+            } else {
+                format!(
+                    "影音/会议保护: {} ({} 起)",
+                    fmt_capsule_dur(state.streak_secs),
+                    since
+                )
+            }
+        }
+        _ => {
+            if is_en {
+                format!(
+                    "Current streak: {} (since {})",
+                    fmt_capsule_dur(state.streak_secs),
+                    since
+                )
+            } else {
+                format!(
+                    "当前连续专注: {} ({} 起)",
+                    fmt_capsule_dur(state.streak_secs),
+                    since
+                )
+            }
+        }
     };
     let longest = if state.today_longest_deep_secs > 0 {
         fmt_capsule_dur(state.today_longest_deep_secs)
     } else {
         "—".to_string()
     };
-    let line3 = format!(
-        "今日活跃 {} · 深度 {} · 最长 {}",
-        fmt_capsule_dur(state.today_active_secs),
-        fmt_capsule_dur(state.today_deep_secs),
-        longest
-    );
+    let line3 = if is_en {
+        format!(
+            "Today {} · Deep {} · Best {}",
+            fmt_capsule_dur(state.today_active_secs),
+            fmt_capsule_dur(state.today_deep_secs),
+            longest
+        )
+    } else {
+        format!(
+            "今日活跃 {} · 深度 {} · 最长 {}",
+            fmt_capsule_dur(state.today_active_secs),
+            fmt_capsule_dur(state.today_deep_secs),
+            longest
+        )
+    };
     [line1, line2, line3]
 }
 
@@ -2341,6 +2472,7 @@ impl CapsuleRenderer {
             cfg,
             ContextMenuState {
                 theme_mode,
+                language: LanguageMode::Auto,
                 privacy_mode,
                 autostart,
                 is_packaged_msix: false,
@@ -2363,6 +2495,12 @@ impl CapsuleRenderer {
         cfg: &CapsuleConfig,
         ms: ContextMenuState,
     ) -> Option<CapsuleAction> {
+        let is_en = ms.language.is_en();
+        // SAFETY: `CreatePopupMenu`, `AppendMenuW`, `GetCursorPos`, `SetForegroundWindow`,
+        // `TrackPopupMenu`, and `DestroyMenu` are standard Win32 menu APIs. Every wide string
+        // passed via `PCWSTR` is null-terminated by `to_wide_null` and lives for the duration
+        // of its `AppendMenuW` call. Child popup menus attached with `MF_POPUP` transfer
+        // ownership to `menu` and are destroyed recursively by `DestroyMenu(menu)`.
         unsafe {
             let menu = CreatePopupMenu().ok()?;
 
@@ -2371,28 +2509,62 @@ impl CapsuleRenderer {
                 let _ = AppendMenuW(m, flags, id, PCWSTR(w.as_ptr()));
             };
 
-            append_item(menu, MF_STRING, CMD_OPEN_DASHBOARD as usize, "打开 DayDial 仪表盘");
+            append_item(
+                menu,
+                MF_STRING,
+                CMD_OPEN_DASHBOARD as usize,
+                tr(is_en, "打开 DayDial 仪表盘", "Open DayDial Dashboard"),
+            );
             let offline_lbl = match ms.recent_away_span {
-                Some((s, e)) if e > s => format!(
-                    "补录刚才离开时段 ({})…",
-                    fmt_capsule_dur(e.saturating_sub(s).clamp(0, u32::MAX as i64) as u32)
-                ),
-                _ => "补录离线活动…".to_string(),
+                Some((s, e)) if e > s => {
+                    let dur = fmt_capsule_dur(e.saturating_sub(s).clamp(0, u32::MAX as i64) as u32);
+                    if is_en {
+                        format!("Log Recent Away ({dur})…")
+                    } else {
+                        format!("补录刚才离开时段 ({dur})…")
+                    }
+                }
+                _ => tr(is_en, "补录离线活动…", "Log Offline Activity…").to_string(),
             };
             append_item(menu, MF_STRING, CMD_OFFLINE_LOG as usize, &offline_lbl);
-            append_item(menu, MF_STRING, CMD_COPY_DAILY_MD as usize, "复制今日 Markdown 日报");
+            append_item(
+                menu,
+                MF_STRING,
+                CMD_COPY_DAILY_MD as usize,
+                tr(is_en, "复制今日 Markdown 日报", "Copy Today's Markdown"),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             // Focus / Break Timer controls
             match ms.timer_phase {
                 FocusTimerPhase::Idle => {
                     if let Ok(focus_sub) = CreatePopupMenu() {
-                        append_item(focus_sub, MF_STRING, CMD_FOCUS_25M as usize, "专注 25 分钟");
-                        append_item(focus_sub, MF_STRING, CMD_FOCUS_45M as usize, "专注 45 分钟");
-                        append_item(focus_sub, MF_STRING, CMD_FOCUS_60M as usize, "专注 60 分钟");
+                        append_item(
+                            focus_sub,
+                            MF_STRING,
+                            CMD_FOCUS_25M as usize,
+                            tr(is_en, "专注 25 分钟", "Focus 25 min"),
+                        );
+                        append_item(
+                            focus_sub,
+                            MF_STRING,
+                            CMD_FOCUS_45M as usize,
+                            tr(is_en, "专注 45 分钟", "Focus 45 min"),
+                        );
+                        append_item(
+                            focus_sub,
+                            MF_STRING,
+                            CMD_FOCUS_60M as usize,
+                            tr(is_en, "专注 60 分钟", "Focus 60 min"),
+                        );
                         let _ = AppendMenuW(focus_sub, MF_SEPARATOR, 0, PCWSTR::null());
-                        append_item(focus_sub, MF_STRING, CMD_BREAK_5M as usize, "休息 5 分钟");
-                        let focus_lbl = to_wide_null("专注倒计时");
+                        append_item(
+                            focus_sub,
+                            MF_STRING,
+                            CMD_BREAK_5M as usize,
+                            tr(is_en, "休息 5 分钟", "Break 5 min"),
+                        );
+                        let focus_lbl = to_wide_null(tr(is_en, "专注倒计时", "Focus Sprint"));
                         let _ = AppendMenuW(
                             menu,
                             MF_POPUP,
@@ -2402,46 +2574,102 @@ impl CapsuleRenderer {
                     }
                 }
                 FocusTimerPhase::Focusing => {
-                    let pause_lbl = format!(
-                        "暂停专注计时 (剩余 {})",
-                        fmt_countdown_mmss(ms.timer_remaining_secs)
-                    );
+                    let rem = fmt_countdown_mmss(ms.timer_remaining_secs);
+                    let pause_lbl = if is_en {
+                        format!("Pause Focus ({rem} left)")
+                    } else {
+                        format!("暂停专注计时 (剩余 {rem})")
+                    };
                     append_item(
                         menu,
                         MF_STRING,
                         CMD_FOCUS_TOGGLE_PAUSE as usize,
                         &pause_lbl,
                     );
-                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_5M as usize, "专注加时 5 分钟");
-                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_10M as usize, "专注加时 10 分钟");
-                    append_item(menu, MF_STRING, CMD_BREAK_5M as usize, "立即休息 5 分钟");
-                    append_item(menu, MF_STRING, CMD_FOCUS_STOP as usize, "结束专注计时");
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_FOCUS_EXTEND_5M as usize,
+                        tr(is_en, "专注加时 5 分钟", "Extend Focus +5 min"),
+                    );
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_FOCUS_EXTEND_10M as usize,
+                        tr(is_en, "专注加时 10 分钟", "Extend Focus +10 min"),
+                    );
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_BREAK_5M as usize,
+                        tr(is_en, "立即休息 5 分钟", "Take 5-min Break Now"),
+                    );
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_FOCUS_STOP as usize,
+                        tr(is_en, "结束专注计时", "Stop Focus Timer"),
+                    );
                 }
                 FocusTimerPhase::Paused => {
-                    let resume_lbl = format!(
-                        "继续专注 (已暂停 {})",
-                        fmt_countdown_mmss(ms.timer_remaining_secs)
-                    );
+                    let rem = fmt_countdown_mmss(ms.timer_remaining_secs);
+                    let resume_lbl = if is_en {
+                        format!("Resume Focus (paused {rem})")
+                    } else {
+                        format!("继续专注 (已暂停 {rem})")
+                    };
                     append_item(
                         menu,
                         MF_STRING | MF_CHECKED,
                         CMD_FOCUS_TOGGLE_PAUSE as usize,
                         &resume_lbl,
                     );
-                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_5M as usize, "专注加时 5 分钟");
-                    append_item(menu, MF_STRING, CMD_FOCUS_STOP as usize, "结束专注计时");
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_FOCUS_EXTEND_5M as usize,
+                        tr(is_en, "专注加时 5 分钟", "Extend Focus +5 min"),
+                    );
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_FOCUS_STOP as usize,
+                        tr(is_en, "结束专注计时", "Stop Focus Timer"),
+                    );
                 }
                 FocusTimerPhase::FocusDone => {
-                    append_item(menu, MF_STRING, CMD_BREAK_5M as usize, "开始 5 分钟休息");
-                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_5M as usize, "继续专注 5 分钟");
-                    append_item(menu, MF_STRING, CMD_FOCUS_EXTEND_10M as usize, "继续专注 10 分钟");
-                    append_item(menu, MF_STRING, CMD_FOCUS_STOP as usize, "立即收回托盘");
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_BREAK_5M as usize,
+                        tr(is_en, "开始 5 分钟休息", "Start 5-min Break"),
+                    );
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_FOCUS_EXTEND_5M as usize,
+                        tr(is_en, "继续专注 5 分钟", "Continue Focus +5 min"),
+                    );
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_FOCUS_EXTEND_10M as usize,
+                        tr(is_en, "继续专注 10 分钟", "Continue Focus +10 min"),
+                    );
+                    append_item(
+                        menu,
+                        MF_STRING,
+                        CMD_FOCUS_STOP as usize,
+                        tr(is_en, "立即收回托盘", "Dismiss to Tray"),
+                    );
                 }
                 FocusTimerPhase::Breaking => {
-                    let stop_lbl = format!(
-                        "结束休息 (剩余 {})",
-                        fmt_countdown_mmss(ms.timer_remaining_secs)
-                    );
+                    let rem = fmt_countdown_mmss(ms.timer_remaining_secs);
+                    let stop_lbl = if is_en {
+                        format!("End Break ({rem} left)")
+                    } else {
+                        format!("结束休息 (剩余 {rem})")
+                    };
                     append_item(
                         menu,
                         MF_STRING | MF_CHECKED,
@@ -2452,19 +2680,35 @@ impl CapsuleRenderer {
             }
 
             if ms.active_nudge {
-                append_item(menu, MF_STRING, CMD_SNOOZE_NUDGE as usize, "暂缓提醒 20 分钟");
+                append_item(
+                    menu,
+                    MF_STRING,
+                    CMD_SNOOZE_NUDGE as usize,
+                    tr(is_en, "暂缓提醒 20 分钟", "Snooze Nudge 20 min"),
+                );
             }
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             let priv_flags = MF_STRING | if ms.privacy_mode { MF_CHECKED } else { MF_UNCHECKED };
-            append_item(menu, priv_flags, CMD_TOGGLE_PRIVACY as usize, "一键脱敏模式 (P)");
+            append_item(
+                menu,
+                priv_flags,
+                CMD_TOGGLE_PRIVACY as usize,
+                tr(is_en, "一键脱敏模式 (P)", "Redact Screen & Exports (P)"),
+            );
 
             // Timed Pause submenu (when tracking) OR top-level Resume item (when paused)
             if ms.paused {
                 let resume_lbl = match ms.pause_remaining_secs.filter(|&s| s > 0) {
-                    Some(rem) => format!("恢复自动记录 (剩余 {})", fmt_capsule_dur(rem)),
-                    None => "恢复自动记录".to_string(),
+                    Some(rem) => {
+                        if is_en {
+                            format!("Resume Tracking ({} left)", fmt_capsule_dur(rem))
+                        } else {
+                            format!("恢复自动记录 (剩余 {})", fmt_capsule_dur(rem))
+                        }
+                    }
+                    None => tr(is_en, "恢复自动记录", "Resume Tracking").to_string(),
                 };
                 append_item(
                     menu,
@@ -2473,16 +2717,26 @@ impl CapsuleRenderer {
                     &resume_lbl,
                 );
             } else if let Ok(pause_sub) = CreatePopupMenu() {
-                append_item(pause_sub, MF_STRING, CMD_PAUSE_30M as usize, "暂停 30 分钟");
-                append_item(pause_sub, MF_STRING, CMD_PAUSE_60M as usize, "暂停 1 小时");
+                append_item(
+                    pause_sub,
+                    MF_STRING,
+                    CMD_PAUSE_30M as usize,
+                    tr(is_en, "暂停 30 分钟", "Pause 30 min"),
+                );
+                append_item(
+                    pause_sub,
+                    MF_STRING,
+                    CMD_PAUSE_60M as usize,
+                    tr(is_en, "暂停 1 小时", "Pause 1 hour"),
+                );
                 let _ = AppendMenuW(pause_sub, MF_SEPARATOR, 0, PCWSTR::null());
                 append_item(
                     pause_sub,
                     MF_STRING,
                     CMD_PAUSE_INDEFINITE as usize,
-                    "暂停直到手动恢复",
+                    tr(is_en, "暂停直到手动恢复", "Pause Until Resumed"),
                 );
-                let pause_lbl = to_wide_null("暂停记录");
+                let pause_lbl = to_wide_null(tr(is_en, "暂停记录", "Pause Tracking"));
                 let _ = AppendMenuW(
                     menu,
                     MF_POPUP,
@@ -2490,13 +2744,26 @@ impl CapsuleRenderer {
                     PCWSTR(pause_lbl.as_ptr()),
                 );
             } else {
-                append_item(menu, MF_STRING, CMD_TOGGLE_PAUSE as usize, "暂停自动记录");
+                append_item(
+                    menu,
+                    MF_STRING,
+                    CMD_TOGGLE_PAUSE as usize,
+                    tr(is_en, "暂停自动记录", "Pause Tracking"),
+                );
             }
 
             let theme_lbl = if ms.theme_mode.is_dark() {
-                "切换到浅色主题 (Warm Paper)"
+                tr(
+                    is_en,
+                    "切换到浅色主题 (Warm Paper)",
+                    "Switch to Light Theme (Warm Paper)",
+                )
             } else {
-                "切换到深色主题 (Obsidian)"
+                tr(
+                    is_en,
+                    "切换到深色主题 (Obsidian)",
+                    "Switch to Dark Theme (Obsidian)",
+                )
             };
             append_item(menu, MF_STRING, CMD_TOGGLE_THEME as usize, theme_lbl);
 
@@ -2515,7 +2782,7 @@ impl CapsuleRenderer {
                                 MF_UNCHECKED
                             },
                         CMD_DISPLAY_GOAL as usize,
-                        "显示今日深度目标进度",
+                        tr(is_en, "显示今日深度目标进度", "Show Daily Deep Goal"),
                     );
                     append_item(
                         dock_sub,
@@ -2526,7 +2793,7 @@ impl CapsuleRenderer {
                                 MF_UNCHECKED
                             },
                         CMD_DISPLAY_ACTIVITY as usize,
-                        "显示当前专注应用",
+                        tr(is_en, "显示当前专注应用", "Show Current App / Project"),
                     );
                     let _ = AppendMenuW(dock_sub, MF_SEPARATOR, 0, PCWSTR::null());
                     for (idx, anchor) in DockAnchor::ALL.iter().enumerate() {
@@ -2536,7 +2803,7 @@ impl CapsuleRenderer {
                             dock_sub,
                             f,
                             (CMD_DOCK_BASE + idx as u32) as usize,
-                            anchor.menu_label_zh(),
+                            anchor.menu_label(is_en),
                         );
                     }
                     let _ = AppendMenuW(dock_sub, MF_SEPARATOR, 0, PCWSTR::null());
@@ -2544,21 +2811,21 @@ impl CapsuleRenderer {
                         dock_sub,
                         MF_STRING | if cfg.top_auto_hide { MF_CHECKED } else { MF_UNCHECKED },
                         CMD_TOGGLE_TOP_AUTO_HIDE as usize,
-                        "顶边自动隐藏",
+                        tr(is_en, "顶边自动隐藏", "Top-Edge Auto-Hide"),
                     );
                     append_item(
                         dock_sub,
                         MF_STRING | if cfg.compact { MF_CHECKED } else { MF_UNCHECKED },
                         CMD_TOGGLE_COMPACT as usize,
-                        "极简模式",
+                        tr(is_en, "极简模式", "Compact Pill"),
                     );
                     append_item(
                         dock_sub,
                         MF_STRING | if cfg.hide_on_fullscreen { MF_CHECKED } else { MF_UNCHECKED },
                         CMD_TOGGLE_HIDE_FULLSCREEN as usize,
-                        "全屏时自动隐藏",
+                        tr(is_en, "全屏时自动隐藏", "Hide in Fullscreen"),
                     );
-                    let dock_lbl = to_wide_null("桌面浮条设置");
+                    let dock_lbl = to_wide_null(tr(is_en, "桌面浮条设置", "Floating Pill Options"));
                     let _ = AppendMenuW(
                         menu,
                         MF_POPUP,
@@ -2573,9 +2840,13 @@ impl CapsuleRenderer {
                 MF_STRING | if cfg.visible { MF_CHECKED } else { MF_UNCHECKED },
                 CMD_TOGGLE_VISIBLE as usize,
                 if cfg.visible {
-                    "常驻桌面浮条（点击退回仅托盘）"
+                    tr(
+                        is_en,
+                        "常驻桌面浮条（点击退回仅托盘）",
+                        "Keep Floating Pill Visible",
+                    )
                 } else {
-                    "常驻桌面浮条"
+                    tr(is_en, "常驻桌面浮条", "Show Floating Focus Pill")
                 },
             );
             if ms.is_packaged_msix {
@@ -2583,20 +2854,39 @@ impl CapsuleRenderer {
                     menu,
                     MF_STRING,
                     CMD_TOGGLE_AUTOSTART as usize,
-                    "开机自启（Windows 启动设置）",
+                    tr(
+                        is_en,
+                        "开机自启（Windows 启动设置）",
+                        "Launch at Sign-in (Windows Settings)",
+                    ),
                 );
             } else {
                 append_item(
                     menu,
                     MF_STRING | if ms.autostart { MF_CHECKED } else { MF_UNCHECKED },
                     CMD_TOGGLE_AUTOSTART as usize,
-                    "开机静默自启",
+                    tr(is_en, "开机静默自启", "Launch at Sign-in"),
                 );
             }
-            append_item(menu, MF_STRING, CMD_OPEN_DATA_DIR as usize, "打开本地数据目录");
-            append_item(menu, MF_STRING, CMD_OPEN_GITHUB as usize, "开源主页 (GitHub)");
+            append_item(
+                menu,
+                MF_STRING,
+                CMD_OPEN_DATA_DIR as usize,
+                tr(is_en, "打开本地数据目录", "Open Local Data Folder"),
+            );
+            append_item(
+                menu,
+                MF_STRING,
+                CMD_OPEN_GITHUB as usize,
+                tr(is_en, "开源主页 (GitHub) ★", "Star on GitHub ★"),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(menu, MF_STRING, CMD_QUIT as usize, "退出 DayDial");
+            append_item(
+                menu,
+                MF_STRING,
+                CMD_QUIT as usize,
+                tr(is_en, "退出 DayDial", "Quit DayDial"),
+            );
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -3130,6 +3420,125 @@ mod tests {
             assert_premultiplied_bgra_valid(pw, ph, &pbuf);
             assert_premultiplied_bgra_valid(dw, dh, &dbuf);
             assert_ne!(fbuf, pbuf, "Paused focus pill must render visually distinct from Focusing");
+        }
+    }
+
+    #[test]
+    fn english_capsule_and_hover_tooltip_render_all_states_with_privacy_zero_leak() {
+        let mut renderer = CapsuleRenderer::new();
+        let cfg = CapsuleConfig::default();
+
+        let states = [
+            LiveCapsuleState {
+                status: CapsuleStatus::DeepFocus,
+                language: LanguageMode::En,
+                label: "daydial-rs".into(),
+                app_name: "VS Code".into(),
+                category: Category::Engineering,
+                streak_secs: 47 * 60,
+                today_active_secs: 18_420,
+                today_deep_secs: 11_700,
+                today_longest_deep_secs: 5_220,
+                today_deep_goal_secs: 7_200,
+                ..Default::default()
+            },
+            LiveCapsuleState {
+                status: CapsuleStatus::PrivacyLocked,
+                language: LanguageMode::En,
+                privacy_mode: true,
+                label: "secret-acq-2026".into(),
+                app_name: "Chrome · secret.internal.corp".into(),
+                category: Category::ResearchWeb,
+                streak_secs: 1_200,
+                today_active_secs: 18_420,
+                today_deep_secs: 11_700,
+                today_longest_deep_secs: 5_220,
+                ..Default::default()
+            },
+            LiveCapsuleState {
+                status: CapsuleStatus::Paused,
+                language: LanguageMode::En,
+                tracking_paused: true,
+                streak_secs: 1_500,
+                ..Default::default()
+            },
+            LiveCapsuleState {
+                status: CapsuleStatus::FocusTimer,
+                language: LanguageMode::En,
+                timer_phase: FocusTimerPhase::Focusing,
+                timer_remaining_secs: 24 * 60 + 15,
+                timer_total_secs: 25 * 60,
+                label: "daydial-rs".into(),
+                ..Default::default()
+            },
+            LiveCapsuleState {
+                status: CapsuleStatus::FocusBreak,
+                language: LanguageMode::En,
+                timer_phase: FocusTimerPhase::FocusDone,
+                timer_remaining_secs: 22,
+                timer_total_secs: 25 * 60,
+                ..Default::default()
+            },
+            LiveCapsuleState {
+                status: CapsuleStatus::DistractionAlert,
+                language: LanguageMode::En,
+                distraction_streak_secs: 18 * 60,
+                today_active_secs: 9_000,
+                today_deep_secs: 3_600,
+                today_longest_deep_secs: 2_400,
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            capsule_display_label_for(&states[1], CapsuleDisplayMode::DailyGoal),
+            "Daily Deep"
+        );
+        assert_eq!(
+            capsule_display_label_for(&states[1], CapsuleDisplayMode::CurrentActivity),
+            "Project Alpha"
+        );
+        assert_eq!(
+            capsule_display_label_for(&states[2], CapsuleDisplayMode::DailyGoal),
+            "Paused"
+        );
+        assert_eq!(
+            capsule_display_label_for(&states[3], CapsuleDisplayMode::DailyGoal),
+            "Focusing"
+        );
+        assert_eq!(
+            capsule_display_label_for(&states[4], CapsuleDisplayMode::DailyGoal),
+            "Sprint Done"
+        );
+
+        let priv_lines = hover_tooltip_lines(&states[1]);
+        assert_eq!(priv_lines[0], "Project Alpha");
+        assert!(priv_lines[1].starts_with("Current streak: "));
+        assert!(priv_lines[2].starts_with("Today "));
+        assert!(
+            !priv_lines.iter().any(|l| l.contains("secret")),
+            "English capsule tooltip must never leak raw project/domain under Privacy Mode"
+        );
+
+        for st in &states {
+            let lines = hover_tooltip_lines(st);
+            assert!(lines[2].starts_with("Today "));
+            let (w, h, buf) = renderer.render_to_bgra(st, &cfg, ThemeMode::Paper, 144.0, false, false);
+            assert_premultiplied_bgra_valid(w, h, &buf);
+            let (tw, th) = renderer
+                .present_tooltip_to_hwnd(HWND::default(), (0, 0), st, ThemeMode::Obsidian, 144.0)
+                .expect("render English tooltip surface");
+            assert!(tw > 0 && th > 0);
+        }
+
+        // Verify English Line 3 fits inside TOOLTIP_W_DIP - 24.0 DIP
+        if let Some(tsurf) = renderer.tooltip_surface.as_mut() {
+            let l3_w = tsurf.measure_text_dip(&priv_lines[2], CapsuleFontKind::UiSmall);
+            assert!(
+                l3_w <= TOOLTIP_W_DIP - 24.0,
+                "English tooltip line 3 ({l3_w:.1} DIP) must fit inside {:.1} DIP",
+                TOOLTIP_W_DIP - 24.0
+            );
         }
     }
 }

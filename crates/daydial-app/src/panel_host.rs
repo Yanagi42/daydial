@@ -20,8 +20,8 @@ use daydial_core::demo::{
 use daydial_core::merger::{local_date_of_unix, local_day_start_unix};
 use daydial_core::model::{
     ActivitySegment, Category, DaemonRuntimeState, DashboardSnapshot, DashboardTab, DayAnnotation,
-    FocusTimerPhase, PeriodScope, PurgePreview, ReportScope, ReportVerbosity, RulesConfig,
-    SegmentState, ThemeMode,
+    FocusTimerPhase, LanguageMode, PeriodScope, PurgePreview, ReportScope, ReportVerbosity,
+    RulesConfig, SegmentState, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::{
@@ -39,14 +39,14 @@ use daydial_ui::panel::{
 };
 use daydial_ui::platform::{
     apply_win11_frame, apply_win11_popover_frame, copy_text_to_clipboard, dpi_for_point,
-    enable_dpi_awareness, get_cursor_pos, get_work_area, is_autostart_enabled, is_packaged_msix,
-    monitor_and_work_for_point, monitor_work_center, open_external_url, open_folder_in_explorer,
-    popover_rect_near_tray, prompt_save_file, read_self_private_mb, set_autostart_enabled,
-    to_wide_null, window_dpi_scale, FocusTimerIpcCmd, GITHUB_ISSUES_URL, GITHUB_REPO_URL,
-    WINDOWS_STARTUP_APPS_URI,
+    enable_dpi_awareness, get_cursor_pos, get_work_area, is_autostart_enabled, is_os_ui_english,
+    is_packaged_msix, monitor_and_work_for_point, monitor_work_center, open_external_url,
+    open_folder_in_explorer, popover_rect_near_tray, prompt_save_file, read_self_private_mb,
+    set_autostart_enabled, to_wide_null, window_dpi_scale, FocusTimerIpcCmd, GITHUB_ISSUES_URL,
+    GITHUB_REPO_URL, WINDOWS_STARTUP_APPS_URI,
 };
 use daydial_ui::theme::theme_for;
-use daydial_ui::widgets::{InlineEditKind, PanelUiState};
+use daydial_ui::widgets::{tr, InlineEditKind, PanelUiState};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -105,6 +105,7 @@ struct RuleEditControl {
     brush_light: bool,
     visible: bool,
     edit_kind: Option<InlineEditKind>,
+    edit_is_en: bool,
     suppress_change: bool,
     last_rect_px: (i32, i32, i32, i32),
 }
@@ -187,6 +188,7 @@ impl RuleEditControl {
         current_text: &str,
         kind: Option<InlineEditKind>,
         mask: bool,
+        is_en: bool,
     ) {
         let (Some((l, t, r, b)), Some(active_kind)) = (rect_dip, kind) else {
             if self.visible && !self.hwnd.0.is_null() {
@@ -238,6 +240,7 @@ impl RuleEditControl {
             return;
         }
         let kind_changed = self.edit_kind != Some(active_kind);
+        let cue_changed = kind_changed || self.edit_is_en != is_en;
         let ch = if mask { '●' as usize } else { 0 };
         // SAFETY:
         // - `self.hwnd` was checked non-null above and is a live child single-line `EDIT` control
@@ -253,16 +256,48 @@ impl RuleEditControl {
                 let _ = InvalidateRect(self.hwnd, None, true);
             }
         }
-        if kind_changed {
+        if cue_changed {
             let cue = match active_kind {
-                InlineEditKind::Category => to_wide_null("输入分类名称，如：学习、论文、摸鱼"),
-                InlineEditKind::Rule => to_wide_null("进程 / 域名 / 标题 / re:正则 / !排除"),
-                InlineEditKind::Search => to_wide_null("搜索历史应用、标题、项目、域名或备注…"),
-                InlineEditKind::OfflineLog => to_wide_null("输入活动标题，如：客户评审会 / 读《DDIA》…"),
-                InlineEditKind::SegmentNote => to_wide_null("记录本段工作要点或说明（留空保存可清除）…"),
-                InlineEditKind::ProjectEditorName => to_wide_null("例如：daydial-rs / 毕业论文"),
-                InlineEditKind::ProjectEditorAliases => to_wide_null("归并别名（逗号分隔），如：daydial, daydial-web"),
-                InlineEditKind::ProjectQuickNew => to_wide_null("输入新项目名称后按 Enter 确定…"),
+                InlineEditKind::Category => to_wide_null(tr(
+                    is_en,
+                    "输入分类名称，如：学习、论文、摸鱼",
+                    "Category name, e.g. Study, Research, Side Project",
+                )),
+                InlineEditKind::Rule => to_wide_null(tr(
+                    is_en,
+                    "进程 / 域名 / 标题 / re:正则 / !排除",
+                    "Process / domain / title / re:regex / !exclude",
+                )),
+                InlineEditKind::Search => to_wide_null(tr(
+                    is_en,
+                    "搜索历史应用、标题、项目、域名或备注…",
+                    "Search apps, window titles, projects, domains, or notes…",
+                )),
+                InlineEditKind::OfflineLog => to_wide_null(tr(
+                    is_en,
+                    "输入活动标题，如：客户评审会 / 读《DDIA》…",
+                    "Activity title, e.g. Design Review / Read DDIA…",
+                )),
+                InlineEditKind::SegmentNote => to_wide_null(tr(
+                    is_en,
+                    "记录本段工作要点或说明（留空保存可清除）…",
+                    "Add a note for this block (save empty to clear)…",
+                )),
+                InlineEditKind::ProjectEditorName => to_wide_null(tr(
+                    is_en,
+                    "例如：daydial-rs / 毕业论文",
+                    "e.g. daydial-rs / Thesis",
+                )),
+                InlineEditKind::ProjectEditorAliases => to_wide_null(tr(
+                    is_en,
+                    "归并别名（逗号分隔），如：daydial, daydial-web",
+                    "Comma-separated aliases, e.g. daydial, daydial-web",
+                )),
+                InlineEditKind::ProjectQuickNew => to_wide_null(tr(
+                    is_en,
+                    "输入新项目名称后按 Enter 确定…",
+                    "Type new project name and press Enter…",
+                )),
             };
             unsafe {
                 let _ = SendMessageW(
@@ -273,6 +308,7 @@ impl RuleEditControl {
                 );
             }
             self.edit_kind = Some(active_kind);
+            self.edit_is_en = is_en;
         }
         let scale = (dpi / 96.0).max(1.0);
         let px = (
@@ -508,6 +544,7 @@ struct RuleEditSyncRequest {
     text: String,
     kind: Option<InlineEditKind>,
     mask: bool,
+    is_en: bool,
 }
 
 struct PanelHostState {
@@ -581,6 +618,7 @@ fn sync_native_edit_control(req: RuleEditSyncRequest) {
             &req.text,
             req.kind,
             req.mask,
+            req.is_en,
         );
     });
 }
@@ -626,9 +664,13 @@ fn resolve_offline_log_target_date(
 /// Executes any deferred modal Save File dialog strictly outside `PANEL`'s `RefCell` borrow.
 /// Canceling the dialog (`None`) returns cleanly without writing any file.
 fn run_pending_save_dialog(dialog: PendingSaveDialog) {
+    let is_en = with_panel(|p| p.snapshot.config.language.is_en()).unwrap_or(false);
     let shown_path = |path: &std::path::Path| {
-        with_panel(|p| Redactor::new(p.view.privacy_mode, p.snapshot.config.language)
-            .path(&path.to_string_lossy())).unwrap_or_default()
+        with_panel(|p| {
+            Redactor::new(p.view.privacy_mode, p.snapshot.config.language)
+                .path(&path.to_string_lossy())
+        })
+        .unwrap_or_default()
     };
     match dialog {
         PendingSaveDialog::Markdown {
@@ -640,9 +682,13 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                 return;
             };
             let msg = if std::fs::write(&path, &content).is_ok() {
-                format!("已保存报告：{}", shown_path(&path))
+                if is_en {
+                    format!("Saved report: {}", shown_path(&path))
+                } else {
+                    format!("已保存报告：{}", shown_path(&path))
+                }
             } else {
-                "保存 Markdown 失败".to_string()
+                tr(is_en, "保存 Markdown 失败", "Failed to save Markdown").to_string()
             };
             with_panel(|p| p.show_toast(msg));
         }
@@ -657,6 +703,7 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                 return;
             };
             with_panel(|p| {
+                let en = p.snapshot.config.language.is_en();
                 match PanelView::export_focus_card_png(
                     &p.factories,
                     &p.fonts,
@@ -666,8 +713,16 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                     p.view.privacy_mode,
                     path.clone(),
                 ) {
-                    Ok(()) => p.show_toast(format!("已保存高清卡片：{}", Redactor::new(p.view.privacy_mode, p.snapshot.config.language).path(&path.to_string_lossy()))),
-                    Err(_) => p.show_toast("导出 PNG 分享卡失败"),
+                    Ok(()) => {
+                        let disp = Redactor::new(p.view.privacy_mode, p.snapshot.config.language)
+                            .path(&path.to_string_lossy());
+                        p.show_toast(if en {
+                            format!("Saved HD Focus Card: {disp}")
+                        } else {
+                            format!("已保存高清卡片：{disp}")
+                        });
+                    }
+                    Err(_) => p.show_toast(tr(en, "导出 PNG 分享卡失败", "Failed to export PNG Focus Card")),
                 }
             });
         }
@@ -681,9 +736,13 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                 return;
             };
             let msg = if std::fs::write(&path, &content).is_ok() {
-                format!("已保存矢量 SVG：{}", shown_path(&path))
+                if is_en {
+                    format!("Saved vector SVG: {}", shown_path(&path))
+                } else {
+                    format!("已保存矢量 SVG：{}", shown_path(&path))
+                }
             } else {
-                "导出 SVG 失败".to_string()
+                tr(is_en, "导出 SVG 失败", "Failed to export SVG").to_string()
             };
             with_panel(|p| p.show_toast(msg));
         }
@@ -697,9 +756,13 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                 return;
             };
             let msg = if std::fs::write(&path, &content).is_ok() {
-                format!("已导出 JSON：{}", shown_path(&path))
+                if is_en {
+                    format!("Exported JSON: {}", shown_path(&path))
+                } else {
+                    format!("已导出 JSON：{}", shown_path(&path))
+                }
             } else {
-                "导出 JSON 失败".to_string()
+                tr(is_en, "导出 JSON 失败", "Failed to export JSON").to_string()
             };
             with_panel(|p| p.show_toast(msg));
         }
@@ -712,9 +775,13 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                 return;
             };
             let msg = if std::fs::write(&path, &content).is_ok() {
-                format!("已导出 CSV：{}", shown_path(&path))
+                if is_en {
+                    format!("Exported CSV: {}", shown_path(&path))
+                } else {
+                    format!("已导出 CSV：{}", shown_path(&path))
+                }
             } else {
-                "导出 CSV 失败".to_string()
+                tr(is_en, "导出 CSV 失败", "Failed to export CSV").to_string()
             };
             with_panel(|p| p.show_toast(msg));
         }
@@ -727,15 +794,23 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
             else {
                 return;
             };
-            with_panel(|p| match create_backup_zip(&p.store, &path) {
-                Ok(stats) => {
-                    let kb = (stats.total_bytes as f64 / 1024.0).max(0.1);
-                    p.show_toast(format!(
-                        "✓ 本地备份已完成（{} 个文件，{kb:.1} KB）",
-                        stats.file_count
-                    ));
+            with_panel(|p| {
+                let en = p.snapshot.config.language.is_en();
+                match create_backup_zip(&p.store, &path) {
+                    Ok(stats) => {
+                        let kb = (stats.total_bytes as f64 / 1024.0).max(0.1);
+                        p.show_toast(if en {
+                            format!("✓ Local backup complete ({} files, {kb:.1} KB)", stats.file_count)
+                        } else {
+                            format!("✓ 本地备份已完成（{} 个文件，{kb:.1} KB）", stats.file_count)
+                        });
+                    }
+                    Err(e) => p.show_toast(if en {
+                        format!("ZIP backup failed: {e}")
+                    } else {
+                        format!("备份 ZIP 失败：{e}")
+                    }),
                 }
-                Err(e) => p.show_toast(format!("备份 ZIP 失败：{e}")),
             });
         }
     }
@@ -991,18 +1066,35 @@ impl PanelHostState {
     }
 
     fn apply_autostart(&mut self, enable: bool) {
+        let is_en = self.snapshot.config.language.is_en();
         if self.is_demo || self.self_test {
             self.snapshot.config.autostart = enable;
             self.show_toast(if enable {
-                "演示模式：已切换自启预览（未写入注册表）"
+                tr(
+                    is_en,
+                    "演示模式：已切换自启预览（未写入注册表）",
+                    "Demo mode: previewed startup ON (registry unchanged)",
+                )
             } else {
-                "演示模式：已关闭自启预览（未写入注册表）"
+                tr(
+                    is_en,
+                    "演示模式：已关闭自启预览（未写入注册表）",
+                    "Demo mode: previewed startup OFF (registry unchanged)",
+                )
             });
         } else if is_packaged_msix() {
             if open_external_url(WINDOWS_STARTUP_APPS_URI) {
-                self.show_toast("商店版请在 Windows「启动应用」中管理开机自启");
+                self.show_toast(tr(
+                    is_en,
+                    "商店版请在 Windows「启动应用」中管理开机自启",
+                    "Manage Store startup in Windows Startup Apps",
+                ));
             } else {
-                self.show_toast("请前往 Windows 设置 → 应用 → 启动 中开启 DayDial");
+                self.show_toast(tr(
+                    is_en,
+                    "请前往 Windows 设置 → 应用 → 启动 中开启 DayDial",
+                    "Enable DayDial in Windows Settings → Apps → Startup",
+                ));
             }
         } else if set_autostart_enabled(enable) {
             self.snapshot.config.autostart = enable;
@@ -1010,12 +1102,16 @@ impl PanelHostState {
                 return;
             }
             if enable {
-                self.show_toast("已开启开机自启");
+                self.show_toast(tr(is_en, "已开启开机自启", "Launch at login enabled"));
             } else {
-                self.show_toast("已关闭开机自启");
+                self.show_toast(tr(is_en, "已关闭开机自启", "Launch at login disabled"));
             }
         } else {
-            self.show_toast("无法更新开机自启设置");
+            self.show_toast(tr(
+                is_en,
+                "无法更新开机自启设置",
+                "Failed to update launch-at-login setting",
+            ));
         }
     }
 
@@ -1038,6 +1134,7 @@ impl PanelHostState {
             let edited_capsule = self.snapshot.config.capsule.clone();
             let edited_hotkeys = self.snapshot.config.hotkeys.clone();
             let edited_autostart = self.snapshot.config.autostart;
+            let edited_lang = self.snapshot.config.language;
             let edited_rt = self.snapshot.daemon_runtime.clone();
             let mut snap = if !edited_rules.rules.is_empty() || !edited_rules.projects.is_empty() {
                 build_demo_snapshot_with_rules(clamped, theme, privacy, edited_rules)
@@ -1048,6 +1145,7 @@ impl PanelHostState {
             snap.config.capsule = edited_capsule;
             snap.config.hotkeys = edited_hotkeys;
             snap.config.autostart = edited_autostart;
+            snap.config.language = edited_lang;
             snap.daemon_runtime = edited_rt;
             Self::reclassify_live_segment_in_memory(&mut snap);
             self.snapshot = snap;
@@ -1066,9 +1164,13 @@ impl PanelHostState {
             snap.config.theme = theme;
             snap.config.privacy_mode = privacy;
             snap.config.autostart = is_autostart_enabled();
+            if !self.self_test {
+                snap.config.language = snap.config.language.resolve(is_os_ui_english());
+            }
             Self::reclassify_live_segment_in_memory(&mut snap);
             self.snapshot = snap;
         }
+        self.view.is_en = self.snapshot.config.language.is_en();
         self.reload_custom_range_into_snapshot();
         self.reload_open_dossier();
         self.refresh_recorded_apps();
@@ -1083,14 +1185,21 @@ impl PanelHostState {
             if let Err(e) = self.store.save_config(&self.snapshot.config) {
                 let mut saved = self.store.load_config();
                 saved.autostart = is_autostart_enabled();
+                saved.language = saved.language.resolve(is_os_ui_english());
                 // A failed save must never reveal an already masked panel.
                 saved.privacy_mode |= self.view.privacy_mode;
                 self.view.privacy_mode = saved.privacy_mode;
                 self.view.theme_mode = saved.theme;
+                self.view.is_en = saved.language.is_en();
+                let is_en = self.view.is_en;
                 self.snapshot.config = saved;
                 self.handle_privacy_mode_changed();
                 self.sync_dwm_frame();
-                self.show_toast(format!("设置未保存，请检查数据目录权限或可用空间（{e}）"));
+                self.show_toast(if is_en {
+                    format!("Settings not saved. Check data folder permissions or disk space ({e})")
+                } else {
+                    format!("设置未保存，请检查数据目录权限或可用空间（{e}）")
+                });
                 return false;
             }
             broadcast_config_sync(self.hwnd);
@@ -1145,6 +1254,7 @@ impl PanelHostState {
             light: self.view.theme_mode.is_light(),
             rect_dip: edit_rect,
             mask: self.view.privacy_mode && kind == Some(InlineEditKind::Search),
+            is_en: self.snapshot.config.language.is_en(),
             text: if kind.is_some() {
                 self.view.ui.active_inline_text().to_string()
             } else {
@@ -1226,10 +1336,11 @@ impl PanelHostState {
                 if !self.persist_config_and_sync() {
                     return None;
                 }
+                let is_en = self.snapshot.config.language.is_en();
                 let name = if self.view.theme_mode.is_light() {
-                    "已切换至浅色纸感主题"
+                    tr(is_en, "已切换至浅色纸感主题", "Switched to Light Paper theme")
                 } else {
-                    "已切换至深色工作室主题"
+                    tr(is_en, "已切换至深色工作室主题", "Switched to Dark Obsidian theme")
                 };
                 self.show_toast(name);
             }
@@ -1247,9 +1358,11 @@ impl PanelHostState {
                     let _ = request_daemon_flush_live();
                 }
                 self.reload_date(self.current_date);
-                self.show_toast("已刷新本地轨迹数据");
+                let is_en = self.snapshot.config.language.is_en();
+                self.show_toast(tr(is_en, "已刷新本地轨迹数据", "Local activity refreshed"));
             }
             PanelAction::CopyMarkdown(md) => {
+                let is_en = self.snapshot.config.language.is_en();
                 let payload = if md.is_empty() {
                     let mut r = Redactor::for_export(
                         self.view.privacy_mode,
@@ -1267,9 +1380,17 @@ impl PanelHostState {
                     md
                 };
                 if copy_text_to_clipboard(&payload) {
-                    self.show_toast("✓ 已复制 Markdown 报告到剪贴板");
+                    self.show_toast(tr(
+                        is_en,
+                        "✓ 已复制 Markdown 报告到剪贴板",
+                        "✓ Copied Markdown report to clipboard",
+                    ));
                 } else {
-                    self.show_toast("复制失败：无法访问系统剪贴板");
+                    self.show_toast(tr(
+                        is_en,
+                        "复制失败：无法访问系统剪贴板",
+                        "Copy failed: could not access system clipboard",
+                    ));
                 }
             }
             PanelAction::SaveMarkdown(md) => {
@@ -1371,6 +1492,7 @@ impl PanelHostState {
                 });
             }
             PanelAction::SaveConfig(cfg) => {
+                let prev_lang = self.snapshot.config.language;
                 let prev_uia = self.snapshot.config.collector.enable_browser_uia;
                 let prev_afk = self.snapshot.config.collector.idle_timeout_secs;
                 let prev_titles = self.snapshot.config.collector.record_window_titles;
@@ -1388,6 +1510,7 @@ impl PanelHostState {
                 self.snapshot.config = cfg;
                 self.view.theme_mode = self.snapshot.config.theme;
                 self.view.privacy_mode = self.snapshot.config.privacy_mode;
+                self.view.is_en = self.snapshot.config.language.is_en();
                 if prev_privacy != self.view.privacy_mode {
                     self.handle_privacy_mode_changed();
                 }
@@ -1395,94 +1518,176 @@ impl PanelHostState {
                 if !self.persist_config_and_sync() {
                     return None;
                 }
-                if self.snapshot.config.collector.daily_deep_goal_secs != prev_goal {
+                let is_en = self.snapshot.config.language.is_en();
+                if self.snapshot.config.language != prev_lang {
+                    self.reload_date(self.current_date);
+                    if ui_set_toast && self.view.toast_text.is_some() {
+                        self.arm_toast_timer();
+                        self.invalidate();
+                    } else {
+                        self.show_toast(tr(
+                            is_en,
+                            "界面语言已切换为中文",
+                            "Language switched to English",
+                        ));
+                    }
+                } else if self.snapshot.config.collector.daily_deep_goal_secs != prev_goal {
                     self.reload_date(self.current_date);
                     let hrs = (self.snapshot.config.collector.daily_deep_goal_secs / 3600).max(1);
-                    self.show_toast(format!("已将每日深度目标调整为 {hrs} 小时"));
+                    self.show_toast(if is_en {
+                        format!("Daily deep focus goal set to {hrs}h")
+                    } else {
+                        format!("已将每日深度目标调整为 {hrs} 小时")
+                    });
                 } else if self.snapshot.config.collector.deep_focus_min_secs != prev_deep_min {
                     let mins = (self.snapshot.config.collector.deep_focus_min_secs / 60).max(1);
                     self.reload_date(self.current_date);
-                    self.show_toast(format!("深度专注门槛已设为 {mins} 分钟（历史记录已实时重算）"));
+                    self.show_toast(if is_en {
+                        format!("Deep focus threshold set to {mins}m (history recalculated)")
+                    } else {
+                        format!("深度专注门槛已设为 {mins} 分钟（历史记录已实时重算）")
+                    });
                 } else if self.snapshot.config.collector.deep_focus_grace_secs != prev_deep_grace {
                     let g = self.snapshot.config.collector.deep_focus_grace_secs;
                     let lbl = if g >= 60 && g % 60 == 0 {
-                        format!("{} 分钟", g / 60)
+                        if is_en { format!("{}m", g / 60) } else { format!("{} 分钟", g / 60) }
+                    } else if is_en {
+                        format!("{g}s")
                     } else {
                         format!("{g} 秒")
                     };
                     self.reload_date(self.current_date);
-                    self.show_toast(format!("切屏宽限期已设为 {lbl}（历史记录已实时重算）"));
+                    self.show_toast(if is_en {
+                        format!("Context-switch grace set to {lbl} (history recalculated)")
+                    } else {
+                        format!("切屏宽限期已设为 {lbl}（历史记录已实时重算）")
+                    });
                 } else if self.snapshot.config.collector.retention_days != prev_retention {
                     let d = self.snapshot.config.collector.retention_days;
                     if d == 0 {
-                        self.show_toast("已关闭自动清理，永久保留本地记录");
+                        self.show_toast(tr(
+                            is_en,
+                            "已关闭自动清理，永久保留本地记录",
+                            "Auto-purge off · keeping all local history",
+                        ));
                     } else {
-                        self.show_toast(format!("已设为自动保留近 {d} 天历史记录"));
+                        self.show_toast(if is_en {
+                            format!("Auto-retention set to last {d} days")
+                        } else {
+                            format!("已设为自动保留近 {d} 天历史记录")
+                        });
                     }
                 } else if self.snapshot.config.hotkeys != prev_hotkeys {
                     if self.snapshot.config.hotkeys.enabled {
-                        self.show_toast(format!(
-                            "已更新全局快捷键（脱敏 {} · 专注 {}）",
-                            self.snapshot.config.hotkeys.toggle_privacy,
-                            self.snapshot.config.hotkeys.quick_focus
-                        ));
+                        self.show_toast(if is_en {
+                            format!(
+                                "Global shortcuts updated (Privacy {} · Focus {})",
+                                self.snapshot.config.hotkeys.toggle_privacy,
+                                self.snapshot.config.hotkeys.quick_focus
+                            )
+                        } else {
+                            format!(
+                                "已更新全局快捷键（脱敏 {} · 专注 {}）",
+                                self.snapshot.config.hotkeys.toggle_privacy,
+                                self.snapshot.config.hotkeys.quick_focus
+                            )
+                        });
                     } else {
-                        self.show_toast("已关闭全局快捷键");
+                        self.show_toast(tr(is_en, "已关闭全局快捷键", "Global shortcuts disabled"));
                     }
                 } else if self.snapshot.config.capsule.visible != prev_cap_vis {
                     if self.snapshot.config.capsule.visible {
-                        self.show_toast("已开启常驻桌面浮条");
+                        self.show_toast(tr(is_en, "已开启常驻桌面浮条", "Always-on desktop pill enabled"));
                     } else {
-                        self.show_toast("已切回仅托盘静默模式（计时与提醒时仍自动露头）");
+                        self.show_toast(tr(
+                            is_en,
+                            "已切回仅托盘静默模式（计时与提醒时仍自动露头）",
+                            "Switched to tray-only mode (still surfaces on timers & nudges)",
+                        ));
                     }
                 } else if self.snapshot.config.capsule.display_mode != prev_cap_mode {
-                    self.show_toast(format!(
-                        "常驻浮条已切换为「{}」视角",
-                        self.snapshot.config.capsule.display_mode.label_zh()
-                    ));
+                    let mode_lbl = self.snapshot.config.capsule.display_mode.label(is_en);
+                    self.show_toast(if is_en {
+                        format!("Desktop pill metric set to \"{mode_lbl}\"")
+                    } else {
+                        format!("常驻浮条已切换为「{mode_lbl}」视角")
+                    });
                 } else if self.snapshot.config.capsule.auto_surface_distraction_mins != prev_distract {
                     let m = self.snapshot.config.capsule.auto_surface_distraction_mins;
                     if m == 0 {
-                        self.show_toast("已关闭分心超时提醒");
+                        self.show_toast(tr(is_en, "已关闭分心超时提醒", "Distraction nudge disabled"));
                     } else {
-                        self.show_toast(format!("分心连续超过 {m} 分钟时将自动露头提醒"));
+                        self.show_toast(if is_en {
+                            format!("Pill will nudge after {m}m of continuous distraction")
+                        } else {
+                            format!("分心连续超过 {m} 分钟时将自动露头提醒")
+                        });
                     }
                 } else if self.snapshot.config.capsule.auto_surface_stretch_mins != prev_stretch {
                     let m = self.snapshot.config.capsule.auto_surface_stretch_mins;
                     if m == 0 {
-                        self.show_toast("已关闭久坐用屏提醒");
+                        self.show_toast(tr(is_en, "已关闭久坐用屏提醒", "Stretch reminder disabled"));
                     } else {
-                        self.show_toast(format!("连续用屏超过 {m} 分钟时将自动提醒休息"));
+                        self.show_toast(if is_en {
+                            format!("Stretch reminder set to {m}m of continuous screen time")
+                        } else {
+                            format!("连续用屏超过 {m} 分钟时将自动提醒休息")
+                        });
                     }
                 } else if self.snapshot.config.capsule.auto_surface_temp_states != prev_temp {
                     if self.snapshot.config.capsule.auto_surface_temp_states {
-                        self.show_toast("已开启暂停与脱敏状态自动露头");
+                        self.show_toast(tr(
+                            is_en,
+                            "已开启暂停与脱敏状态自动露头",
+                            "Auto-surface on Pause & Redaction enabled",
+                        ));
                     } else {
-                        self.show_toast("已关闭暂停与脱敏状态自动露头");
+                        self.show_toast(tr(
+                            is_en,
+                            "已关闭暂停与脱敏状态自动露头",
+                            "Auto-surface on Pause & Redaction disabled",
+                        ));
                     }
                 } else if self.snapshot.config.collector.enable_browser_uia != prev_uia {
                     if self.snapshot.config.collector.enable_browser_uia {
-                        self.show_toast("已开启浏览器地址栏域名读取（仅主机名，立即生效）");
+                        self.show_toast(tr(
+                            is_en,
+                            "已开启浏览器地址栏域名读取（仅主机名，立即生效）",
+                            "Browser domain capture enabled (hostname only, active now)",
+                        ));
                     } else {
-                        self.show_toast("已关闭浏览器地址栏域名读取");
+                        self.show_toast(tr(
+                            is_en,
+                            "已关闭浏览器地址栏域名读取",
+                            "Browser domain capture disabled",
+                        ));
                     }
                 } else if self.snapshot.config.collector.record_window_titles != prev_titles {
                     if self.snapshot.config.collector.record_window_titles {
-                        self.show_toast("已开启窗口标题记录");
+                        self.show_toast(tr(is_en, "已开启窗口标题记录", "Window title logging enabled"));
                     } else {
-                        self.show_toast("已关闭原始窗口标题落盘（仍保留本地规则识别）");
+                        self.show_toast(tr(
+                            is_en,
+                            "已关闭原始窗口标题落盘（仍保留本地规则识别）",
+                            "Raw window title logging off (local rule matching stays active)",
+                        ));
                     }
                 } else if self.snapshot.config.collector.idle_timeout_secs != prev_afk {
                     let mins = (self.snapshot.config.collector.idle_timeout_secs / 60).max(1);
-                    self.show_toast(format!("已保存离开判定阈值（{mins} 分钟）"));
+                    self.show_toast(if is_en {
+                        format!("Idle timeout set to {mins}m")
+                    } else {
+                        format!("已保存离开判定阈值（{mins} 分钟）")
+                    });
                 } else if ui_set_toast {
                     self.arm_toast_timer();
                     self.invalidate();
                 } else {
-                    self.show_toast("配置已保存");
+                    self.show_toast(tr(is_en, "配置已保存", "Settings saved"));
                 }
             }
             PanelAction::FocusTimerCmd(cmd) => {
+                let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo {
                     let now_ts = Local::now().timestamp();
                     match cmd {
@@ -1496,7 +1701,11 @@ impl PanelHostState {
                                 updated_at: now_ts,
                                 ..DaemonRuntimeState::default()
                             });
-                            self.show_toast(format!("演示模式预览：已启动 {mins} 分钟专注倒计时"));
+                            self.show_toast(if is_en {
+                                format!("Demo preview: started {mins}m focus timer")
+                            } else {
+                                format!("演示模式预览：已启动 {mins} 分钟专注倒计时")
+                            });
                         }
                         FocusTimerIpcCmd::StartBreak(mins) => {
                             let secs = mins.clamp(1, 60) * 60;
@@ -1508,16 +1717,28 @@ impl PanelHostState {
                                 updated_at: now_ts,
                                 ..DaemonRuntimeState::default()
                             });
-                            self.show_toast(format!("演示模式预览：已启动 {mins} 分钟休息倒计时"));
+                            self.show_toast(if is_en {
+                                format!("Demo preview: started {mins}m break timer")
+                            } else {
+                                format!("演示模式预览：已启动 {mins} 分钟休息倒计时")
+                            });
                         }
                         FocusTimerIpcCmd::TogglePause => {
                             if let Some(ref mut rt) = self.snapshot.daemon_runtime {
                                 if rt.timer_phase == FocusTimerPhase::Focusing {
                                     rt.timer_phase = FocusTimerPhase::Paused;
-                                    self.show_toast("演示模式：已暂停专注倒计时");
+                                    self.show_toast(tr(
+                                        is_en,
+                                        "演示模式：已暂停专注倒计时",
+                                        "Demo mode: focus timer paused",
+                                    ));
                                 } else if rt.timer_phase == FocusTimerPhase::Paused {
                                     rt.timer_phase = FocusTimerPhase::Focusing;
-                                    self.show_toast("演示模式：已继续专注倒计时");
+                                    self.show_toast(tr(
+                                        is_en,
+                                        "演示模式：已继续专注倒计时",
+                                        "Demo mode: focus timer resumed",
+                                    ));
                                 }
                             }
                         }
@@ -1528,24 +1749,46 @@ impl PanelHostState {
                                 rt.timer_remaining_secs = rt.timer_remaining_secs.saturating_add(add);
                                 rt.timer_total_secs = rt.timer_total_secs.saturating_add(add);
                             }
-                            self.show_toast(format!("演示模式：已延长 {mins} 分钟"));
+                            self.show_toast(if is_en {
+                                format!("Demo mode: extended by {mins}m")
+                            } else {
+                                format!("演示模式：已延长 {mins} 分钟")
+                            });
                         }
                         FocusTimerIpcCmd::Stop => {
                             self.snapshot.daemon_runtime = None;
-                            self.show_toast("演示模式：已结束倒计时");
+                            self.show_toast(tr(
+                                is_en,
+                                "演示模式：已结束倒计时",
+                                "Demo mode: timer stopped",
+                            ));
                         }
                     }
                 } else if send_daemon_focus_timer_cmd(cmd) {
                     let msg = match cmd {
-                        FocusTimerIpcCmd::StartFocus(m) => format!("已开启 {m} 分钟专注倒计时"),
-                        FocusTimerIpcCmd::StartBreak(m) => format!("已开启 {m} 分钟休息倒计时"),
-                        FocusTimerIpcCmd::TogglePause => "已切换专注倒计时暂停/继续".to_string(),
-                        FocusTimerIpcCmd::ExtendFocus(m) => format!("已延长当前专注 {m} 分钟"),
-                        FocusTimerIpcCmd::Stop => "已结束当前倒计时".to_string(),
+                        FocusTimerIpcCmd::StartFocus(m) => {
+                            if is_en { format!("Started {m}m focus sprint") } else { format!("已开启 {m} 分钟专注倒计时") }
+                        }
+                        FocusTimerIpcCmd::StartBreak(m) => {
+                            if is_en { format!("Started {m}m break timer") } else { format!("已开启 {m} 分钟休息倒计时") }
+                        }
+                        FocusTimerIpcCmd::TogglePause => {
+                            tr(is_en, "已切换专注倒计时暂停/继续", "Toggled focus timer pause/resume").to_string()
+                        }
+                        FocusTimerIpcCmd::ExtendFocus(m) => {
+                            if is_en { format!("Extended focus sprint by {m}m") } else { format!("已延长当前专注 {m} 分钟") }
+                        }
+                        FocusTimerIpcCmd::Stop => {
+                            tr(is_en, "已结束当前倒计时", "Stopped active timer").to_string()
+                        }
                     };
                     self.show_toast(msg);
                 } else {
-                    self.show_toast("未检测到后台守护进程，请先运行 daydial.exe");
+                    self.show_toast(tr(
+                        is_en,
+                        "未检测到后台守护进程，请先运行 daydial.exe",
+                        "Background daemon not running · start daydial.exe first",
+                    ));
                 }
             }
             PanelAction::SearchQuery { query, days } => {
@@ -1555,17 +1798,30 @@ impl PanelHostState {
                 self.invalidate();
             }
             PanelAction::UndoOffline { start, end } => {
+                let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo || self.self_test {
-                    self.show_toast("演示模式不会更改记录");
+                    self.show_toast(tr(is_en, "演示模式不会更改记录", "Demo mode does not modify logs"));
                 } else if self.view.privacy_mode {
-                    self.show_toast("请先关闭脱敏再撤销补录");
+                    self.show_toast(tr(
+                        is_en,
+                        "请先关闭脱敏再撤销补录",
+                        "Disable Redaction before undoing an offline entry",
+                    ));
                 } else if self.store.undo_offline(self.current_date, start, end).is_ok() {
                     let _ = notify_daemon_rules_changed();
                     self.view.reset_day_filters();
                     self.reload_date(self.current_date);
-                    self.show_toast("已撤销本段补录，原时段已恢复");
+                    self.show_toast(tr(
+                        is_en,
+                        "已撤销本段补录，原时段已恢复",
+                        "Offline entry undone · original timeline restored",
+                    ));
                 } else {
-                    self.show_toast("撤销失败，请刷新后检查该时段和目录权限");
+                    self.show_toast(tr(
+                        is_en,
+                        "撤销失败，请刷新后检查该时段和目录权限",
+                        "Undo failed · refresh and check folder permissions",
+                    ));
                 }
             }
             PanelAction::AddOfflineActivity {
@@ -1577,8 +1833,13 @@ impl PanelHostState {
                 category_id,
                 project,
             } => {
+                let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo || self.self_test {
-                    self.show_toast("演示模式：已预览离线活动补录（未写入磁盘）");
+                    self.show_toast(tr(
+                        is_en,
+                        "演示模式：已预览离线活动补录（未写入磁盘）",
+                        "Demo mode: previewed offline entry (disk unchanged)",
+                    ));
                 } else if let Ok(d) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
                     let now_ts = Local::now().timestamp();
                     let ann = DayAnnotation::OfflineActivity {
@@ -1596,9 +1857,17 @@ impl PanelHostState {
                     if self.store.append_day_annotation(d, &ann).is_ok() {
                         let _ = notify_daemon_rules_changed();
                         self.reload_date(self.current_date);
-                        self.show_toast("已补录离线活动（原采集日志保持只读）");
+                        self.show_toast(tr(
+                            is_en,
+                            "已补录离线活动（原采集日志保持只读）",
+                            "Logged offline activity (raw capture log untouched)",
+                        ));
                     } else {
-                        self.show_toast("保存离线补录失败，请检查数据目录权限");
+                        self.show_toast(tr(
+                            is_en,
+                            "保存离线补录失败，请检查数据目录权限",
+                            "Failed to save offline entry · check folder permissions",
+                        ));
                     }
                 }
             }
@@ -1613,10 +1882,19 @@ impl PanelHostState {
                 category_id,
                 project,
             } => {
+                let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo || self.self_test {
-                    self.show_toast("演示模式：已预览编辑离线活动（未写入磁盘）");
+                    self.show_toast(tr(
+                        is_en,
+                        "演示模式：已预览编辑离线活动（未写入磁盘）",
+                        "Demo mode: previewed offline edit (disk unchanged)",
+                    ));
                 } else if self.view.privacy_mode {
-                    self.show_toast("请先关闭脱敏再编辑离线活动");
+                    self.show_toast(tr(
+                        is_en,
+                        "请先关闭脱敏再编辑离线活动",
+                        "Disable Redaction before editing an offline entry",
+                    ));
                 } else if let Ok(d) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
                     let now_ts = Local::now().timestamp();
                     let updated = DayAnnotation::OfflineActivity {
@@ -1636,13 +1914,21 @@ impl PanelHostState {
                             let _ = notify_daemon_rules_changed();
                             self.view.reset_day_filters();
                             self.reload_date(self.current_date);
-                            self.show_toast("已更新该离线活动");
+                            self.show_toast(tr(is_en, "已更新该离线活动", "Updated offline activity"));
                         }
                         Ok(false) => {
-                            self.show_toast("原离线补录段已变更，请刷新后重试");
+                            self.show_toast(tr(
+                                is_en,
+                                "原离线补录段已变更，请刷新后重试",
+                                "Offline entry changed · please refresh and retry",
+                            ));
                         }
                         Err(_) => {
-                            self.show_toast("保存离线活动修改失败，请检查数据目录权限");
+                            self.show_toast(tr(
+                                is_en,
+                                "保存离线活动修改失败，请检查数据目录权限",
+                                "Failed to save offline edit · check folder permissions",
+                            ));
                         }
                     }
                 }
@@ -1656,8 +1942,13 @@ impl PanelHostState {
                 project,
                 note,
             } => {
+                let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo || self.self_test {
-                    self.show_toast("演示模式：已预览单段覆写/备注（未写入磁盘）");
+                    self.show_toast(tr(
+                        is_en,
+                        "演示模式：已预览单段覆写/备注（未写入磁盘）",
+                        "Demo mode: previewed block override/note (disk unchanged)",
+                    ));
                 } else if let Ok(d) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
                     let now_ts = Local::now().timestamp();
                     let cleared_note = note.as_deref().is_some_and(|n| n.trim().is_empty());
@@ -1681,18 +1972,22 @@ impl PanelHostState {
                             self.arm_toast_timer();
                             self.invalidate();
                         } else if cleared_note {
-                            self.show_toast("已清除该时段备注");
+                            self.show_toast(tr(is_en, "已清除该时段备注", "Cleared block note"));
                         } else if has_note {
-                            self.show_toast("已保存该时段备注");
+                            self.show_toast(tr(is_en, "已保存该时段备注", "Saved block note"));
                         } else if cleared_proj {
-                            self.show_toast("已清除该时段归属项目");
+                            self.show_toast(tr(is_en, "已清除该时段归属项目", "Cleared block project"));
                         } else if has_proj {
-                            self.show_toast("已更新该时段归属项目");
+                            self.show_toast(tr(is_en, "已更新该时段归属项目", "Updated block project"));
                         } else {
-                            self.show_toast("已更新该时段分类");
+                            self.show_toast(tr(is_en, "已更新该时段分类", "Updated block category"));
                         }
                     } else {
-                        self.show_toast("保存时段覆写失败，请检查数据目录权限");
+                        self.show_toast(tr(
+                            is_en,
+                            "保存时段覆写失败，请检查数据目录权限",
+                            "Failed to save block override · check folder permissions",
+                        ));
                     }
                 }
             }
@@ -1704,6 +1999,7 @@ impl PanelHostState {
                 sensitive,
                 aliases,
             } => {
+                let is_en = self.snapshot.config.language.is_en();
                 let mut next_rules = self.snapshot.rules.clone();
                 match apply_project_upsert_or_rename(
                     &mut next_rules,
@@ -1727,20 +2023,31 @@ impl PanelHostState {
                         if save_ok {
                             if renamed {
                                 let old = orig_name.as_deref().unwrap_or("");
-                                self.show_toast(format!(
-                                    "已将项目「{old}」重命名为「{name}」并实时重算"
-                                ));
+                                self.show_toast(if is_en {
+                                    format!("Renamed project \"{old}\" to \"{name}\" & recalculated")
+                                } else {
+                                    format!("已将项目「{old}」重命名为「{name}」并实时重算")
+                                });
                             } else {
-                                self.show_toast(format!("已保存项目「{name}」并实时重算"));
+                                self.show_toast(if is_en {
+                                    format!("Saved project \"{name}\" & recalculated")
+                                } else {
+                                    format!("已保存项目「{name}」并实时重算")
+                                });
                             }
                         } else {
-                            self.show_toast("保存项目元数据失败，请检查数据目录权限");
+                            self.show_toast(tr(
+                                is_en,
+                                "保存项目元数据失败，请检查数据目录权限",
+                                "Failed to save project metadata · check folder permissions",
+                            ));
                         }
                     }
                     Err(msg) => self.show_toast(msg),
                 }
             }
             PanelAction::MergeProjects { source, target } => {
+                let is_en = self.snapshot.config.language.is_en();
                 let mut next_rules = self.snapshot.rules.clone();
                 match merge_projects(&mut next_rules, &source, &target) {
                     Ok(()) => {
@@ -1754,17 +2061,30 @@ impl PanelHostState {
                         }
                         self.reload_date(self.current_date);
                         if save_ok {
-                            self.show_toast(format!("已将「{source}」归并到「{target}」并实时重算"));
+                            self.show_toast(if is_en {
+                                format!("Merged \"{source}\" into \"{target}\" & recalculated")
+                            } else {
+                                format!("已将「{source}」归并到「{target}」并实时重算")
+                            });
                         } else {
-                            self.show_toast("保存项目合并失败，请检查数据目录权限");
+                            self.show_toast(tr(
+                                is_en,
+                                "保存项目合并失败，请检查数据目录权限",
+                                "Failed to save project merge · check folder permissions",
+                            ));
                         }
                     }
                     Err(msg) => self.show_toast(msg),
                 }
             }
             PanelAction::BackupLocalData => {
+                let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo || self.self_test {
-                    self.show_toast("演示模式预览：正式运行时将打包本地数据为 .zip");
+                    self.show_toast(tr(
+                        is_en,
+                        "演示模式预览：正式运行时将打包本地数据为 .zip",
+                        "Demo preview: exports local data folder as a .zip archive in live mode",
+                    ));
                 } else {
                     let default_name = format!(
                         "daydial-backup-{}.zip",
@@ -1797,18 +2117,35 @@ impl PanelHostState {
                 self.invalidate();
             }
             PanelAction::ConfirmPurgeApp(exe) => {
+                let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo || self.self_test {
-                    self.show_toast("演示模式不会清理本地事件文件");
+                    self.show_toast(tr(
+                        is_en,
+                        "演示模式不会清理本地事件文件",
+                        "Demo mode does not purge local event files",
+                    ));
                 } else if self.view.privacy_mode {
-                    self.show_toast("请先关闭脱敏再清理数据");
+                    self.show_toast(tr(
+                        is_en,
+                        "请先关闭脱敏再清理数据",
+                        "Disable Redaction before purging data",
+                    ));
                 } else {
                     match self.store.purge_app(&exe) {
                         Ok((files, segs)) => {
                             let _ = notify_daemon_data_purged();
                             self.reload_date(self.current_date);
-                            self.show_toast(format!("已从 {files} 个文件中清理「{exe}」的 {segs} 条记录"));
+                            self.show_toast(if is_en {
+                                format!("Purged {segs} segments of \"{exe}\" across {files} files")
+                            } else {
+                                format!("已从 {files} 个文件中清理「{exe}」的 {segs} 条记录")
+                            });
                         }
-                        Err(e) => self.show_toast(format!("按应用清理失败：{e}")),
+                        Err(e) => self.show_toast(if is_en {
+                            format!("App purge failed: {e}")
+                        } else {
+                            format!("按应用清理失败：{e}")
+                        }),
                     }
                 }
             }
@@ -1821,18 +2158,35 @@ impl PanelHostState {
                 self.invalidate();
             }
             PanelAction::ConfirmPurgeRetention(days) => {
+                let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo || self.self_test {
-                    self.show_toast("演示模式不会清理本地事件文件");
+                    self.show_toast(tr(
+                        is_en,
+                        "演示模式不会清理本地事件文件",
+                        "Demo mode does not purge local event files",
+                    ));
                 } else if self.view.privacy_mode {
-                    self.show_toast("请先关闭脱敏再清理数据");
+                    self.show_toast(tr(
+                        is_en,
+                        "请先关闭脱敏再清理数据",
+                        "Disable Redaction before purging data",
+                    ));
                 } else {
                     match self.store.purge_before_days(days) {
                         Ok(removed) => {
                             let _ = notify_daemon_data_purged();
                             self.reload_date(self.current_date);
-                            self.show_toast(format!("已清理超过 {days} 天的 {removed} 个历史文件"));
+                            self.show_toast(if is_en {
+                                format!("Purged {removed} history files older than {days} days")
+                            } else {
+                                format!("已清理超过 {days} 天的 {removed} 个历史文件")
+                            });
                         }
-                        Err(e) => self.show_toast(format!("按保留期清理失败：{e}")),
+                        Err(e) => self.show_toast(if is_en {
+                            format!("Retention purge failed: {e}")
+                        } else {
+                            format!("按保留期清理失败：{e}")
+                        }),
                     }
                 }
             }
@@ -1857,6 +2211,7 @@ impl PanelHostState {
                 self.show_toast(msg);
             }
             PanelAction::SaveRules(rules) => {
+                let is_en = self.snapshot.config.language.is_en();
                 let prev_cats = self.snapshot.rules.categories.clone();
                 let inferred_toast = if !ui_set_toast {
                     if rules.categories.len() > prev_cats.len() {
@@ -1864,14 +2219,25 @@ impl PanelHostState {
                             .categories
                             .iter()
                             .find(|c| !prev_cats.iter().any(|p| p.id == c.id))
-                            .map(|c| format!("已创建自定义分类「{}」并实时重算", c.name))
-                            .unwrap_or_else(|| "已创建自定义分类并实时重算".to_string())
+                            .map(|c| {
+                                if is_en {
+                                    format!("Created category \"{}\" & recalculated", c.name)
+                                } else {
+                                    format!("已创建自定义分类「{}」并实时重算", c.name)
+                                }
+                            })
+                            .unwrap_or_else(|| {
+                                tr(is_en, "已创建自定义分类并实时重算", "Created category & recalculated")
+                                    .to_string()
+                            })
                     } else if rules.categories.len() < prev_cats.len() {
-                        "已删除自定义分类并实时重算".to_string()
+                        tr(is_en, "已删除自定义分类并实时重算", "Deleted custom category & recalculated")
+                            .to_string()
                     } else if rules.categories != prev_cats {
-                        "已更新分类配置并实时重算".to_string()
+                        tr(is_en, "已更新分类配置并实时重算", "Updated categories & recalculated")
+                            .to_string()
                     } else {
-                        "已保存规则并实时重算".to_string()
+                        tr(is_en, "已保存规则并实时重算", "Saved rules & recalculated").to_string()
                     }
                 } else {
                     String::new()
@@ -1893,7 +2259,11 @@ impl PanelHostState {
                         .toast_until
                         .is_none_or(|u| u > Instant::now());
                 if !save_ok {
-                    self.show_toast("保存规则文件失败，请检查数据目录权限");
+                    self.show_toast(tr(
+                        is_en,
+                        "保存规则文件失败，请检查数据目录权限",
+                        "Failed to save rules.json · check folder permissions",
+                    ));
                 } else if has_live_ui_toast {
                     self.arm_toast_timer();
                     self.invalidate();
@@ -1906,13 +2276,23 @@ impl PanelHostState {
                 open_folder_in_explorer(&self.store.dir().root);
             }
             PanelAction::OpenGithubRepo => {
+                let is_en = self.snapshot.config.language.is_en();
                 if !open_external_url(GITHUB_REPO_URL) {
-                    self.show_toast("无法打开浏览器，请手动访问 github.com/Yanagi42/daydial");
+                    self.show_toast(tr(
+                        is_en,
+                        "无法打开浏览器，请手动访问 github.com/Yanagi42/daydial",
+                        "Could not open browser · visit github.com/Yanagi42/daydial",
+                    ));
                 }
             }
             PanelAction::OpenGithubIssues => {
+                let is_en = self.snapshot.config.language.is_en();
                 if !open_external_url(GITHUB_ISSUES_URL) {
-                    self.show_toast("无法打开浏览器，请手动访问 github.com/Yanagi42/daydial/issues");
+                    self.show_toast(tr(
+                        is_en,
+                        "无法打开浏览器，请手动访问 github.com/Yanagi42/daydial/issues",
+                        "Could not open browser · visit github.com/Yanagi42/daydial/issues",
+                    ));
                 }
             }
             PanelAction::ToggleAutostart => {
@@ -1927,10 +2307,15 @@ impl PanelHostState {
                 self.apply_autostart(enable);
             }
             PanelAction::OpenDemo => {
+                let is_en = self.snapshot.config.language.is_en();
                 self.is_demo = true;
                 self.snapshot.rules = Default::default();
                 self.reload_date(default_demo_date());
-                self.show_toast("已载入 20 周演示数据（零写入）");
+                self.show_toast(tr(
+                    is_en,
+                    "已载入 20 周演示数据（零写入）",
+                    "Loaded 20-week demo dataset (read-only)",
+                ));
             }
             PanelAction::ExpandToFull(tab) => {
                 self.transition_mode(PanelMode::Expanded, Some(tab));
@@ -2265,26 +2650,32 @@ unsafe extern "system" fn panel_wndproc(
             LRESULT(0)
         }
         WM_APP_SYNC_CONFIG => {
-            let (sync_req, privacy_changed) = with_panel(|p| {
+            let (sync_req, needs_immediate_paint) = with_panel(|p| {
                 if !p.is_demo {
                     let prev_privacy = p.view.privacy_mode;
+                    let prev_en = p.view.is_en;
                     let mut cfg = p.store.load_config();
                     cfg.autostart = is_autostart_enabled();
+                    if !p.self_test {
+                        cfg.language = cfg.language.resolve(is_os_ui_english());
+                    }
                     p.view.theme_mode = cfg.theme;
                     p.view.privacy_mode = cfg.privacy_mode;
+                    p.view.is_en = cfg.language.is_en();
                     p.snapshot.config = cfg;
-                    let changed = prev_privacy != p.view.privacy_mode;
-                    if changed {
+                    let priv_changed = prev_privacy != p.view.privacy_mode;
+                    let lang_changed = prev_en != p.view.is_en;
+                    if priv_changed {
                         p.handle_privacy_mode_changed();
                     }
                     p.sync_dwm_frame();
                     p.invalidate();
-                    let req = if changed {
+                    let req = if priv_changed || lang_changed {
                         p.build_rule_edit_sync_request(p.dpi())
                     } else {
                         None
                     };
-                    return (req, changed);
+                    return (req, priv_changed || lang_changed);
                 }
                 (None, false)
             })
@@ -2292,9 +2683,9 @@ unsafe extern "system" fn panel_wndproc(
             if let Some(req) = sync_req {
                 sync_native_edit_control(req);
             }
-            if privacy_changed {
+            if needs_immediate_paint {
                 // SAFETY: `hwnd` is the live panel window; called strictly outside `PANEL` borrow
-                // so immediate `WM_PAINT` refreshes the redacted D2D frame and search hits.
+                // so immediate `WM_PAINT` refreshes the redacted/localized D2D frame and search hits.
                 let _ = UpdateWindow(hwnd);
             }
             LRESULT(0)
@@ -2343,7 +2734,12 @@ unsafe extern "system" fn panel_wndproc(
                     p.reload_date(target_date);
                 }
                 if p.view.privacy_mode {
-                    p.show_toast("请先关闭脱敏再补录");
+                    let is_en = p.snapshot.config.language.is_en();
+                    p.show_toast(tr(
+                        is_en,
+                        "请先关闭脱敏再补录",
+                        "Disable Redaction before logging offline activity",
+                    ));
                     return;
                 }
                 panel_today::open_offline_log_sheet(&p.snapshot, &mut p.view.ui, span);
@@ -2436,6 +2832,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
     let opt_date = opts.date;
     let opt_theme = opts.theme;
     let opt_privacy = opts.privacy;
+    let opt_lang = opts.lang;
     let opt_offline_log = opts.offline_log;
     let opt_offline_span = opts.offline_span;
 
@@ -2454,6 +2851,11 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         };
         let theme = opt_theme.unwrap_or(cfg.theme);
         let privacy = opt_privacy.unwrap_or(cfg.privacy_mode);
+        let resolved_lang = if self_test {
+            opt_lang.unwrap_or(cfg.language)
+        } else {
+            opt_lang.unwrap_or(cfg.language).resolve(is_os_ui_english())
+        };
         let date = opt_date.unwrap_or_else(|| {
             let today = Local::now().date_naive();
             if opt_offline_log {
@@ -2465,7 +2867,9 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             }
         });
         let snap = if demo {
-            build_demo_snapshot(date, theme, privacy)
+            let mut s = build_demo_snapshot(date, theme, privacy);
+            s.config.language = resolved_lang;
+            s
         } else {
             let mut s = store_bg.load_dashboard_snapshot(date, true);
             if date != Local::now().date_naive() || !crate::ipc::is_daemon_running() {
@@ -2473,6 +2877,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             }
             s.config.theme = theme;
             s.config.privacy_mode = privacy;
+            s.config.language = resolved_lang;
             s.config.autostart = autostart_now;
             s
         };
@@ -2665,6 +3070,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         } else {
             PanelView::new(opts.tab, init_theme, init_privacy)
         };
+        init_view.is_en = snapshot.config.language.is_en();
         if opts.offline_log && !self_test && !init_privacy {
             init_view.set_tab(DashboardTab::Today);
             panel_today::open_offline_log_sheet(&snapshot, &mut init_view.ui, opts.offline_span);
@@ -2715,14 +3121,18 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             let mut views_rendered = 1usize;
             if !opts.self_test_quick {
                 with_panel(|p| {
-                    for theme in [ThemeMode::Paper, ThemeMode::Obsidian] {
-                        for privacy in [false, true] {
-                            for tab in DashboardTab::ALL {
-                                p.view.theme_mode = theme;
-                                p.view.privacy_mode = privacy;
-                                p.view.set_tab(tab);
-                                let _ = p.paint_now();
-                                views_rendered += 1;
+                    for lang in [LanguageMode::Zh, LanguageMode::En] {
+                        p.snapshot.config.language = lang;
+                        p.view.is_en = lang.is_en();
+                        for theme in [ThemeMode::Paper, ThemeMode::Obsidian] {
+                            for privacy in [false, true] {
+                                for tab in DashboardTab::ALL {
+                                    p.view.theme_mode = theme;
+                                    p.view.privacy_mode = privacy;
+                                    p.view.set_tab(tab);
+                                    let _ = p.paint_now();
+                                    views_rendered += 1;
+                                }
                             }
                         }
                     }

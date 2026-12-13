@@ -7,15 +7,15 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use daydial_core::analytics::build_focus_card_data_with_rules;
+use daydial_core::analytics::build_focus_card_data_with_rules_in_lang;
 use daydial_core::card_svg::render_focus_card_svg;
 use daydial_core::demo::{
     build_demo_project_dossier_with_rules, build_demo_range_summary, build_demo_snapshot,
     default_demo_date,
 };
 use daydial_core::model::{
-    DaemonRuntimeState, DashboardSnapshot, DashboardTab, FocusTimerPhase, PeriodScope, ReportScope,
-    ThemeMode,
+    DaemonRuntimeState, DashboardSnapshot, DashboardTab, FocusTimerPhase, LanguageMode,
+    PeriodScope, ReportScope, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
 use daydial_ui::capsule::CapsuleRenderer;
@@ -59,14 +59,21 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
         let fonts = Fonts::new(&factories)?;
         fonts.prewarm(&factories)?;
 
-        let snap_light = build_demo_snapshot(anchor, ThemeMode::Paper, false);
-        let snap_dark = build_demo_snapshot(anchor, ThemeMode::Obsidian, false);
-        let snap_priv_light = build_demo_snapshot(anchor, ThemeMode::Paper, true);
-        let snap_priv_dark = build_demo_snapshot(anchor, ThemeMode::Obsidian, true);
+        let cap_lang = opts.lang.unwrap_or(LanguageMode::Zh);
+        let is_en = cap_lang.is_en();
+        let mut snap_light = build_demo_snapshot(anchor, ThemeMode::Paper, false);
+        snap_light.config.language = cap_lang;
+        let mut snap_dark = build_demo_snapshot(anchor, ThemeMode::Obsidian, false);
+        snap_dark.config.language = cap_lang;
+        let mut snap_priv_light = build_demo_snapshot(anchor, ThemeMode::Paper, true);
+        snap_priv_light.config.language = cap_lang;
+        let mut snap_priv_dark = build_demo_snapshot(anchor, ThemeMode::Obsidian, true);
+        snap_priv_dark.config.language = cap_lang;
         let mut snap_empty = DashboardSnapshot::default();
         snap_empty.date = anchor.format("%Y-%m-%d").to_string();
         snap_empty.day.date = snap_empty.date.clone();
         snap_empty.config.theme = ThemeMode::Paper;
+        snap_empty.config.language = cap_lang;
 
         let pb_date = snap_dark
             .rhythm
@@ -163,7 +170,11 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             ThemeMode::Paper,
             true,
             &snap_priv_light,
-            Some("已开启脱敏 · 面板与导出已匿名"),
+            Some(if is_en {
+                "Redaction ON · UI & exports anonymized"
+            } else {
+                "已开启脱敏 · 面板与导出已匿名"
+            }),
             None,
             None,
         )?;
@@ -247,12 +258,13 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
         )?;
         println!("  [OK] {}", card_png_priv.display());
 
-        let mut card_data_priv = build_focus_card_data_with_rules(
+        let mut card_data_priv = build_focus_card_data_with_rules_in_lang(
             &snap_priv_dark.day,
             &snap_priv_dark.rhythm,
             &snap_priv_dark.rules,
             ReportScope::Daily,
             true,
+            cap_lang,
         );
         let mut svg_redactor = Redactor::for_export(
             true,
@@ -343,7 +355,8 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             let full_week_end = anchor
                 .checked_sub_days(chrono::Days::new(2))
                 .unwrap_or(anchor);
-            let snap_week_light = build_demo_snapshot(full_week_end, ThemeMode::Paper, false);
+            let mut snap_week_light = build_demo_snapshot(full_week_end, ThemeMode::Paper, false);
+            snap_week_light.config.language = cap_lang;
             let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
             view.ui.period_scope = PeriodScope::Week;
             let s = (dpi / 96.0).max(1.0);
@@ -474,7 +487,14 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             snap_pref.config.collector.retention_days = 180;
             snap_pref.rules.ignore_apps.push("WeChat.exe".into());
             snap_pref.daemon_runtime = Some(DaemonRuntimeState {
-                hotkey_warning: Some("Ctrl+Alt+P 已被其他应用占用".into()),
+                hotkey_warning: Some(
+                    if is_en {
+                        "Ctrl+Alt+P is already in use by another app"
+                    } else {
+                        "Ctrl+Alt+P 已被其他应用占用"
+                    }
+                    .into(),
+                ),
                 ..DaemonRuntimeState::default()
             });
             let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);

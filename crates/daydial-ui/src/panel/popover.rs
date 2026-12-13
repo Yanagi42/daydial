@@ -26,8 +26,8 @@ use crate::theme::Theme;
 use crate::widgets::{
     active_daemon_timer, draw_chevron, draw_daydial_brand_mark, draw_dual_bar, draw_expand_icon,
     draw_h_divider, draw_hatched_round_rect, draw_pill_badge, draw_play_icon, draw_scrollbar,
-    draw_secondary_button, draw_theme_icon, draw_tooltip_card, fmt_countdown_mmss, fmt_date_nav_zh,
-    fmt_duration, fmt_sod_range, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry,
+    draw_secondary_button, draw_theme_icon, draw_tooltip_card, fmt_countdown_mmss, fmt_date_nav,
+    fmt_duration, fmt_sod_range, tr, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry,
     PanelUiState, TooltipLine,
 };
 
@@ -196,6 +196,7 @@ pub fn render(
         fill_rect(rt, rect_f(0.0, 0.0, w, 2.0), theme.amber);
     }
 
+    let is_en = snapshot.config.language.is_en();
     let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
     if privacy_mode {
         let day_names: Vec<&str> = snapshot.day.projects.iter().map(|p| p.name.as_str()).collect();
@@ -254,7 +255,7 @@ pub fn render(
     );
     hits.push(prev_r, HitId::DatePrev);
 
-    let date_lbl = fmt_date_nav_zh(&snapshot.date, &today_str);
+    let date_lbl = fmt_date_nav(&snapshot.date, &today_str, is_en);
     let date_w = (factories.measure_text_width(&date_lbl, &fonts.ui_tab_active) + 14.0).clamp(84.0, 146.0);
     let mid_r = rect_f(prev_r.right + 1.0, nav_y, date_w, nav_h);
     let mid_hov = !is_latest && ui.is_hovered(&mid_r);
@@ -295,7 +296,7 @@ pub fn render(
         hits.push(next_r, HitId::DateNext);
     }
 
-    // Right quiet icon utilities (`⤢` Expand, Theme, `P` Privacy) with crisp hover tooltips
+    // Right quiet icon utilities (`⤢` Expand, Theme, `EN/中`, `P` Privacy) with crisp hover tooltips
     let mut rx = w - PAD_X;
     let btn_sz = 26.0;
     let mut header_tip: Option<(f32, f32, &'static str)> = None;
@@ -304,7 +305,11 @@ pub fn render(
     let exp_hov = ui.is_hovered(&exp_r);
     if exp_hov {
         fill_round_rect(rt, exp_r, 6.0, theme.hover);
-        header_tip = Some((exp_r.left + btn_sz * 0.5, nav_y + btn_sz + 6.0, "展开完整复盘面板"));
+        header_tip = Some((
+            exp_r.left + btn_sz * 0.5,
+            nav_y + btn_sz + 6.0,
+            tr(is_en, "展开完整复盘面板", "Open Full Dashboard"),
+        ));
     }
     draw_expand_icon(
         factories,
@@ -323,7 +328,11 @@ pub fn render(
         header_tip = Some((
             th_r.left + btn_sz * 0.5,
             nav_y + btn_sz + 6.0,
-            if theme.is_dark { "切换浅色 (D)" } else { "切换深色 (D)" },
+            if theme.is_dark {
+                tr(is_en, "切换浅色 (D)", "Light Theme (D)")
+            } else {
+                tr(is_en, "切换深色 (D)", "Dark Theme (D)")
+            },
         ));
     }
     draw_theme_icon(
@@ -337,20 +346,58 @@ pub fn render(
     hits.push(th_r, HitId::ToggleTheme);
     rx -= btn_sz + 4.0;
 
-    let priv_w = if privacy_mode { 56.0 } else { btn_sz };
+    let lang_r = rect_f(rx - btn_sz, nav_y, btn_sz, btn_sz);
+    let lang_hov = ui.is_hovered(&lang_r);
+    if lang_hov {
+        fill_round_rect(rt, lang_r, 6.0, theme.hover);
+        header_tip = Some((
+            lang_r.left + btn_sz * 0.5,
+            nav_y + btn_sz + 6.0,
+            tr(is_en, "Switch to English", "切换为中文"),
+        ));
+    }
+    draw_text(
+        rt,
+        tr(is_en, "EN", "中"),
+        if is_en {
+            &fonts.ui_micro_center
+        } else {
+            &fonts.mono_small_center
+        },
+        lang_r,
+        if lang_hov { theme.text } else { theme.sub },
+    );
+    hits.push(lang_r, HitId::ToggleLanguage);
+    rx -= btn_sz + 4.0;
+
+    let priv_w = if privacy_mode {
+        if is_en { 64.0 } else { 56.0 }
+    } else {
+        btn_sz
+    };
     let priv_r = rect_f(rx - priv_w, nav_y, priv_w, btn_sz);
     let priv_hov = ui.is_hovered(&priv_r);
     if priv_hov {
         header_tip = Some((
             priv_r.left + priv_w * 0.5,
             nav_y + btn_sz + 6.0,
-            if privacy_mode { "关闭脱敏 (P)" } else { "一键脱敏 (P)" },
+            if privacy_mode {
+                tr(is_en, "关闭脱敏 (P)", "Disable Redaction (P)")
+            } else {
+                tr(is_en, "一键脱敏 (P)", "Redact Screen (P)")
+            },
         ));
     }
     if privacy_mode {
         fill_round_rect(rt, priv_r, 6.0, theme.amber_soft);
         stroke_round_rect(rt, priv_r, 6.0, theme.amber, 1.1);
-        draw_text(rt, "P 脱敏", &fonts.ui_micro_center, priv_r, theme.amber_text);
+        draw_text(
+            rt,
+            tr(is_en, "P 脱敏", "P Redact"),
+            &fonts.ui_micro_center,
+            priv_r,
+            theme.amber_text,
+        );
     } else {
         if priv_hov {
             fill_round_rect(rt, priv_r, 6.0, theme.hover);
@@ -378,7 +425,7 @@ pub fn render(
     // Left Hero: Active Time
     draw_text(
         rt,
-        "活跃时长",
+        tr(is_en, "活跃时长", "Active"),
         &fonts.ui_small,
         rect_f(left_x, hero_y, col_w, 16.0),
         theme.muted,
@@ -396,11 +443,19 @@ pub fn render(
     );
     let sub_left = if let Some(delta) = day.prev_day_delta_secs {
         let sign = if delta >= 0 { "+" } else { "-" };
-        format!("较前日 {sign}{}", fmt_duration(delta.unsigned_abs()))
+        if is_en {
+            format!("{sign}{} vs prev day", fmt_duration(delta.unsigned_abs()))
+        } else {
+            format!("较前日 {sign}{}", fmt_duration(delta.unsigned_abs()))
+        }
     } else if day.active_secs > 0 {
-        format!("{} 次切屏", day.context_switches)
+        if is_en {
+            format!("{} switches", day.context_switches)
+        } else {
+            format!("{} 次切屏", day.context_switches)
+        }
     } else {
-        "当日暂无活动".to_string()
+        tr(is_en, "当日暂无活动", "No activity yet").to_string()
     };
     draw_text(
         rt,
@@ -413,7 +468,7 @@ pub fn render(
     // Right Hero: Deep Focus + Clean Goal Progress Hairline
     draw_text(
         rt,
-        "深度专注",
+        tr(is_en, "深度专注", "Deep Focus"),
         &fonts.ui_small,
         rect_f(right_x, hero_y, col_w, 16.0),
         theme.muted,
@@ -448,11 +503,19 @@ pub fn render(
         );
     }
     let sub_right = if day.focus_sessions.completed_rounds > 0 {
-        format!("目标 {goal_pct}% · {}轮", day.focus_sessions.completed_rounds)
+        if is_en {
+            format!("Goal {goal_pct}% · {}r", day.focus_sessions.completed_rounds)
+        } else {
+            format!("目标 {goal_pct}% · {}轮", day.focus_sessions.completed_rounds)
+        }
     } else if day.active_secs > 0 {
-        format!("目标 {goal_pct}%")
+        if is_en {
+            format!("Goal {goal_pct}%")
+        } else {
+            format!("目标 {goal_pct}%")
+        }
     } else {
-        "目标 0%".to_owned()
+        tr(is_en, "目标 0%", "Goal 0%").to_owned()
     };
     draw_text(
         rt,
@@ -468,7 +531,7 @@ pub fn render(
     let tl_hdr_y = 136.0;
     draw_text(
         rt,
-        "时间轴",
+        tr(is_en, "时间轴", "Timeline"),
         &fonts.ui_small,
         rect_f(PAD_X, tl_hdr_y, 70.0, 16.0),
         theme.muted,
@@ -508,7 +571,7 @@ pub fn render(
     if day.active_secs == 0 && day.timeline.is_empty() {
         draw_text(
             rt,
-            "该日暂无活动时间轴",
+            tr(is_en, "该日暂无活动时间轴", "No timeline activity yet"),
             &fonts.ui_small_center,
             track_r,
             theme.muted,
@@ -621,7 +684,7 @@ pub fn render(
                             fmt_duration(blk.duration_secs)
                         )),
                         TooltipLine::mono(
-                            format!("{name} · {}", cat_def.short_name),
+                            format!("{name} · {}", cat_def.display_short_name(is_en)),
                             Some(if blk.is_deep_focus {
                                 theme.accent
                             } else {
@@ -699,13 +762,15 @@ pub fn render(
     draw_h_divider(rt, PAD_X, w - PAD_X, 212.0, theme.border);
 
     let tab_y = 220.0;
-    let apps_tab_r = rect_f(PAD_X, tab_y, 40.0, 24.0);
-    let proj_tab_r = rect_f(PAD_X + 46.0, tab_y, 40.0, 24.0);
+    let apps_w = if is_en { 44.0 } else { 40.0 };
+    let proj_w = if is_en { 62.0 } else { 40.0 };
+    let apps_tab_r = rect_f(PAD_X, tab_y, apps_w, 24.0);
+    let proj_tab_r = rect_f(PAD_X + apps_w + 6.0, tab_y, proj_w, 24.0);
     let show_proj = ui.popover_show_projects;
 
     for (r_tab, lbl, active, mode_val) in [
-        (apps_tab_r, "应用", !show_proj, false),
-        (proj_tab_r, "项目", show_proj, true),
+        (apps_tab_r, tr(is_en, "应用", "Apps"), !show_proj, false),
+        (proj_tab_r, tr(is_en, "项目", "Projects"), show_proj, true),
     ] {
         let hov = ui.is_hovered(&r_tab);
         draw_text(
@@ -758,11 +823,20 @@ pub fn render(
             day.apps.len()
         };
         if count > 0 {
+            let cnt_lbl = if is_en {
+                if count == 1 {
+                    "1 item".to_string()
+                } else {
+                    format!("{count} items")
+                }
+            } else {
+                format!("共 {count} 项")
+            };
             draw_text(
                 rt,
-                &format!("共 {count} 项"),
+                &cnt_lbl,
                 &fonts.ui_small_right,
-                rect_f(w - PAD_X - 72.0, tab_y + 2.0, 72.0, 20.0),
+                rect_f(w - PAD_X - 78.0, tab_y + 2.0, 78.0, 20.0),
                 theme.muted,
             );
         }
@@ -776,12 +850,13 @@ pub fn render(
         fill_round_rect(rt, tip_r, 7.0, theme.accent_soft);
         draw_text(
             rt,
-            "浏览器未拆分站点 · 仅读主机名",
+            tr(is_en, "浏览器未拆分站点 · 仅读主机名", "Site split off · Hostname only"),
             &fonts.ui_micro,
-            rect_f(tip_r.left + 10.0, tip_r.top, inner_w - 82.0, 28.0),
+            rect_f(tip_r.left + 10.0, tip_r.top, inner_w - 86.0, 28.0),
             theme.sub,
         );
-        let en_r = rect_f(tip_r.right - 66.0, tip_r.top + 4.0, 40.0, 20.0);
+        let en_w = if is_en { 46.0 } else { 40.0 };
+        let en_r = rect_f(tip_r.right - 26.0 - en_w, tip_r.top + 4.0, en_w, 20.0);
         let en_hov = ui.is_hovered(&en_r);
         fill_round_rect(
             rt,
@@ -795,7 +870,7 @@ pub fn render(
         );
         draw_text(
             rt,
-            "开启",
+            tr(is_en, "开启", "Enable"),
             &fonts.ui_micro_center,
             en_r,
             if en_hov {
@@ -836,21 +911,21 @@ pub fn render(
     if day.active_secs == 0 && day.apps.is_empty() {
         // Serene First-Run / Empty State
         let cy = vp.top + view_h * 0.42;
-        fill_circle(rt, w * 0.5 - 52.0, cy, 4.0, theme.accent);
+        fill_circle(rt, w * 0.5 - 56.0, cy, 4.0, theme.accent);
         draw_text(
             rt,
-            "暂无活动记录",
+            tr(is_en, "暂无活动记录", "No activity yet"),
             &fonts.ui_reg_semi,
-            rect_f(w * 0.5 - 40.0, cy - 10.0, 110.0, 20.0),
+            rect_f(w * 0.5 - 44.0, cy - 10.0, 124.0, 20.0),
             theme.text,
         );
-        let demo_r = rect_f((w - 122.0) * 0.5, cy + 20.0, 122.0, 28.0);
+        let demo_r = rect_f((w - 132.0) * 0.5, cy + 20.0, 132.0, 28.0);
         draw_secondary_button(
             rt,
             fonts,
             theme,
             demo_r,
-            "查看演示数据 ›",
+            tr(is_en, "查看演示数据 ›", "Try Demo Data ›"),
             ui.is_hovered(&demo_r),
         );
         hits.push(demo_r, HitId::EmptyOpenDemo);
@@ -906,8 +981,14 @@ pub fn render(
         let status_txt = match phase {
             FocusTimerPhase::Focusing => format!("● {}", fmt_countdown_mmss(rem_secs)),
             FocusTimerPhase::Paused => format!("❚❚ {}", fmt_countdown_mmss(rem_secs)),
-            FocusTimerPhase::Breaking => format!("歇 {}", fmt_countdown_mmss(rem_secs)),
-            FocusTimerPhase::FocusDone => "✓ 完成".to_string(),
+            FocusTimerPhase::Breaking => {
+                if is_en {
+                    format!("Brk {}", fmt_countdown_mmss(rem_secs))
+                } else {
+                    format!("歇 {}", fmt_countdown_mmss(rem_secs))
+                }
+            }
+            FocusTimerPhase::FocusDone => tr(is_en, "✓ 完成", "✓ Done").to_string(),
             FocusTimerPhase::Idle => String::new(),
         };
         let st_r = rect_f(PAD_X, fy, 74.0, fh);
@@ -916,14 +997,19 @@ pub fn render(
 
         let mut bx = st_r.right + 4.0;
         if matches!(phase, FocusTimerPhase::Focusing | FocusTimerPhase::Paused) {
-            let p_r = rect_f(bx, fy, 38.0, fh);
+            let pw = if is_en { 46.0 } else { 38.0 };
+            let p_r = rect_f(bx, fy, pw, fh);
             let p_hov = ui.is_hovered(&p_r);
             if p_hov {
                 fill_round_rect(rt, p_r, 6.0, theme.hover);
             }
             draw_text(
                 rt,
-                if is_paused { "继续" } else { "暂停" },
+                if is_paused {
+                    tr(is_en, "继续", "Resume")
+                } else {
+                    tr(is_en, "暂停", "Pause")
+                },
                 &fonts.ui_micro_center,
                 p_r,
                 if p_hov { theme.text } else { theme.sub },
@@ -946,14 +1032,15 @@ pub fn render(
             hits.push(ext_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::ExtendFocus(5)));
             bx = ext_r.right + 2.0;
         } else if is_done {
-            let brk_r = rect_f(bx, fy, 42.0, fh);
+            let bw = if is_en { 56.0 } else { 42.0 };
+            let brk_r = rect_f(bx, fy, bw, fh);
             let brk_hov = ui.is_hovered(&brk_r);
             if brk_hov {
                 fill_round_rect(rt, brk_r, 6.0, theme.accent_soft);
             }
             draw_text(
                 rt,
-                "歇 5m",
+                tr(is_en, "歇 5m", "Break 5m"),
                 &fonts.ui_micro_center,
                 brk_r,
                 theme.accent,
@@ -961,21 +1048,27 @@ pub fn render(
             hits.push(brk_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartBreak(5)));
             bx = brk_r.right + 2.0;
         }
-        let stop_r = rect_f(bx, fy, 34.0, fh);
+        let sw = if is_en { 38.0 } else { 34.0 };
+        let stop_r = rect_f(bx, fy, sw, fh);
         let stop_hov = ui.is_hovered(&stop_r);
         if stop_hov {
             fill_round_rect(rt, stop_r, 6.0, theme.danger_soft);
         }
         draw_text(
             rt,
-            if is_done { "收起" } else { "结束" },
+            if is_done {
+                tr(is_en, "收起", "Done")
+            } else {
+                tr(is_en, "结束", "Stop")
+            },
             &fonts.ui_micro_center,
             stop_r,
             if stop_hov { theme.danger } else { theme.muted },
         );
         hits.push(stop_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::Stop));
     } else {
-        let f25_r = rect_f(PAD_X, fy, 88.0, fh);
+        let f25_w = if is_en { 92.0 } else { 88.0 };
+        let f25_r = rect_f(PAD_X, fy, f25_w, fh);
         let f25_hov = ui.is_hovered(&f25_r);
         fill_round_rect(
             rt,
@@ -990,9 +1083,9 @@ pub fn render(
         draw_play_icon(factories, rt, f25_r.left + 13.0, fy + fh * 0.5, theme.accent);
         draw_text(
             rt,
-            "专注 25m",
+            tr(is_en, "专注 25m", "Focus 25m"),
             &fonts.ui_small_center,
-            rect_f(f25_r.left + 18.0, fy, 64.0, fh),
+            rect_f(f25_r.left + 18.0, fy, f25_w - 22.0, fh),
             theme.accent,
         );
         hits.push(f25_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(25)));
@@ -1026,46 +1119,49 @@ pub fn render(
         hits.push(f60_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(60)));
     }
 
-    // Right secondary links (`节律`, `设置`, `完整面板 ›`)
+    // Right secondary links (`节律/Rhythm`, `设置/Settings`, `完整面板 ›/Dashboard ›`)
     let mut frx = w - PAD_X;
-    let full_r = rect_f(frx - 68.0, fy, 68.0, fh);
+    let full_w = if is_en { 78.0 } else { 68.0 };
+    let full_r = rect_f(frx - full_w, fy, full_w, fh);
     let full_hov = ui.is_hovered(&full_r);
     if full_hov {
         fill_round_rect(rt, full_r, 6.0, theme.hover);
     }
     draw_text(
         rt,
-        "完整面板 ›",
+        tr(is_en, "完整面板 ›", "Dashboard ›"),
         &fonts.ui_small_center,
         full_r,
         if full_hov { theme.accent } else { theme.text },
     );
     hits.push(full_r, HitId::ExpandToFull(DashboardTab::Today));
-    frx -= 72.0;
+    frx -= full_w + 4.0;
 
-    let set_r = rect_f(frx - 38.0, fy, 38.0, fh);
+    let set_w = if is_en { 52.0 } else { 38.0 };
+    let set_r = rect_f(frx - set_w, fy, set_w, fh);
     let set_hov = ui.is_hovered(&set_r);
     if set_hov {
         fill_round_rect(rt, set_r, 6.0, theme.hover);
     }
     draw_text(
         rt,
-        "设置",
+        tr(is_en, "设置", "Settings"),
         &fonts.ui_small_center,
         set_r,
         if set_hov { theme.text } else { theme.sub },
     );
     hits.push(set_r, HitId::ExpandToFull(DashboardTab::Projects));
-    frx -= 40.0;
+    frx -= set_w + 2.0;
 
-    let rhy_r = rect_f(frx - 38.0, fy, 38.0, fh);
+    let rhy_w = if is_en { 50.0 } else { 38.0 };
+    let rhy_r = rect_f(frx - rhy_w, fy, rhy_w, fh);
     let rhy_hov = ui.is_hovered(&rhy_r);
     if rhy_hov {
         fill_round_rect(rt, rhy_r, 6.0, theme.hover);
     }
     draw_text(
         rt,
-        "节律",
+        tr(is_en, "节律", "Rhythm"),
         &fonts.ui_small_center,
         rhy_r,
         if rhy_hov { theme.text } else { theme.sub },
@@ -1097,6 +1193,7 @@ fn render_popover_apps(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    let is_en = snapshot.config.language.is_en();
     let day = &snapshot.day;
     let rules = &snapshot.rules;
     let project = ui.selected_project.as_deref();
@@ -1109,7 +1206,13 @@ fn render_popover_apps(
     items.sort_by(|a, b| b.1.usage(project).0.cmp(&a.1.usage(project).0));
 
     if items.is_empty() {
-        draw_text(rt, "暂无应用记录", &fonts.ui_small_center, vp, theme.muted);
+        draw_text(
+            rt,
+            tr(is_en, "暂无应用记录", "No app activity"),
+            &fonts.ui_small_center,
+            vp,
+            theme.muted,
+        );
         return;
     }
 
@@ -1222,9 +1325,9 @@ fn render_popover_apps(
         // Hover-only (or selected-row) quick recategorize pill
         let mut pill_hit_r: Option<D2D_RECT_F> = None;
         let name_right = if is_hov || is_picker_target || is_selected {
-            let pill_lbl = format!("{} ▾", cat_def.short_name);
+            let pill_lbl = format!("{} ▾", cat_def.display_short_name(is_en));
             let pill_w = (factories.measure_text_width(&pill_lbl, &fonts.ui_micro) + 12.0)
-                .clamp(42.0, 66.0);
+                .clamp(42.0, 74.0);
             let pill_r = rect_f(dur_x - pill_w - 6.0, rr.top + 3.5, pill_w, 17.0);
             let pill_hov = mouse_in_vp && ui.is_hovered(&pill_r);
             draw_pill_badge(
@@ -1294,7 +1397,13 @@ fn render_popover_apps(
             let (span_cnt, spans_txt) =
                 summarize_app_spans(day, &app.app_exe, app.domain.as_deref(), project, 2);
             let detail = if !spans_txt.is_empty() {
-                format!("{span_cnt} 段 · {spans_txt}")
+                if is_en {
+                    format!("{span_cnt} spans · {spans_txt}")
+                } else {
+                    format!("{span_cnt} 段 · {spans_txt}")
+                }
+            } else if is_en {
+                format!("{} · {} switches", cat_def.display_name(true), app.usage(project).1)
             } else {
                 format!("{} · {} 次切入", cat_def.name, app.usage(project).1)
             };
@@ -1352,6 +1461,7 @@ fn render_popover_projects(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    let is_en = snapshot.config.language.is_en();
     let day = &snapshot.day;
     let rules = &snapshot.rules;
     let mut items: Vec<(usize, &daydial_core::model::ProjectBreakdown)> =
@@ -1359,7 +1469,13 @@ fn render_popover_projects(
     items.sort_by(|a, b| b.1.total_secs.cmp(&a.1.total_secs));
 
     if items.is_empty() {
-        draw_text(rt, "该日尚未识别到项目", &fonts.ui_small_center, vp, theme.muted);
+        draw_text(
+            rt,
+            tr(is_en, "该日尚未识别到项目", "No projects detected on this day"),
+            &fonts.ui_small_center,
+            vp,
+            theme.muted,
+        );
         return;
     }
 
