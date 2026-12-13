@@ -5,14 +5,14 @@
 <h1>DayDial</h1>
 
 <p>
-  <strong>Windows 原生屏幕时间与专注复盘工具，纯 Rust + Direct2D 编写的 2.07 MiB 单文件。</strong><br />
+  <strong>Windows 原生屏幕时间与专注复盘工具，纯 Rust + Direct2D 编写的 2.08 MiB 单文件。</strong><br />
   平时只占 <strong>2.3 MB</strong> 内存待在系统托盘，替代动辄几百 MB 的 Electron 后台和云端订阅；纯本地落盘，免浏览器插件就能把编辑器、终端和浏览器按项目归并在一起。
 </p>
 
 <p>
   <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download_v0.4.0-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial v0.4.0 for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
-  <img src="https://img.shields.io/badge/Single%20Exe-2.07%20MiB-2F343D?style=flat-square" alt="2.07 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Single%20Exe-2.08%20MiB-2F343D?style=flat-square" alt="2.08 MiB Single Exe" />
   <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
@@ -60,7 +60,7 @@ daydial --panel --demo --allow-multiple
 
 | 单文件体积 | 后台常驻内存 | 关窗内存回收 | 静态导入隔离 |
 | :---: | :---: | :---: | :---: |
-| **`2.07 MiB`** | **`2.3 MB`** | **100% 归还图形内存** | **0 D2D 图形栈 / 0 网络 DLL** |
+| **`2.08 MiB`** | **`2.3 MB`** | **100% 归还图形内存** | **0 D2D 图形栈 / 0 网络 DLL** |
 
 <br />
 
@@ -91,7 +91,7 @@ daydial --panel --demo --allow-multiple
 
 遇到自动归类不准或离开电脑的白板讨论、线下评审，点击时间轴任意片段即可钉选浮层，单独改分类、改归属项目（`改项目 ▾`，支持选已有项目、行内新建或清除项目）和写备注；点 `+ 补录` 或离开回归后的轻量提示可追加离线活动，已有补录段也支持再次「编辑」或确认「撤销补录」恢复原时段（重叠时会提示二次确认，所有覆写与补录都单独追加在 `annotations/`，不会改写原始 `events/` 日志）。
 
-在「偏好设置」（快捷键 `3`）中可以直接管理开机自启、可选全局快捷键（默认关闭，基于系统 `RegisterHotKey`，发生占用时给出明确提示）、忽略应用列表、历史自动保留期（`永不 / 90 / 180 / 365 天`）、按应用预览影响范围后清理，以及一键打包本地 ZIP 备份。展开分类与规则管理后，支持新建/编辑项目与别名、把重复项目「合并」到目标项目，或编写通配符、线性时间防 ReDoS 正则（`re:...`）与排除规则（`!关键词` / `!re:...`），搭配 8 组双主题自定义分类色板，改完对全部历史记录实时重算。切到「节律」视图（快捷键 `2`），还能查看 20 周专注热力图、24 小时昼夜曲线和近 8 周走势，找出每天精力最稳的时段。
+在「偏好设置」（快捷键 `3`）中可以直接管理开机自启、深度专注达标门槛（`15 / 20 / 25m`）与切屏宽限期（`90s / 3m / 5m`，改完历史记录实时重算）、可选全局快捷键（默认关闭，基于系统 `RegisterHotKey`，发生占用时给出明确提示）、忽略应用列表、历史自动保留期（`永不 / 90 / 180 / 365 天`）、按应用预览影响范围后清理，以及一键打包本地 ZIP 备份。展开分类与规则管理后，支持新建/编辑项目与别名、把重复项目「合并」到目标项目，或编写通配符、线性时间防 ReDoS 正则（`re:...`）与排除规则（`!关键词` / `!re:...`），搭配 8 组双主题自定义分类色板，改完对全部历史记录实时重算。切到「节律」视图（快捷键 `2`），还能查看 20 周专注热力图、24 小时昼夜曲线和近 8 周走势，找出每天精力最稳的时段。
 
 <p align="center">
   <picture>
@@ -199,13 +199,13 @@ flowchart LR
 
 | 指标 | 实测结果 | 说明 |
 | :--- | ---: | :--- |
-| 便携单文件体积（`daydial.exe`） | **`2.07 MiB`** | `2,169,344 B`，无额外运行时 DLL |
+| 便携单文件体积（`daydial.exe`） | **`2.08 MiB`** | `2,183,680 B`，无额外运行时 DLL |
 | 后台常驻私用内存（`daemon_priv_mb`） | **`2.3 MB`** | 纯托盘静默约 `2.0–2.3 MB`，进程内零 D2D / DWrite / WARP / WIC |
 | 展开面板内存峰值（`panel_priv_mb`） | **`25.1–33.0 MB`** | 覆盖全部 4 视图 × 双主题 × 脱敏共 17 次渲染后峰值 |
 | 关闭面板后常驻内存（`after_close_priv_mb`） | **`2.3 MB`** | 面板子进程退出，系统即时回收全部图形栈内存 |
 | 面板启动耗时（冷开 / 再开） | **约 `90–115 ms`** | 交互桌面参考值（自动化隐藏桌面自检并发负载下约 `236–268 ms`） |
 | 静态导入表隔离（`objdump -p`） | **15 个核心 Win32 系统 DLL · 0 禁止项** | 后台守护零加载 Direct2D / DirectWrite / WIC / WARP 图形栈 DLL，零对话框、零 UIA、零网络 DLL |
-| 自动化测试（`cargo test --workspace`） | **`274 / 274` 通过** | `core` 104 · `collector` 64 · `ui` 57 · `app` 49，0 警告 |
+| 自动化测试（`cargo test --workspace`） | **`275 / 275` 通过** | `core` 105 · `collector` 64 · `ui` 57 · `app` 49，0 警告 |
 
 <br />
 

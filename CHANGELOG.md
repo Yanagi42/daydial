@@ -10,7 +10,10 @@ Cross-app project attribution, background-audio focus protection, and workflow c
 
 - **Cross-App Project Attribution & Background Audio Protection**
   - **Dynamic terminal & AI IDE title parsing**: Parses `<task> | <workspace>` and Braille task spinners in Windows Terminal, recognizes `Antigravity.exe` alongside VS Code, Cursor, Zed, JetBrains, and Visual Studio, and reconciles auto-discovered local workspaces across editors, terminals, and browser tabs.
-  - **Active-input background audio protection**: Listening to music or playing secondary-monitor audio while actively typing/coding no longer downgrades deep focus to passive media; genuine AFK idle detection still cuts segments accurately when you step away.
+  - **Active-input background audio protection & historical healing**: Listening to music or playing secondary-monitor audio while actively typing/coding no longer downgrades deep focus to passive media; legacy coding/writing segments stamped `passive_media` by pre-v0.4 collectors are healed non-destructively at read time.
+- **Transparent Deep Focus Diagnostics, Threshold Controls & Timeline Spotlight**
+  - Hovering `深度专注 ⓘ` or `最长连续` displays plain-language qualification rules and, on `0m` days, diagnoses the closest near-miss focus stretch and what interrupted it.
+  - Added segmented controls in Preferences (`3`) for Deep Focus threshold (`15m / 20m / 25m`) and switch grace (`90s / 3m / 5m`) with instant historical recalculation, plus two-pass desaturated ghost-track spotlight contrast when filtering the timeline.
 - **Timeline Project Reassignment & Duplicate Project Merging**
   - Click any timeline segment to pin its inspector and reassign, inline-create, or clear its project (`改项目 ▾`), or merge duplicate discovered projects from Preferences (`3`) — all stored non-destructively in `annotations/` without altering raw `events/` logs.
 - **Focus Sprint Pause, Custom Duration & Sprint Persistence**
@@ -26,7 +29,7 @@ Cross-app project attribution, background-audio focus protection, and workflow c
 
 - **`DayDial-Setup-0.4.0-x64.exe`** (Recommended, about `2.8 MiB`): Per-user Windows installer (`%LOCALAPPDATA%\Programs\DayDial`, zero admin required, Simplified Chinese & English wizard).
 - **PowerShell One-Liner**: `irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex`
-- **`daydial-v0.4.0-windows-x64.zip`** (about `1.0 MiB`): Portable archive with `daydial.exe` (`2.07 MiB`, `2.3 MB` resident tray RAM) and docs.
+- **`daydial-v0.4.0-windows-x64.zip`** (about `1.0 MiB`): Portable archive with `daydial.exe` (`2.08 MiB`, `2.3 MB` resident tray RAM) and docs.
 - **`SHA256SUMS.txt`**: SHA-256 checksums for the installer and portable archive.
 
 ## [0.3.1] - 2026-12-11

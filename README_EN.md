@@ -6,13 +6,13 @@
 
 <p>
   <strong>A native Windows screen-time tracker and focus chronometer in Rust and Direct2D.</strong><br />
-  One <strong>2.07 MiB</strong> executable that sits in the system tray at <strong>2.3 MB</strong> RAM instead of running a 200 MB Electron app or local web server. Strictly offline, with plugin-free cross-app project grouping.
+  One <strong>2.08 MiB</strong> executable that sits in the system tray at <strong>2.3 MB</strong> RAM instead of running a 200 MB Electron app or local web server. Strictly offline, with plugin-free cross-app project grouping.
 </p>
 
 <p>
   <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download_v0.4.0-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial v0.4.0 for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
-  <img src="https://img.shields.io/badge/Single%20Exe-2.07%20MiB-2F343D?style=flat-square" alt="2.07 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Single%20Exe-2.08%20MiB-2F343D?style=flat-square" alt="2.08 MiB Single Exe" />
   <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
@@ -63,7 +63,7 @@ daydial --panel --demo --allow-multiple
 
 | Single Binary | Resident Daemon RAM | Panel Close Reclaim | Static PE Imports |
 | :---: | :---: | :---: | :---: |
-| **`2.07 MiB`** | **`2.3 MB`** | **100% graphics RAM freed** | **0 D2D Stack / 0 Network DLLs** |
+| **`2.08 MiB`** | **`2.3 MB`** | **100% graphics RAM freed** | **0 D2D Stack / 0 Network DLLs** |
 
 <br />
 
@@ -94,7 +94,7 @@ In the Activity view (`记录`) a one-line daily review insight compares your de
 
 To correct attribution or record offline work like whiteboard reviews and meetings, click any timeline segment to pin its inspector and override category, reassign or clear its project (`改项目 ▾`, picking an existing project or creating one inline), or attach a note. Use `+ 补录` (Log Offline), the optional AFK-return prompt, or `daydial log` / `daydial annotate` to add manual entries; existing manual blocks can be edited (`编辑`) or undone (`撤销补录`) after confirmation. Overlapping spans ask for confirmation, and all overrides and manual entries are appended to `annotations/` so raw `events/` logs stay untouched.
 
-In Preferences (`3`) you can manage login autostart, optional global hotkeys (OFF by default, registered via Win32 `RegisterHotKey` with conflict notices), ignored executables, automatic data retention (`Never / 90 / 180 / 365 days`), per-app preview & purge, and one-click local ZIP backups. Opening the categories and rules drawer lets you create/edit projects with aliases, merge duplicate projects into one target, and write wildcard, linear-time Thompson NFA regex (`re:...`, immune to ReDoS), and `!` exclusion rules (`!keyword` / `!re:...`) with 8 dual-theme custom category swatches. Updating rules recalculates history immediately. The Rhythm tab (`2`) adds a 20-week focus heatmap, a 24-hour chronotype curve, and an 8-week trend.
+In Preferences (`3`) you can manage login autostart, Deep Focus qualifying thresholds (`15 / 20 / 25m`) and switch grace windows (`90s / 3m / 5m`, recalculating history live), optional global hotkeys (OFF by default, registered via Win32 `RegisterHotKey` with conflict notices), ignored executables, automatic data retention (`Never / 90 / 180 / 365 days`), per-app preview & purge, and one-click local ZIP backups. Opening the categories and rules drawer lets you create/edit projects with aliases, merge duplicate projects into one target, and write wildcard, linear-time Thompson NFA regex (`re:...`, immune to ReDoS), and `!` exclusion rules (`!keyword` / `!re:...`) with 8 dual-theme custom category swatches. Updating rules recalculates history immediately. The Rhythm tab (`2`) adds a 20-week focus heatmap, a 24-hour chronotype curve, and an 8-week trend.
 
 <p align="center">
   <picture>
@@ -202,13 +202,13 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 
 | Metric | Measured | Notes |
 | :--- | ---: | :--- |
-| Portable binary (`daydial.exe`) | **`2.07 MiB`** | `2,169,344 B`, zero extra runtime DLLs |
+| Portable binary (`daydial.exe`) | **`2.08 MiB`** | `2,183,680 B`, zero extra runtime DLLs |
 | Resident daemon Private Bytes | **`2.3 MB`** | Live silent tray about `2.0–2.3 MB`; zero D2D / DWrite / WARP / WIC loaded |
 | Panel peak Private Bytes | **`25.1–33.0 MB`** | Peak across all 4 views × 2 themes × Privacy Mode (17 renders) |
 | Daemon RAM after panel closes | **`2.3 MB`** | Child process exits; Windows reclaims 100% of graphics stack memory |
 | Panel open latency (cold / warm) | **about `90–115 ms`** | Interactive desktop reference (`236–268 ms` under automated hidden-desktop self-test load) |
 | Static PE imports (`objdump -p`) | **15 core Win32 DLLs · 0 forbidden** | Background daemon loads 0 Direct2D / DirectWrite / WIC / WARP graphics stack, dialog, UIA, or network DLLs |
-| Workspace test suite | **`274 / 274` passing** | `core` 104 · `collector` 64 · `ui` 57 · `app` 49, 0 warnings |
+| Workspace test suite | **`275 / 275` passing** | `core` 105 · `collector` 64 · `ui` 57 · `app` 49, 0 warnings |
 
 <br />
 
