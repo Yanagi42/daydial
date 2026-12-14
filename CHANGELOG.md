@@ -1,8 +1,32 @@
-# Changelog
+# 更新日志 / Changelog
 
-All notable changes to DayDial are documented in this file.
+记录 DayDial 每个公开版本的主要更新（中文在前，英文版折叠在各版本末尾）。
 
 ## [0.4.1] - 2026-12-14
+
+新增中英文界面实时切换、自动对齐系统阅读体量的字体与缩放方案（#1），以及完整的内置分类与内置规则自定义管理（#2）。
+
+### 主要更新
+
+- **中英文界面实时切换**
+  - 顶栏（`EN` / `中文`）与偏好设置支持一键热切，主面板、托盘菜单、桌面浮条、导出报告及 DirectWrite 字体同步切换，无需重启。
+- **字体清晰度、ClearType 与自动界面缩放（#1）**
+  - **开箱自动对齐与系统文本大小联动**：主面板默认视觉基准校准至 `1.12×`（100% 系统缩放下正文对齐 Windows 11 原生 `14px` 体量），主窗口开启 ClearType 抗锯齿，中文界面优先使用 `Microsoft YaHei UI`，并在 `WM_SETTINGCHANGE` 时实时跟随 Windows「辅助功能 → 文本大小（`TextScaleFactor`）」。
+  - **步进微调与快捷键**：偏好设置新增 `− 自动 +` 步进调节（`80%–200%`），主面板支持 `Ctrl +` / `Ctrl -` / `Ctrl 0` 随时缩放复位，并统一修复小于 100% 有效缩放下的面板指针判定、原生输入框与浮条坐标对齐。
+- **内置分类与内置规则完整自定义（#2）**
+  - **内置分类可隐藏**：除兜底「未分类」外，所有内置分类均可在「分类管理」中隐藏或恢复（保留历史记录），继续支持自定义分类名称、8 种色标与深度专注 / 常规活跃 / 分心打断属性。
+  - **自定义与内置规则隔离及清理**：自定义规则置顶，新增「仅自定义」筛选与规则关键词实时搜索；内置默认规则归入可折叠分组，支持单条启停/删除、分组头一键「全部停用/启用」与二次确认「清空内置」，底部随时可两步「恢复默认规则」（不影响自定义规则）；悬停启用圆点与 `docs.rs +8` 等多目标规则时展示完整明细提示。
+  - **规则引擎、日报与脱敏修复**：删除、停用或收窄修改内置规则以及隐藏内置分类后，拦截历史 `seg.cat` 回退复活；分心分类下的单条规则取消「分心」时同步将 `focus_role` 降为 `Neutral`；规则编辑器支持带空格引号与多条件无损回环；详细日报补齐自定义分类渲染；隐私模式（`P`）脱敏全链路覆盖自定义/改名分类名及 ASCII slug（含界面、CLI、Markdown、CSV 与 JSON 导出）。
+
+### 下载
+
+- **`DayDial-Setup-0.4.1-x64.exe`**（推荐，约 `2.8 MiB`）：用户级 Windows 安装程序（装入 `%LOCALAPPDATA%\Programs\DayDial`，免管理员权限，支持简体中文与英文向导）。
+- **PowerShell 一键安装/升级**：`irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex`
+- **`daydial-v0.4.1-windows-x64.zip`**（约 `1.1 MiB`）：绿色便携包，内含单文件 `daydial.exe`（`2.20 MiB`，托盘常驻 `2.3 MB`）与文档。
+- **`SHA256SUMS.txt`**：安装程序与便携包的 SHA-256 校验文件。
+
+<details>
+<summary>English Release Notes</summary>
 
 Bilingual GUI switching, automatic readability & DPI scaling calibration (#1), and full built-in rule & category customization (#2).
 
@@ -25,7 +49,37 @@ Bilingual GUI switching, automatic readability & DPI scaling calibration (#1), a
 - **`daydial-v0.4.1-windows-x64.zip`** (about `1.1 MiB`): Portable archive with `daydial.exe` (`2.20 MiB`, `2.3 MB` resident tray RAM) and docs.
 - **`SHA256SUMS.txt`**: SHA-256 checksums for the installer and portable archive.
 
+</details>
+
 ## [0.4.0] - 2026-12-13
+
+跨应用项目归并、后台放歌防误伤与复盘闭环更新，并接入 Microsoft Store MSIX 打包流程。
+
+### 主要更新
+
+- **跨应用项目归并与后台放歌防误伤**
+  - **动态终端与 AI IDE 标题解析**：支持解析 Windows Terminal 的 `<任务> | <工作区>` 与盲文加载动画标题，识别 `Antigravity.exe` 等编辑器，并在 IDE、终端与浏览器间自动归并同一工作区项目。
+  - **活跃输入下的后台音频保护与历史自愈**：打字写代码时后台听歌或副屏放音频不再把深度专注降级为被动影音；读取 v0.4 之前的历史数据时自动无损修复误标为 `passive_media` 的编码/写作片段。
+- **深度专注判定诊断、阈值设置与时间轴聚焦对比**
+  - 悬停 `深度专注 ⓘ` 或 `最长连续` 可查看清晰判定口径，在 `0m` 当天会指出最接近达标的专注段及打断原因。
+  - 偏好设置新增深度专注达标门槛（`15m / 20m / 25m`）与切屏宽限（`90s / 3m / 5m`）切换并即时重算历史；筛选时间轴时对非命中段做去饱和弱化高亮。
+- **时间轴改归属项目与重复项目合并**
+  - 点击任意时间轴色块固定检查卡后，可直接修改、行内新建或清空所属项目（`改项目 ▾`），或在管理页合并重复发现的项目，均非破坏性写入 `annotations/`。
+- **专注倒计时暂停、自定义时长与轮次落盘**
+  - 托盘轻浮窗与桌面浮条均支持 `1–180m` 自定义时长、中途暂停/恢复与 `+5m` 延时，完成轮次自动记入 `annotations/` 供当日与日报复盘。
+- **敏感项目锁**
+  - 为私密或客户仓库上锁后，即使未开启全局隐私模式（`P`），导出 3:2 PNG/SVG 分享卡、Markdown 日报、CSV/JSON 与 CLI `today` 也会自动匿名受保护项目及其标题、域名和备注。
+- **纯 Rust 本地 ZIP 备份与清理加固**
+  - 设置页与 `daydial backup --out <file>.zip` 支持零外部依赖本地打包备份；界面导出 CSV 与覆写/敏感锁保持一致；新增运行中采集器的 `PurgeJournal`（`WM_APP_DATA_PURGED`）同步防止已清理数据回刷。
+- **Microsoft Store（MSIX）打包流水线**
+  - 在 Release 工作流中接入 Partner Center `AppxManifest.xml` 校验与 Windows SDK `.msix` 自动打包（`scripts/package-msix.ps1`）。
+
+### 下载
+
+- **`DayDial-Setup-0.4.0-x64.exe`**（约 `2.8 MiB`） / **`daydial-v0.4.0-windows-x64.zip`**（约 `1.0 MiB`，单文件 `2.08 MiB`） / **`SHA256SUMS.txt`**
+
+<details>
+<summary>English Release Notes</summary>
 
 Cross-app project attribution, background-audio focus protection, and workflow closure update — alongside official Microsoft Store MSIX packaging readiness.
 
@@ -55,7 +109,30 @@ Cross-app project attribution, background-audio focus protection, and workflow c
 - **`daydial-v0.4.0-windows-x64.zip`** (about `1.0 MiB`): Portable archive with `daydial.exe` (`2.08 MiB`, `2.3 MB` resident tray RAM) and docs.
 - **`SHA256SUMS.txt`**: SHA-256 checksums for the installer and portable archive.
 
+</details>
+
 ## [0.3.1] - 2026-12-11
+
+专注判定准确度与稳定性更新：收紧深度专注块、最长连续与分心打断口径，对齐实时浮条与当日复盘数值，并修复一批边界问题。
+
+### 主要改进
+
+- **更准确的深度专注与连续段计算**
+  - **不再因末尾零碎切屏抹掉整段深度专注**：40 分钟专注后短暂来回切屏时保留已达标的深度片段。
+  - **实时与复盘口径统一**：托盘/浮条实时统计与完整日报复用同一套判定逻辑。
+  - **更合理的伴随计分与防误分类**：核心深度活动须至少占一半时长；窗口标题站点关键词仅对浏览器生效，避免 VS Code 打开 `bilibili_api.rs` 或微信群名含 `GitHub` 误判。
+  - **切屏宽限与打断识别更准确**：宽限内短切仍记分心但不打断专注块；同浏览器切不同站点或途经资源管理器/新标签页落入分心窗口可准确捕捉；离开/锁屏返回后的首个窗口不再误算打断。
+- **实时浮条、计时器与边界修复**
+  - 浮条仅在真正处于达标深度专注块内亮绿，里程碑节点跟随自定义阈值；专注倒计时支持捕获 15 秒内的短分心；跨午夜 00:00 干净切分；影音/会议状态切换按边界分段；修改阈值后自动刷新缓存并同步全视图。
+- **稳定性与发版加固**
+  - 修复非 ASCII 文本切片、PNG 导出尺寸校验、Win32 弹窗处理、跨午夜崩溃恢复与内置正则规则边界问题；为 Release 工作流补充并发与超时保护。
+
+### 下载
+
+- **`DayDial-Setup-0.3.1-x64.exe`**（约 `2.66 MiB`） / **`daydial-v0.3.1-windows-x64.zip`**（约 `925 KiB`，单文件 `1.74 MiB`） / **`SHA256SUMS.txt`**
+
+<details>
+<summary>English Release Notes</summary>
 
 Focus-tracking accuracy and stability update. Tightens how deep work blocks, longest continuous streaks, and distractions are judged, keeps the live tray/capsule numbers in sync with daily reviews, and folds in stability hardening.
 
@@ -84,7 +161,26 @@ Focus-tracking accuracy and stability update. Tightens how deep work blocks, lon
 - **`daydial-v0.3.1-windows-x64.zip`** (about `925 KiB`): Portable archive with `daydial.exe` (`1.74 MiB`) and docs.
 - **`SHA256SUMS.txt`**: SHA-256 checksums for the installer and portable archive.
 
+</details>
+
 ## [0.3.0] - 2026-12-09
+
+功能与安全加固版本：新增跨天全文搜索、任意起止日期区间汇总、非破坏性离线补录与单段备注、零依赖线性时间正则规则、本地滚动崩溃日志与简体中文安装向导。
+
+### 主要更新
+
+- **跨天历史检索（`Ctrl+F`）**：支持按标题、项目、域名和备注全文检索历史活动并一键跳转对应日期，CLI `search` 同步支持 `--since` / `--until`。
+- **任意日期区间汇总与双语报告**：`summary` / `report` / `export` / `search` 支持 `--since` / `--until` 自定义区间及 `--lang zh|en|auto`。
+- **离线补录与单段备注（`annotations/`）**：支持通过 `+ 补录`、离开返回横幅或 `daydial log` / `annotate` 追加离线记录、改单段分类和写备注，不改动原始 `events/` 日志。
+- **内置线性时间正则与排除规则（`mini_regex`）**：零外部 `regex` 依赖支持 `re:` 正则与 `!` 排除条件，防止 ReDoS 并实时重算历史。
+- **本地崩溃日志（`crash.log`）、安全打包与修复**：记录上限 64 KiB 的滚动崩溃诊断；动态 DLL 加载锁定 `System32`；尊重任务管理器 `StartupApproved\Run` 自启状态；新增简体中文 Inno Setup 安装向导、CI/Release 自动化与 SLSA 溯源证明，并修复桌面浮条点击/拖拽捕获顺序、隐私模式编辑框脱敏与多处边界问题。
+
+### 下载
+
+- **`DayDial-Setup-0.3.0-x64.exe`**（约 `2.65 MiB`） / **`daydial-v0.3.0-windows-x64.zip`**（约 `911 KB`，单文件 `1.72 MiB`） / **`SHA256SUMS.txt`**
+
+<details>
+<summary>English Release Notes</summary>
 
 Feature, security, and release-hardening update introducing cross-day history search, arbitrary date-range rollups, append-only offline logging & segment annotations, zero-dependency linear-time regex rules, local crash diagnostics, Simplified Chinese installer support, and Privacy Mode / capture fixes.
 
@@ -128,7 +224,23 @@ Feature, security, and release-hardening update introducing cross-day history se
 - **`daydial-v0.3.0-windows-x64.zip`** (about `911 KB`): Portable archive with `daydial.exe` (`1.72 MiB`) and docs.
 - **`SHA256SUMS.txt`**: SHA-256 checksums for the installer and portable archive.
 
+</details>
+
 ## [0.2.1] - 2026-12-03
+
+聚焦修复桌面浮条「顶边自动隐藏」在单屏环境与长时间专注/提醒触发下的失效问题。
+
+### 修复
+
+- **提醒与计时期间维持顶边自动隐藏**：常驻浮条开启顶边自动隐藏后，即使触发 60 分钟久坐护眼提醒、分心提醒或专注倒计时，也会正常收进 9 px 彩色顶边窄条并在鼠标贴边时滑出。
+- **自动隐藏定时器与悬停可靠性**：使 `TIMER_TOP_AUTO_HIDE` 跨采集刷新、配置重载和 DPI 变化具备自愈能力；修复分层窗口漏收 `WM_MOUSELEAVE` 或中断拖拽导致卡住无法收起的问题。
+
+### 下载
+
+- **`DayDial-Setup-0.2.1-x64.exe`** / **`daydial-v0.2.1-windows-x64.zip`**（单文件 `1.56 MiB`） / **`SHA256SUMS.txt`**
+
+<details>
+<summary>English Release Notes</summary>
 
 Focused bugfix release hardening floating capsule **top-edge auto-hide** on single-monitor setups and long uninterrupted work sessions.
 
@@ -148,7 +260,24 @@ Focused bugfix release hardening floating capsule **top-edge auto-hide** on sing
 - **`daydial-v0.2.1-windows-x64.zip`**: Portable archive with `daydial.exe` (`1.56 MiB`) and docs.
 - **`SHA256SUMS.txt`**: SHA-256 checksums for all release files.
 
+</details>
+
 ## [0.2.0] - 2026-12-02
+
+交互与视觉重构：转向「托盘轻浮窗优先」体验，精简全视图层级并增强应用下钻与浏览器识别。
+
+### 主要更新
+
+- **全新托盘轻浮窗（`416 × 544`）**：左键托盘即时呼出贴靠任务栏的无边框圆角浮窗，点击外部或按 `Esc` 关闭并归还 100% 图形内存，内置迷你时间轴、快捷改分类、一键 `25m / 45m` 专注倒计时与原地展开主窗口。
+- **精简主窗口与偏好设置**：顶栏收束为「记录 · 节律」主入口与轻量化工具按钮；取消多余卡片边框；设置页重构为居中单列偏好面板，规则与分类管理按需展开。
+- **应用行下钻与站点识别扩展**：点击任意应用行在时间轴高亮对应时段并展开明细；扩充 20+ 中英文常用站点免插件标题识别，并修复 `--demo` / `--popover` 启动路由与防误关宽限。
+
+### 下载
+
+- **`DayDial-Setup-0.2.0-x64.exe`** / **`daydial-v0.2.0-windows-x64.zip`**（单文件 `1.56 MiB`） / **`SHA256SUMS.txt`**
+
+<details>
+<summary>English Release Notes</summary>
 
 Major UX & visual redesign shifting DayDial to a **tray-popover-first** experience with a calm, borderless visual hierarchy across every view.
 
@@ -174,7 +303,25 @@ Major UX & visual redesign shifting DayDial to a **tray-popover-first** experien
 - **`daydial-v0.2.0-windows-x64.zip`**: Portable archive with `daydial.exe` (`1.56 MiB`) and docs.
 - **`SHA256SUMS.txt`**: SHA-256 checksums for all release files.
 
+</details>
+
 ## [0.1.0] - 2026-12-02
+
+**DayDial** 首个公开发布版本：纯 Rust + Direct2D 编写的 Windows 本地屏幕时间记录与专注复盘工具。
+
+### 主要特性
+
+- **单文件便携与双进程内存隔离**：单文件 `1.51 MiB`，托盘后台常驻 `2.3 MB`（零静态图形、对话框与网络 DLL 导入），按需打开 Direct2D 四视图仪表盘并在关窗时 100% 归还图形内存。
+- **事件驱动 Windows 采集器**：基于 `EVENT_SYSTEM_FOREGROUND` / `EVENT_OBJECT_NAMECHANGE`，支持 UWP 子进程拆包、三信号离开判定（含会议/全屏音频防误判）、免插件跨应用项目识别与默认关闭的纯主机名浏览器地址栏识别。
+- **双主题四视图仪表盘（暖纸 / 深色）**：包含今日时间轴与明细、20 周热力图与节律曲线、项目/规则/自定义分类管理，以及 3:2 PNG/SVG 专注分享卡与 Markdown 日报导出。
+- **托盘优先与按需桌面浮条**：支持专注/休息倒计时、柔和提醒、按 `P` 一键全链路脱敏、纯本地 JSONL 落盘与同步 CLI 子命令。
+
+### 下载
+
+- **`DayDial-Setup-0.1.0-x64.exe`** / **`daydial-v0.1.0-windows-x64.zip`**（单文件 `1.51 MiB`） / **`SHA256SUMS.txt`**
+
+<details>
+<summary>English Release Notes</summary>
 
 Initial public release of **DayDial**, a local-first Windows screen-time tracker and focus chronometer written in native Rust and Direct2D.
 
@@ -206,3 +353,5 @@ Initial public release of **DayDial**, a local-first Windows screen-time tracker
 - **PowerShell One-Liner**: `irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex` (verifies `SHA256SUMS.txt` automatically).
 - **`daydial-v0.1.0-windows-x64.zip`**: Portable archive with `daydial.exe` (`1.51 MiB`) and docs.
 - **`SHA256SUMS.txt`**: SHA-256 checksums for all release files.
+
+</details>
