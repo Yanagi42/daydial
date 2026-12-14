@@ -66,3 +66,18 @@ winget install --id Microsoft.WindowsSDK.10.0.26100 --accept-package-agreements
 - Windows 会将 MSIX 应用对 `%LOCALAPPDATA%\DayDial` 的读写自动重定向到包沙箱内的 `%LOCALAPPDATA%\Packages\<PFN>\LocalCache\Local\DayDial\`。
 - **Store 静默升级**：覆盖升级会完整保留 `LocalCache`，且 DayDial 已注册 `RegisterApplicationRestart("--silent", 0)` 并在 `WM_QUERYENDSESSION`/`WM_ENDSESSION` 中安全落盘、移除托盘图标并干净退出，更新后自动恢复静默托盘采集。
 - **Store 卸载行为**：Windows 卸载 MSIX 应用时会**自动清空整个 `LocalCache` 目录**。应用内「偏好设置 → 本地数据目录」与 `README.md` 均已加入明确提示，提醒 Store 用户在卸载前先打开目录备份或导出历史记录。
+
+## 7. 后续发版快捷流程（本地一键同步 + 拉包）
+
+DayDial 商店 Product ID 为 `9P5R35GLT0PZ`（公开链接：`https://apps.microsoft.com/detail/9P5R35GLT0PZ`）。后续发新版可直接用 `scripts/release.ps1`：
+
+```powershell
+# 1) 同步全部版本号与 Cargo.lock 并跑测试预检（不自动推送）
+.\scripts\release.ps1 -Version 0.4.2
+
+# 2) 一键提交、打 tag、推送、等待 Release Actions 编完并拉回 .msix + 打开上传页
+.\scripts\release.ps1 -Version 0.4.2 -Push
+
+# 3) 仅拉取已发版本的 Store .msix 并打开文件夹与 Partner Center 概览页
+.\scripts\release.ps1 -FetchStore
+```

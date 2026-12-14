@@ -10,6 +10,7 @@
 </p>
 
 <p>
+  <a href="https://apps.microsoft.com/detail/9P5R35GLT0PZ?cid=github_readme"><img src="https://img.shields.io/badge/Microsoft_Store-%E5%AE%98%E6%96%B9%E5%95%86%E5%BA%97%E5%AE%89%E8%A3%85-0078D4?style=flat-square" alt="从 Microsoft Store 安装 DayDial" /></a>
   <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download_v0.4.1-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial v0.4.1 for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
   <img src="https://img.shields.io/badge/Single%20Exe-2.20%20MiB-2F343D?style=flat-square" alt="2.20 MiB Single Exe" />
@@ -42,7 +43,7 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 daydial --panel --demo --allow-multiple
 ```
 
-> 偏好图形安装向导？前往 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 **`DayDial-Setup-0.4.1-x64.exe`**（约 `2.8 MiB`，支持简体中文与英文向导，免管理员权限）。
+> 推荐从 [**Microsoft Store**](https://apps.microsoft.com/detail/9P5R35GLT0PZ?cid=github_readme) 一键安装（微软商店官方签名，免 SmartScreen 拦截并自动静默更新）；也可前往 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 **`DayDial-Setup-0.4.1-x64.exe`**（约 `2.8 MiB`，支持简体中文与英文向导，免管理员权限）。
 
 <div align="center">
 
@@ -211,13 +212,19 @@ flowchart LR
 
 ## 下载与安装
 
-### 1. Windows 安装程序（推荐）
+### 1. Microsoft Store（推荐，免 SmartScreen 弹窗）
+
+前往 [**Microsoft Store（DayDial）**](https://apps.microsoft.com/detail/9P5R35GLT0PZ?cid=github_readme) 直接安装（或在微软商店中搜索 `DayDial`）。商店版由微软官方签名、无 SmartScreen 拦截提示，支持后台静默升级（自动安全落盘并恢复托盘采集），内置 `daydial` 命令行别名，并可在 Windows「启动应用」中管理开机静默自启。
+
+> **Store 版数据目录与卸载提醒**：Windows 在 MSIX 模式下会将 `%LOCALAPPDATA%\DayDial` 重定向到应用包沙箱目录 `LocalCache\Local\DayDial`（覆盖升级完整保留），但**卸载 Store 应用会自动清空整个 `LocalCache` 目录**。如需卸载 Store 版，请先在「偏好设置 → 本地数据目录」打开目录备份或导出历史记录（下方 GitHub 安装程序、PowerShell 脚本与便携版卸载均默认保留或询问是否保留数据）。
+
+### 2. Windows 安装程序（GitHub Releases）
 
 前往 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 **`DayDial-Setup-0.4.1-x64.exe`**（约 `2.8 MiB`）直接运行。安装向导提供简体中文与英文界面，默认安装到 `%LOCALAPPDATA%\Programs\DayDial`（免管理员权限），与个人数据目录 `%LOCALAPPDATA%\DayDial` 隔离。向导中可按需勾选开机静默自启（`--silent`）和加入用户 `PATH`；升级自动保留历史数据，交互卸载时会询问是否保留记录。
 
-> **关于 SmartScreen 提示**：个人开源项目未购买商业代码签名证书，首次运行若出现蓝色拦截弹窗，点「更多信息 → 仍要运行」即可。你也可以用同页的 `SHA256SUMS.txt` 或 `gh attestation verify` 核验官方发布包（方法见 [SECURITY.md](SECURITY.md)）。
+> **关于 SmartScreen 提示**：GitHub 直装包未购买商业代码签名证书，首次运行若出现蓝色拦截弹窗，点「更多信息 → 仍要运行」即可，或直接选用上方 Microsoft Store 版。你也可以用同页的 `SHA256SUMS.txt` 或 `gh attestation verify` 核验官方发布包（方法见 [SECURITY.md](SECURITY.md)）。
 
-### 2. PowerShell 一键安装 / 升级 / 卸载
+### 3. PowerShell 一键安装 / 升级 / 卸载
 
 自动下载最新 Release 压缩包、核验 `SHA256SUMS.txt`、写入开始菜单与用户 `PATH`（保留 `REG_EXPAND_SZ`），并注册到 Windows「安装的应用」：
 
@@ -235,13 +242,11 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1))) -Uninstall -Purge
 ```
 
-### 3. 绿色便携版（ZIP）
+### 4. 绿色便携版（ZIP）
 
 在 [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest) 下载 **`daydial-v0.4.1-windows-x64.zip`**（约 `1.1 MiB`），解压后直接运行 `daydial.exe`。如果想把记录和配置随身放在同目录，在 `daydial.exe` 旁建一个空文件 `daydial.portable` 或 `data\` 文件夹（或加 `--portable` 启动），否则默认存在 `%LOCALAPPDATA%\DayDial\`。
 
 首次运行直接启动 `daydial` 会开启后台记录并打开界面，关窗后自动留在托盘（开机自启附带 `--silent` 不弹窗）：左键托盘打开或收起轻浮窗，右键托盘可开专注倒计时、复制今日日报、切换脱敏/主题/定时暂停或打开数据目录。
-
-> **Microsoft Store / MSIX 打包与卸载备份提醒**：Microsoft Store 商店版目前正在准备上架（尚未正式上线）；仓库已内置离线 MSIX 清单、图标资产（`packaging/msix/`）与本地打包校验脚本。需注意 Windows 在 MSIX 模式下会将 `%LOCALAPPDATA%\DayDial` 重定向到应用包沙箱的 `LocalCache\Local\DayDial`，且**卸载 Store / MSIX 应用会自动删除整个 `LocalCache` 目录**——如后续通过 Store / MSIX 安装，卸载前请先打开数据目录备份或导出历史记录（GitHub 安装程序、PowerShell 脚本与便携版卸载均默认保留或询问是否保留数据）。
 
 <details>
 <summary><b>从源码编译、自检与本地打包安装程序</b></summary>
