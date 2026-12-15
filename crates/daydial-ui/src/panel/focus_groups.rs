@@ -2933,4 +2933,506 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn issue_4_chill_with_you_steam_folder_end_to_end_workflow() {
+        use daydial_core::merger::local_day_start_unix;
+        use daydial_core::rules::quick_assign_app_category;
+
+        let date = default_demo_date();
+        let mut snap = build_demo_snapshot(date, ThemeMode::Paper, false);
+        snap.is_demo = false;
+        ensure_builtin_categories(&mut snap.rules);
+        snap.rules.focus_groups.clear();
+
+        let chill_pid = PathId::new(777).expect("non-zero path id");
+        let chill_path = r"D:\SteamLibrary\steamapps\common\ChillWithYou\ChillWithYou.exe";
+        snap.app_path_dict.insert(
+            chill_pid,
+            AppPathDictEntry {
+                exe: "ChillWithYou.exe".into(),
+                path: chill_path.into(),
+                real: None,
+            },
+        );
+        snap.app_paths
+            .insert("chillwithyou.exe".into(), chill_path.into());
+
+        // Priority-1000 Steam folder rule classifies ChillWithYou.exe as `games_play` (Distraction).
+        snap.rules.rules.push(MatchRule {
+            id: "user-steam-library-games".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_path: vec![r"D:\SteamLibrary\steamapps\common".into()],
+            assign_category: Category::Uncategorized,
+            category_id: Some("games_play".into()),
+            mark_distraction: Some(true),
+            ..MatchRule::default()
+        });
+
+        let mut ui = PanelUiState::default();
+        ui.settings_subpage = SettingsSubpage::FocusGroups;
+
+        // Create Focus Group and add WINWORD.EXE (Deep Focus anchor).
+        match handle_focus_group_click(&HitId::FocusGroupCreateNew, &snap, false, &mut ui) {
+            PanelAction::SaveRules(next) => snap.rules = next,
+            other => panic!("expected SaveRules on FocusGroupCreateNew, got {other:?}"),
+        }
+        let gid = snap.rules.focus_groups[0].id.clone();
+        ui.selected_focus_group_id = Some(gid.clone());
+
+        match handle_focus_group_click(
+            &HitId::FocusGroupQuickAddApp {
+                app_exe: "WINWORD.EXE".into(),
+                domain: None,
+                display_name: "Word".into(),
+            },
+            &snap,
+            false,
+            &mut ui,
+        ) {
+            PanelAction::SaveRules(next) => snap.rules = next,
+            other => panic!("expected SaveRules adding Word, got {other:?}"),
+        }
+        assert_eq!(snap.rules.focus_groups[0].members.len(), 1);
+
+        // 1. Attempting to add ChillWithYou.exe via quick-pick OR manual selector is REJECTED
+        //    with zero rule pollution.
+        let rules_before_reject = snap.rules.rules.clone();
+        let quick_reject = handle_focus_group_click(
+            &HitId::FocusGroupQuickAddApp {
+                app_exe: "ChillWithYou.exe".into(),
+                domain: None,
+                display_name: "ChillWithYou".into(),
+            },
+            &snap,
+            false,
+            &mut ui,
+        );
+        assert!(
+            matches!(quick_reject, PanelAction::ShowToast(_)),
+            "distracting ChillWithYou must be rejected by quick-add, got {quick_reject:?}"
+        );
+
+        ui.focus_group_selector_open = true;
+        ui.focus_group_selector_input = "ChillWithYou.exe".into();
+        let manual_reject =
+            handle_focus_group_click(&HitId::FocusGroupSelectorAdd, &snap, false, &mut ui);
+        assert!(
+            matches!(manual_reject, PanelAction::ShowToast(_)),
+            "distracting ChillWithYou must be rejected by manual add, got {manual_reject:?}"
+        );
+        assert_eq!(
+            snap.rules.rules, rules_before_reject,
+            "rejected FocusGroup additions must leave global rules untouched (0 pollution)"
+        );
+        assert_eq!(
+            snap.rules.focus_groups[0].members.len(),
+            1,
+            "rejected distraction must never be inserted into FocusGroup members"
+        );
+
+        // 2. User explicitly reassigns ChillWithYou.exe to regular/neutral via `quick_assign_app_category`,
+        //    then 1-click adds it to the Focus Group.
+        quick_assign_app_category(
+            &mut snap.rules,
+            "ChillWithYou.exe",
+            None,
+            Category::Uncategorized,
+            Some("uncategorized"),
+        );
+        let chill_rule = snap
+            .rules
+            .rules
+            .iter()
+            .find(|r| r.is_plain_app_rule("ChillWithYou.exe"))
+            .expect("explicit regular rule for ChillWithYou.exe must exist")
+            .clone();
+        assert_eq!(chill_rule.priority, 1100);
+        assert_eq!(chill_rule.category_id.as_deref(), Some("uncategorized"));
+        assert_eq!(chill_rule.mark_distraction, Some(false));
+
+        match handle_focus_group_click(
+            &HitId::FocusGroupQuickAddApp {
+                app_exe: "ChillWithYou.exe".into(),
+                domain: None,
+                display_name: "ChillWithYou".into(),
+            },
+            &snap,
+            false,
+            &mut ui,
+        ) {
+            PanelAction::SaveRules(next) => snap.rules = next,
+            other => panic!("expected 1-click SaveRules after recategorizing ChillWithYou, got {other:?}"),
+        }
+        assert_eq!(snap.rules.focus_groups[0].members.len(), 2);
+
+        // 3. `analyze_day` verification:
+        //    - Standalone 60m ChillWithYou -> 0m deep focus (Neutral member never earns solo deep focus)
+        //    - 20m Word + 8m ChillWithYou + 15m Word -> 43m (2580s) deep focus & 0 context switches
+        let d0 = local_day_start_unix(date) + 9 * 3_600;
+        let mk_seg = |s: i64, e: i64, app: &str, name: &str, title: &str, path_id: Option<PathId>| {
+            ActivitySegment {
+                v: 1,
+                s,
+                e,
+                app: app.into(),
+                name: name.into(),
+                title: title.into(),
+                proj: None,
+                dom: None,
+                src: None,
+                cat: None,
+                cat_id: None,
+                note: None,
+                manual: false,
+                state: SegmentState::Active,
+                path_id,
+            }
+        };
+
+        let eng_with_group = build_rule_engine_from_snapshot(&snap, snap.rules.clone());
+        let solo_segs = vec![mk_seg(
+            d0,
+            d0 + 3_600,
+            "ChillWithYou.exe",
+            "ChillWithYou",
+            "Chill With You",
+            Some(chill_pid),
+        )];
+        let solo_day = analyze_day(date, &solo_segs, &eng_with_group, &snap.config.collector);
+        assert_eq!(
+            solo_day.deep_focus_secs, 0,
+            "standalone 60m neutral FocusGroup member must yield 0 deep focus"
+        );
+        assert_eq!(solo_day.distraction_secs, 0);
+
+        let mixed_segs = vec![
+            mk_seg(d0, d0 + 1_200, "WINWORD.EXE", "Word", "Thesis.docx - Word", None),
+            mk_seg(
+                d0 + 1_200,
+                d0 + 1_680,
+                "ChillWithYou.exe",
+                "ChillWithYou",
+                "Chill With You",
+                Some(chill_pid),
+            ),
+            mk_seg(
+                d0 + 1_680,
+                d0 + 2_580,
+                "WINWORD.EXE",
+                "Word",
+                "Thesis.docx - Word",
+                None,
+            ),
+        ];
+        let mixed_day = analyze_day(date, &mixed_segs, &eng_with_group, &snap.config.collector);
+        assert_eq!(
+            mixed_day.deep_focus_secs, 2_580,
+            "20m Word + 8m ChillWithYou + 15m Word in same FocusGroup must yield 43m (2580s) deep focus"
+        );
+        assert_eq!(
+            mixed_day.context_switches, 0,
+            "FocusGroup members must bridge hops with 0 context switches"
+        );
+        assert_eq!(mixed_day.distraction_secs, 0);
+
+        // 4. Deleting the Focus Group preserves ChillWithYou's regular rule while clearing groups.
+        match handle_focus_group_click(&HitId::FocusGroupDelete(gid), &snap, false, &mut ui) {
+            PanelAction::SaveRules(next) => snap.rules = next,
+            other => panic!("expected SaveRules on FocusGroupDelete, got {other:?}"),
+        }
+        assert!(
+            snap.rules.focus_groups.is_empty(),
+            "deleting the only FocusGroup must leave focus_groups empty"
+        );
+        assert!(
+            snap.rules.rules.iter().any(|r| *r == chill_rule),
+            "deleting a FocusGroup must preserve ChillWithYou's explicit regular rule"
+        );
+
+        let eng_no_group = build_rule_engine_from_snapshot(&snap, snap.rules.clone());
+        let after_del_day = analyze_day(date, &mixed_segs, &eng_no_group, &snap.config.collector);
+        assert!(
+            after_del_day.context_switches > 0 && after_del_day.deep_focus_secs < 2_580,
+            "after deleting the FocusGroup, 8m Neutral gap must break the 43m bridge (got deep={}s, switches={})",
+            after_del_day.deep_focus_secs,
+            after_del_day.context_switches
+        );
+    }
+
+    #[test]
+    fn focus_groups_render_cache_invalidates_on_group_draft_and_rule_changes() {
+        use daydial_core::merger::local_day_start_unix;
+        use daydial_core::model::{AppBreakdown, TimelineBlock};
+        use daydial_core::rules::quick_assign_app_category;
+
+        let date = default_demo_date();
+        let d0 = local_day_start_unix(date) + 9 * 3_600;
+        let chill_pid = PathId::new(888).expect("non-zero path id");
+        let chill_path = r"D:\SteamLibrary\steamapps\common\ChillWithYou\ChillWithYou.exe";
+
+        let mut snap = build_demo_snapshot(date, ThemeMode::Paper, false);
+        snap.is_demo = false;
+        ensure_builtin_categories(&mut snap.rules);
+        snap.app_path_dict.clear();
+        snap.app_paths.clear();
+        snap.app_path_dict.insert(
+            chill_pid,
+            AppPathDictEntry {
+                exe: "ChillWithYou.exe".into(),
+                path: chill_path.into(),
+                real: None,
+            },
+        );
+        snap.app_paths
+            .insert("chillwithyou.exe".into(), chill_path.into());
+
+        // Steam folder rule initially marks ChillWithYou.exe as Distraction.
+        snap.rules.rules.push(MatchRule {
+            id: "user-steam-cache-test".into(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_path: vec![r"D:\SteamLibrary\steamapps\common".into()],
+            assign_category: Category::Uncategorized,
+            category_id: Some("games_play".into()),
+            mark_distraction: Some(true),
+            ..MatchRule::default()
+        });
+
+        // Two distinct Focus Groups so switching selection changes cached roles & preview.
+        snap.rules.focus_groups = vec![
+            FocusGroup {
+                id: "fg-writing".into(),
+                name: "Writing".into(),
+                enabled: true,
+                members: vec![RuleSelector {
+                    match_app: vec!["WINWORD.EXE".into()],
+                    ..RuleSelector::default()
+                }],
+            },
+            FocusGroup {
+                id: "fg-coding".into(),
+                name: "Coding".into(),
+                enabled: true,
+                members: vec![
+                    RuleSelector {
+                        match_app: vec!["Code.exe".into()],
+                        ..RuleSelector::default()
+                    },
+                    RuleSelector {
+                        match_app: vec!["WindowsTerminal.exe".into()],
+                        ..RuleSelector::default()
+                    },
+                ],
+            },
+        ];
+
+        // Minimal timeline: 20m Word + 8m ChillWithYou + 15m Word.
+        snap.day.timeline = vec![
+            TimelineBlock {
+                start_sod: 9 * 3_600,
+                end_sod: 9 * 3_600 + 1_200,
+                start_unix: d0,
+                end_unix: d0 + 1_200,
+                duration_secs: 1_200,
+                category: Category::DesignWriting,
+                category_id: Some("design_writing".into()),
+                app_exe: "WINWORD.EXE".into(),
+                app_name: "Word".into(),
+                project: None,
+                domain: None,
+                title_sample: "Draft.docx - Word".into(),
+                note: None,
+                is_manual: false,
+                is_deep_focus: true,
+                is_distraction: false,
+                switches_inside: 0,
+                state: SegmentState::Active,
+            },
+            TimelineBlock {
+                start_sod: 9 * 3_600 + 1_200,
+                end_sod: 9 * 3_600 + 1_680,
+                start_unix: d0 + 1_200,
+                end_unix: d0 + 1_680,
+                duration_secs: 480,
+                category: Category::Uncategorized,
+                category_id: Some("games_play".into()),
+                app_exe: "ChillWithYou.exe".into(),
+                app_name: "ChillWithYou".into(),
+                project: None,
+                domain: None,
+                title_sample: "Chill With You".into(),
+                note: None,
+                is_manual: false,
+                is_deep_focus: false,
+                is_distraction: true,
+                switches_inside: 0,
+                state: SegmentState::Active,
+            },
+            TimelineBlock {
+                start_sod: 9 * 3_600 + 1_680,
+                end_sod: 9 * 3_600 + 2_580,
+                start_unix: d0 + 1_680,
+                end_unix: d0 + 2_580,
+                duration_secs: 900,
+                category: Category::DesignWriting,
+                category_id: Some("design_writing".into()),
+                app_exe: "WINWORD.EXE".into(),
+                app_name: "Word".into(),
+                project: None,
+                domain: None,
+                title_sample: "Draft.docx - Word".into(),
+                note: None,
+                is_manual: false,
+                is_deep_focus: true,
+                is_distraction: false,
+                switches_inside: 0,
+                state: SegmentState::Active,
+            },
+        ];
+        snap.day.apps = vec![
+            AppBreakdown {
+                app_exe: "WINWORD.EXE".into(),
+                display_name: "Word".into(),
+                domain: None,
+                category: Category::DesignWriting,
+                category_id: Some("design_writing".into()),
+                total_secs: 2_100,
+                avg_span_secs: 1_050,
+                switches: 1,
+                is_distraction: false,
+                is_passive_media: false,
+                top_hint: String::new(),
+                project: None,
+                project_usage: Default::default(),
+            },
+            AppBreakdown {
+                app_exe: "ChillWithYou.exe".into(),
+                display_name: "ChillWithYou".into(),
+                domain: None,
+                category: Category::Uncategorized,
+                category_id: Some("games_play".into()),
+                total_secs: 480,
+                avg_span_secs: 480,
+                switches: 1,
+                is_distraction: true,
+                is_passive_media: false,
+                top_hint: String::new(),
+                project: None,
+                project_usage: Default::default(),
+            },
+        ];
+        snap.day.deep_focus_secs = 1_200;
+        snap.day.context_switches = 2;
+
+        let factories = D2DFactories::new().expect("d2d init");
+        let fonts = Fonts::new(&factories).expect("fonts init");
+        let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+        view.ui.settings_subpage = SettingsSubpage::FocusGroups;
+        view.ui.selected_focus_group_id = Some("fg-writing".into());
+        view.ui.focus_group_today_baseline = Some((snap.date.clone(), 1_200, 2));
+
+        let read_cache = || {
+            FOCUS_GROUPS_RENDER_CACHE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .expect("FOCUS_GROUPS_RENDER_CACHE must be populated after render")
+            })
+        };
+        let chill_chip_distraction = |chips: &[RecentQuickChip]| -> bool {
+            chips
+                .iter()
+                .find_map(|c| match c {
+                    RecentQuickChip::AppOrSite {
+                        app_exe,
+                        is_distraction,
+                        ..
+                    } if app_exe.eq_ignore_ascii_case("ChillWithYou.exe") => Some(*is_distraction),
+                    _ => None,
+                })
+                .expect("ChillWithYou quick chip must be present")
+        };
+
+        // 1. Initial render: ChillWithYou chip is distracting; fg-writing has 1 member, no bridge.
+        render_panel_shot(&factories, &fonts, &mut view, &snap, 1040.0, 680.0, 96.0, "fg-cache-1.png");
+        let (k1, v1) = read_cache();
+        assert_eq!(k1.selected_group_id.as_deref(), Some("fg-writing"));
+        assert_eq!(v1.member_roles.len(), 1);
+        assert_eq!(v1.preview, (1_200, 1_200, 2, 2));
+        assert!(
+            chill_chip_distraction(&v1.quick_chips),
+            "initial render must probe ChillWithYou as distracting"
+        );
+
+        // 2. Modifying rules (recategorizing ChillWithYou to regular/neutral) immediately invalidates cache.
+        quick_assign_app_category(
+            &mut snap.rules,
+            "ChillWithYou.exe",
+            None,
+            Category::Uncategorized,
+            Some("uncategorized"),
+        );
+        snap.day.apps[1].is_distraction = false;
+        snap.day.apps[1].category_id = Some("uncategorized".into());
+        render_panel_shot(&factories, &fonts, &mut view, &snap, 1040.0, 680.0, 96.0, "fg-cache-2.png");
+        let (k2, v2) = read_cache();
+        assert_ne!(
+            k2.fingerprint, k1.fingerprint,
+            "adding/changing a MatchRule must change cache fingerprint"
+        );
+        assert!(
+            !chill_chip_distraction(&v2.quick_chips),
+            "cache must immediately reflect ChillWithYou becoming non-distracting"
+        );
+
+        // 3. Modifying draft selector input immediately invalidates cache and updates live preview.
+        view.ui.focus_group_selector_open = true;
+        view.ui.focus_group_selector_input = "ChillWithYou.exe".into();
+        render_panel_shot(&factories, &fonts, &mut view, &snap, 1040.0, 680.0, 96.0, "fg-cache-3.png");
+        let (k3, v3) = read_cache();
+        assert_eq!(k3.draft_input, "ChillWithYou.exe");
+        assert_eq!(
+            v3.preview,
+            (1_200, 2_580, 2, 0),
+            "drafting ChillWithYou into fg-writing must immediately recompute preview to 43m / 0 switches"
+        );
+
+        // 4. Switching selected Focus Group immediately invalidates cache (members & preview update).
+        view.ui.focus_group_selector_open = false;
+        view.ui.focus_group_selector_input.clear();
+        view.ui.selected_focus_group_id = Some("fg-coding".into());
+        render_panel_shot(&factories, &fonts, &mut view, &snap, 1040.0, 680.0, 96.0, "fg-cache-4.png");
+        let (k4, v4) = read_cache();
+        assert_eq!(k4.selected_group_id.as_deref(), Some("fg-coding"));
+        assert_eq!(
+            v4.member_roles,
+            vec![Some(FocusRole::Deep), Some(FocusRole::Deep)],
+            "switching to fg-coding must recompute cached member_roles (both Deep)"
+        );
+        assert_eq!(v4.preview, (1_200, 1_200, 2, 2));
+
+        // 5. Modifying a category's `focus_role` immediately invalidates cache & updates member_roles.
+        let eng_cat = snap
+            .rules
+            .categories
+            .iter_mut()
+            .find(|c| c.id == "engineering")
+            .expect("engineering builtin category");
+        eng_cat.focus_role = FocusRole::Neutral;
+        render_panel_shot(&factories, &fonts, &mut view, &snap, 1040.0, 680.0, 96.0, "fg-cache-5.png");
+        let (k5, v5) = read_cache();
+        assert_ne!(
+            k5.fingerprint, k4.fingerprint,
+            "mutating a CategoryDef focus_role must invalidate cache fingerprint"
+        );
+        assert_eq!(
+            v5.member_roles,
+            vec![Some(FocusRole::Neutral), Some(FocusRole::Neutral)],
+            "cache must immediately reflect category focus_role flip from Deep to Neutral"
+        );
+    }
 }
