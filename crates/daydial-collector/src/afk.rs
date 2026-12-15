@@ -97,10 +97,6 @@ impl AfkMachine {
         self.state
     }
 
-    pub fn config(&self) -> &CollectorConfig {
-        &self.cfg
-    }
-
     pub fn update_config(&mut self, cfg: CollectorConfig) {
         self.cfg = cfg;
     }

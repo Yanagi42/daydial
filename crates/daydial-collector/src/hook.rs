@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -627,7 +627,6 @@ unsafe extern "system" fn pump_wnd_proc(
 pub struct HookPumpHandle {
     pump_hwnd: isize,
     thread_id: u32,
-    overflow: Arc<OverflowTracker>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -642,12 +641,20 @@ impl HookPumpHandle {
         overflow: Arc<OverflowTracker>,
     ) -> Result<Self, String> {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(isize, u32), String>>(1);
-        let overflow_bg = Arc::clone(&overflow);
+        let startup_cancelled = Arc::new(AtomicBool::new(false));
+        let startup_tid = Arc::new(AtomicU32::new(0));
+        let startup_hwnd = Arc::new(AtomicIsize::new(0));
+
+        let cancel_bg = Arc::clone(&startup_cancelled);
+        let tid_bg = Arc::clone(&startup_tid);
+        let hwnd_bg = Arc::clone(&startup_hwnd);
 
         let join = thread::Builder::new()
             .name("daydial-hook-pump".into())
             .stack_size(64 * 1024)
-            .spawn(move || run_pump_thread(tx, epoch, overflow_bg, ready_tx))
+            .spawn(move || {
+                run_pump_thread(tx, epoch, overflow, ready_tx, cancel_bg, tid_bg, hwnd_bg)
+            })
             .map_err(|e| format!("failed to spawn daydial-hook-pump: {e}"))?;
 
         let (pump_hwnd, thread_id) = match ready_rx.recv_timeout(Duration::from_secs(5)) {
@@ -657,6 +664,36 @@ impl HookPumpHandle {
                 return Err(err);
             }
             Err(_) => {
+                startup_cancelled.store(true, Ordering::Release);
+                let late_ids = ready_rx.try_recv().ok().and_then(Result::ok);
+                let hwnd_raw = late_ids
+                    .map(|(h, _)| h)
+                    .filter(|&h| h != 0)
+                    .unwrap_or_else(|| startup_hwnd.load(Ordering::Acquire));
+                let tid = late_ids
+                    .map(|(_, t)| t)
+                    .filter(|&t| t != 0)
+                    .unwrap_or_else(|| startup_tid.load(Ordering::Acquire));
+                unsafe {
+                    let posted_close = hwnd_raw != 0
+                        && PostMessageW(
+                            HWND(hwnd_raw as *mut c_void),
+                            WM_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                        .is_ok();
+                    if !posted_close && tid != 0 {
+                        let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while !join.is_finished() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if join.is_finished() {
+                    let _ = join.join();
+                }
                 return Err("timed out waiting for daydial-hook-pump startup".into());
             }
         };
@@ -664,13 +701,8 @@ impl HookPumpHandle {
         Ok(Self {
             pump_hwnd,
             thread_id,
-            overflow,
             join: Some(join),
         })
-    }
-
-    pub fn overflow_tracker(&self) -> Arc<OverflowTracker> {
-        Arc::clone(&self.overflow)
     }
 
     pub fn stop(mut self) {
@@ -709,8 +741,15 @@ fn run_pump_thread(
     epoch: Instant,
     overflow: Arc<OverflowTracker>,
     ready_tx: SyncSender<Result<(isize, u32), String>>,
+    startup_cancelled: Arc<AtomicBool>,
+    startup_tid: Arc<AtomicU32>,
+    startup_hwnd: Arc<AtomicIsize>,
 ) {
     let tid = unsafe { GetCurrentThreadId() };
+    startup_tid.store(tid, Ordering::Release);
+    if startup_cancelled.load(Ordering::Acquire) {
+        return;
+    }
 
     let hwnd = match create_hidden_pump_window() {
         Ok(h) => h,
@@ -719,6 +758,13 @@ fn run_pump_thread(
             return;
         }
     };
+    startup_hwnd.store(hwnd.0 as isize, Ordering::Release);
+    if startup_cancelled.load(Ordering::Acquire) {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    }
 
     PUMP_TLS.with(|cell| {
         *cell.borrow_mut() = Some(PumpTls {
@@ -785,12 +831,18 @@ fn run_pump_thread(
 
     let _ = ready_tx.send(Ok((hwnd.0 as isize, tid)));
 
-    let mut msg: MSG = unsafe { zeroed() };
-    // `GetMessageW` returns > 0 for normal messages, 0 for WM_QUIT, and -1 on error.
-    while unsafe { GetMessageW(&mut msg, None, 0, 0).0 > 0 } {
+    if startup_cancelled.load(Ordering::Acquire) {
         unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            let _ = DestroyWindow(hwnd);
+        }
+    } else {
+        let mut msg: MSG = unsafe { zeroed() };
+        // `GetMessageW` returns > 0 for normal messages, 0 for WM_QUIT, and -1 on error.
+        while unsafe { GetMessageW(&mut msg, None, 0, 0).0 > 0 } {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 

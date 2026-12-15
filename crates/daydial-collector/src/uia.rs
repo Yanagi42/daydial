@@ -193,8 +193,8 @@ pub struct UiaDomainCache {
     cap: usize,
     ttl: Duration,
     negative_ttl: Duration,
-    map: HashMap<(RawHwnd, u64), (Option<String>, Instant)>,
-    order: VecDeque<(RawHwnd, u64)>,
+    map: HashMap<(RawHwnd, u64), (Option<String>, Instant, u64)>,
+    next_seq: u64,
 }
 
 impl Default for UiaDomainCache {
@@ -214,18 +214,23 @@ impl UiaDomainCache {
             ttl,
             negative_ttl,
             map: HashMap::new(),
-            order: VecDeque::new(),
+            next_seq: 0,
+        }
+    }
+
+    #[inline]
+    fn effective_ttl(&self, val: &Option<String>) -> Duration {
+        if val.is_some() {
+            self.ttl
+        } else {
+            self.negative_ttl
         }
     }
 
     pub fn get(&mut self, hwnd: RawHwnd, title_hash: u64, now: Instant) -> Option<Option<String>> {
         let key = (hwnd, title_hash);
-        if let Some((val, inserted_at)) = self.map.get(&key) {
-            let effective_ttl = if val.is_some() {
-                self.ttl
-            } else {
-                self.negative_ttl
-            };
+        if let Some((val, inserted_at, _)) = self.map.get(&key) {
+            let effective_ttl = self.effective_ttl(val);
             if now.duration_since(*inserted_at) <= effective_ttl {
                 return Some(val.clone());
             }
@@ -236,19 +241,32 @@ impl UiaDomainCache {
 
     pub fn insert(&mut self, hwnd: RawHwnd, title_hash: u64, domain: Option<String>, now: Instant) {
         let key = (hwnd, title_hash);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         if self.map.contains_key(&key) {
-            self.map.insert(key, (domain, now));
+            self.map.insert(key, (domain, now, seq));
             return;
         }
-        while self.map.len() >= self.cap {
-            if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
-            } else {
-                break;
+        if self.map.len() >= self.cap {
+            let ttl = self.ttl;
+            let negative_ttl = self.negative_ttl;
+            self.map.retain(|_, (val, inserted_at, _)| {
+                let effective = if val.is_some() { ttl } else { negative_ttl };
+                now.duration_since(*inserted_at) <= effective
+            });
+            while self.map.len() >= self.cap {
+                let Some(oldest_key) = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, (_, _, s))| *s)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                self.map.remove(&oldest_key);
             }
         }
-        self.order.push_back(key);
-        self.map.insert(key, (domain, now));
+        self.map.insert(key, (domain, now, seq));
     }
 
     pub fn len(&self) -> usize {
@@ -676,6 +694,32 @@ mod tests {
         assert_eq!(cache.get(1, 100, t0 + Duration::from_secs(32)), None);
         // Positive TTL expiry
         assert_eq!(cache.get(3, 300, t0 + Duration::from_secs(95)), None);
+    }
+
+    #[test]
+    fn domain_cache_reinsert_after_expiry_never_evicts_fresh_entry() {
+        let t0 = Instant::now();
+        let mut cache = UiaDomainCache::new(2, Duration::from_secs(60));
+        cache.insert(1, 100, None, t0);
+        cache.insert(2, 200, Some("docs.rs".into()), t0 + Duration::from_secs(1));
+
+        // Key (1, 100) expires after 8s negative TTL and is removed via `get()`
+        assert_eq!(cache.get(1, 100, t0 + Duration::from_secs(9)), None);
+        // Re-inserting (1, 100) makes it fresher than (2, 200)
+        cache.insert(1, 100, Some("github.com".into()), t0 + Duration::from_secs(10));
+        // Inserting a third key at capacity must evict oldest (2, 200), NOT fresh (1, 100)
+        cache.insert(3, 300, Some("rust-lang.org".into()), t0 + Duration::from_secs(12));
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.get(1, 100, t0 + Duration::from_secs(15)),
+            Some(Some("github.com".into()))
+        );
+        assert_eq!(cache.get(2, 200, t0 + Duration::from_secs(15)), None);
+        assert_eq!(
+            cache.get(3, 300, t0 + Duration::from_secs(15)),
+            Some(Some("rust-lang.org".into()))
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! Pure Rust, zero-regex, Unicode-safe, `< 1 µs` per title.
 
 use daydial_core::model::Category;
+use daydial_core::rules::is_browser_exe_ci;
 
 use crate::traits::{ActivityKey, ParsedContext};
 
@@ -19,23 +20,10 @@ pub fn fnv1a_64(input: &str) -> u64 {
 }
 
 /// Returns `true` when `exe_lower` is a supported web browser executable basename.
+/// Delegates to `daydial_core::rules::is_browser_exe_ci` as the single source of truth.
+#[inline]
 pub fn is_browser_exe(exe_lower: &str) -> bool {
-    matches!(
-        exe_lower,
-        "chrome.exe"
-            | "msedge.exe"
-            | "firefox.exe"
-            | "brave.exe"
-            | "arc.exe"
-            | "vivaldi.exe"
-            | "opera.exe"
-            | "zen.exe"
-            | "waterfox.exe"
-            | "floorp.exe"
-            | "librewolf.exe"
-            | "thorium.exe"
-            | "chromium.exe"
-    )
+    is_browser_exe_ci(exe_lower)
 }
 
 /// Returns `true` when `exe_lower` belongs to the Chromium UIA address-bar family.
@@ -601,6 +589,142 @@ fn strip_obsidian_suffix(title: &str) -> &str {
 // Family 2: Browsers & Website Recognition
 // ============================================================================
 
+#[derive(Clone, Copy)]
+enum PagePred {
+    /// Strips the first matching ASCII case-insensitive suffix and updates `ctx.document`.
+    StripSuffix(&'static [&'static str]),
+    EndsWith(&'static [&'static str]),
+    StartsWith(&'static [&'static str]),
+    Exact(&'static [&'static str]),
+    ExactCi(&'static [&'static str]),
+    Contains(&'static [&'static str]),
+    ContainsCi(&'static [&'static str]),
+    ContainsCiWord(&'static [&'static str]),
+}
+
+type SiteRule = (&'static [PagePred], &'static str, Category, bool);
+
+fn apply_site_rules(page: &str, ctx: &mut ParsedContext, rules: &[SiteRule]) -> bool {
+    for &(preds, site, category, is_media) in rules {
+        for &pred in preds {
+            if let PagePred::StripSuffix(sufs) = pred {
+                if let Some(rest) = strip_any_suffix_opt(page, sufs) {
+                    ctx.site = Some(site.into());
+                    ctx.document = Some(rest.to_string());
+                    ctx.category_hint = Some(category);
+                    if is_media {
+                        ctx.is_media_or_meeting = true;
+                    }
+                    return true;
+                }
+                continue;
+            }
+            let matched = match pred {
+                PagePred::StripSuffix(_) => unreachable!(),
+                PagePred::EndsWith(sufs) => sufs.iter().any(|s| page.ends_with(s)),
+                PagePred::StartsWith(prefs) => prefs.iter().any(|p| page.starts_with(p)),
+                PagePred::Exact(vals) => vals.contains(&page),
+                PagePred::ExactCi(vals) => vals.iter().any(|v| page.eq_ignore_ascii_case(v)),
+                PagePred::Contains(subs) => subs.iter().any(|s| page.contains(s)),
+                PagePred::ContainsCi(subs) => subs.iter().any(|s| contains_ascii_ci(page, s)),
+                PagePred::ContainsCiWord(words) => {
+                    words.iter().any(|w| contains_ascii_ci_word(page, w))
+                }
+            };
+            if matched {
+                ctx.site = Some(site.into());
+                ctx.category_hint = Some(category);
+                if is_media {
+                    ctx.is_media_or_meeting = true;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+use Category as C;
+use PagePred as P;
+
+/// Ordered browser site rules evaluated after Bilibili and before the `- Rust` heuristic.
+const PRE_RUST_SITE_RULES: &[SiteRule] = &[
+    // Video / Streaming (sets `is_media_or_meeting = true` for Signal C)
+    (&[P::StripSuffix(&[" - YouTube", " — YouTube"]), P::ExactCi(&["YouTube"])], "youtube.com", C::MediaMeeting, true),
+    (&[P::StripSuffix(&[" - Twitch", " on Twitch"])], "twitch.tv", C::MediaMeeting, true),
+    (&[P::StripSuffix(&[" - Netflix", " | Netflix"])], "netflix.com", C::MediaMeeting, true),
+    (&[P::Contains(&["Coursera"])], "coursera.org", C::MediaMeeting, true),
+    (&[P::Contains(&["Udemy"])], "udemy.com", C::MediaMeeting, true),
+    // Web Meetings
+    (&[P::Contains(&["Google Meet"]), P::StartsWith(&["Meet - "])], "meet.google.com", C::MediaMeeting, true),
+    (&[P::Contains(&["腾讯会议"])], "meeting.tencent.com", C::MediaMeeting, true),
+    (&[P::Contains(&["飞书会议"])], "vc.feishu.cn", C::MediaMeeting, true),
+    // Developer Docs & Q&A
+    (&[P::StripSuffix(&[" - Stack Overflow"])], "stackoverflow.com", C::Engineering, false),
+    (&[P::StripSuffix(&[" - MDN Web Docs", " | MDN", " - MDN"])], "developer.mozilla.org", C::ResearchWeb, false),
+    (&[P::StripSuffix(&[" - docs.rs", " | docs.rs"])], "docs.rs", C::ResearchWeb, false),
+];
+
+/// Ordered browser site rules evaluated after `- Rust` and before Figma.
+const AI_AND_CRATES_SITE_RULES: &[SiteRule] = &[
+    (&[P::Contains(&["crates.io"])], "crates.io", C::ResearchWeb, false),
+    (&[P::ExactCi(&["ChatGPT"]), P::EndsWith(&[" - ChatGPT", " | ChatGPT"])], "chatgpt.com", C::ResearchWeb, false),
+    (&[P::ExactCi(&["Claude"]), P::EndsWith(&[" - Claude", " | Claude"])], "claude.ai", C::ResearchWeb, false),
+    (&[P::ExactCi(&["Gemini"]), P::Contains(&["Google Gemini"]), P::EndsWith(&[" - Gemini"])], "gemini.google.com", C::ResearchWeb, false),
+    (&[P::Contains(&["DeepSeek"])], "chat.deepseek.com", C::ResearchWeb, false),
+    (&[P::Contains(&["Perplexity"])], "perplexity.ai", C::ResearchWeb, false),
+];
+
+/// Ordered browser site rules evaluated after Figma and before standalone GitHub nav pages.
+const POST_FIGMA_SITE_RULES: &[SiteRule] = &[
+    // Design / PM / Online Docs
+    (&[P::StripSuffix(&[" - Linear", " — Linear"])], "linear.app", C::DesignWriting, false),
+    (&[P::StripSuffix(&[" - Jira", " - Confluence"])], "atlassian.net", C::DesignWriting, false),
+    (&[P::StripSuffix(&[" - 飞书云文档", " - 飞书文档", " - Feishu Docs", " - Lark Docs", " - 飞书"])], "feishu.cn", C::DesignWriting, false),
+    (&[P::StripSuffix(&[" | Notion", " - Notion"])], "notion.so", C::DesignWriting, false),
+    (&[P::StripSuffix(&[" - Google Docs", " - Google Sheets", " - Google Slides", " - Google 文档", " - Google 表格", " - Google 幻灯片"])], "docs.google.com", C::DesignWriting, false),
+    (&[P::StripSuffix(&[" · 语雀", " - 语雀"])], "yuque.com", C::DesignWriting, false),
+    // Knowledge, Forums & Social
+    (&[P::StripSuffix(&[" - 知乎", " - 知乎专栏"])], "zhihu.com", C::ResearchWeb, false),
+    (&[P::StripSuffix(&[" - 掘金", " - 稀土掘金"])], "juejin.cn", C::ResearchWeb, false),
+    (&[P::EndsWith(&["_CSDN博客", " - CSDN"]), P::Contains(&["-CSDN博客"])], "csdn.net", C::ResearchWeb, false),
+    (&[P::StripSuffix(&[" - V2EX"])], "v2ex.com", C::ResearchWeb, false),
+    (&[P::Contains(&["小红书"])], "xiaohongshu.com", C::ResearchWeb, false),
+    (&[P::Contains(&["微博"])], "weibo.com", C::ResearchWeb, false),
+    (&[P::StripSuffix(&[" / X", " / Twitter"]), P::Contains(&[" on X:"])], "x.com", C::ResearchWeb, false),
+    (&[P::Contains(&[" : r/"]), P::EndsWith(&[" - Reddit", " : Reddit"])], "reddit.com", C::ResearchWeb, false),
+    (&[P::StripSuffix(&[" - LINUX DO", " · LINUX DO", " | LINUX DO"]), P::ExactCi(&["LINUX DO"]), P::Contains(&["LINUX DO"])], "linux.do", C::ResearchWeb, false),
+    (&[P::StripSuffix(&[" | Hacker News", " - Hacker News"])], "news.ycombinator.com", C::ResearchWeb, false),
+    // High-frequency Chinese & Global daily sites (zero-plugin fallback when UIA OFF)
+    (&[P::EndsWith(&[" - 抖音"]), P::Contains(&["抖音-记录美好生活"])], "douyin.com", C::MediaMeeting, true),
+    (&[P::StripSuffix(&[" (豆瓣)", " - 豆瓣"])], "douban.com", C::ResearchWeb, false),
+    (&[P::Exact(&["豆包"]), P::EndsWith(&[" - 豆包"]), P::ContainsCi(&["doubao.com"])], "doubao.com", C::ResearchWeb, false),
+    (&[P::ContainsCi(&["kimi.ai", "kimi.moonshot.cn"]), P::EndsWith(&[" - Kimi"]), P::ExactCi(&["Kimi"])], "kimi.moonshot.cn", C::ResearchWeb, false),
+    (&[P::Contains(&["中国知网"]), P::ContainsCiWord(&["cnki"])], "cnki.net", C::ResearchWeb, false),
+    (&[P::ContainsCi(&["google scholar", "scholar.google."]), P::Contains(&["谷歌学术"])], "scholar.google.com", C::ResearchWeb, false),
+    (&[P::ContainsCi(&["overleaf"])], "overleaf.com", C::DesignWriting, false),
+    (&[P::ContainsCi(&["dribbble"])], "dribbble.com", C::DesignWriting, false),
+    (&[P::ContainsCi(&["localhost:"])], "localhost", C::Engineering, false),
+    (&[P::Contains(&["127.0.0.1:"])], "127.0.0.1", C::Engineering, false),
+    (&[P::Contains(&["通义千问"]), P::EndsWith(&[" - 通义"])], "tongyi.aliyun.com", C::ResearchWeb, false),
+    (&[P::EndsWith(&["_百度搜索", " - 百度"])], "baidu.com", C::ResearchWeb, false),
+    (&[P::StripSuffix(&[" - Google 搜索", " - Google Search"])], "google.com", C::ResearchWeb, false),
+    (&[P::Contains(&[" - Gmail"])], "mail.google.com", C::CommsChat, false),
+    (&[P::Contains(&["Google Calendar", "Google 日历"])], "calendar.google.com", C::DesignWriting, false),
+    (&[P::EndsWith(&[" - Google Drive", " - Google 云端硬盘"])], "drive.google.com", C::DesignWriting, false),
+    (&[P::Contains(&["Google AI Studio"])], "aistudio.google.com", C::ResearchWeb, false),
+    (&[P::StripSuffix(&[" - Wikipedia", " - 维基百科，自由的百科全书", " - 维基百科"])], "wikipedia.org", C::ResearchWeb, false),
+    (&[P::EndsWith(&[" | Discord", " - Discord"]), P::Exact(&["Discord"])], "discord.com", C::CommsChat, false),
+    (&[P::EndsWith(&[" – Telegram", " - Telegram"]), P::Exact(&["Telegram Web"])], "web.telegram.org", C::CommsChat, false),
+    (&[P::Contains(&["Hugging Face"])], "huggingface.co", C::ResearchWeb, false),
+    (&[P::ContainsCi(&["arxiv:", "arxiv.org"]), P::EndsWith(&[" - arXiv", " | arXiv"]), P::ExactCi(&["arXiv"])], "arxiv.org", C::ResearchWeb, false),
+    (&[P::StripSuffix(&[" - npm", " | npm"])], "npmjs.com", C::Engineering, false),
+    (&[P::EndsWith(&[" · PyPI", " - PyPI"])], "pypi.org", C::Engineering, false),
+    (&[P::EndsWith(&[" – Vercel", " - Vercel"])], "vercel.com", C::Engineering, false),
+    (&[P::EndsWith(&[" | Microsoft Learn", " - Microsoft Learn"])], "learn.microsoft.com", C::ResearchWeb, false),
+    (&[P::EndsWith(&[" | Apple Developer Documentation"])], "developer.apple.com", C::ResearchWeb, false),
+];
+
 fn parse_browser(title: &str, ctx: &mut ParsedContext) {
     let page = strip_browser_chrome(title);
     if !page.is_empty() {
@@ -625,14 +749,14 @@ fn parse_browser(title: &str, ctx: &mut ParsedContext) {
         ctx.document = Some(rest.to_string());
         ctx.category_hint = Some(Category::Engineering);
         if let Some(seg) = rest.rsplit(" · ").next() {
-            if let Some(repo) = extract_owner_repo_token(seg) {
+            if let Some(repo) = extract_github_repo_name(seg) {
                 ctx.project = Some(repo);
             }
         }
         return;
     }
 
-    // 3. Video / Streaming (sets is_media_or_meeting = true for Signal C!)
+    // 3. Bilibili (conjunctive fallback requires both CJK & ASCII markers)
     if let Some(rest) = strip_any_suffix_opt(
         page,
         &[
@@ -655,81 +779,13 @@ fn parse_browser(title: &str, ctx: &mut ParsedContext) {
         ctx.is_media_or_meeting = true;
         return;
     }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - YouTube", " — YouTube"]) {
-        ctx.site = Some("youtube.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::MediaMeeting);
-        ctx.is_media_or_meeting = true;
-        return;
-    }
-    if page.eq_ignore_ascii_case("YouTube") {
-        ctx.site = Some("youtube.com".into());
-        ctx.category_hint = Some(Category::MediaMeeting);
-        ctx.is_media_or_meeting = true;
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - Twitch", " on Twitch"]) {
-        ctx.site = Some("twitch.tv".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::MediaMeeting);
-        ctx.is_media_or_meeting = true;
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - Netflix", " | Netflix"]) {
-        ctx.site = Some("netflix.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::MediaMeeting);
-        ctx.is_media_or_meeting = true;
-        return;
-    }
-    if page.contains("Coursera") || page.contains("Udemy") {
-        ctx.site = Some(if page.contains("Coursera") {
-            "coursera.org".into()
-        } else {
-            "udemy.com".into()
-        });
-        ctx.category_hint = Some(Category::MediaMeeting);
-        ctx.is_media_or_meeting = true;
+
+    // 4. Streaming, Meetings & Core Dev Docs
+    if apply_site_rules(page, ctx, PRE_RUST_SITE_RULES) {
         return;
     }
 
-    // 4. Web Meetings
-    if page.contains("Google Meet") || page.starts_with("Meet - ") {
-        ctx.site = Some("meet.google.com".into());
-        ctx.category_hint = Some(Category::MediaMeeting);
-        ctx.is_media_or_meeting = true;
-        return;
-    }
-    if page.contains("腾讯会议") || page.contains("飞书会议") {
-        ctx.site = Some(if page.contains("腾讯会议") {
-            "meeting.tencent.com".into()
-        } else {
-            "vc.feishu.cn".into()
-        });
-        ctx.category_hint = Some(Category::MediaMeeting);
-        ctx.is_media_or_meeting = true;
-        return;
-    }
-
-    // 5. Developer Docs & Q&A
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - Stack Overflow"]) {
-        ctx.site = Some("stackoverflow.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::Engineering);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - MDN Web Docs", " | MDN", " - MDN"]) {
-        ctx.site = Some("developer.mozilla.org".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - docs.rs", " | docs.rs"]) {
-        ctx.site = Some("docs.rs".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
+    // 5. Rustdoc `... - Rust` heuristic
     if page.ends_with(" - Rust")
         && (page.contains("::")
             || page.contains(" in ")
@@ -743,49 +799,13 @@ fn parse_browser(title: &str, ctx: &mut ParsedContext) {
         ctx.category_hint = Some(Category::ResearchWeb);
         return;
     }
-    if page.contains("crates.io") {
-        ctx.site = Some("crates.io".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
+
+    // 6. crates.io & AI Assistants
+    if apply_site_rules(page, ctx, AI_AND_CRATES_SITE_RULES) {
         return;
     }
 
-    // 6. AI Assistants
-    if page.eq_ignore_ascii_case("ChatGPT")
-        || page.ends_with(" - ChatGPT")
-        || page.ends_with(" | ChatGPT")
-    {
-        ctx.site = Some("chatgpt.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.eq_ignore_ascii_case("Claude")
-        || page.ends_with(" - Claude")
-        || page.ends_with(" | Claude")
-    {
-        ctx.site = Some("claude.ai".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.eq_ignore_ascii_case("Gemini")
-        || page.contains("Google Gemini")
-        || page.ends_with(" - Gemini")
-    {
-        ctx.site = Some("gemini.google.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.contains("DeepSeek") {
-        ctx.site = Some("chat.deepseek.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.contains("Perplexity") {
-        ctx.site = Some("perplexity.ai".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-
-    // 7. Design / PM / Online Docs
+    // 7. Figma (extracts project name)
     if let Some(rest) = strip_any_suffix_opt(page, &[" – Figma", " — Figma", " - Figma"]) {
         ctx.site = Some("figma.com".into());
         ctx.document = Some(rest.to_string());
@@ -793,287 +813,9 @@ fn parse_browser(title: &str, ctx: &mut ParsedContext) {
         ctx.category_hint = Some(Category::DesignWriting);
         return;
     }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - Linear", " — Linear"]) {
-        ctx.site = Some("linear.app".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::DesignWriting);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - Jira", " - Confluence"]) {
-        ctx.site = Some("atlassian.net".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::DesignWriting);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(
-        page,
-        &[
-            " - 飞书云文档",
-            " - 飞书文档",
-            " - Feishu Docs",
-            " - Lark Docs",
-            " - 飞书",
-        ],
-    ) {
-        ctx.site = Some("feishu.cn".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::DesignWriting);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" | Notion", " - Notion"]) {
-        ctx.site = Some("notion.so".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::DesignWriting);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(
-        page,
-        &[
-            " - Google Docs",
-            " - Google Sheets",
-            " - Google Slides",
-            " - Google 文档",
-            " - Google 表格",
-            " - Google 幻灯片",
-        ],
-    ) {
-        ctx.site = Some("docs.google.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::DesignWriting);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" · 语雀", " - 语雀"]) {
-        ctx.site = Some("yuque.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::DesignWriting);
-        return;
-    }
 
-    // 8. Knowledge, Forums & Social
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - 知乎", " - 知乎专栏"]) {
-        ctx.site = Some("zhihu.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - 掘金", " - 稀土掘金"]) {
-        ctx.site = Some("juejin.cn".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.ends_with("_CSDN博客") || page.ends_with(" - CSDN") || page.contains("-CSDN博客") {
-        ctx.site = Some("csdn.net".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - V2EX"]) {
-        ctx.site = Some("v2ex.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.ends_with(" - 小红书") || page.contains("小红书") {
-        ctx.site = Some("xiaohongshu.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.ends_with(" - 微博") || page.contains("微博") {
-        ctx.site = Some("weibo.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" / X", " / Twitter"]) {
-        ctx.site = Some("x.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.contains(" on X:") {
-        ctx.site = Some("x.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.contains(" : r/") || page.ends_with(" - Reddit") || page.ends_with(" : Reddit") {
-        ctx.site = Some("reddit.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - LINUX DO", " · LINUX DO", " | LINUX DO"]) {
-        ctx.site = Some("linux.do".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.eq_ignore_ascii_case("LINUX DO")
-        || page.starts_with("LINUX DO - ")
-        || page.contains("LINUX DO")
-    {
-        ctx.site = Some("linux.do".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" | Hacker News", " - Hacker News"]) {
-        ctx.site = Some("news.ycombinator.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-
-    // 8b. Additional high-frequency Chinese & Global daily sites (zero-plugin fallback when UIA OFF)
-    if page.ends_with(" - 抖音") || page.contains("抖音-记录美好生活") {
-        ctx.site = Some("douyin.com".into());
-        ctx.category_hint = Some(Category::MediaMeeting);
-        ctx.is_media_or_meeting = true;
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" (豆瓣)", " - 豆瓣"]) {
-        ctx.site = Some("douban.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.ends_with(" - 豆包") || page == "豆包" || contains_ascii_ci(page, "doubao.com") {
-        ctx.site = Some("doubao.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if contains_ascii_ci(page, "kimi.ai")
-        || contains_ascii_ci(page, "kimi.moonshot.cn")
-        || page.ends_with(" - Kimi")
-        || page.eq_ignore_ascii_case("Kimi")
-    {
-        ctx.site = Some("kimi.moonshot.cn".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.contains("中国知网") || contains_ascii_ci_word(page, "cnki") {
-        ctx.site = Some("cnki.net".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if contains_ascii_ci(page, "google scholar")
-        || contains_ascii_ci(page, "scholar.google.")
-        || page.contains("谷歌学术")
-    {
-        ctx.site = Some("scholar.google.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if contains_ascii_ci(page, "overleaf") {
-        ctx.site = Some("overleaf.com".into());
-        ctx.category_hint = Some(Category::DesignWriting);
-        return;
-    }
-    if contains_ascii_ci(page, "dribbble") {
-        ctx.site = Some("dribbble.com".into());
-        ctx.category_hint = Some(Category::DesignWriting);
-        return;
-    }
-    if contains_ascii_ci(page, "localhost:") {
-        ctx.site = Some("localhost".into());
-        ctx.category_hint = Some(Category::Engineering);
-        return;
-    }
-    if page.contains("127.0.0.1:") {
-        ctx.site = Some("127.0.0.1".into());
-        ctx.category_hint = Some(Category::Engineering);
-        return;
-    }
-    if page.contains("通义千问") || page.ends_with(" - 通义") {
-        ctx.site = Some("tongyi.aliyun.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.ends_with("_百度搜索") || page.ends_with(" - 百度") {
-        ctx.site = Some("baidu.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - Google 搜索", " - Google Search"]) {
-        ctx.site = Some("google.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.ends_with(" - Gmail") || page.contains(" - Gmail") {
-        ctx.site = Some("mail.google.com".into());
-        ctx.category_hint = Some(Category::CommsChat);
-        return;
-    }
-    if page.contains("Google Calendar") || page.contains("Google 日历") {
-        ctx.site = Some("calendar.google.com".into());
-        ctx.category_hint = Some(Category::DesignWriting);
-        return;
-    }
-    if page.ends_with(" - Google Drive") || page.ends_with(" - Google 云端硬盘") {
-        ctx.site = Some("drive.google.com".into());
-        ctx.category_hint = Some(Category::DesignWriting);
-        return;
-    }
-    if page.contains("Google AI Studio") {
-        ctx.site = Some("aistudio.google.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(
-        page,
-        &[" - Wikipedia", " - 维基百科，自由的百科全书", " - 维基百科"],
-    ) {
-        ctx.site = Some("wikipedia.org".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.ends_with(" | Discord") || page.ends_with(" - Discord") || page == "Discord" {
-        ctx.site = Some("discord.com".into());
-        ctx.category_hint = Some(Category::CommsChat);
-        return;
-    }
-    if page.ends_with(" – Telegram") || page.ends_with(" - Telegram") || page == "Telegram Web" {
-        ctx.site = Some("web.telegram.org".into());
-        ctx.category_hint = Some(Category::CommsChat);
-        return;
-    }
-    if page.ends_with(" - Hugging Face") || page.contains("Hugging Face") {
-        ctx.site = Some("huggingface.co".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if contains_ascii_ci(page, "arxiv:")
-        || contains_ascii_ci(page, "arxiv.org")
-        || page.ends_with(" - arXiv")
-        || page.ends_with(" | arXiv")
-        || page.eq_ignore_ascii_case("arXiv")
-    {
-        ctx.site = Some("arxiv.org".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if let Some(rest) = strip_any_suffix_opt(page, &[" - npm", " | npm"]) {
-        ctx.site = Some("npmjs.com".into());
-        ctx.document = Some(rest.to_string());
-        ctx.category_hint = Some(Category::Engineering);
-        return;
-    }
-    if page.ends_with(" · PyPI") || page.ends_with(" - PyPI") {
-        ctx.site = Some("pypi.org".into());
-        ctx.category_hint = Some(Category::Engineering);
-        return;
-    }
-    if page.ends_with(" – Vercel") || page.ends_with(" - Vercel") {
-        ctx.site = Some("vercel.com".into());
-        ctx.category_hint = Some(Category::Engineering);
-        return;
-    }
-    if page.ends_with(" | Microsoft Learn") || page.ends_with(" - Microsoft Learn") {
-        ctx.site = Some("learn.microsoft.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
-        return;
-    }
-    if page.ends_with(" | Apple Developer Documentation") {
-        ctx.site = Some("developer.apple.com".into());
-        ctx.category_hint = Some(Category::ResearchWeb);
+    // 8. Design / Docs / Knowledge / Forums / Social / Daily Sites
+    if apply_site_rules(page, ctx, POST_FIGMA_SITE_RULES) {
         return;
     }
 
@@ -1284,10 +1026,6 @@ fn extract_github_repo_name(s: &str) -> Option<String> {
     None
 }
 
-fn extract_owner_repo_token(s: &str) -> Option<String> {
-    extract_github_repo_name(s)
-}
-
 fn clean_figma_project_name(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -1479,35 +1217,6 @@ fn parse_terminal(exe: &str, title: &str, ctx: &mut ParsedContext) -> bool {
                 ctx.document = Some(task.to_string());
                 return true;
             }
-        }
-    }
-
-    // Extract CLI tool hint if present at start of terminal title
-    if let Some(first_word) = core.split_whitespace().next() {
-        let lw = first_word.to_ascii_lowercase();
-        if matches!(
-            lw.as_str(),
-            "cargo"
-                | "rustc"
-                | "git"
-                | "nvim"
-                | "vim"
-                | "claude"
-                | "codex"
-                | "agy"
-                | "python"
-                | "pytest"
-                | "uv"
-                | "node"
-                | "npm"
-                | "pnpm"
-                | "yarn"
-                | "docker"
-                | "ssh"
-                | "kubectl"
-                | "go"
-        ) {
-            ctx.document = Some(core.to_string());
         }
     }
 
@@ -2472,5 +2181,31 @@ mod tests {
                 "failed category hint for `{raw_title}`"
             );
         }
+    }
+
+    #[test]
+    fn browser_exe_list_matches_core_and_uia_families() {
+        for exe in [
+            "chrome.exe",
+            "msedge.exe",
+            "firefox.exe",
+            "brave.exe",
+            "arc.exe",
+            "vivaldi.exe",
+            "opera.exe",
+            "zen.exe",
+            "waterfox.exe",
+            "floorp.exe",
+            "librewolf.exe",
+            "thorium.exe",
+            "chromium.exe",
+        ] {
+            assert!(is_browser_exe(exe), "{exe} must match core browser list");
+            assert!(
+                is_chromium_browser_exe(exe) ^ is_gecko_browser_exe(exe),
+                "{exe} must belong to exactly one UIA family"
+            );
+        }
+        assert!(!is_browser_exe("code.exe"));
     }
 }

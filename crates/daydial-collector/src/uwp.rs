@@ -429,10 +429,6 @@ impl<P: ProcessInspector> Win32WindowInspector<P> {
         }
     }
 
-    pub fn inner(&self) -> &P {
-        &self.inner
-    }
-
     pub fn inner_mut(&mut self) -> &mut P {
         &mut self.inner
     }
