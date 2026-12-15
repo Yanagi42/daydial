@@ -73,6 +73,19 @@ pub(crate) fn format_ymd(d: NaiveDate) -> String {
     }
 }
 
+/// Zero-allocation `BTreeMap<String, DailyCacheEntry>` lookup by `NaiveDate`.
+#[inline]
+pub(crate) fn cache_day_get<'a>(
+    days: &'a std::collections::BTreeMap<String, DailyCacheEntry>,
+    date: NaiveDate,
+) -> Option<&'a DailyCacheEntry> {
+    if let Some(ymd) = YmdBuf::from_date(date) {
+        days.get(ymd.as_str())
+    } else {
+        days.get(&date.format("%Y-%m-%d").to_string())
+    }
+}
+
 /// Terminal executables exempt as intra-project tool hops when actively classified as `Deep`.
 const DEV_TERMINAL_EXES: [&str; 11] = [
     "windowsterminal.exe",
@@ -161,15 +174,10 @@ pub fn is_neutral_companion_tool(seg: &ActivitySegment) -> bool {
     false
 }
 
-/// True if `seg` is an exempt dev/docs/AI companion tool for intra-project tool-hop detection
-/// (includes terminals and browser code forges in addition to neutral docs/AI tools).
 #[inline]
-pub fn is_dev_tool_hop(seg: &ActivitySegment) -> bool {
+fn is_dev_tool_hop_only(seg: &ActivitySegment) -> bool {
     if seg.state.is_away() {
         return false;
-    }
-    if is_neutral_companion_tool(seg) {
-        return true;
     }
     if DEV_TERMINAL_EXES
         .iter()
@@ -185,11 +193,18 @@ pub fn is_dev_tool_hop(seg: &ActivitySegment) -> bool {
     false
 }
 
+/// True if `seg` is an exempt dev/docs/AI companion tool for intra-project tool-hop detection
+/// (includes terminals and browser code forges in addition to neutral docs/AI tools).
+#[inline]
+pub fn is_dev_tool_hop(seg: &ActivitySegment) -> bool {
+    is_neutral_companion_tool(seg) || is_dev_tool_hop_only(seg)
+}
+
 /// Compute built-in zero-config dev/docs/AI capabilities for `seg`.
 #[inline]
 pub fn baseline_capabilities(seg: &ActivitySegment) -> BaselineCapabilities {
     let neutral_companion = is_neutral_companion_tool(seg);
-    let tool_hop = neutral_companion || is_dev_tool_hop(seg);
+    let tool_hop = neutral_companion || is_dev_tool_hop_only(seg);
     BaselineCapabilities {
         neutral_companion,
         tool_hop,
@@ -457,6 +472,28 @@ fn build_discovered_title_aliases(
 }
 
 /// Extract effective last-write-wins per-span project overrides from `annotations`.
+fn carve_override_spans(
+    spans: Vec<(i64, i64, Option<String>)>,
+    s: i64,
+    e: i64,
+    extra_cap: usize,
+) -> Vec<(i64, i64, Option<String>)> {
+    let mut next = Vec::with_capacity(spans.len() + extra_cap);
+    for (os, oe, proj) in spans {
+        if oe <= s || os >= e {
+            next.push((os, oe, proj));
+        } else {
+            if os < s {
+                next.push((os, s, proj.clone()));
+            }
+            if oe > e {
+                next.push((e, oe, proj));
+            }
+        }
+    }
+    next
+}
+
 /// Returns `(start_unix, end_unix, Some(project) | None_for_explicit_clear)`.
 fn extract_project_override_spans(
     annotations: &[DayAnnotation],
@@ -480,20 +517,7 @@ fn extract_project_override_spans(
         match ann {
             DayAnnotation::OfflineActivity { s, e, .. } if *e > *s => {
                 // Offline segments carry their own `manual: true` project and supersede earlier overrides.
-                let mut next = Vec::with_capacity(spans.len() + 1);
-                for (os, oe, proj) in spans {
-                    if oe <= *s || os >= *e {
-                        next.push((os, oe, proj));
-                    } else {
-                        if os < *s {
-                            next.push((os, *s, proj.clone()));
-                        }
-                        if oe > *e {
-                            next.push((*e, oe, proj));
-                        }
-                    }
-                }
-                spans = next;
+                spans = carve_override_spans(spans, *s, *e, 1);
             }
             DayAnnotation::SegmentOverride {
                 s,
@@ -501,27 +525,14 @@ fn extract_project_override_spans(
                 project: Some(raw),
                 ..
             } if *e > *s => {
-                let mut next = Vec::with_capacity(spans.len() + 2);
-                for (os, oe, proj) in spans {
-                    if oe <= *s || os >= *e {
-                        next.push((os, oe, proj));
-                    } else {
-                        if os < *s {
-                            next.push((os, *s, proj.clone()));
-                        }
-                        if oe > *e {
-                            next.push((*e, oe, proj));
-                        }
-                    }
-                }
+                spans = carve_override_spans(spans, *s, *e, 2);
                 let trimmed = raw.trim();
                 let target = if trimmed.is_empty() {
                     None
                 } else {
                     Some(trimmed.to_string())
                 };
-                next.push((*s, *e, target));
-                spans = next;
+                spans.push((*s, *e, target));
             }
             _ => {}
         }
@@ -529,17 +540,10 @@ fn extract_project_override_spans(
     spans
 }
 
-fn normalize_day_inner<'a>(
-    date: NaiveDate,
+fn filter_and_sort_raw_segments<'a>(
     segments: &'a [ActivitySegment],
-    rules: &'a RuleEngine,
-    extra_aliases: &'a [(String, String, bool)],
-    project_overrides: &'a [(i64, i64, Option<String>)],
-) -> Vec<NormalizedSeg<'a>> {
-    let day_start_ts = local_day_start_unix(date);
-    let day_end_ts = day_start_ts + 86_400;
-
-    // 1. Filter ignored apps, sort chronologically, clamp overlaps, and classify (zero segment clones).
+    rules: &RuleEngine,
+) -> Vec<&'a ActivitySegment> {
     let mut raw_sorted: Vec<&ActivitySegment> = Vec::with_capacity(segments.len());
     let mut is_sorted = true;
     let mut last_key = (i64::MIN, i64::MIN);
@@ -556,6 +560,59 @@ fn normalize_day_inner<'a>(
     if !is_sorted {
         raw_sorted.sort_by_key(|s| (s.s, s.e));
     }
+    raw_sorted
+}
+
+#[inline]
+fn has_segment_annotations(annotations: &[DayAnnotation]) -> bool {
+    annotations.iter().any(|a| {
+        matches!(
+            a,
+            DayAnnotation::OfflineActivity { .. }
+                | DayAnnotation::UndoOffline { .. }
+                | DayAnnotation::SegmentOverride { .. }
+        )
+    })
+}
+
+fn apply_annotations_if_present<'a>(
+    segments: &'a [ActivitySegment],
+    annotations: &[DayAnnotation],
+) -> Cow<'a, [ActivitySegment]> {
+    if has_segment_annotations(annotations) {
+        Cow::Owned(crate::storage::apply_day_annotations(
+            segments.to_vec(),
+            annotations,
+        ))
+    } else {
+        Cow::Borrowed(segments)
+    }
+}
+
+#[inline]
+fn dominant_category_from_counts(cat_secs: &[u32; 8]) -> Option<Category> {
+    Category::ALL
+        .into_iter()
+        .filter_map(|c| {
+            let s = cat_secs[c.index()];
+            (s > 0).then_some((c, s))
+        })
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|(c, _)| c)
+}
+
+fn normalize_day_inner<'a>(
+    date: NaiveDate,
+    segments: &'a [ActivitySegment],
+    rules: &'a RuleEngine,
+    extra_aliases: &'a [(String, String, bool)],
+    project_overrides: &'a [(i64, i64, Option<String>)],
+) -> Vec<NormalizedSeg<'a>> {
+    let day_start_ts = local_day_start_unix(date);
+    let day_end_ts = day_start_ts + 86_400;
+
+    // 1. Filter ignored apps, sort chronologically, clamp overlaps, and classify (zero segment clones).
+    let raw_sorted = filter_and_sort_raw_segments(segments, rules);
 
     let mut norm: Vec<NormalizedSeg<'a>> = Vec::with_capacity(raw_sorted.len());
     let mut prev_end_ts = i64::MIN;
@@ -650,21 +707,8 @@ pub fn effective_segments_with_overrides(
     annotations: &[DayAnnotation],
     rules: &RuleEngine,
 ) -> Vec<ActivitySegment> {
-    let has_seg_anns = annotations.iter().any(|a| {
-        matches!(
-            a,
-            DayAnnotation::OfflineActivity { .. }
-                | DayAnnotation::UndoOffline { .. }
-                | DayAnnotation::SegmentOverride { .. }
-        )
-    });
-    let owned_segs: Vec<ActivitySegment>;
-    let eff_slice: &[ActivitySegment] = if has_seg_anns {
-        owned_segs = crate::storage::apply_day_annotations(segments.to_vec(), annotations);
-        &owned_segs
-    } else {
-        segments
-    };
+    let eff = apply_annotations_if_present(segments, annotations);
+    let eff_slice: &[ActivitySegment] = &eff;
     let extra_aliases = build_discovered_title_aliases(eff_slice, rules);
     let project_overrides = extract_project_override_spans(annotations);
     normalize_day_inner(date, eff_slice, rules, &extra_aliases, &project_overrides)
@@ -730,25 +774,12 @@ pub fn analyze_day_with_overrides(
         ..DaySummary::default()
     };
 
-    let has_seg_anns = annotations.iter().any(|a| {
-        matches!(
-            a,
-            DayAnnotation::OfflineActivity { .. }
-                | DayAnnotation::UndoOffline { .. }
-                | DayAnnotation::SegmentOverride { .. }
-        )
-    });
-    if segments.is_empty() && !has_seg_anns {
+    if segments.is_empty() && !has_segment_annotations(annotations) {
         return summary;
     }
 
-    let owned_segs: Vec<ActivitySegment>;
-    let eff_slice: &[ActivitySegment] = if has_seg_anns {
-        owned_segs = crate::storage::apply_day_annotations(segments.to_vec(), annotations);
-        &owned_segs
-    } else {
-        segments
-    };
+    let eff = apply_annotations_if_present(segments, annotations);
+    let eff_slice: &[ActivitySegment] = &eff;
     if eff_slice.is_empty() {
         return summary;
     }
@@ -881,15 +912,8 @@ pub fn analyze_day_with_overrides(
                 .into_iter()
                 .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
                 .map(|(p, _)| p.to_string());
-            let primary_category = Category::ALL
-                .into_iter()
-                .filter_map(|c| {
-                    let s = cat_secs[c.index()];
-                    (s > 0).then_some((c, s))
-                })
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-                .map(|(c, _)| c)
-                .unwrap_or(Category::Engineering);
+            let primary_category =
+                dominant_category_from_counts(&cat_secs).unwrap_or(Category::Engineering);
 
             summary.deep_focus_secs = summary.deep_focus_secs.saturating_add(focus_secs);
             deep_blocks.push(DeepFocusBlock {
@@ -998,6 +1022,29 @@ struct LightSeg {
     groups: GroupMembership,
 }
 
+impl LightSeg {
+    fn from_raw(raw: &ActivitySegment, start_ts: i64, end_ts: i64, dur: u32, rules: &RuleEngine) -> Self {
+        let cls = rules.classify_borrowed(raw);
+        let effective_state =
+            normalize_legacy_segment_state(raw.state, raw.cat, cls.category, cls.focus_role);
+        Self {
+            start_ts,
+            end_ts,
+            dur,
+            state: effective_state,
+            category: cls.category,
+            category_id: cls.category_id.to_string(),
+            focus_role: cls.focus_role,
+            project: cls.project.map(str::to_string),
+            app: raw.app.clone(),
+            browser_domain: normalized_browser_domain(raw).map(str::to_string),
+            is_distraction: cls.is_distraction,
+            baseline: baseline_capabilities(raw),
+            groups: cls.groups,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LightSegView<'a> {
     start_ts: i64,
@@ -1032,6 +1079,36 @@ impl<'a> LightSegView<'a> {
             is_distraction: s.is_distraction,
             baseline: s.baseline,
             groups: s.groups,
+        }
+    }
+
+    #[inline]
+    fn from_raw_with_meta(
+        raw: &'a ActivitySegment,
+        start_ts: i64,
+        end_ts: i64,
+        dur: u32,
+        category: Category,
+        category_id: &'a str,
+        focus_role: FocusRole,
+        project: Option<&'a str>,
+        is_distraction: bool,
+        groups: GroupMembership,
+    ) -> Self {
+        Self {
+            start_ts,
+            end_ts,
+            dur,
+            state: normalize_legacy_segment_state(raw.state, raw.cat, category, focus_role),
+            category,
+            category_id,
+            focus_role,
+            project,
+            app: raw.app.as_str(),
+            browser_domain: normalized_browser_domain(raw),
+            is_distraction,
+            baseline: baseline_capabilities(raw),
+            groups,
         }
     }
 }
@@ -1181,22 +1258,7 @@ impl LiveMetricsTracker {
         if segments.is_empty() {
             return;
         }
-        let mut raw_sorted: Vec<&ActivitySegment> = Vec::with_capacity(segments.len());
-        let mut is_sorted = true;
-        let mut last_key = (i64::MIN, i64::MIN);
-        for s in segments {
-            if s.e > s.s && (s.state.is_away() || !rules.is_ignored_app(&s.app)) {
-                let k = (s.s, s.e);
-                if k < last_key {
-                    is_sorted = false;
-                }
-                last_key = k;
-                raw_sorted.push(s);
-            }
-        }
-        if !is_sorted {
-            raw_sorted.sort_by_key(|s| (s.s, s.e));
-        }
+        let raw_sorted = filter_and_sort_raw_segments(segments, rules);
 
         self.committed.reserve(raw_sorted.len());
         let mut prev_end = i64::MIN;
@@ -1213,30 +1275,7 @@ impl LiveMetricsTracker {
                 continue;
             }
             prev_end = e;
-            let cls = rules.classify_borrowed(raw);
-            let baseline = baseline_capabilities(raw);
-            let browser_domain = normalized_browser_domain(raw).map(str::to_string);
-            let effective_state = normalize_legacy_segment_state(
-                raw.state,
-                raw.cat,
-                cls.category,
-                cls.focus_role,
-            );
-            self.committed.push(LightSeg {
-                start_ts: s,
-                end_ts: e,
-                dur,
-                state: effective_state,
-                category: cls.category,
-                category_id: cls.category_id.to_string(),
-                focus_role: cls.focus_role,
-                project: cls.project.map(str::to_string),
-                app: raw.app.clone(),
-                browser_domain,
-                is_distraction: cls.is_distraction,
-                baseline,
-                groups: cls.groups,
-            });
+            self.committed.push(LightSeg::from_raw(raw, s, e, dur, rules));
         }
         self.last_end_ts = prev_end;
         self.last_raw_key = max_raw_key;
@@ -1267,30 +1306,7 @@ impl LiveMetricsTracker {
             return true;
         }
         self.last_end_ts = e;
-        let cls = rules.classify_borrowed(raw);
-        let baseline = baseline_capabilities(raw);
-        let browser_domain = normalized_browser_domain(raw).map(str::to_string);
-        let effective_state = normalize_legacy_segment_state(
-            raw.state,
-            raw.cat,
-            cls.category,
-            cls.focus_role,
-        );
-        self.committed.push(LightSeg {
-            start_ts: s,
-            end_ts: e,
-            dur,
-            state: effective_state,
-            category: cls.category,
-            category_id: cls.category_id.to_string(),
-            focus_role: cls.focus_role,
-            project: cls.project.map(str::to_string),
-            app: raw.app.clone(),
-            browser_domain,
-            is_distraction: cls.is_distraction,
-            baseline,
-            groups: cls.groups,
-        });
+        self.committed.push(LightSeg::from_raw(raw, s, e, dur, rules));
         true
     }
 
@@ -1310,56 +1326,35 @@ impl LiveMetricsTracker {
                     let s = cur.s.max(self.last_end_ts);
                     let e = cur.e.max(s);
                     let dur = (e - s).clamp(0, 86_400) as u32;
-                    let baseline = baseline_capabilities(cur);
-                    let browser_domain = normalized_browser_domain(cur);
                     let view = if let Some(cls) = current_cls {
-                        let eff_state = normalize_legacy_segment_state(
-                            cur.state,
-                            cur.cat,
-                            cls.category,
-                            cls.focus_role,
-                        );
-                        LightSegView {
-                            start_ts: s,
-                            end_ts: e,
+                        LightSegView::from_raw_with_meta(
+                            cur,
+                            s,
+                            e,
                             dur,
-                            state: eff_state,
-                            category: cls.category,
-                            category_id: cls
-                                .category_id
+                            cls.category,
+                            cls.category_id
                                 .as_deref()
                                 .unwrap_or_else(|| cls.category.builtin_id()),
-                            focus_role: cls.focus_role,
-                            project: cls.project.as_deref(),
-                            app: cur.app.as_str(),
-                            browser_domain,
-                            is_distraction: cls.is_distraction,
-                            baseline,
-                            groups: cls.groups,
-                        }
+                            cls.focus_role,
+                            cls.project.as_deref(),
+                            cls.is_distraction,
+                            cls.groups,
+                        )
                     } else {
                         let cls = rules.classify_borrowed(cur);
-                        let eff_state = normalize_legacy_segment_state(
-                            cur.state,
-                            cur.cat,
-                            cls.category,
-                            cls.focus_role,
-                        );
-                        LightSegView {
-                            start_ts: s,
-                            end_ts: e,
+                        LightSegView::from_raw_with_meta(
+                            cur,
+                            s,
+                            e,
                             dur,
-                            state: eff_state,
-                            category: cls.category,
-                            category_id: cls.category_id,
-                            focus_role: cls.focus_role,
-                            project: cls.project,
-                            app: cur.app.as_str(),
-                            browser_domain,
-                            is_distraction: cls.is_distraction,
-                            baseline,
-                            groups: cls.groups,
-                        }
+                            cls.category,
+                            cls.category_id,
+                            cls.focus_role,
+                            cls.project,
+                            cls.is_distraction,
+                            cls.groups,
+                        )
                     };
                     if dur > 0 && cur.e > cur.s {
                         return compute_light_metrics(&self.committed, Some(view), None, cfg);
@@ -1369,24 +1364,8 @@ impl LiveMetricsTracker {
                 } else if cur.e > cur.s {
                     // Rare out-of-order active segment: build temporary sorted view
                     let mut tmp = self.committed.clone();
-                    let cls = rules.classify_borrowed(cur);
-                    let baseline = baseline_capabilities(cur);
-                    let browser_domain = normalized_browser_domain(cur).map(str::to_string);
-                    tmp.push(LightSeg {
-                        start_ts: cur.s,
-                        end_ts: cur.e,
-                        dur: (cur.e - cur.s).clamp(0, 86_400) as u32,
-                        state: cur.state,
-                        category: cls.category,
-                        category_id: cls.category_id.to_string(),
-                        focus_role: cls.focus_role,
-                        project: cls.project.map(str::to_string),
-                        app: cur.app.clone(),
-                        browser_domain,
-                        is_distraction: cls.is_distraction,
-                        baseline,
-                        groups: cls.groups,
-                    });
+                    let dur = (cur.e - cur.s).clamp(0, 86_400) as u32;
+                    tmp.push(LightSeg::from_raw(cur, cur.s, cur.e, dur, rules));
                     tmp.sort_by_key(|x| (x.start_ts, x.end_ts));
                     let mut prev_end = i64::MIN;
                     tmp.retain_mut(|x| {
@@ -1613,14 +1592,7 @@ fn build_project_breakdowns(
         .into_iter()
         .map(|(name, acc)| {
             let meta = rules.project_meta(name);
-            let category = Category::ALL
-                .into_iter()
-                .filter_map(|c| {
-                    let s = acc.cat_secs[c.index()];
-                    (s > 0).then_some((c, s))
-                })
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-                .map(|(c, _)| c)
+            let category = dominant_category_from_counts(&acc.cat_secs)
                 .or_else(|| meta.map(|m| m.category).filter(|&c| c != Category::Uncategorized))
                 .unwrap_or(Category::Engineering);
             let category_id = acc
@@ -1752,15 +1724,8 @@ fn build_app_breakdowns(
     let mut rows: Vec<AppBreakdown> = map
         .into_iter()
         .map(|(key, acc)| {
-            let category = Category::ALL
-                .into_iter()
-                .filter_map(|c| {
-                    let s = acc.cat_secs[c.index()];
-                    (s > 0).then_some((c, s))
-                })
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-                .map(|(c, _)| c)
-                .unwrap_or(Category::Uncategorized);
+            let category =
+                dominant_category_from_counts(&acc.cat_secs).unwrap_or(Category::Uncategorized);
             let category_id = acc
                 .cat_id_secs
                 .into_iter()
@@ -1925,12 +1890,9 @@ fn friendly_source_label_cow(seg: &ActivitySegment) -> Cow<'_, str> {
         }
         return Cow::Borrowed(seg.name.as_str());
     }
-    if seg.app.eq_ignore_ascii_case("windowsterminal.exe")
-        || seg.app.eq_ignore_ascii_case("pwsh.exe")
-        || seg.app.eq_ignore_ascii_case("powershell.exe")
-        || seg.app.eq_ignore_ascii_case("cmd.exe")
-        || seg.app.eq_ignore_ascii_case("alacritty.exe")
-        || seg.app.eq_ignore_ascii_case("wezterm-gui.exe")
+    if DEV_TERMINAL_EXES
+        .iter()
+        .any(|&e| seg.app.eq_ignore_ascii_case(e))
     {
         return Cow::Borrowed("终端");
     }
@@ -2000,11 +1962,6 @@ pub(crate) fn period_detail_from_day(day: &DaySummary) -> DailyPeriodCache {
         projects: day.projects.clone(),
         apps: day.apps.clone(),
     }
-}
-
-/// Convert a computed `DaySummary` into a compact `DailyCacheEntry` for `cache/daily_summaries.json`.
-pub fn summarize_for_cache(day: &DaySummary, file_len: u64, mtime_secs: i64) -> DailyCacheEntry {
-    summarize_for_cache_inner(day, file_len, mtime_secs, true)
 }
 
 pub(crate) fn summarize_for_cache_inner(
@@ -2129,20 +2086,12 @@ pub fn build_rhythm_with_goal(
 
     for offset in 0..WINDOW_DAYS {
         let d = start_date + Duration::days(offset);
-        let ymd_buf = YmdBuf::from_date(d);
-        let ds_fallback;
-        let ds_ref: &str = match &ymd_buf {
-            Some(b) => b.as_str(),
-            None => {
-                ds_fallback = d.format("%Y-%m-%d").to_string();
-                &ds_fallback
-            }
-        };
+        let ds = format_ymd(d);
 
-        let entry_opt: Option<&DailyCacheEntry> = if ds_ref == today.date {
+        let entry_opt: Option<&DailyCacheEntry> = if ds == today.date {
             Some(&today_cache)
         } else {
-            cache.days.get(ds_ref)
+            cache.days.get(&ds)
         };
 
         let cell = if let Some(entry) = entry_opt {
@@ -2152,7 +2101,7 @@ pub fn build_rhythm_with_goal(
                 active_day_count += 1;
             }
             HeatmapDay {
-                date: ds_ref.to_string(),
+                date: ds,
                 weekday_mon0: d.weekday().num_days_from_monday() as u8,
                 active_secs: entry.active_secs,
                 deep_focus_secs: entry.deep_focus_secs,
@@ -2167,7 +2116,7 @@ pub fn build_rhythm_with_goal(
             }
         } else {
             HeatmapDay {
-                date: ds_ref.to_string(),
+                date: ds,
                 weekday_mon0: d.weekday().num_days_from_monday() as u8,
                 active_secs: 0,
                 deep_focus_secs: 0,
@@ -2865,69 +2814,25 @@ pub fn build_today_insight(
 
     let (deep_delta_label, delta_positive): (Option<String>, Option<bool>) =
         if let Some(prev_deep) = day.prev_day_deep_secs {
-            let delta = day.deep_focus_secs as i64 - prev_deep as i64;
-            let abs_secs = delta.unsigned_abs().min(u32::MAX as u64) as u32;
-            if abs_secs < 60 {
-                (
-                    Some(if is_en {
-                        "flat vs yesterday".into()
-                    } else {
-                        "较昨日持平".into()
-                    }),
-                    Some(true),
-                )
-            } else if delta > 0 {
-                (
-                    Some(if is_en {
-                        format!("+{} vs yesterday", format_duration(abs_secs))
-                    } else {
-                        format!("较昨日 +{}", format_duration(abs_secs))
-                    }),
-                    Some(true),
-                )
-            } else {
-                (
-                    Some(if is_en {
-                        format!("-{} vs yesterday", format_duration(abs_secs))
-                    } else {
-                        format!("较昨日 -{}", format_duration(abs_secs))
-                    }),
-                    Some(false),
-                )
-            }
+            let (lbl, pos) = crate::format::format_deep_delta_vs(
+                day.deep_focus_secs,
+                prev_deep,
+                "昨日",
+                "yesterday",
+                is_en,
+            );
+            (Some(lbl), Some(pos))
         } else if let Some((wk_deep, prev_wk_deep)) =
             period_week.and_then(|w| w.prev_period_deep_secs.map(|p| (w.deep_focus_secs, p)))
         {
-            let delta = wk_deep as i64 - prev_wk_deep as i64;
-            let abs_secs = delta.unsigned_abs().min(u32::MAX as u64) as u32;
-            if abs_secs < 60 {
-                (
-                    Some(if is_en {
-                        "flat vs last week".into()
-                    } else {
-                        "较上周持平".into()
-                    }),
-                    Some(true),
-                )
-            } else if delta > 0 {
-                (
-                    Some(if is_en {
-                        format!("+{} vs last week", format_duration(abs_secs))
-                    } else {
-                        format!("较上周 +{}", format_duration(abs_secs))
-                    }),
-                    Some(true),
-                )
-            } else {
-                (
-                    Some(if is_en {
-                        format!("-{} vs last week", format_duration(abs_secs))
-                    } else {
-                        format!("较上周 -{}", format_duration(abs_secs))
-                    }),
-                    Some(false),
-                )
-            }
+            let (lbl, pos) = crate::format::format_deep_delta_vs(
+                wk_deep,
+                prev_wk_deep,
+                "上周",
+                "last week",
+                is_en,
+            );
+            (Some(lbl), Some(pos))
         } else {
             (None, None)
         };
@@ -3337,14 +3242,11 @@ pub fn build_focus_card_data_with_rules_in_lang(
 }
 
 pub fn format_hhmm(sod: u32) -> String {
-    let clamped = sod.min(86_399);
-    let h = clamped / 3600;
-    let m = (clamped % 3600) / 60;
-    format!("{h:02}:{m:02}")
+    crate::format::fmt_hhmm_sod(sod)
 }
 
 pub fn format_time_window(start_sod: u32, end_sod: u32) -> String {
-    format!("{}–{}", format_hhmm(start_sod), format_hhmm(end_sod))
+    crate::format::fmt_time_window_sod(start_sod, end_sod)
 }
 
 pub fn format_date_with_weekday_zh(date_str: &str) -> String {
@@ -3598,8 +3500,9 @@ mod tests {
         ];
 
         // 1. Default classification -> Engineering
-        let mut engine = RuleEngine::with_builtins();
-        let s1 = analyze_day(date, &segs, &engine, &cfg);
+        let mut rcfg = crate::rules::default_rules_config();
+        let engine1 = RuleEngine::from_config(rcfg.clone());
+        let s1 = analyze_day(date, &segs, &engine1, &cfg);
         assert_eq!(s1.apps.len(), 1);
         assert_eq!(s1.apps[0].display_name, "Edge · GitHub");
         assert_eq!(s1.apps[0].category, Category::Engineering);
@@ -3607,23 +3510,35 @@ mod tests {
         assert!(s1.timeline.iter().all(|t| t.category == Category::Engineering));
 
         // 2. User changes `github.com` rule category -> ResearchWeb
-        assert!(engine.set_rule_category("builtin-web-code-forges", Category::ResearchWeb));
-        let s2 = analyze_day(date, &segs, &engine, &cfg);
+        let gh_rule = rcfg
+            .rules
+            .iter_mut()
+            .find(|r| r.id == "builtin-web-code-forges")
+            .unwrap();
+        gh_rule.assign_category = Category::ResearchWeb;
+        gh_rule.category_id = Some("research_web".into());
+        let engine2 = RuleEngine::from_config(rcfg.clone());
+        let s2 = analyze_day(date, &segs, &engine2, &cfg);
         assert_eq!(s2.apps[0].display_name, "Edge · GitHub");
         assert_eq!(s2.apps[0].category, Category::ResearchWeb);
         assert_eq!(s2.projects[0].category, Category::ResearchWeb);
         assert!(s2.timeline.iter().all(|t| t.category == Category::ResearchWeb));
 
         // 3. Reset rule, then change ProjectMeta category override -> DesignWriting
-        assert!(engine.reset_builtin_rule("builtin-web-code-forges"));
-        engine.upsert_project_meta(crate::model::ProjectMeta {
+        *rcfg
+            .rules
+            .iter_mut()
+            .find(|r| r.id == "builtin-web-code-forges")
+            .unwrap() = crate::rules::factory_builtin_rule_by_id("builtin-web-code-forges").unwrap();
+        rcfg.projects.push(crate::model::ProjectMeta {
             name: "time-trace".into(),
             category: Category::DesignWriting,
             category_id: Some("design_writing".into()),
             sensitive: false,
             aliases: vec![],
         });
-        let s3 = analyze_day(date, &segs, &engine, &cfg);
+        let engine3 = RuleEngine::from_config(rcfg);
+        let s3 = analyze_day(date, &segs, &engine3, &cfg);
         assert_eq!(s3.apps[0].category, Category::DesignWriting);
         assert_eq!(s3.apps[0].domain.as_deref(), Some("github.com"));
         assert_eq!(s3.projects[0].category, Category::DesignWriting);
@@ -5365,5 +5280,52 @@ mod tests {
             diag.failure,
             FocusFailure::GraceExpired { break_secs: 120, .. }
         ));
+    }
+
+    #[test]
+    fn out_of_order_live_tracker_heals_legacy_passive_media_and_all_dev_terminals_label_as_terminal() {
+        let date = test_date();
+        let d0 = local_day_start_unix(date);
+        let engine = RuleEngine::with_builtins();
+        let cfg = CollectorConfig::default();
+
+        // Out-of-order active segment stamped with legacy `PassiveMedia` on `Code.exe` (Deep)
+        // must heal to `Active` in `LiveMetricsTracker::evaluate`, matching `analyze_day`.
+        let mut tracker = LiveMetricsTracker::new();
+        let committed = mk_seg_sec(
+            d0,
+            37_800,
+            38_700,
+            "Code.exe",
+            "VS Code",
+            "lib.rs - daydial",
+            Some("daydial"),
+            None,
+            SegmentState::Active,
+        );
+        assert!(tracker.push_committed(&committed, &engine));
+        let earlier_legacy_pm = mk_seg_sec(
+            d0,
+            36_000,
+            37_800,
+            "Code.exe",
+            "VS Code",
+            "main.rs - daydial",
+            Some("daydial"),
+            None,
+            SegmentState::PassiveMedia,
+        );
+        let live = tracker.evaluate(Some(&earlier_legacy_pm), None, &engine, &cfg);
+        let offline = analyze_day(date, &[earlier_legacy_pm, committed], &engine, &cfg);
+        assert_eq!(live.deep_focus_secs, offline.deep_focus_secs);
+        assert_eq!(live.deep_focus_secs, 2700);
+
+        // Every executable in `DEV_TERMINAL_EXES` (including warp/tabby/mintty/hyper/conhost)
+        // maps to `"终端"` in `friendly_source_label_cow`.
+        for exe in DEV_TERMINAL_EXES {
+            let mut s = crate::testutil::seg(d0 + 36_000, d0 + 36_600, exe);
+            s.proj = Some("daydial".into());
+            assert_eq!(friendly_source_label_cow(&s).as_ref(), "终端", "exe={exe}");
+        }
     }
 }

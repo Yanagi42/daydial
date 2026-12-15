@@ -8,13 +8,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::model::{
-    builtin_category_def_labels, ActivitySegment, CapsuleStatus, Category, DashboardSnapshot,
-    DaySummary, FocusCardData, FocusFailure, LanguageMode, LiveCapsuleState, PeriodSummary,
-    ProjectDossier, RhythmSummary, RuleSelector, RulesConfig,
+    builtin_category_def_labels, ActivitySegment, CapsuleStatus, Category, CategoryDef,
+    DashboardSnapshot, DaySummary, FocusCardData, FocusFailure, LanguageMode, LiveCapsuleState,
+    PeriodSummary, ProjectBreakdown, ProjectDossier, RhythmSummary, RuleSelector, RulesConfig,
+    TimelineBlock,
 };
-
-/// Convenience alias for `Redactor`.
-pub type PrivacyRedactor = Redactor;
 
 const ENGLISH_PHONETIC: [&str; 24] = [
     "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa",
@@ -150,44 +148,60 @@ impl Redactor {
         format!("rule-{idx}")
     }
 
-    /// Scrub all 8 axes of a `RuleSelector` in place when Privacy Mode (`P`) is active.
-    pub fn redact_selector_in_place(&mut self, sel: &mut RuleSelector) {
-        if !self.enabled {
-            return;
-        }
+    #[allow(clippy::too_many_arguments)]
+    fn redact_selector_axes_mut(
+        &mut self,
+        match_app: &mut Vec<String>,
+        match_domain: &mut Vec<String>,
+        match_title_contains: &mut Vec<String>,
+        match_path: &mut Vec<String>,
+        exclude_app: &mut Vec<String>,
+        exclude_domain: &mut Vec<String>,
+        exclude_title_contains: &mut Vec<String>,
+        exclude_path: &mut Vec<String>,
+    ) {
         let redacted_token = match self.lang {
             LanguageMode::En => "<redacted>",
             LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>",
         };
         let redacted_path = self.path("");
-        if !sel.match_app.is_empty() {
-            sel.match_app = vec![redacted_token.into()];
+        if !match_app.is_empty() {
+            *match_app = vec![redacted_token.into()];
         }
-        sel.match_domain = sel
-            .match_domain
-            .iter()
-            .map(|d| self.force_domain(d))
-            .collect();
-        if !sel.match_title_contains.is_empty() {
-            sel.match_title_contains = vec![redacted_token.into()];
+        *match_domain = match_domain.iter().map(|d| self.force_domain(d)).collect();
+        if !match_title_contains.is_empty() {
+            *match_title_contains = vec![redacted_token.into()];
         }
-        if !sel.match_path.is_empty() {
-            sel.match_path = vec![redacted_path.clone()];
+        if !match_path.is_empty() {
+            *match_path = vec![redacted_path.clone()];
         }
-        if !sel.exclude_app.is_empty() {
-            sel.exclude_app = vec![redacted_token.into()];
+        if !exclude_app.is_empty() {
+            *exclude_app = vec![redacted_token.into()];
         }
-        sel.exclude_domain = sel
-            .exclude_domain
-            .iter()
-            .map(|d| self.force_domain(d))
-            .collect();
-        if !sel.exclude_title_contains.is_empty() {
-            sel.exclude_title_contains = vec![redacted_token.into()];
+        *exclude_domain = exclude_domain.iter().map(|d| self.force_domain(d)).collect();
+        if !exclude_title_contains.is_empty() {
+            *exclude_title_contains = vec![redacted_token.into()];
         }
-        if !sel.exclude_path.is_empty() {
-            sel.exclude_path = vec![redacted_path];
+        if !exclude_path.is_empty() {
+            *exclude_path = vec![redacted_path];
         }
+    }
+
+    /// Scrub all 8 axes of a `RuleSelector` in place when Privacy Mode (`P`) is active.
+    pub fn redact_selector_in_place(&mut self, sel: &mut RuleSelector) {
+        if !self.enabled {
+            return;
+        }
+        self.redact_selector_axes_mut(
+            &mut sel.match_app,
+            &mut sel.match_domain,
+            &mut sel.match_title_contains,
+            &mut sel.match_path,
+            &mut sel.exclude_app,
+            &mut sel.exclude_domain,
+            &mut sel.exclude_title_contains,
+            &mut sel.exclude_path,
+        );
     }
 
     fn category_slot_index(&mut self, cat_id: &str) -> usize {
@@ -198,6 +212,13 @@ impl Redactor {
         let idx = self.category_index_map.len() + 1;
         self.category_index_map.insert(key, idx);
         idx
+    }
+
+    #[inline]
+    fn is_unmodified_builtin_category(cat: &CategoryDef) -> bool {
+        cat.builtin
+            && builtin_category_def_labels(&cat.id)
+                .is_some_and(|(zh, ..)| cat.name.trim() == zh)
     }
 
     /// Deterministically anonymize a non-builtin custom category ID slug (e.g. `cat-secret-client`
@@ -213,17 +234,10 @@ impl Redactor {
 
     /// Deterministically anonymize a user-created or user-renamed category name when Privacy Mode
     /// (`P`) is active, while keeping unmodified built-in category labels readable.
-    pub fn category_name(&mut self, cat: &crate::model::CategoryDef) -> String {
+    pub fn category_name(&mut self, cat: &CategoryDef) -> String {
         let is_en = self.lang.is_en();
-        if !self.enabled {
+        if !self.enabled || Self::is_unmodified_builtin_category(cat) {
             return cat.display_name(is_en).to_string();
-        }
-        if cat.builtin {
-            if let Some((zh, ..)) = builtin_category_def_labels(&cat.id) {
-                if cat.name.trim() == zh {
-                    return cat.display_name(is_en).to_string();
-                }
-            }
         }
         let idx = self.category_slot_index(&cat.id);
         if is_en {
@@ -235,17 +249,10 @@ impl Redactor {
 
     /// Compact variant of [`Self::category_name`] for chips/legend badges: keeps unmodified
     /// built-in short labels and anonymizes custom or renamed categories in Privacy Mode.
-    pub fn category_short_name(&mut self, cat: &crate::model::CategoryDef) -> String {
+    pub fn category_short_name(&mut self, cat: &CategoryDef) -> String {
         let is_en = self.lang.is_en();
-        if !self.enabled {
+        if !self.enabled || Self::is_unmodified_builtin_category(cat) {
             return cat.display_short_name(is_en).to_string();
-        }
-        if cat.builtin {
-            if let Some((zh, ..)) = builtin_category_def_labels(&cat.id) {
-                if cat.name.trim() == zh {
-                    return cat.display_short_name(is_en).to_string();
-                }
-            }
         }
         self.category_name(cat)
     }
@@ -641,6 +648,39 @@ impl Redactor {
         }
     }
 
+    fn redact_timeline_block_in_place(&mut self, tb: &mut TimelineBlock) {
+        let orig_dom = tb.domain.take();
+        tb.app_name = self.force_app_display_name(&tb.app_name, orig_dom.as_deref());
+        tb.project = tb.project.as_deref().map(|p| self.force_project(p));
+        tb.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
+        tb.title_sample = self.force_title(tb.category);
+        if self.enabled {
+            tb.category_id = tb.category_id.as_deref().map(|id| self.category_id(id));
+        }
+        tb.note = tb
+            .note
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| self.force_note(n));
+    }
+
+    fn redact_project_breakdown_in_place(&mut self, proj: &mut ProjectBreakdown) {
+        if self.enabled || self.is_sensitive_project(&proj.name) {
+            proj.name = self.force_project(&proj.name);
+            let mut scrubbed = Vec::with_capacity(proj.sources.len());
+            for src in &proj.sources {
+                let s = self.force_source_chip(src);
+                if !scrubbed.contains(&s) {
+                    scrubbed.push(s);
+                }
+            }
+            proj.sources = scrubbed;
+            if self.enabled {
+                proj.category_id = proj.category_id.as_deref().map(|id| self.category_id(id));
+            }
+        }
+    }
+
     /// Produce a zero-leak redacted copy of `DaySummary`, preserving all metrics,
     /// categories, durations, switch counts, hourly arrays, and deep-focus time windows.
     /// Supports both global Privacy Mode (`P`) and selective Sensitive Project Locks.
@@ -685,37 +725,12 @@ impl Redactor {
                     .as_deref()
                     .is_some_and(|p| self.is_sensitive_project(p));
             if should_mask {
-                let orig_dom = tb.domain.clone();
-                tb.app_name = self.force_app_display_name(&tb.app_name, orig_dom.as_deref());
-                tb.project = tb.project.as_deref().map(|p| self.force_project(p));
-                tb.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
-                tb.title_sample = self.force_title(tb.category);
-                if self.enabled {
-                    tb.category_id = tb.category_id.as_deref().map(|id| self.category_id(id));
-                }
-                tb.note = tb
-                    .note
-                    .as_deref()
-                    .filter(|n| !n.trim().is_empty())
-                    .map(|n| self.force_note(n));
+                self.redact_timeline_block_in_place(tb);
             }
         }
 
         for proj in &mut out.projects {
-            if self.enabled || self.is_sensitive_project(&proj.name) {
-                proj.name = self.force_project(&proj.name);
-                let mut scrubbed = Vec::with_capacity(proj.sources.len());
-                for src in &proj.sources {
-                    let s = self.force_source_chip(src);
-                    if !scrubbed.contains(&s) {
-                        scrubbed.push(s);
-                    }
-                }
-                proj.sources = scrubbed;
-                if self.enabled {
-                    proj.category_id = proj.category_id.as_deref().map(|id| self.category_id(id));
-                }
-            }
+            self.redact_project_breakdown_in_place(proj);
         }
 
         for app in &mut out.apps {
@@ -763,20 +778,7 @@ impl Redactor {
         }
 
         for proj in &mut out.projects {
-            if self.enabled || self.is_sensitive_project(&proj.name) {
-                proj.name = self.force_project(&proj.name);
-                let mut scrubbed = Vec::with_capacity(proj.sources.len());
-                for src in &proj.sources {
-                    let s = self.force_source_chip(src);
-                    if !scrubbed.contains(&s) {
-                        scrubbed.push(s);
-                    }
-                }
-                proj.sources = scrubbed;
-                if self.enabled {
-                    proj.category_id = proj.category_id.as_deref().map(|id| self.category_id(id));
-                }
-            }
+            self.redact_project_breakdown_in_place(proj);
         }
 
         for app in &mut out.apps {
@@ -854,47 +856,52 @@ impl Redactor {
         }
 
         let mut distinct_sensitive: HashSet<String> = HashSet::new();
-
+        out.privacy_mode = self.enabled;
         if self.enabled {
-            out.privacy_mode = true;
             out.redacted = true;
+        }
 
-            for (name, _, _, _) in &mut out.top_projects {
-                if let Some(canon) = self.canonical_sensitive_key(name) {
-                    distinct_sensitive.insert(canon);
-                }
+        for (name, _, _, _) in &mut out.top_projects {
+            let is_sens = if let Some(canon) = self.canonical_sensitive_key(name) {
+                distinct_sensitive.insert(canon);
+                true
+            } else {
+                false
+            };
+            if self.enabled || is_sens {
                 *name = self.force_project(name);
             }
+        }
 
-            for block in &mut out.deep_blocks {
-                if let Some(p) = block.primary_project.as_deref() {
-                    if let Some(canon) = self.canonical_sensitive_key(p) {
-                        distinct_sensitive.insert(canon);
-                    }
+        for block in &mut out.deep_blocks {
+            if let Some(p) = block.primary_project.clone() {
+                let is_sens = if let Some(canon) = self.canonical_sensitive_key(&p) {
+                    distinct_sensitive.insert(canon);
+                    true
+                } else {
+                    false
+                };
+                if self.enabled || is_sens {
+                    block.primary_project = Some(self.force_project(&p));
                 }
-                block.primary_project = block.primary_project.as_deref().map(|p| self.force_project(p));
             }
+        }
 
-            for tb in &mut out.timeline_blocks {
-                if let Some(p) = tb.project.as_deref() {
-                    if let Some(canon) = self.canonical_sensitive_key(p) {
-                        distinct_sensitive.insert(canon);
-                    }
+        for tb in &mut out.timeline_blocks {
+            let is_sens = tb.project.as_deref().is_some_and(|p| {
+                if let Some(canon) = self.canonical_sensitive_key(p) {
+                    distinct_sensitive.insert(canon);
+                    true
+                } else {
+                    false
                 }
-                let orig_dom = tb.domain.take();
-                tb.app_name = self.force_app_display_name(&tb.app_name, orig_dom.as_deref());
-                tb.project = tb.project.as_deref().map(|p| self.force_project(p));
-                tb.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
-                tb.title_sample = self.force_title(tb.category);
-                if self.enabled {
-                    tb.category_id = tb.category_id.as_deref().map(|id| self.category_id(id));
-                }
-                tb.note = tb
-                    .note
-                    .as_deref()
-                    .filter(|n| !n.trim().is_empty())
-                    .map(|n| self.force_note(n));
+            });
+            if self.enabled || is_sens {
+                self.redact_timeline_block_in_place(tb);
             }
+        }
+
+        if self.enabled {
             for cid in &mut out.top_project_category_ids {
                 *cid = cid.as_deref().map(|id| self.category_id(id));
             }
@@ -904,42 +911,6 @@ impl Redactor {
                     remapped.insert(self.category_id(&k), v);
                 }
                 out.category_colors = remapped;
-            }
-        } else {
-            out.privacy_mode = false;
-
-            for (name, _, _, _) in &mut out.top_projects {
-                if let Some(canon) = self.canonical_sensitive_key(name) {
-                    distinct_sensitive.insert(canon);
-                    *name = self.force_project(name);
-                }
-            }
-
-            for block in &mut out.deep_blocks {
-                if let Some(p) = block.primary_project.clone() {
-                    if let Some(canon) = self.canonical_sensitive_key(&p) {
-                        distinct_sensitive.insert(canon);
-                        block.primary_project = Some(self.force_project(&p));
-                    }
-                }
-            }
-
-            for tb in &mut out.timeline_blocks {
-                if let Some(p) = tb.project.clone() {
-                    if let Some(canon) = self.canonical_sensitive_key(&p) {
-                        distinct_sensitive.insert(canon);
-                        let orig_dom = tb.domain.take();
-                        tb.app_name = self.force_app_display_name(&tb.app_name, orig_dom.as_deref());
-                        tb.project = Some(self.force_project(&p));
-                        tb.domain = orig_dom.as_deref().map(|d| self.force_domain(d));
-                        tb.title_sample = self.force_title(tb.category);
-                        tb.note = tb
-                            .note
-                            .as_deref()
-                            .filter(|n| !n.trim().is_empty())
-                            .map(|n| self.force_note(n));
-                    }
-                }
             }
         }
 
@@ -1043,10 +1014,7 @@ impl Redactor {
 
         if self.enabled {
             for cat in &mut rules.categories {
-                let is_unmodified_builtin = cat.builtin
-                    && builtin_category_def_labels(&cat.id)
-                        .is_some_and(|(zh, ..)| cat.name.trim() == zh);
-                if !is_unmodified_builtin {
+                if !Self::is_unmodified_builtin_category(cat) {
                     let masked = self.category_name(cat);
                     cat.name = masked.clone();
                     cat.short_name = masked;
@@ -1089,39 +1057,16 @@ impl Redactor {
                 }
             }
             if self.enabled && redact_rule_patterns {
-                let redacted_token = match self.lang {
-                    LanguageMode::En => "<redacted>",
-                    LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>",
-                };
-                let redacted_path = self.path("");
-                if !rule.match_app.is_empty() {
-                    rule.match_app = vec![redacted_token.into()];
-                }
-                rule.match_domain = rule
-                    .match_domain
-                    .iter()
-                    .map(|d| self.force_domain(d))
-                    .collect();
-                if !rule.match_title_contains.is_empty() {
-                    rule.match_title_contains = vec![redacted_token.into()];
-                }
-                if !rule.match_path.is_empty() {
-                    rule.match_path = vec![redacted_path.clone()];
-                }
-                if !rule.exclude_app.is_empty() {
-                    rule.exclude_app = vec![redacted_token.into()];
-                }
-                rule.exclude_domain = rule
-                    .exclude_domain
-                    .iter()
-                    .map(|d| self.force_domain(d))
-                    .collect();
-                if !rule.exclude_title_contains.is_empty() {
-                    rule.exclude_title_contains = vec![redacted_token.into()];
-                }
-                if !rule.exclude_path.is_empty() {
-                    rule.exclude_path = vec![redacted_path];
-                }
+                self.redact_selector_axes_mut(
+                    &mut rule.match_app,
+                    &mut rule.match_domain,
+                    &mut rule.match_title_contains,
+                    &mut rule.match_path,
+                    &mut rule.exclude_app,
+                    &mut rule.exclude_domain,
+                    &mut rule.exclude_title_contains,
+                    &mut rule.exclude_path,
+                );
             }
         }
 
@@ -1180,24 +1125,6 @@ fn zh_project_code(mut idx: usize) -> String {
     chars.into_iter().rev().collect()
 }
 
-/// Detect whether a string is already a redacted project alias so defensive callers never double-map.
-pub fn is_redacted_project_alias(s: &str) -> bool {
-    let t = s.trim();
-    if let Some(rest) = t.strip_prefix("项目 ") {
-        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase());
-    }
-    if let Some(rest) = t.strip_prefix("Project ") {
-        if ENGLISH_PHONETIC.contains(&rest) {
-            return true;
-        }
-        if let Some(num) = rest.strip_prefix('#') {
-            return !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit());
-        }
-        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase());
-    }
-    false
-}
-
 fn looks_like_path_or_url(s: &str) -> bool {
     s.contains(":\\")
         || s.contains("://")
@@ -1221,13 +1148,11 @@ mod tests {
         assert_eq!(zh.domain("internal.acme.corp"), "site-01");
         assert_eq!(zh.domain("INTERNAL.ACME.CORP"), "site-01");
         assert_eq!(zh.domain("hr.acme.corp"), "site-02");
-        assert!(is_redacted_project_alias("项目 A"));
 
         let mut en = Redactor::new(true, LanguageMode::En);
         assert_eq!(en.project("secret-payroll"), "Project Alpha");
         assert_eq!(en.project("q4-acquisition"), "Project Beta");
         assert_eq!(en.project("third-secret"), "Project Gamma");
-        assert!(is_redacted_project_alias("Project Alpha"));
 
         // Over 26 projects never collides back to A
         let mut many = Redactor::new(true, LanguageMode::Zh);

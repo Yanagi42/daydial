@@ -116,16 +116,6 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL_ACTIVE: [Category; 7] = [
-        Category::DeepFocus,
-        Category::Engineering,
-        Category::DesignWriting,
-        Category::ResearchWeb,
-        Category::CommsChat,
-        Category::MediaMeeting,
-        Category::Uncategorized,
-    ];
-
     pub const ALL: [Category; 8] = [
         Category::DeepFocus,
         Category::Engineering,
@@ -311,29 +301,12 @@ impl Category {
     }
 
     #[inline]
-    pub const fn ui_label(self, is_en: bool) -> &'static str {
-        if is_en {
-            self.ui_label_en()
-        } else {
-            self.label_zh()
-        }
-    }
-
-    #[inline]
     pub const fn short_label(self, is_en: bool) -> &'static str {
         if is_en {
             self.short_en()
         } else {
             self.short_zh()
         }
-    }
-
-    /// True if this category counts toward focus work & deep-focus blocks.
-    pub const fn is_focus(self) -> bool {
-        matches!(
-            self,
-            Self::DeepFocus | Self::Engineering | Self::DesignWriting | Self::ResearchWeb
-        )
     }
 
     /// Default distraction classification when no explicit rule override is set.
@@ -759,24 +732,6 @@ impl DashboardTab {
             self.label_zh()
         }
     }
-}
-
-/// Raw activity observation pushed by `daydial-collector` into `daydial-core::merger::SessionMerger`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawWindowSample {
-    pub ts_unix_secs: i64,
-    pub monotonic_ms: u64,
-    pub app_exe: String,
-    pub app_name: String,
-    pub title: String,
-    pub project_hint: Option<String>,
-    pub domain: Option<String>,
-    pub domain_source: Option<DomainSource>,
-    pub category_hint: Option<Category>,
-    pub is_browser: bool,
-    pub is_fullscreen: bool,
-    pub is_media_or_meeting: bool,
-    pub state: SegmentState,
 }
 
 /// Synthetic executable identifier for user-logged offline activities (`annotations/YYYY-MM-DD.jsonl`).
@@ -1546,11 +1501,6 @@ impl FocusGroup {
     pub fn has_path_clause(&self) -> bool {
         self.members.iter().any(RuleSelector::has_path_clause)
     }
-
-    #[inline]
-    pub fn member_count(&self) -> usize {
-        self.members.len()
-    }
 }
 
 /// Priority rule definition (`<data_dir>/rules.json`) supporting exact/glob matching,
@@ -1685,6 +1635,26 @@ pub struct RulesConfig {
     pub ignore_apps: Vec<String>,
 }
 
+/// Built-in system shell & self executables excluded from activity tracking by default.
+/// Retains legacy `trace.exe` alongside `daydial.exe` for seamless historical compatibility.
+pub const DEFAULT_IGNORE_APPS: &[&str] = &[
+    "LockApp.exe",
+    "SearchHost.exe",
+    "ShellExperienceHost.exe",
+    "StartMenuExperienceHost.exe",
+    "ScreenClippingHost.exe",
+    "daydial.exe",
+    "trace.exe",
+];
+
+/// Case-insensitive check for whether `exe` is in `DEFAULT_IGNORE_APPS`.
+pub fn is_default_ignored_app(exe: &str) -> bool {
+    let trimmed = exe.trim();
+    DEFAULT_IGNORE_APPS
+        .iter()
+        .any(|ignored| trimmed.eq_ignore_ascii_case(ignored))
+}
+
 impl Default for RulesConfig {
     fn default() -> Self {
         Self {
@@ -1694,15 +1664,7 @@ impl Default for RulesConfig {
             focus_groups: Vec::new(),
             projects: Vec::new(),
             project_aliases: BTreeMap::new(),
-            ignore_apps: vec![
-                "LockApp.exe".into(),
-                "SearchHost.exe".into(),
-                "ShellExperienceHost.exe".into(),
-                "StartMenuExperienceHost.exe".into(),
-                "ScreenClippingHost.exe".into(),
-                "daydial.exe".into(),
-                "trace.exe".into(),
-            ],
+            ignore_apps: DEFAULT_IGNORE_APPS.iter().map(|s| (*s).to_string()).collect(),
         }
     }
 }
@@ -2117,7 +2079,6 @@ pub enum PeriodScope {
 
 impl PeriodScope {
     pub const ALL: [PeriodScope; 3] = [Self::Day, Self::Week, Self::Month];
-    pub const ALL_UI: [PeriodScope; 4] = [Self::Day, Self::Week, Self::Month, Self::Custom];
 
     pub const fn label_zh(self) -> &'static str {
         match self {

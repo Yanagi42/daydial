@@ -347,6 +347,54 @@ impl IndexedPath {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+
+    #[inline]
+    const fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    #[inline]
+    fn write_byte(&mut self, b: u8) {
+        self.0 ^= u64::from(b);
+        self.0 = self.0.wrapping_mul(Self::PRIME);
+    }
+
+    #[inline]
+    fn write_str_len(&mut self, s: &str) {
+        self.write(&(s.len() as u32).to_le_bytes());
+        self.write(s.as_bytes());
+        self.write_byte(0x1f);
+    }
+
+    #[inline]
+    fn write_str_vec(&mut self, list: &[String]) {
+        self.write(&(list.len() as u32).to_le_bytes());
+        for s in list {
+            self.write_str_len(s);
+        }
+        self.write_byte(0x1e);
+    }
+
+    #[inline]
+    const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
 /// In-memory O(1) lookup table resolving `ActivitySegment.path_id` and Choice 2A unambiguous
 /// 1:1 legacy `exe_basename` fallbacks without disk I/O during classification.
 #[derive(Debug, Clone, Default)]
@@ -368,13 +416,22 @@ impl PathIndex {
         dict: &AppPathDict,
         legacy_app_paths: &BTreeMap<String, String>,
     ) -> Self {
+        Self::from_entries_and_legacy(&dict.entries, dict.epoch, legacy_app_paths)
+    }
+
+    /// Construct a `PathIndex` directly from borrowed dictionary entries without cloning a `BTreeMap`.
+    pub fn from_entries_and_legacy(
+        entries: &BTreeMap<PathId, AppPathDictEntry>,
+        epoch: u64,
+        legacy_app_paths: &BTreeMap<String, String>,
+    ) -> Self {
         let mut idx = Self {
-            epoch: dict.epoch,
-            by_id: HashMap::with_capacity(dict.entries.len()),
+            epoch,
+            by_id: HashMap::with_capacity(entries.len()),
             unambiguous_by_exe: HashMap::new(),
             unambiguous_fingerprint: 0,
         };
-        for (&pid, entry) in &dict.entries {
+        for (&pid, entry) in entries {
             idx.insert_raw_mapping(Some(pid), &entry.exe, &entry.path, entry.real.as_deref());
         }
         for (exe, path) in legacy_app_paths {
@@ -452,8 +509,6 @@ impl PathIndex {
     }
 
     fn recompute_fingerprint(&mut self) {
-        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-        const FNV_PRIME: u64 = 0x0100_0000_01b3;
         let mut keys: Vec<(&str, Option<&str>)> = self
             .unambiguous_by_exe
             .iter()
@@ -461,32 +516,20 @@ impl PathIndex {
             .collect();
         keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
-        let mut h = FNV_OFFSET;
+        let mut h = Fnv1a64::new();
         for (exe, opt_path) in keys {
-            for &b in exe.as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(FNV_PRIME);
-            }
-            h ^= 0x1f;
-            h = h.wrapping_mul(FNV_PRIME);
+            h.write(exe.as_bytes());
+            h.write_byte(0x1f);
             match opt_path {
                 Some(pk) => {
-                    h ^= 1;
-                    h = h.wrapping_mul(FNV_PRIME);
-                    for &b in pk.as_bytes() {
-                        h ^= u64::from(b);
-                        h = h.wrapping_mul(FNV_PRIME);
-                    }
+                    h.write_byte(1);
+                    h.write(pk.as_bytes());
                 }
-                None => {
-                    h ^= 2; // explicitly ambiguous marker
-                    h = h.wrapping_mul(FNV_PRIME);
-                }
+                None => h.write_byte(2), // explicitly ambiguous marker
             }
-            h ^= 0x1e;
-            h = h.wrapping_mul(FNV_PRIME);
+            h.write_byte(0x1e);
         }
-        self.unambiguous_fingerprint = h;
+        self.unambiguous_fingerprint = h.finish();
     }
 
     /// Resolve effective `IndexedPath` for `seg`:
@@ -696,35 +739,6 @@ pub fn normalize_domain(raw: &str) -> String {
     normalize_domain_cow(raw).into_owned()
 }
 
-/// Match a single `match_app` pattern against `app_exe` and friendly `app_name`.
-/// Supports virtual cross-browser `@browser`, exact match, `*`/`?` wildcards, and linear-time `re:<regex>`.
-pub fn match_app_pattern(pattern: &str, app_exe: &str, app_name: &str) -> bool {
-    let pat = pattern.trim();
-    if pat.is_empty() {
-        return false;
-    }
-    if pat.eq_ignore_ascii_case("@browser") {
-        return is_browser_exe_ci(app_exe);
-    }
-    if let Some(re_body) = strip_regex_prefix(pat) {
-        return MiniRegex::compile(re_body)
-            .is_ok_and(|re| re.is_match(app_exe) || re.is_match(app_name));
-    }
-    if pat.contains('*') || pat.contains('?') {
-        return wildcard_match_ci(pat, app_exe) || wildcard_match_ci(pat, app_name);
-    }
-    if app_exe.eq_ignore_ascii_case(pat) || app_name.eq_ignore_ascii_case(pat) {
-        return true;
-    }
-    // Allow matching exe basename without `.exe` suffix (e.g. "Code" matches "Code.exe")
-    if let Some(stem) = strip_exe_suffix(app_exe) {
-        if stem.eq_ignore_ascii_case(pat) {
-            return true;
-        }
-    }
-    false
-}
-
 fn strip_exe_suffix(exe: &str) -> Option<&str> {
     if exe.len() > 4 && exe.as_bytes()[exe.len() - 4..].eq_ignore_ascii_case(b".exe") {
         Some(&exe[..exe.len() - 4])
@@ -738,24 +752,14 @@ fn strip_exe_suffix(exe: &str) -> Option<&str> {
 /// - Without wildcards: matches exact host or any subdomain (`github.com` matches `docs.github.com`).
 /// - With `*`/`?`: wildcard glob match (`*.github.com` matches `gist.github.com`).
 pub fn match_domain_pattern(pattern: &str, domain: &str) -> bool {
-    let pat_raw = pattern.trim();
-    if pat_raw.is_empty() || domain.is_empty() {
+    if domain.is_empty() {
         return false;
     }
+    let Some(compiled) = CompiledDomainPattern::compile(pattern) else {
+        return false;
+    };
     let dom = normalize_domain_cow(domain);
-    if let Some(re_body) = strip_regex_prefix(pat_raw) {
-        return MiniRegex::compile(re_body)
-            .is_ok_and(|re| re.is_match(&dom) || re.is_match(domain.trim()));
-    }
-    let pat = pat_raw.trim_end_matches('.');
-    if pat.is_empty() {
-        return false;
-    }
-    if pat.contains('*') || pat.contains('?') {
-        return wildcard_match_ci(pat, &dom) || wildcard_match_ci(pat, domain.trim());
-    }
-    let pat_norm = normalize_domain_cow(pat);
-    domain_matches_exact_or_sub(&dom, &pat_norm)
+    compiled.matches_domain(&dom, domain.trim())
 }
 
 #[inline]
@@ -773,18 +777,11 @@ fn domain_matches_exact_or_sub(dom_norm: &str, pat_norm: &str) -> bool {
 /// Match a `match_title_contains` pattern against a window title.
 /// Supports substring, `*`/`?` wildcards, and linear-time `re:<regex>`.
 pub fn match_title_pattern(pattern: &str, title: &str) -> bool {
-    let pat = pattern.trim();
-    if pat.is_empty() {
+    let Some(compiled) = CompiledTitlePattern::compile(pattern) else {
         return false;
-    }
-    if let Some(re_body) = strip_regex_prefix(pat) {
-        return MiniRegex::compile(re_body).is_ok_and(|re| re.is_match(title));
-    }
-    if pat.contains('*') || pat.contains('?') {
-        wildcard_match_ci(pat, title)
-    } else {
-        contains_ci(title, pat)
-    }
+    };
+    let mut cache = None;
+    compiled.matches_str(title, &mut cache, false)
 }
 
 /// Case-insensitive check for known browser executables (mirrors `daydial_collector::title::is_browser_exe`).
@@ -2070,147 +2067,6 @@ impl RuleEngine {
         }
     }
 
-    /// Re-classify an entire slice of segments immediately (non-destructive).
-    pub fn classify_all(&self, segments: &[ActivitySegment]) -> Vec<ClassifiedSegment> {
-        segments.iter().map(|s| self.classify(s)).collect()
-    }
-
-    // ------------------------------------------------------------------------
-    // Instant Rule & Project CRUD Helpers (for View 3 live editing)
-    // ------------------------------------------------------------------------
-
-    /// Insert a new rule or update an existing rule with matching `id`, recompiling & rehashing.
-    pub fn upsert_rule(&mut self, rule: MatchRule) {
-        if let Some(slot) = self.config.rules.iter_mut().find(|r| r.id == rule.id) {
-            *slot = rule;
-        } else {
-            self.config.rules.push(rule);
-        }
-        self.rebuild_indices();
-    }
-
-    /// Remove a rule by `id`. Returns `true` if a rule was removed.
-    pub fn remove_rule(&mut self, rule_id: &str) -> bool {
-        let before = self.config.rules.len();
-        self.config.rules.retain(|r| r.id != rule_id);
-        let removed = self.config.rules.len() != before;
-        if removed {
-            self.suppress_missing_builtins = true;
-            self.rebuild_indices();
-        }
-        removed
-    }
-
-    /// Toggle `enabled` flag on a rule by `id`.
-    pub fn toggle_rule_enabled(&mut self, rule_id: &str) -> bool {
-        if let Some(r) = self.config.rules.iter_mut().find(|r| r.id == rule_id) {
-            r.enabled = !r.enabled;
-            self.rebuild_indices();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Toggle `mark_distraction` on a rule by `id`.
-    pub fn toggle_rule_distraction(&mut self, rule_id: &str) -> bool {
-        let Some(idx) = self.config.rules.iter().position(|r| r.id == rule_id) else {
-            return false;
-        };
-        let cur = rule_effective_distraction(&self.config, &self.config.rules[idx]);
-        self.config.rules[idx].mark_distraction = Some(!cur);
-        self.rebuild_indices();
-        true
-    }
-
-    /// Reassign a rule's `assign_category` by `id` (syncs `category_id` to built-in ID).
-    pub fn set_rule_category(&mut self, rule_id: &str, category: Category) -> bool {
-        if let Some(r) = self.config.rules.iter_mut().find(|r| r.id == rule_id) {
-            r.assign_category = category;
-            r.category_id = Some(category.builtin_id().to_string());
-            self.rebuild_indices();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Reassign a rule to any built-in or custom category ID.
-    pub fn set_rule_category_id(
-        &mut self,
-        rule_id: &str,
-        target_cat: Category,
-        target_cat_id: Option<&str>,
-    ) -> bool {
-        let resolved = resolve_category(&self.config, target_cat, target_cat_id);
-        if let Some(r) = self.config.rules.iter_mut().find(|r| r.id == rule_id) {
-            r.assign_category = Category::from_builtin_id(&resolved.id).unwrap_or(target_cat);
-            r.category_id = Some(resolved.id);
-            self.rebuild_indices();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Restore a modified built-in rule back to its factory default definition.
-    pub fn reset_builtin_rule(&mut self, rule_id: &str) -> bool {
-        let factory = factory_builtin_by_id(rule_id);
-        let Some(orig) = factory else {
-            return false;
-        };
-        self.upsert_rule(orig);
-        true
-    }
-
-    /// Insert or update project metadata (category, sensitivity, aliases).
-    pub fn upsert_project_meta(&mut self, meta: ProjectMeta) {
-        if let Some(slot) = self
-            .config
-            .projects
-            .iter_mut()
-            .find(|p| p.name.eq_ignore_ascii_case(&meta.name))
-        {
-            *slot = meta;
-        } else {
-            self.config.projects.push(meta);
-        }
-        self.rebuild_indices();
-    }
-
-    /// Register an alias mapping to a canonical project name.
-    pub fn add_project_alias(&mut self, canonical: impl Into<String>, alias: impl Into<String>) {
-        let canonical = canonical.into();
-        let alias = alias.into();
-        let entry = self.config.project_aliases.entry(canonical).or_default();
-        if !entry.iter().any(|a| a.eq_ignore_ascii_case(&alias)) {
-            entry.push(alias);
-        }
-        self.rebuild_indices();
-    }
-
-    /// Add an application executable basename to `ignore_apps` (case-insensitive deduplication)
-    /// and immediately refresh `rules_hash`. Returns `true` if newly added.
-    pub fn add_ignored_app(&mut self, exe: &str) -> bool {
-        if add_ignored_app(&mut self.config, exe) {
-            self.rebuild_indices();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Remove an application executable basename from `ignore_apps` (case-insensitive)
-    /// and immediately refresh `rules_hash`. Returns `true` if removed.
-    pub fn remove_ignored_app(&mut self, exe: &str) -> bool {
-        if remove_ignored_app(&mut self.config, exe) {
-            self.rebuild_indices();
-            true
-        } else {
-            false
-        }
-    }
-
     /// Infer a canonical project name from `title`, checking configured `rules.json`
     /// project/alias tables first and falling back to caller-supplied `extra_aliases`
     /// (`(alias_lower, canonical_name, is_ascii)`, longest first).
@@ -2483,52 +2339,18 @@ impl RuleEngine {
 }
 
 fn compute_path_aliases_hash(aliases: &BTreeMap<String, String>) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-    let mut h = FNV_OFFSET;
+    let mut h = Fnv1a64::new();
     for (k, v) in aliases {
-        for &b in k.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-        h ^= 0x1f;
-        h = h.wrapping_mul(FNV_PRIME);
-        for &b in v.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-        h ^= 0x1e;
-        h = h.wrapping_mul(FNV_PRIME);
+        h.write(k.as_bytes());
+        h.write_byte(0x1f);
+        h.write(v.as_bytes());
+        h.write_byte(0x1e);
     }
-    h
+    h.finish()
 }
 
 /// Compute a deterministic 64-bit FNV-1a hex hash over a `RulesConfig` (zero deep clones).
 pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-
-    #[inline]
-    fn feed(h: &mut u64, bytes: &[u8]) {
-        for &b in bytes {
-            *h ^= b as u64;
-            *h = h.wrapping_mul(FNV_PRIME);
-        }
-    }
-    #[inline]
-    fn feed_str(h: &mut u64, s: &str) {
-        feed(h, &(s.len() as u32).to_le_bytes());
-        feed(h, s.as_bytes());
-        feed(h, &[0x1f]);
-    }
-    #[inline]
-    fn feed_vec(h: &mut u64, list: &[String]) {
-        feed(h, &(list.len() as u32).to_le_bytes());
-        for s in list {
-            feed_str(h, s);
-        }
-        feed(h, &[0x1e]);
-    }
     #[inline]
     fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
         for (ba, bb) in a.bytes().zip(b.bytes()) {
@@ -2540,27 +2362,27 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
         a.len().cmp(&b.len())
     }
 
-    let mut h = FNV_OFFSET;
+    let mut h = Fnv1a64::new();
     // Domain-separate v0.4+ cross-app discovered-project attribution & legacy PassiveMedia healing
     // so pre-v0.4 `cache/daily_summaries.json` rollups automatically rebuild once on upgrade.
-    feed(&mut h, b"analytics-v0.4-proj-pm:");
-    feed(&mut h, &[cfg.v]);
+    h.write(b"analytics-v0.4-proj-pm:");
+    h.write_byte(cfg.v);
 
     // Hash all category definitions (names, short_names, color_keys, focus_roles, builtins)
     let mut cats_sorted: Vec<&CategoryDef> = cfg.categories.iter().collect();
     cats_sorted.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    feed(&mut h, &(cats_sorted.len() as u32).to_le_bytes());
+    h.write(&(cats_sorted.len() as u32).to_le_bytes());
     for c in cats_sorted {
-        feed_str(&mut h, &c.id);
-        feed_str(&mut h, &c.name);
-        feed_str(&mut h, &c.short_name);
-        feed_str(&mut h, &c.color_key);
+        h.write_str_len(&c.id);
+        h.write_str_len(&c.name);
+        h.write_str_len(&c.short_name);
+        h.write_str_len(&c.color_key);
         let role_tag = match c.focus_role {
             FocusRole::Deep => 1u8,
             FocusRole::Neutral => 2u8,
             FocusRole::Distraction => 3u8,
         };
-        feed(&mut h, &[role_tag, c.builtin as u8, c.hidden as u8]);
+        h.write(&[role_tag, c.builtin as u8, c.hidden as u8]);
     }
 
     let mut rules_sorted: Vec<&MatchRule> = cfg.rules.iter().collect();
@@ -2570,106 +2392,103 @@ pub fn compute_rules_hash(cfg: &RulesConfig) -> String {
             .then_with(|| a.builtin.cmp(&b.builtin))
             .then_with(|| a.id.cmp(&b.id))
     });
-    feed(&mut h, &(rules_sorted.len() as u32).to_le_bytes());
+    h.write(&(rules_sorted.len() as u32).to_le_bytes());
     for r in rules_sorted {
-        feed_str(&mut h, &r.id);
-        feed(&mut h, &r.priority.to_le_bytes());
-        feed(&mut h, &[r.enabled as u8, r.builtin as u8]);
-        feed_vec(&mut h, &r.match_app);
-        feed_vec(&mut h, &r.match_domain);
-        feed_vec(&mut h, &r.match_title_contains);
+        h.write_str_len(&r.id);
+        h.write(&r.priority.to_le_bytes());
+        h.write(&[r.enabled as u8, r.builtin as u8]);
+        h.write_str_vec(&r.match_app);
+        h.write_str_vec(&r.match_domain);
+        h.write_str_vec(&r.match_title_contains);
         if !r.match_path.is_empty() || !r.exclude_path.is_empty() {
-            feed(&mut h, &[0x1c]);
-            feed_vec(&mut h, &r.match_path);
-            feed_vec(&mut h, &r.exclude_path);
+            h.write_byte(0x1c);
+            h.write_str_vec(&r.match_path);
+            h.write_str_vec(&r.exclude_path);
         }
         if !r.exclude_app.is_empty()
             || !r.exclude_domain.is_empty()
             || !r.exclude_title_contains.is_empty()
         {
-            feed(&mut h, &[0x1d]);
-            feed_vec(&mut h, &r.exclude_app);
-            feed_vec(&mut h, &r.exclude_domain);
-            feed_vec(&mut h, &r.exclude_title_contains);
+            h.write_byte(0x1d);
+            h.write_str_vec(&r.exclude_app);
+            h.write_str_vec(&r.exclude_domain);
+            h.write_str_vec(&r.exclude_title_contains);
         }
-        feed_str(&mut h, r.assign_category.id());
+        h.write_str_len(r.assign_category.id());
         match &r.category_id {
             Some(cid) => {
-                feed(&mut h, &[1]);
-                feed_str(&mut h, cid);
+                h.write_byte(1);
+                h.write_str_len(cid);
             }
-            None => feed(&mut h, &[0]),
+            None => h.write_byte(0),
         }
         match &r.assign_project {
             Some(p) => {
-                feed(&mut h, &[1]);
-                feed_str(&mut h, p);
+                h.write_byte(1);
+                h.write_str_len(p);
             }
-            None => feed(&mut h, &[0]),
+            None => h.write_byte(0),
         }
         match r.mark_distraction {
-            Some(true) => feed(&mut h, &[2]),
-            Some(false) => feed(&mut h, &[1]),
-            None => feed(&mut h, &[0]),
+            Some(true) => h.write_byte(2),
+            Some(false) => h.write_byte(1),
+            None => h.write_byte(0),
         }
     }
 
     let mut projects_sorted: Vec<&ProjectMeta> = cfg.projects.iter().collect();
     projects_sorted.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    feed(&mut h, &(projects_sorted.len() as u32).to_le_bytes());
+    h.write(&(projects_sorted.len() as u32).to_le_bytes());
     for p in projects_sorted {
-        feed_str(&mut h, &p.name);
-        feed_str(&mut h, p.category.id());
+        h.write_str_len(&p.name);
+        h.write_str_len(p.category.id());
         match &p.category_id {
             Some(cid) => {
-                feed(&mut h, &[1]);
-                feed_str(&mut h, cid);
+                h.write_byte(1);
+                h.write_str_len(cid);
             }
-            None => feed(&mut h, &[0]),
+            None => h.write_byte(0),
         }
-        feed(&mut h, &[p.sensitive as u8]);
-        feed_vec(&mut h, &p.aliases);
+        h.write_byte(p.sensitive as u8);
+        h.write_str_vec(&p.aliases);
     }
 
-    feed(&mut h, &(cfg.project_aliases.len() as u32).to_le_bytes());
+    h.write(&(cfg.project_aliases.len() as u32).to_le_bytes());
     for (k, v) in &cfg.project_aliases {
-        feed_str(&mut h, k);
-        feed_vec(&mut h, v);
+        h.write_str_len(k);
+        h.write_str_vec(v);
     }
 
     let mut ignored: Vec<&str> = cfg.ignore_apps.iter().map(String::as_str).collect();
     ignored.sort_unstable_by(|a, b| cmp_ascii_ci(a, b).then_with(|| a.cmp(b)));
-    feed(&mut h, &(ignored.len() as u32).to_le_bytes());
+    h.write(&(ignored.len() as u32).to_le_bytes());
     for s in ignored {
-        feed_str(&mut h, s);
+        h.write_str_len(s);
     }
-    feed(&mut h, &[0x1e]);
+    h.write_byte(0x1e);
 
     if !cfg.focus_groups.is_empty() {
-        feed(&mut h, b"fg-v2:");
-        feed(&mut h, &(cfg.focus_groups.len() as u32).to_le_bytes());
-        let feed_sel = |h: &mut u64, sel: &RuleSelector| {
-            feed_vec(h, &sel.match_app);
-            feed_vec(h, &sel.match_domain);
-            feed_vec(h, &sel.match_title_contains);
-            feed_vec(h, &sel.match_path);
-            feed_vec(h, &sel.exclude_app);
-            feed_vec(h, &sel.exclude_domain);
-            feed_vec(h, &sel.exclude_title_contains);
-            feed_vec(h, &sel.exclude_path);
-        };
+        h.write(b"fg-v2:");
+        h.write(&(cfg.focus_groups.len() as u32).to_le_bytes());
         for g in &cfg.focus_groups {
-            feed_str(&mut h, &g.id);
-            feed_str(&mut h, &g.name);
-            feed(&mut h, &[g.enabled as u8]);
-            feed(&mut h, &(g.members.len() as u32).to_le_bytes());
+            h.write_str_len(&g.id);
+            h.write_str_len(&g.name);
+            h.write_byte(g.enabled as u8);
+            h.write(&(g.members.len() as u32).to_le_bytes());
             for s in &g.members {
-                feed_sel(&mut h, s);
+                h.write_str_vec(&s.match_app);
+                h.write_str_vec(&s.match_domain);
+                h.write_str_vec(&s.match_title_contains);
+                h.write_str_vec(&s.match_path);
+                h.write_str_vec(&s.exclude_app);
+                h.write_str_vec(&s.exclude_domain);
+                h.write_str_vec(&s.exclude_title_contains);
+                h.write_str_vec(&s.exclude_path);
             }
         }
     }
 
-    format!("{h:016x}")
+    format!("{:016x}", h.finish())
 }
 
 /// Create or update a project entry in `rules.projects` and synchronize `rules.project_aliases`.
@@ -3325,20 +3144,23 @@ pub fn update_category(
     let target_id = slot.id.clone();
 
     if role_changed {
-        // Keep quick-assign rules bound to this category synced with its updated FocusRole
-        let is_dist = focus_role == FocusRole::Distraction;
-        for rule in &mut rules.rules {
-            if rule.id.starts_with("user-quick-")
-                && rule
-                    .category_id
-                    .as_deref()
-                    .is_some_and(|cid| cid.eq_ignore_ascii_case(&target_id))
-            {
-                rule.mark_distraction = Some(is_dist);
-            }
-        }
+        sync_quick_rule_distraction(&mut rules.rules, &target_id, focus_role);
     }
     true
+}
+
+fn sync_quick_rule_distraction(rules: &mut [MatchRule], category_id: &str, focus_role: FocusRole) {
+    let is_dist = focus_role == FocusRole::Distraction;
+    for rule in rules {
+        if rule.id.starts_with("user-quick-")
+            && rule
+                .category_id
+                .as_deref()
+                .is_some_and(|cid| cid.eq_ignore_ascii_case(category_id))
+        {
+            rule.mark_distraction = Some(is_dist);
+        }
+    }
 }
 
 /// Delete a user custom category (strictly refuses built-in categories).
@@ -3427,17 +3249,7 @@ pub fn reset_builtin_category(rules: &mut RulesConfig, id: &str) -> bool {
         false
     };
     if role_changed {
-        let is_dist = orig_role == FocusRole::Distraction;
-        for rule in &mut rules.rules {
-            if rule.id.starts_with("user-quick-")
-                && rule
-                    .category_id
-                    .as_deref()
-                    .is_some_and(|cid| cid.eq_ignore_ascii_case(&orig_id))
-            {
-                rule.mark_distraction = Some(is_dist);
-            }
-        }
+        sync_quick_rule_distraction(&mut rules.rules, &orig_id, orig_role);
     }
     true
 }
@@ -3581,36 +3393,53 @@ pub fn suggested_user_rule_priority(sel: SelectorRef<'_>) -> i32 {
     }
 }
 
-/// Build an opaque FNV-1a 32-bit user rule ID (`user-rule-<hex8>`) that never leaks directory
-/// paths, Windows usernames, or private document titles into `rules.json` or snapshots.
-pub fn build_opaque_rule_id(seed: &str, existing: &[MatchRule]) -> String {
-    let base = format!("user-rule-{}", fnv1a_32_hex(seed.trim()));
-    if !existing.iter().any(|r| r.id.eq_ignore_ascii_case(&base)) {
+fn build_unique_opaque_id(
+    prefix: &str,
+    seed: &str,
+    mut exists: impl FnMut(&str) -> bool,
+) -> String {
+    let base = format!("{prefix}-{}", fnv1a_32_hex(seed.trim()));
+    if !exists(&base) {
         return base;
     }
     let mut suffix = 2u32;
     loop {
         let cand = format!("{base}-{suffix}");
-        if !existing.iter().any(|r| r.id.eq_ignore_ascii_case(&cand)) {
+        if !exists(&cand) {
             return cand;
         }
         suffix += 1;
     }
 }
 
+/// Build an opaque FNV-1a 32-bit user rule ID (`user-rule-<hex8>`) that never leaks directory
+/// paths, Windows usernames, or private document titles into `rules.json` or snapshots.
+pub fn build_opaque_rule_id(seed: &str, existing: &[MatchRule]) -> String {
+    build_unique_opaque_id("user-rule", seed, |cand| {
+        existing.iter().any(|r| r.id.eq_ignore_ascii_case(cand))
+    })
+}
+
 /// Build an opaque FNV-1a 32-bit focus group ID (`fg-<hex8>`).
 pub fn build_focus_group_id(seed: &str, existing: &[FocusGroup]) -> String {
-    let base = format!("fg-{}", fnv1a_32_hex(seed.trim()));
-    if !existing.iter().any(|g| g.id.eq_ignore_ascii_case(&base)) {
-        return base;
-    }
-    let mut suffix = 2u32;
-    loop {
-        let cand = format!("{base}-{suffix}");
-        if !existing.iter().any(|g| g.id.eq_ignore_ascii_case(&cand)) {
-            return cand;
-        }
-        suffix += 1;
+    build_unique_opaque_id("fg", seed, |cand| {
+        existing.iter().any(|g| g.id.eq_ignore_ascii_case(cand))
+    })
+}
+
+fn ensure_focus_group_cap(
+    groups: &[FocusGroup],
+    skip_idx: Option<usize>,
+) -> Result<(), &'static str> {
+    let other_enabled = groups
+        .iter()
+        .enumerate()
+        .filter(|(i, g)| g.enabled && Some(*i) != skip_idx)
+        .count();
+    if other_enabled >= MAX_ENABLED_FOCUS_GROUPS {
+        Err("最多同时启用 32 个专注组合")
+    } else {
+        Ok(())
     }
 }
 
@@ -3625,15 +3454,7 @@ pub fn upsert_focus_group(
     }
     let existing_idx = rules.focus_groups.iter().position(|g| g.id == group.id);
     if group.enabled {
-        let other_enabled = rules
-            .focus_groups
-            .iter()
-            .enumerate()
-            .filter(|(i, g)| g.enabled && Some(*i) != existing_idx)
-            .count();
-        if other_enabled >= MAX_ENABLED_FOCUS_GROUPS {
-            return Err("最多同时启用 32 个专注组合");
-        }
+        ensure_focus_group_cap(&rules.focus_groups, existing_idx)?;
     }
     if let Some(idx) = existing_idx {
         rules.focus_groups[idx] = group;
@@ -3656,15 +3477,7 @@ pub fn set_focus_group_enabled(
         return Ok(false);
     }
     if enabled {
-        let other_enabled = rules
-            .focus_groups
-            .iter()
-            .enumerate()
-            .filter(|(i, g)| g.enabled && *i != idx)
-            .count();
-        if other_enabled >= MAX_ENABLED_FOCUS_GROUPS {
-            return Err("最多同时启用 32 个专注组合");
-        }
+        ensure_focus_group_cap(&rules.focus_groups, Some(idx))?;
     }
     rules.focus_groups[idx].enabled = enabled;
     Ok(true)
@@ -3746,15 +3559,7 @@ pub fn is_system_os_directory(full_path: &str) -> bool {
     false
 }
 
-/// Smart update-proof install folder folding for UI drafts and chips (never mutates `AppPathDict`):
-/// - **MSIX / Store**: `...\WindowsApps\<Name>_<Ver>_<Arch>_<ResId>_<PubId>\...`
-///   -> `<Prefix>\WindowsApps\<Name>_*_<PubId>`
-/// - **Scoop**: `...\apps\<pkg>\current\...` or `...\apps\<pkg>\<ver>\...`
-///   -> `<Prefix>\apps\<pkg>`
-/// - **Squirrel / Electron**: `...\<App>\app-<digits...>\...`
-///   -> `<Prefix>\<App>`
-/// - **Standard `.exe` path**: parent directory containing the executable.
-pub fn fold_install_folder_for_rule(full_exe_or_dir_path: &str) -> Option<String> {
+fn split_win_prefix_and_dir_segs_raw(full_exe_or_dir_path: &str) -> Option<(String, Vec<String>)> {
     let disp = normalize_win_path_display(full_exe_or_dir_path);
     if disp.is_empty() {
         return None;
@@ -3764,7 +3569,12 @@ pub fn fold_install_folder_for_rule(full_exe_or_dir_path: &str) -> Option<String
         && disp.as_bytes()[1] == b':'
         && disp.as_bytes()[2] == b'\\'
     {
-        (&disp[..2], &disp[3..])
+        (disp[..2].to_string(), &disp[3..])
+    } else if disp.len() == 2
+        && disp.as_bytes()[0].is_ascii_alphabetic()
+        && disp.as_bytes()[1] == b':'
+    {
+        (disp.clone(), "")
     } else if let Some(after_unc) = disp.strip_prefix("\\\\") {
         let mut sp = after_unc.splitn(3, '\\');
         let srv = sp.next()?;
@@ -3773,13 +3583,13 @@ pub fn fold_install_folder_for_rule(full_exe_or_dir_path: &str) -> Option<String
             return None;
         }
         let root_len = 2 + srv.len() + 1 + shr.len();
-        (&disp[..root_len], sp.next().unwrap_or(""))
+        (disp[..root_len].to_string(), sp.next().unwrap_or(""))
     } else {
-        ("", disp.as_str())
+        (String::new(), disp.as_str())
     };
 
     let raw_segs: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
-    let dir_segs: &[&str] = if raw_segs
+    let dir_slice: &[&str] = if raw_segs
         .last()
         .is_some_and(|last| component_has_exe_ext(&last.to_ascii_lowercase()))
     {
@@ -3787,65 +3597,92 @@ pub fn fold_install_folder_for_rule(full_exe_or_dir_path: &str) -> Option<String
     } else {
         &raw_segs[..]
     };
+    Some((prefix, dir_slice.iter().map(|s| (*s).to_string()).collect()))
+}
 
-    let join_with_prefix = |segs: &[&str], extra_tail: Option<&str>| -> String {
-        let mut out = String::new();
-        if !prefix.is_empty() {
-            out.push_str(prefix);
-            if segs.is_empty() && extra_tail.is_none() {
-                if prefix.ends_with(':') {
-                    out.push('\\');
-                }
-                return out;
+fn split_win_prefix_and_dir_segs(full_exe_or_dir_path: &str) -> Option<(String, Vec<String>)> {
+    let (prefix, mut dir_segs) = split_win_prefix_and_dir_segs_raw(full_exe_or_dir_path)?;
+    // Fold Squirrel `app-<digit...>` versioned directories so hierarchy levels stay update-proof.
+    for i in 1..dir_segs.len() {
+        let seg_lower = dir_segs[i].to_ascii_lowercase();
+        if let Some(ver_rest) = seg_lower.strip_prefix("app-") {
+            if ver_rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                dir_segs.truncate(i);
+                break;
             }
         }
-        for s in segs {
-            if !out.is_empty() && !out.ends_with('\\') {
+    }
+    Some((prefix, dir_segs))
+}
+
+fn join_win_prefix_and_segs(prefix: &str, segs: &[String]) -> String {
+    let mut out = String::new();
+    if !prefix.is_empty() {
+        out.push_str(prefix);
+        if segs.is_empty() {
+            if prefix.ends_with(':') {
                 out.push('\\');
             }
-            out.push_str(s);
+            return out;
         }
-        if let Some(tail) = extra_tail {
-            if !out.is_empty() && !out.ends_with('\\') {
-                out.push('\\');
-            }
-            out.push_str(tail);
+    }
+    for s in segs {
+        if !out.is_empty() && !out.ends_with('\\') {
+            out.push('\\');
         }
-        out
-    };
+        out.push_str(s);
+    }
+    out
+}
+
+/// Detect an MSIX / Store package directory (`...\WindowsApps\<Name>_<Ver>_<Arch>_<ResId>_<PubId>\...`)
+/// and return `(windows_apps_idx, app_name, folded_pkg_pattern)`.
+fn try_fold_msix_package_dir(dir_segs: &[String]) -> Option<(usize, String, String)> {
+    let wa_idx = dir_segs
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case("WindowsApps"))?;
+    let pkg_seg = dir_segs.get(wa_idx + 1)?;
+    let parts: Vec<&str> = pkg_seg.split('_').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let name = parts[0];
+    let pub_id = parts[parts.len() - 1];
+    if name.is_empty() || pub_id.len() < 10 || !pub_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some((wa_idx, name.to_string(), format!("{name}_*_{pub_id}")))
+}
+
+/// Smart update-proof install folder folding for UI drafts and chips (never mutates `AppPathDict`):
+/// - **MSIX / Store**: `...\WindowsApps\<Name>_<Ver>_<Arch>_<ResId>_<PubId>\...`
+///   -> `<Prefix>\WindowsApps\<Name>_*_<PubId>`
+/// - **Scoop**: `...\apps\<pkg>\current\...` or `...\apps\<pkg>\<ver>\...`
+///   -> `<Prefix>\apps\<pkg>`
+/// - **Squirrel / Electron**: `...\<App>\app-<digits...>\...`
+///   -> `<Prefix>\<App>`
+/// - **Standard `.exe` path**: parent directory containing the executable.
+pub fn fold_install_folder_for_rule(full_exe_or_dir_path: &str) -> Option<String> {
+    let (prefix, dir_segs) = split_win_prefix_and_dir_segs_raw(full_exe_or_dir_path)?;
 
     // 1. MSIX: `...\WindowsApps\<Name>_<Ver>_<Arch>_<ResId>_<PubId>\...`
-    if let Some(wa_idx) = dir_segs
-        .iter()
-        .position(|s| s.eq_ignore_ascii_case("WindowsApps"))
-    {
-        if let Some(&pkg_seg) = dir_segs.get(wa_idx + 1) {
-            let parts: Vec<&str> = pkg_seg.split('_').collect();
-            if parts.len() >= 4 {
-                let name = parts[0];
-                let pub_id = parts[parts.len() - 1];
-                if !name.is_empty()
-                    && pub_id.len() >= 10
-                    && pub_id.bytes().all(|b| b.is_ascii_alphanumeric())
-                {
-                    let folded_pkg = format!("{name}_*_{pub_id}");
-                    return Some(join_with_prefix(&dir_segs[..=wa_idx], Some(&folded_pkg)));
-                }
-            }
-        }
+    if let Some((wa_idx, _, folded_pkg)) = try_fold_msix_package_dir(&dir_segs) {
+        let mut segs = dir_segs[..=wa_idx].to_vec();
+        segs.push(folded_pkg);
+        return Some(join_win_prefix_and_segs(&prefix, &segs));
     }
 
     // 2. Scoop: `...\apps\<pkg>\current\...` or `...\apps\<pkg>\<digit-ver>\...`
     for i in 0..dir_segs.len() {
         if dir_segs[i].eq_ignore_ascii_case("apps") && i + 2 < dir_segs.len() {
-            let ver_seg = dir_segs[i + 2];
+            let ver_seg = &dir_segs[i + 2];
             let looks_like_scoop_ver = ver_seg.eq_ignore_ascii_case("current")
                 || ver_seg
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_digit() || ((c == 'v' || c == 'V') && ver_seg.len() > 1));
             if looks_like_scoop_ver && !dir_segs[i + 1].is_empty() {
-                return Some(join_with_prefix(&dir_segs[..=i + 1], None));
+                return Some(join_win_prefix_and_segs(&prefix, &dir_segs[..=i + 1]));
             }
         }
     }
@@ -3855,7 +3692,7 @@ pub fn fold_install_folder_for_rule(full_exe_or_dir_path: &str) -> Option<String
         let seg_lower = dir_segs[i].to_ascii_lowercase();
         if let Some(ver_rest) = seg_lower.strip_prefix("app-") {
             if ver_rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-                return Some(join_with_prefix(&dir_segs[..i], None));
+                return Some(join_win_prefix_and_segs(&prefix, &dir_segs[..i]));
             }
         }
     }
@@ -3863,7 +3700,7 @@ pub fn fold_install_folder_for_rule(full_exe_or_dir_path: &str) -> Option<String
     if dir_segs.is_empty() && prefix.is_empty() {
         return None;
     }
-    Some(join_with_prefix(dir_segs, None))
+    Some(join_win_prefix_and_segs(&prefix, &dir_segs))
 }
 
 // ============================================================================
@@ -3978,84 +3815,57 @@ impl DetectedFolderCandidate {
     }
 }
 
-fn split_win_prefix_and_dir_segs(full_exe_or_dir_path: &str) -> Option<(String, Vec<String>)> {
-    let disp = normalize_win_path_display(full_exe_or_dir_path);
-    if disp.is_empty() {
-        return None;
-    }
-    let (prefix, rest) = if disp.len() >= 3
-        && disp.as_bytes()[0].is_ascii_alphabetic()
-        && disp.as_bytes()[1] == b':'
-        && disp.as_bytes()[2] == b'\\'
-    {
-        (disp[..2].to_string(), &disp[3..])
-    } else if disp.len() == 2
-        && disp.as_bytes()[0].is_ascii_alphabetic()
-        && disp.as_bytes()[1] == b':'
-    {
-        (disp.clone(), "")
-    } else if let Some(after_unc) = disp.strip_prefix("\\\\") {
-        let mut sp = after_unc.splitn(3, '\\');
-        let srv = sp.next()?;
-        let shr = sp.next()?;
-        if srv.is_empty() || shr.is_empty() {
-            return None;
-        }
-        let root_len = 2 + srv.len() + 1 + shr.len();
-        (disp[..root_len].to_string(), sp.next().unwrap_or(""))
-    } else {
-        (String::new(), disp.as_str())
-    };
-
-    let raw_segs: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
-    let dir_slice: &[&str] = if raw_segs
-        .last()
-        .is_some_and(|last| component_has_exe_ext(&last.to_ascii_lowercase()))
-    {
-        &raw_segs[..raw_segs.len().saturating_sub(1)]
-    } else {
-        &raw_segs[..]
-    };
-    let mut dir_segs: Vec<String> = dir_slice.iter().map(|s| (*s).to_string()).collect();
-
-    // Fold Squirrel `app-<digit...>` versioned directories so hierarchy levels stay update-proof.
-    for i in 1..dir_segs.len() {
-        let seg_lower = dir_segs[i].to_ascii_lowercase();
-        if let Some(ver_rest) = seg_lower.strip_prefix("app-") {
-            if ver_rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-                dir_segs.truncate(i);
-                break;
-            }
-        }
-    }
-    Some((prefix, dir_segs))
-}
-
-fn join_win_prefix_and_segs(prefix: &str, segs: &[String]) -> String {
-    let mut out = String::new();
-    if !prefix.is_empty() {
-        out.push_str(prefix);
-        if segs.is_empty() {
-            if prefix.ends_with(':') {
-                out.push('\\');
-            }
-            return out;
-        }
-    }
-    for s in segs {
-        if !out.is_empty() && !out.ends_with('\\') {
-            out.push('\\');
-        }
-        out.push_str(s);
-    }
-    out
-}
-
 fn push_unique_scope_opt(out: &mut Vec<FolderScopeOption>, opt: FolderScopeOption) {
     let key = normalize_win_path_key(&opt.pattern);
     if !key.is_empty() && !out.iter().any(|e| normalize_win_path_key(&e.pattern) == key) {
         out.push(opt);
     }
+}
+
+fn push_game_single_opt(
+    out: &mut Vec<FolderScopeOption>,
+    prefix: &str,
+    dir_segs: &[String],
+    single_idx: usize,
+) {
+    if let Some(game_dir) = dir_segs.get(single_idx) {
+        push_unique_scope_opt(
+            out,
+            FolderScopeOption {
+                pattern: join_win_prefix_and_segs(prefix, &dir_segs[..=single_idx]),
+                label_zh: format!("仅单款: {game_dir}"),
+                label_en: format!("Single title: {game_dir}"),
+                chip_zh: format!("仅单款 {game_dir}"),
+                chip_en: format!("Only {game_dir}"),
+                recommended_category_id: Some("games_play".into()),
+                is_library_root: false,
+                is_game_library: false,
+            },
+        );
+    }
+}
+
+fn push_library_root_opt(
+    out: &mut Vec<FolderScopeOption>,
+    pattern: String,
+    zh: String,
+    en: String,
+    recommended_category_id: Option<&str>,
+    is_game_library: bool,
+) {
+    push_unique_scope_opt(
+        out,
+        FolderScopeOption {
+            pattern,
+            label_zh: zh.clone(),
+            label_en: en.clone(),
+            chip_zh: zh,
+            chip_en: en,
+            recommended_category_id: recommended_category_id.map(str::to_string),
+            is_library_root: true,
+            is_game_library,
+        },
+    );
 }
 
 /// Resolves ordered folder-classification options for an executable or directory path:
@@ -4084,18 +3894,13 @@ pub fn suggest_folder_hierarchy_for_path(full_exe_or_dir_path: &str) -> Vec<Fold
         dir_segs[i].eq_ignore_ascii_case("steamapps")
             && dir_segs[i + 1].eq_ignore_ascii_case("common")
     }) {
-        push_unique_scope_opt(
+        push_library_root_opt(
             &mut out,
-            FolderScopeOption {
-                pattern: "steamapps\\common".into(),
-                label_zh: "Steam 游戏库".into(),
-                label_en: "Steam Library".into(),
-                chip_zh: "Steam 游戏库".into(),
-                chip_en: "Steam Library".into(),
-                recommended_category_id: Some("games_play".into()),
-                is_library_root: true,
-                is_game_library: true,
-            },
+            "steamapps\\common".into(),
+            "Steam 游戏库".into(),
+            "Steam Library".into(),
+            Some("games_play"),
+            true,
         );
         if !prefix.is_empty() {
             let rooted = join_win_prefix_and_segs(&prefix, &dir_segs[..=sa_idx + 1]);
@@ -4113,59 +3918,28 @@ pub fn suggest_folder_hierarchy_for_path(full_exe_or_dir_path: &str) -> Vec<Fold
                 },
             );
         }
-        if let Some(game_dir) = dir_segs.get(sa_idx + 2) {
-            let single_pat = join_win_prefix_and_segs(&prefix, &dir_segs[..=sa_idx + 2]);
-            push_unique_scope_opt(
-                &mut out,
-                FolderScopeOption {
-                    pattern: single_pat,
-                    label_zh: format!("仅单款: {game_dir}"),
-                    label_en: format!("Single title: {game_dir}"),
-                    chip_zh: format!("仅单款 {game_dir}"),
-                    chip_en: format!("Only {game_dir}"),
-                    recommended_category_id: Some("games_play".into()),
-                    is_library_root: false,
-                    is_game_library: false,
-                },
-            );
-        }
+        push_game_single_opt(&mut out, &prefix, &dir_segs, sa_idx + 2);
         return out;
     }
 
     // 2. MSIX / Microsoft Store (`...\WindowsApps\<Name>_<Ver>_<Arch>_<ResId>_<PubId>\...`)
-    if let Some(wa_idx) = dir_segs
-        .iter()
-        .position(|s| s.eq_ignore_ascii_case("WindowsApps"))
-    {
-        if let Some(pkg_seg) = dir_segs.get(wa_idx + 1) {
-            let parts: Vec<&str> = pkg_seg.split('_').collect();
-            if parts.len() >= 4 {
-                let name = parts[0];
-                let pub_id = parts[parts.len() - 1];
-                if !name.is_empty()
-                    && pub_id.len() >= 10
-                    && pub_id.bytes().all(|b| b.is_ascii_alphanumeric())
-                {
-                    let mut segs = dir_segs[..=wa_idx].to_vec();
-                    segs.push(format!("{name}_*_{pub_id}"));
-                    let pat = join_win_prefix_and_segs(&prefix, &segs);
-                    push_unique_scope_opt(
-                        &mut out,
-                        FolderScopeOption {
-                            pattern: pat,
-                            label_zh: format!("Store 应用: {name}"),
-                            label_en: format!("Store App: {name}"),
-                            chip_zh: format!("{name} 目录"),
-                            chip_en: format!("{name} folder"),
-                            recommended_category_id: None,
-                            is_library_root: false,
-                            is_game_library: false,
-                        },
-                    );
-                    return out;
-                }
-            }
-        }
+    if let Some((wa_idx, name, folded_pkg)) = try_fold_msix_package_dir(&dir_segs) {
+        let mut segs = dir_segs[..=wa_idx].to_vec();
+        segs.push(folded_pkg);
+        push_unique_scope_opt(
+            &mut out,
+            FolderScopeOption {
+                pattern: join_win_prefix_and_segs(&prefix, &segs),
+                label_zh: format!("Store 应用: {name}"),
+                label_en: format!("Store App: {name}"),
+                chip_zh: format!("{name} 目录"),
+                chip_en: format!("{name} folder"),
+                recommended_category_id: None,
+                is_library_root: false,
+                is_game_library: false,
+            },
+        );
+        return out;
     }
 
     // 3. Multi-segment Game Libraries (`GOG Galaxy\Games`, `Ubisoft Game Launcher\games`)
@@ -4183,35 +3957,8 @@ pub fn suggest_folder_hierarchy_for_path(full_exe_or_dir_path: &str) -> Vec<Fold
                 && dir_segs[i + 1].eq_ignore_ascii_case(seg_b)
         }) {
             let lib_pat = join_win_prefix_and_segs(&prefix, &dir_segs[..=idx + 1]);
-            push_unique_scope_opt(
-                &mut out,
-                FolderScopeOption {
-                    pattern: lib_pat,
-                    label_zh: zh.into(),
-                    label_en: en.into(),
-                    chip_zh: zh.into(),
-                    chip_en: en.into(),
-                    recommended_category_id: Some("games_play".into()),
-                    is_library_root: true,
-                    is_game_library: true,
-                },
-            );
-            if let Some(game_dir) = dir_segs.get(idx + 2) {
-                let single_pat = join_win_prefix_and_segs(&prefix, &dir_segs[..=idx + 2]);
-                push_unique_scope_opt(
-                    &mut out,
-                    FolderScopeOption {
-                        pattern: single_pat,
-                        label_zh: format!("仅单款: {game_dir}"),
-                        label_en: format!("Single title: {game_dir}"),
-                        chip_zh: format!("仅单款 {game_dir}"),
-                        chip_en: format!("Only {game_dir}"),
-                        recommended_category_id: Some("games_play".into()),
-                        is_library_root: false,
-                        is_game_library: false,
-                    },
-                );
-            }
+            push_library_root_opt(&mut out, lib_pat, zh.into(), en.into(), Some("games_play"), true);
+            push_game_single_opt(&mut out, &prefix, &dir_segs, idx + 2);
             return out;
         }
     }
@@ -4227,35 +3974,8 @@ pub fn suggest_folder_hierarchy_for_path(full_exe_or_dir_path: &str) -> Vec<Fold
     ] {
         if let Some(idx) = dir_segs.iter().position(|s| s.eq_ignore_ascii_case(marker)) {
             let lib_pat = join_win_prefix_and_segs(&prefix, &dir_segs[..=idx]);
-            push_unique_scope_opt(
-                &mut out,
-                FolderScopeOption {
-                    pattern: lib_pat,
-                    label_zh: zh.into(),
-                    label_en: en.into(),
-                    chip_zh: zh.into(),
-                    chip_en: en.into(),
-                    recommended_category_id: Some("games_play".into()),
-                    is_library_root: true,
-                    is_game_library: true,
-                },
-            );
-            if let Some(game_dir) = dir_segs.get(idx + 1) {
-                let single_pat = join_win_prefix_and_segs(&prefix, &dir_segs[..=idx + 1]);
-                push_unique_scope_opt(
-                    &mut out,
-                    FolderScopeOption {
-                        pattern: single_pat,
-                        label_zh: format!("仅单款: {game_dir}"),
-                        label_en: format!("Single title: {game_dir}"),
-                        chip_zh: format!("仅单款 {game_dir}"),
-                        chip_en: format!("Only {game_dir}"),
-                        recommended_category_id: Some("games_play".into()),
-                        is_library_root: false,
-                        is_game_library: false,
-                    },
-                );
-            }
+            push_library_root_opt(&mut out, lib_pat, zh.into(), en.into(), Some("games_play"), true);
+            push_game_single_opt(&mut out, &prefix, &dir_segs, idx + 1);
             return out;
         }
     }
@@ -4268,35 +3988,15 @@ pub fn suggest_folder_hierarchy_for_path(full_exe_or_dir_path: &str) -> Vec<Fold
         )
     {
         let root_pat = join_win_prefix_and_segs(&prefix, &dir_segs[..1]);
-        push_unique_scope_opt(
+        push_library_root_opt(
             &mut out,
-            FolderScopeOption {
-                pattern: root_pat.clone(),
-                label_zh: format!("本地游戏目录 ({root_pat})"),
-                label_en: format!("Local Games ({root_pat})"),
-                chip_zh: format!("本地游戏目录 ({root_pat})"),
-                chip_en: format!("Local Games ({root_pat})"),
-                recommended_category_id: Some("games_play".into()),
-                is_library_root: true,
-                is_game_library: true,
-            },
+            root_pat.clone(),
+            format!("本地游戏目录 ({root_pat})"),
+            format!("Local Games ({root_pat})"),
+            Some("games_play"),
+            true,
         );
-        if let Some(game_dir) = dir_segs.get(1) {
-            let single_pat = join_win_prefix_and_segs(&prefix, &dir_segs[..=1]);
-            push_unique_scope_opt(
-                &mut out,
-                FolderScopeOption {
-                    pattern: single_pat,
-                    label_zh: format!("仅单款: {game_dir}"),
-                    label_en: format!("Single title: {game_dir}"),
-                    chip_zh: format!("仅单款 {game_dir}"),
-                    chip_en: format!("Only {game_dir}"),
-                    recommended_category_id: Some("games_play".into()),
-                    is_library_root: false,
-                    is_game_library: false,
-                },
-            );
-        }
+        push_game_single_opt(&mut out, &prefix, &dir_segs, 1);
         return out;
     }
 
@@ -4305,25 +4005,19 @@ pub fn suggest_folder_hierarchy_for_path(full_exe_or_dir_path: &str) -> Vec<Fold
         dir_segs[i].eq_ignore_ascii_case("scoop") && dir_segs[i + 1].eq_ignore_ascii_case("apps")
     }) {
         let scoop_root = join_win_prefix_and_segs(&prefix, &dir_segs[..=sc_idx + 1]);
-        push_unique_scope_opt(
+        push_library_root_opt(
             &mut out,
-            FolderScopeOption {
-                pattern: scoop_root,
-                label_zh: "Scoop 软件库".into(),
-                label_en: "Scoop Apps".into(),
-                chip_zh: "Scoop 软件库".into(),
-                chip_en: "Scoop Apps".into(),
-                recommended_category_id: None,
-                is_library_root: true,
-                is_game_library: false,
-            },
+            scoop_root,
+            "Scoop 软件库".into(),
+            "Scoop Apps".into(),
+            None,
+            false,
         );
         if let Some(pkg) = dir_segs.get(sc_idx + 2) {
-            let pkg_pat = join_win_prefix_and_segs(&prefix, &dir_segs[..=sc_idx + 2]);
             push_unique_scope_opt(
                 &mut out,
                 FolderScopeOption {
-                    pattern: pkg_pat,
+                    pattern: join_win_prefix_and_segs(&prefix, &dir_segs[..=sc_idx + 2]),
                     label_zh: format!("Scoop 单包: {pkg}"),
                     label_en: format!("Scoop pkg: {pkg}"),
                     chip_zh: format!("仅 {pkg} 目录"),
@@ -4362,25 +4056,19 @@ pub fn suggest_folder_hierarchy_for_path(full_exe_or_dir_path: &str) -> Vec<Fold
                     idx
                 };
                 let suite_pat = join_win_prefix_and_segs(&prefix, &dir_segs[..=lib_end]);
-                push_unique_scope_opt(
+                push_library_root_opt(
                     &mut out,
-                    FolderScopeOption {
-                        pattern: suite_pat,
-                        label_zh: zh.into(),
-                        label_en: en.into(),
-                        chip_zh: zh.into(),
-                        chip_en: en.into(),
-                        recommended_category_id: Some(rec_cat.into()),
-                        is_library_root: true,
-                        is_game_library: false,
-                    },
+                    suite_pat,
+                    zh.into(),
+                    en.into(),
+                    Some(rec_cat),
+                    false,
                 );
                 if let Some(app_sub) = dir_segs.get(lib_end + 1) {
-                    let app_pat = join_win_prefix_and_segs(&prefix, &dir_segs[..=lib_end + 1]);
                     push_unique_scope_opt(
                         &mut out,
                         FolderScopeOption {
-                            pattern: app_pat,
+                            pattern: join_win_prefix_and_segs(&prefix, &dir_segs[..=lib_end + 1]),
                             label_zh: format!("仅单款: {app_sub}"),
                             label_en: format!("Single app: {app_sub}"),
                             chip_zh: format!("仅 {app_sub}"),
@@ -4706,6 +4394,29 @@ fn pretty_exe_stem(exe_lower: &str) -> String {
     }
 }
 
+fn count_matching_observed_exes(
+    compiled: &[InnerPathPattern],
+    observed: &[(String, String)],
+) -> (usize, Vec<String>) {
+    let mut matched_exes: Vec<&str> = Vec::new();
+    for (exe_low, full_path) in observed {
+        if matched_exes.contains(&exe_low.as_str()) {
+            continue;
+        }
+        if let Some(np) = NormalizedWinPath::parse(full_path) {
+            if compiled.iter().any(|pat| pat.matches_single(&np)) {
+                matched_exes.push(exe_low.as_str());
+            }
+        }
+    }
+    let samples = matched_exes
+        .iter()
+        .take(3)
+        .map(|e| pretty_exe_stem(e))
+        .collect();
+    (matched_exes.len(), samples)
+}
+
 /// Count how many distinct recorded applications in `app_path_dict` / `legacy_app_paths` match
 /// `rule`'s `match_path` patterns (plus up to 3 friendly sample app names).
 pub fn count_matched_recorded_apps_for_rule(
@@ -4726,23 +4437,7 @@ pub fn count_matched_recorded_apps_for_rule(
         return (0, Vec::new());
     }
     let observed = collect_unique_observed_exe_paths(rules, app_path_dict, legacy_app_paths);
-    let mut matched_exes: Vec<String> = Vec::new();
-    for (exe_low, full_path) in &observed {
-        if matched_exes.contains(exe_low) {
-            continue;
-        }
-        if let Some(np) = NormalizedWinPath::parse(full_path) {
-            if compiled.iter().any(|pat| pat.matches_single(&np)) {
-                matched_exes.push(exe_low.clone());
-            }
-        }
-    }
-    let samples = matched_exes
-        .iter()
-        .take(3)
-        .map(|e| pretty_exe_stem(e))
-        .collect();
-    (matched_exes.len(), samples)
+    count_matching_observed_exes(&compiled, &observed)
 }
 
 pub fn count_plain_folder_rules(rules: &RulesConfig) -> usize {
@@ -4806,19 +4501,7 @@ pub fn discover_folder_candidates(
         let Some(compiled) = InnerPathPattern::compile(pat_str) else {
             return (0, Vec::new());
         };
-        let mut exes: Vec<String> = Vec::new();
-        for (exe_low, full_path) in &observed {
-            if exes.contains(exe_low) {
-                continue;
-            }
-            if let Some(np) = NormalizedWinPath::parse(full_path) {
-                if compiled.matches_single(&np) {
-                    exes.push(exe_low.clone());
-                }
-            }
-        }
-        let samples = exes.iter().take(3).map(|e| pretty_exe_stem(e)).collect();
-        (exes.len(), samples)
+        count_matching_observed_exes(std::slice::from_ref(&compiled), &observed)
     };
 
     // 1. Surface recognized library roots from observed app paths AND `local_probed_dirs`
@@ -5425,97 +5108,62 @@ pub fn quick_assign_app_category(
     let assign_cat = Category::from_builtin_id(&resolved.id).unwrap_or(target_cat);
     let is_distraction = resolved.focus_role == FocusRole::Distraction;
 
-    if let Some(dom_raw) = domain.map(str::trim).filter(|s| !s.is_empty()) {
-        let norm_dom = normalize_domain(dom_raw);
-        let slug = slugify_ascii(&norm_dom);
-        let base_id = if slug.is_empty() {
-            format!("user-quick-dom-{}", fnv1a_32_hex(&norm_dom))
-        } else {
-            format!("user-quick-dom-{slug}")
-        };
-        if let Some(idx) = rules.rules.iter().position(|r| {
-            (r.id == base_id && r.is_plain_domain_rule(&norm_dom))
-                || r.is_plain_domain_rule(&norm_dom)
-        }) {
-            let keep_id = rules.rules[idx].id.clone();
-            rules.rules[idx] = MatchRule {
-                id: keep_id,
-                priority: 1100,
-                enabled: true,
-                builtin: false,
-                match_domain: vec![norm_dom],
-                assign_category: assign_cat,
-                category_id: Some(resolved.id),
-                mark_distraction: Some(is_distraction),
-                ..MatchRule::default()
+    let (base_id, existing_idx, match_app, match_domain) =
+        if let Some(dom_raw) = domain.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm_dom = normalize_domain(dom_raw);
+            let slug = slugify_ascii(&norm_dom);
+            let base = if slug.is_empty() {
+                format!("user-quick-dom-{}", fnv1a_32_hex(&norm_dom))
+            } else {
+                format!("user-quick-dom-{slug}")
             };
+            let idx = rules.rules.iter().position(|r| r.is_plain_domain_rule(&norm_dom));
+            (base, idx, Vec::new(), vec![norm_dom])
         } else {
-            let mut rule_id = base_id.clone();
-            let mut suffix = 2u32;
-            while rules.rules.iter().any(|r| r.id == rule_id) {
-                rule_id = format!("{base_id}-{suffix}");
-                suffix += 1;
+            let exe = app_exe.trim();
+            if exe.is_empty() {
+                return;
             }
-            rules.rules.push(MatchRule {
-                id: rule_id,
-                priority: 1100,
-                enabled: true,
-                builtin: false,
-                match_domain: vec![norm_dom],
-                assign_category: assign_cat,
-                category_id: Some(resolved.id),
-                mark_distraction: Some(is_distraction),
-                ..MatchRule::default()
-            });
-        }
-        return;
-    }
-
-    let exe = app_exe.trim();
-    if exe.is_empty() {
-        return;
-    }
-    let slug = slugify_ascii(&exe.to_ascii_lowercase());
-    let base_id = if slug.is_empty() {
-        format!("user-quick-app-{}", fnv1a_32_hex(&exe.to_ascii_lowercase()))
-    } else {
-        format!("user-quick-app-{slug}")
-    };
-    if let Some(idx) = rules
-        .rules
-        .iter()
-        .position(|r| (r.id == base_id && r.is_plain_app_rule(exe)) || r.is_plain_app_rule(exe))
-    {
-        let keep_id = rules.rules[idx].id.clone();
-        rules.rules[idx] = MatchRule {
-            id: keep_id,
-            priority: 1100,
-            enabled: true,
-            builtin: false,
-            match_app: vec![exe.to_string()],
-            assign_category: assign_cat,
-            category_id: Some(resolved.id),
-            mark_distraction: Some(is_distraction),
-            ..MatchRule::default()
+            let lower = exe.to_ascii_lowercase();
+            let slug = slugify_ascii(&lower);
+            let base = if slug.is_empty() {
+                format!("user-quick-app-{}", fnv1a_32_hex(&lower))
+            } else {
+                format!("user-quick-app-{slug}")
+            };
+            let idx = rules.rules.iter().position(|r| r.is_plain_app_rule(exe));
+            (base, idx, vec![exe.to_string()], Vec::new())
         };
+
+    let rule_id = if let Some(idx) = existing_idx {
+        rules.rules[idx].id.clone()
     } else {
-        let mut rule_id = base_id.clone();
+        let mut id = base_id.clone();
         let mut suffix = 2u32;
-        while rules.rules.iter().any(|r| r.id == rule_id) {
-            rule_id = format!("{base_id}-{suffix}");
+        while rules.rules.iter().any(|r| r.id == id) {
+            id = format!("{base_id}-{suffix}");
             suffix += 1;
         }
-        rules.rules.push(MatchRule {
-            id: rule_id,
-            priority: 1100,
-            enabled: true,
-            builtin: false,
-            match_app: vec![exe.to_string()],
-            assign_category: assign_cat,
-            category_id: Some(resolved.id),
-            mark_distraction: Some(is_distraction),
-            ..MatchRule::default()
-        });
+        id
+    };
+
+    let new_rule = MatchRule {
+        id: rule_id,
+        priority: 1100,
+        enabled: true,
+        builtin: false,
+        match_app,
+        match_domain,
+        assign_category: assign_cat,
+        category_id: Some(resolved.id),
+        mark_distraction: Some(is_distraction),
+        ..MatchRule::default()
+    };
+
+    if let Some(idx) = existing_idx {
+        rules.rules[idx] = new_rule;
+    } else {
+        rules.rules.push(new_rule);
     }
 }
 
@@ -6069,21 +5717,9 @@ pub fn default_builtin_rules() -> Vec<MatchRule> {
 /// Complete default `RulesConfig` populated with built-in categories, Windows rules, and shell ignore list.
 pub fn default_rules_config() -> RulesConfig {
     RulesConfig {
-        v: 1,
         categories: default_categories(),
         rules: default_builtin_rules(),
-        focus_groups: Vec::new(),
-        projects: Vec::new(),
-        project_aliases: BTreeMap::new(),
-        ignore_apps: vec![
-            "LockApp.exe".into(),
-            "SearchHost.exe".into(),
-            "ShellExperienceHost.exe".into(),
-            "StartMenuExperienceHost.exe".into(),
-            "ScreenClippingHost.exe".into(),
-            "daydial.exe".into(),
-            "trace.exe".into(),
-        ],
+        ..RulesConfig::default()
     }
 }
 
@@ -6210,65 +5846,67 @@ mod tests {
 
     #[test]
     fn rules_hash_is_deterministic_and_sensitive_to_mutations() {
-        let mut engine = RuleEngine::with_builtins();
+        let mut cfg = default_rules_config();
+        let engine = RuleEngine::from_config(cfg.clone());
         let h1 = engine.rules_hash().to_string();
         assert_eq!(h1.len(), 16);
 
         let engine2 = RuleEngine::with_builtins();
         assert_eq!(h1, engine2.rules_hash());
 
-        assert!(engine.toggle_rule_distraction("builtin-wechat"));
-        let h2 = engine.rules_hash().to_string();
+        let wechat = cfg.rules.iter_mut().find(|r| r.id == "builtin-wechat").unwrap();
+        wechat.mark_distraction = Some(false);
+        let h2 = RuleEngine::from_config(cfg.clone()).rules_hash().to_string();
         assert_ne!(h1, h2);
 
-        assert!(engine.reset_builtin_rule("builtin-wechat"));
-        assert_eq!(h1, engine.rules_hash());
+        let orig = factory_builtin_rule_by_id("builtin-wechat").unwrap();
+        *cfg.rules.iter_mut().find(|r| r.id == "builtin-wechat").unwrap() = orig;
+        assert_eq!(h1, RuleEngine::from_config(cfg).rules_hash());
     }
 
     #[test]
     fn rule_crud_helpers_reclassify_immediately() {
-        let mut engine = RuleEngine::with_builtins();
+        let mut cfg = default_rules_config();
         let s = seg("CustomApp.exe", "CustomApp", "Secret Spec", None, None);
-        assert_eq!(engine.classify(&s).category, Category::Uncategorized);
+        assert_eq!(RuleEngine::from_config(cfg.clone()).classify(&s).category, Category::Uncategorized);
 
-        engine.upsert_rule(MatchRule {
+        cfg.rules.push(MatchRule {
             id: "user-custom-1".into(),
             priority: 1000,
-            enabled: true,
-            builtin: false,
             match_app: vec!["CustomApp.exe".into()],
-            match_domain: vec![],
-            match_title_contains: vec![],
-            match_path: vec![],
-            exclude_app: vec![],
-            exclude_domain: vec![],
-            exclude_title_contains: vec![],
-            exclude_path: vec![],
             assign_category: Category::DesignWriting,
             category_id: Some("design_writing".into()),
             assign_project: Some("spec-proj".into()),
             mark_distraction: Some(false),
+            ..MatchRule::default()
         });
-        engine.add_project_alias("Q4-Spec", "spec-proj");
+        cfg.project_aliases
+            .entry("Q4-Spec".into())
+            .or_default()
+            .push("spec-proj".into());
 
-        let c1 = engine.classify(&s);
+        let c1 = RuleEngine::from_config(cfg.clone()).classify(&s);
         assert_eq!(c1.category, Category::DesignWriting);
         assert_eq!(c1.project.as_deref(), Some("Q4-Spec"));
 
-        assert!(engine.set_rule_category("user-custom-1", Category::DeepFocus));
-        assert_eq!(engine.classify(&s).category, Category::DeepFocus);
+        let slot = cfg.rules.iter_mut().find(|r| r.id == "user-custom-1").unwrap();
+        slot.assign_category = Category::DeepFocus;
+        slot.category_id = Some("deep_focus".into());
+        assert_eq!(RuleEngine::from_config(cfg.clone()).classify(&s).category, Category::DeepFocus);
 
-        assert!(engine.toggle_rule_enabled("user-custom-1"));
-        assert_eq!(engine.classify(&s).category, Category::Uncategorized);
+        cfg.rules.iter_mut().find(|r| r.id == "user-custom-1").unwrap().enabled = false;
+        assert_eq!(RuleEngine::from_config(cfg.clone()).classify(&s).category, Category::Uncategorized);
 
-        assert!(engine.remove_rule("user-custom-1"));
-        assert!(!engine.remove_rule("user-custom-1"));
+        cfg.rules.retain(|r| r.id != "user-custom-1");
+        assert!(!cfg.rules.iter().any(|r| r.id == "user-custom-1"));
+        assert_eq!(RuleEngine::from_config(cfg).classify(&s).category, Category::Uncategorized);
     }
 
     #[test]
     fn editing_github_rule_or_legacy_title_rule_immediately_updates_github_segments() {
         // Case 1: Fresh builtins — edit `builtin-web-code-forges` (github.com) to ResearchWeb
-        let mut engine = RuleEngine::with_builtins();
+        let mut cfg = default_rules_config();
+        let engine = RuleEngine::from_config(cfg.clone());
         let gh_with_dom = seg(
             "msedge.exe",
             "Edge",
@@ -6287,16 +5925,23 @@ mod tests {
         assert_eq!(engine.classify(&gh_title_only).category, Category::Engineering);
 
         // Even if the project has ProjectMeta::Engineering, an explicitly edited rule wins!
-        engine.upsert_project_meta(ProjectMeta {
+        cfg.projects.push(ProjectMeta {
             name: "org/repo".into(),
             category: Category::Engineering,
             category_id: Some("engineering".into()),
             sensitive: false,
             aliases: vec![],
         });
-        assert!(engine.set_rule_category("builtin-web-code-forges", Category::ResearchWeb));
-        assert_eq!(engine.classify(&gh_with_dom).category, Category::ResearchWeb);
-        assert_eq!(engine.classify(&gh_title_only).category, Category::ResearchWeb);
+        let r = cfg
+            .rules
+            .iter_mut()
+            .find(|r| r.id == "builtin-web-code-forges")
+            .unwrap();
+        r.assign_category = Category::ResearchWeb;
+        r.category_id = Some("research_web".into());
+        let engine_after = RuleEngine::from_config(cfg);
+        assert_eq!(engine_after.classify(&gh_with_dom).category, Category::ResearchWeb);
+        assert_eq!(engine_after.classify(&gh_title_only).category, Category::ResearchWeb);
 
         // Case 2: Legacy rules.json containing BOTH `builtin-web-code-forges` (165) and `builtin-title-github` (155)
         let mut legacy_cfg = default_rules_config();
@@ -6323,7 +5968,8 @@ mod tests {
 
     #[test]
     fn project_meta_category_override_reclassifies_project_segments_and_changes_hash() {
-        let mut engine = RuleEngine::with_builtins();
+        let mut cfg = default_rules_config();
+        let engine = RuleEngine::from_config(cfg.clone());
         let h_before = engine.rules_hash().to_string();
 
         let code_seg = seg(
@@ -6343,16 +5989,17 @@ mod tests {
         assert_eq!(engine.classify(&code_seg).category, Category::Engineering);
         assert_eq!(engine.classify(&gh_seg).category, Category::Engineering);
 
-        engine.upsert_project_meta(ProjectMeta {
+        cfg.projects.push(ProjectMeta {
             name: "my-proj".into(),
             category: Category::DesignWriting,
             category_id: Some("design_writing".into()),
             sensitive: false,
             aliases: vec![],
         });
-        assert_ne!(engine.rules_hash(), h_before);
-        assert_eq!(engine.classify(&code_seg).category, Category::DesignWriting);
-        assert_eq!(engine.classify(&gh_seg).category, Category::DesignWriting);
+        let engine2 = RuleEngine::from_config(cfg);
+        assert_ne!(engine2.rules_hash(), h_before);
+        assert_eq!(engine2.classify(&code_seg).category, Category::DesignWriting);
+        assert_eq!(engine2.classify(&gh_seg).category, Category::DesignWriting);
     }
 
     #[test]
@@ -6557,18 +6204,19 @@ mod tests {
         let h1 = compute_rules_hash(&cfg);
         assert_ne!(h0, h1);
 
-        let mut engine = RuleEngine::from_config(cfg.clone());
+        let engine = RuleEngine::from_config(cfg.clone());
         assert!(engine.is_ignored_app("STEAM.EXE"));
         assert_eq!(engine.rules_hash(), h1);
 
-        assert!(engine.remove_ignored_app("steam.exe"));
-        assert!(!engine.is_ignored_app("Steam.exe"));
-        assert_eq!(engine.rules_hash(), h0);
-        assert!(!engine.remove_ignored_app("Steam.exe"));
+        assert!(remove_ignored_app(&mut cfg, "steam.exe"));
+        let engine2 = RuleEngine::from_config(cfg.clone());
+        assert!(!engine2.is_ignored_app("Steam.exe"));
+        assert_eq!(engine2.rules_hash(), h0);
+        assert!(!remove_ignored_app(&mut cfg, "Steam.exe"));
 
-        // Re-adding via RuleEngine updates hash identically
-        assert!(engine.add_ignored_app("Steam.exe"));
-        assert_eq!(engine.rules_hash(), h1);
+        // Re-adding updates hash identically
+        assert!(add_ignored_app(&mut cfg, "Steam.exe"));
+        assert_eq!(RuleEngine::from_config(cfg).rules_hash(), h1);
     }
 
     #[test]

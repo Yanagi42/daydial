@@ -10,21 +10,23 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{Datelike, Duration, NaiveDate};
 
 use crate::analytics::{
-    analyze_day, analyze_day_with_overrides, compute_range_summary, compute_rhythm_summary,
-    deep_ratio_pct, effective_browser_domain, format_ymd, friendly_app_with_site,
-    period_date_range, YmdBuf,
+    analyze_day, analyze_day_with_overrides, cache_day_get, compute_range_summary,
+    compute_rhythm_summary, deep_ratio_pct, effective_segments, format_ymd, period_date_range,
 };
 use crate::merger::local_day_start_unix;
 use crate::model::{
     ActivitySegment, AfkState, AppBreakdown, AppConfig, AppPathDict, CapsuleStatus, Category,
     DailyCache, DailyCacheEntry, DashboardSnapshot, DayAnnotation, DaySummary, DeepFocusBlock,
     DomainSource, LanguageMode, LiveCapsuleState, LiveState, MatchRule, PeriodScope,
-    PeriodSummary, ProjectBreakdown, ProjectDossier, ProjectDossierApp, ProjectDossierDay,
-    ProjectDossierNote, ProjectMeta, RulesConfig, SearchHit, SegmentState, ThemeMode,
+    PeriodSummary, ProjectBreakdown, ProjectDossier, ProjectDossierDay, ProjectDossierNote,
+    ProjectMeta, RulesConfig, SearchHit, SegmentState, ThemeMode,
 };
 use crate::privacy::Redactor;
-use crate::rules::{contains_ascii_ci_prelowered, default_rules_config, PathIndex, RuleEngine};
-use crate::storage::prev_period_window;
+use crate::rules::{default_rules_config, PathIndex, RuleEngine};
+use crate::storage::{
+    accumulate_dossier_day_parts, finalize_dossier_apps, match_and_redact_search_segment,
+    prev_period_window, resolve_dossier_canonical, sort_search_hits, QueryMatcher,
+};
 
 pub const DEFAULT_DEMO_DATE: (i32, u32, u32) = (2026, 12, 1);
 
@@ -1022,18 +1024,6 @@ fn synthesize_hourly_profile(
     (ha, hd)
 }
 
-/// Synthesize a realistic `PeriodSummary` (`Week` or `Month`) for `--demo` mode
-/// from `today` + `cache`, capped at `anchor`.
-pub fn build_demo_period_summary(
-    scope: PeriodScope,
-    anchor: NaiveDate,
-    today: &DaySummary,
-    cache: &DailyCache,
-    rules: &RuleEngine,
-) -> PeriodSummary {
-    build_demo_period_summary_capped(scope, anchor, anchor, today, cache, rules)
-}
-
 fn demo_prev_period_deep_secs(
     scope: PeriodScope,
     start_date: NaiveDate,
@@ -1045,10 +1035,7 @@ fn demo_prev_period_deep_secs(
     let mut active_days = 0u32;
     let mut cur = ps;
     while cur <= pe {
-        if let Some(entry) = YmdBuf::from_date(cur)
-            .and_then(|b| cache.days.get(b.as_str()))
-            .or_else(|| cache.days.get(&format_ymd(cur)))
-        {
+        if let Some(entry) = cache_day_get(&cache.days, cur) {
             if entry.active_secs > 0 {
                 active_days += 1;
                 deep_sum = deep_sum.saturating_add(entry.deep_focus_secs);
@@ -1057,6 +1044,29 @@ fn demo_prev_period_deep_secs(
         cur += Duration::days(1);
     }
     (active_days > 0).then_some(deep_sum)
+}
+
+fn synthesize_demo_days_in_range(
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    skip_date_str: &str,
+    cache: &DailyCache,
+    rules: &RuleEngine,
+) -> BTreeMap<NaiveDate, DaySummary> {
+    let mut day_summaries: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
+    let mut cur = start_date;
+    while cur <= end_date {
+        let ds = format_ymd(cur);
+        if ds != skip_date_str {
+            if let Some(entry) = cache.days.get(&ds) {
+                if entry.active_secs > 0 {
+                    day_summaries.insert(cur, synthesize_day_summary_from_cache(cur, entry, rules));
+                }
+            }
+        }
+        cur += Duration::days(1);
+    }
+    day_summaries
 }
 
 /// Synthesize a realistic `PeriodSummary` (`Week` or `Month`) for `--demo` mode
@@ -1070,32 +1080,12 @@ pub fn build_demo_period_summary_capped(
     rules: &RuleEngine,
 ) -> PeriodSummary {
     let (start_date, end_date) = period_date_range(scope, anchor, cap_today);
-    let mut day_summaries: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
-
-    let mut cur = start_date;
-    while cur <= end_date {
-        let ymd = YmdBuf::from_date(cur);
-        let ds_fallback;
-        let ds_ref: &str = match &ymd {
-            Some(b) => b.as_str(),
-            None => {
-                ds_fallback = cur.format("%Y-%m-%d").to_string();
-                &ds_fallback
-            }
-        };
-        if ds_ref != today.date {
-            if let Some(entry) = cache.days.get(ds_ref) {
-                if entry.active_secs > 0 {
-                    day_summaries.insert(cur, synthesize_day_summary_from_cache(cur, entry, rules));
-                }
-            }
-        }
-        cur += Duration::days(1);
-    }
+    let day_summaries =
+        synthesize_demo_days_in_range(start_date, end_date, &today.date, cache, rules);
 
     let mut summary =
         crate::analytics::compute_period_summary_from_lookup(scope, anchor, cap_today, rules, |d| {
-            if YmdBuf::from_date(d).is_some_and(|b| b.as_str() == today.date) {
+            if format_ymd(d) == today.date {
                 Some(crate::analytics::DayPeriodView::from_day(today))
             } else {
                 day_summaries
@@ -1117,31 +1107,11 @@ fn build_demo_week_and_month_summaries(
     let (ms, me) = period_date_range(PeriodScope::Month, anchor, anchor);
     let union_start = ws.min(ms);
     let union_end = we.max(me);
-
-    let mut day_summaries: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
-    let mut cur = union_start;
-    while cur <= union_end {
-        let ymd = YmdBuf::from_date(cur);
-        let ds_fallback;
-        let ds_ref: &str = match &ymd {
-            Some(b) => b.as_str(),
-            None => {
-                ds_fallback = cur.format("%Y-%m-%d").to_string();
-                &ds_fallback
-            }
-        };
-        if ds_ref != today.date {
-            if let Some(entry) = cache.days.get(ds_ref) {
-                if entry.active_secs > 0 {
-                    day_summaries.insert(cur, synthesize_day_summary_from_cache(cur, entry, rules));
-                }
-            }
-        }
-        cur += Duration::days(1);
-    }
+    let day_summaries =
+        synthesize_demo_days_in_range(union_start, union_end, &today.date, cache, rules);
 
     let lookup = |d: NaiveDate| {
-        if YmdBuf::from_date(d).is_some_and(|b| b.as_str() == today.date) {
+        if format_ymd(d) == today.date {
             Some(crate::analytics::DayPeriodView::from_day(today))
         } else {
             day_summaries
@@ -1499,10 +1469,7 @@ pub fn build_demo_snapshot_with_rules(
 
     let cache = build_demo_historical_cache(anchor, engine.rules_hash());
     let prev_date = anchor - Duration::days(1);
-    let prev_entry = YmdBuf::from_date(prev_date)
-        .and_then(|b| cache.days.get(b.as_str()))
-        .or_else(|| cache.days.get(&format_ymd(prev_date)));
-    if let Some(prev_entry) = prev_entry {
+    if let Some(prev_entry) = cache_day_get(&cache.days, prev_date) {
         if prev_entry.active_secs > 0 {
             day.prev_day_delta_secs = Some(day.active_secs as i32 - prev_entry.active_secs as i32);
             day.prev_day_deep_secs = Some(prev_entry.deep_focus_secs);
@@ -1576,6 +1543,60 @@ pub fn build_demo_snapshot_with_rules(
     }
 }
 
+/// Build CSV export segments for `--demo` mode across Daily, Weekly, and Custom scopes:
+/// emits detailed segments on the detailed demo day (`default_demo_date()` when `use_default_demo_day`
+/// is true, else `anchor`) and synthetic daily aggregate rows (`app: "demo"`) for active historical days.
+pub fn build_demo_csv_segments(
+    period: Option<&PeriodSummary>,
+    anchor: NaiveDate,
+    use_default_demo_day: bool,
+    engine: &RuleEngine,
+) -> Vec<ActivitySegment> {
+    let Some(p) = period else {
+        return effective_segments(anchor, &build_demo_today_segments(anchor), engine);
+    };
+    let demo_day = if use_default_demo_day {
+        default_demo_date()
+    } else {
+        anchor
+    };
+    let mut rows = Vec::new();
+    for bar in p.daily_bars.iter().filter(|b| b.date <= p.end_date) {
+        let Ok(date) = NaiveDate::parse_from_str(&bar.date, "%Y-%m-%d") else {
+            continue;
+        };
+        if date != demo_day {
+            if bar.active_secs > 0 {
+                let s = local_day_start_unix(date) + 8 * 3600;
+                rows.push(ActivitySegment {
+                    v: ActivitySegment::SCHEMA_VERSION,
+                    s,
+                    e: s + i64::from(bar.active_secs),
+                    app: "demo".into(),
+                    name: "Demo daily total".into(),
+                    title: String::new(),
+                    proj: None,
+                    dom: None,
+                    src: None,
+                    cat: None,
+                    cat_id: None,
+                    note: None,
+                    manual: false,
+                    state: SegmentState::Active,
+                    path_id: None,
+                });
+            }
+        } else {
+            rows.extend(effective_segments(
+                date,
+                &build_demo_today_segments(date),
+                engine,
+            ));
+        }
+    }
+    rows
+}
+
 /// Build an arbitrary inclusive date range `PeriodSummary` against the deterministic `--demo` dataset.
 pub fn build_demo_range_summary(
     start_date: NaiveDate,
@@ -1598,15 +1619,9 @@ pub fn build_demo_range_summary(
     let today_day = analyze_day(anchor, &today_segs, &engine, &cfg);
     let cache = build_demo_historical_cache(anchor, engine.rules_hash());
 
-    let mut days = BTreeMap::new();
-    let mut cur = s;
-    while cur <= e {
-        if cur == anchor {
-            days.insert(cur, today_day.clone());
-        } else if let Some(entry) = cache.days.get(&format_ymd(cur)) {
-            days.insert(cur, synthesize_day_summary_from_cache(cur, entry, &engine));
-        }
-        cur += Duration::days(1);
+    let mut days = synthesize_demo_days_in_range(s, e, &today_day.date, &cache, &engine);
+    if (s..=e).contains(&anchor) {
+        days.insert(anchor, today_day);
     }
     let mut summary = compute_range_summary(s, e, &days, &engine);
     summary.prev_period_deep_secs = demo_prev_period_deep_secs(PeriodScope::Custom, s, e, &cache);
@@ -1637,14 +1652,7 @@ pub fn build_demo_project_dossier_with_rules(
         BTreeMap::new(),
     );
     let cfg = AppConfig::default().collector;
-    let canon = {
-        let r = engine.resolve_project_alias(project_name);
-        if r.trim().is_empty() {
-            project_name.trim().to_string()
-        } else {
-            r
-        }
-    };
+    let canon = resolve_dossier_canonical(&engine, project_name);
     let mut dossier = ProjectDossier {
         project_name: canon.clone(),
         window_days: span,
@@ -1688,41 +1696,11 @@ pub fn build_demo_project_dossier_with_rules(
                 .filter(|e| e.active_secs > 0)
                 .map(|e| synthesize_day_summary_from_cache(cur, e, &engine))
         };
-        let mut day_total = 0u32;
-        let mut day_deep = 0u32;
-        if let Some(day) = day_opt {
-            for p in &day.projects {
-                if matches_target(&p.name) {
-                    day_total = day_total.saturating_add(p.total_secs);
-                    day_deep = day_deep.saturating_add(p.deep_secs);
-                }
-            }
-            if day_total > 0 {
-                for a in &day.apps {
-                    let mut psecs = 0u32;
-                    if !a.project_usage.is_empty() {
-                        for (pn, &(secs, _)) in &a.project_usage {
-                            if matches_target(pn) {
-                                psecs = psecs.saturating_add(secs);
-                            }
-                        }
-                    } else if a.project.as_deref().is_some_and(&matches_target) {
-                        psecs = a.total_secs;
-                    }
-                    if psecs == 0 {
-                        continue;
-                    }
-                    let key = match a.domain.as_deref().filter(|d| !d.trim().is_empty()) {
-                        Some(d) => format!("{}::{}", a.app_exe.to_ascii_lowercase(), d.to_ascii_lowercase()),
-                        None => a.app_exe.to_ascii_lowercase(),
-                    };
-                    app_totals
-                        .entry(key)
-                        .and_modify(|(_, _, s)| *s = s.saturating_add(psecs))
-                        .or_insert_with(|| (a.app_exe.clone(), a.display_name.clone(), psecs));
-                }
-            }
-        }
+        let (day_total, day_deep) = if let Some(day) = day_opt {
+            accumulate_dossier_day_parts(&day.projects, &day.apps, &matches_target, &mut app_totals)
+        } else {
+            (0, 0)
+        };
         if day_total > 0 {
             active_days += 1;
             total_secs = total_secs.saturating_add(day_total);
@@ -1735,22 +1713,6 @@ pub fn build_demo_project_dossier_with_rules(
         });
         cur += Duration::days(1);
     }
-
-    let mut apps: Vec<ProjectDossierApp> = app_totals
-        .into_values()
-        .map(|(app_exe, display_name, secs)| ProjectDossierApp {
-            app_exe,
-            display_name,
-            total_secs: secs,
-            share_pct: deep_ratio_pct(secs, total_secs),
-        })
-        .collect();
-    apps.sort_unstable_by(|a, b| {
-        b.total_secs
-            .cmp(&a.total_secs)
-            .then_with(|| a.display_name.cmp(&b.display_name))
-    });
-    apps.truncate(12);
 
     let recent_notes = if canon.eq_ignore_ascii_case("daydial-rs") {
         vec![
@@ -1794,7 +1756,7 @@ pub fn build_demo_project_dossier_with_rules(
         0
     };
     dossier.daily_series = daily_series;
-    dossier.apps = apps;
+    dossier.apps = finalize_dossier_apps(app_totals, total_secs);
     dossier.recent_notes = recent_notes;
     dossier
 }
@@ -1808,19 +1770,8 @@ pub fn search_demo_history(
     rules: &RulesConfig,
     privacy: bool,
 ) -> Vec<SearchHit> {
-    let q_trim = query.trim();
-    if q_trim.is_empty() {
+    let Some(matcher) = QueryMatcher::new(query) else {
         return Vec::new();
-    }
-    let q_lower = q_trim.to_lowercase();
-    let q_is_ascii = q_lower.is_ascii();
-    let q_bytes = q_lower.as_bytes();
-    let matches_q = |hay: &str| -> bool {
-        if q_is_ascii {
-            contains_ascii_ci_prelowered(hay.as_bytes(), q_bytes)
-        } else {
-            hay.to_lowercase().contains(&q_lower)
-        }
     };
 
     let engine = RuleEngine::from_config_with_paths(
@@ -1843,56 +1794,16 @@ pub fn search_demo_history(
     let mut hits = Vec::new();
     let today_ds = format_ymd(anchor);
     for seg in build_demo_today_segments(anchor) {
-        if seg.e <= seg.s || seg.state.is_away() || engine.is_ignored_app(&seg.app) {
-            continue;
+        if let Some(hit) = match_and_redact_search_segment(
+            seg,
+            &today_ds,
+            &matcher,
+            &engine,
+            &mut redactor,
+            privacy,
+        ) {
+            hits.push(hit);
         }
-        let cls = engine.classify_borrowed(&seg);
-        if cls.category.is_idle() {
-            continue;
-        }
-        let eff_dom = effective_browser_domain(&seg).map(str::to_string);
-        let disp = friendly_app_with_site(&seg);
-        let matched = matches_q(&seg.app)
-            || matches_q(&seg.name)
-            || matches_q(&seg.title)
-            || seg.note.as_deref().is_some_and(matches_q)
-            || cls.project.is_some_and(matches_q)
-            || eff_dom.as_deref().is_some_and(matches_q)
-            || matches_q(&disp)
-            || matches_q(cls.category.label_zh())
-            || matches_q(cls.category.label_en());
-        if !matched {
-            continue;
-        }
-        let duration_secs = seg.duration_secs();
-        let proj = cls.project.map(str::to_string);
-        let (out_display, out_domain, out_project, out_title, out_note) = if privacy {
-            (
-                redactor.app_display_name(&disp, eff_dom.as_deref()),
-                eff_dom.as_deref().map(|d| redactor.domain(d)),
-                proj.as_deref().map(|p| redactor.project(p)),
-                redactor.title(&seg.title, cls.category),
-                seg.note
-                    .as_deref()
-                    .filter(|n| !n.trim().is_empty())
-                    .map(|n| redactor.note(n)),
-            )
-        } else {
-            (disp, eff_dom, proj, seg.title, seg.note)
-        };
-        hits.push(SearchHit {
-            date: today_ds.clone(),
-            start_unix: seg.s,
-            end_unix: seg.e,
-            duration_secs,
-            app: seg.app,
-            display_name: out_display,
-            domain: out_domain,
-            project: out_project,
-            title: out_title,
-            note: out_note,
-            is_manual: seg.manual,
-        });
     }
 
     let cache = build_demo_historical_cache(anchor, engine.rules_hash());
@@ -1924,12 +1835,12 @@ pub fn search_demo_history(
                 .iter()
                 .find(|p| p.name.eq_ignore_ascii_case(proj_name))
                 .map_or(Category::Engineering, |p| p.category);
-            if !(matches_q(proj_name)
-                || matches_q(app_name)
-                || matches_q(app_exe)
-                || matches_q(&title)
-                || matches_q(cat.label_zh())
-                || matches_q(cat.label_en()))
+            if !(matcher.matches(proj_name)
+                || matcher.matches(app_name)
+                || matcher.matches(app_exe)
+                || matcher.matches(&title)
+                || matcher.matches(cat.label_zh())
+                || matcher.matches(cat.label_en()))
             {
                 continue;
             }
@@ -1956,11 +1867,7 @@ pub fn search_demo_history(
         }
     }
 
-    hits.sort_unstable_by(|a, b| {
-        b.end_unix
-            .cmp(&a.end_unix)
-            .then_with(|| b.start_unix.cmp(&a.start_unix))
-    });
+    sort_search_hits(&mut hits);
     hits
 }
 
@@ -2279,5 +2186,16 @@ mod tests {
         let masked_dossier = r_sel.redact_project_dossier(&sens_dossier);
         assert_eq!(masked_dossier.project_name, "项目 A");
         assert!(masked_dossier.recent_notes.iter().all(|n| n.note == "已脱敏备注"));
+
+        // `build_demo_csv_segments` emits detailed segments on demo day + synthetic rows on active history days
+        let engine = crate::storage::build_rule_engine_from_snapshot(&snap, snap.rules.clone());
+        let daily_csv_segs = build_demo_csv_segments(None, anchor, false, &engine);
+        assert!(!daily_csv_segs.is_empty());
+        assert!(daily_csv_segs.iter().all(|s| s.app != "demo"));
+
+        let weekly_csv_segs =
+            build_demo_csv_segments(snap.period_week.as_ref(), anchor, false, &engine);
+        assert!(weekly_csv_segs.iter().any(|s| s.app == "Code.exe"));
+        assert!(weekly_csv_segs.iter().any(|s| s.app == "demo"));
     }
 }

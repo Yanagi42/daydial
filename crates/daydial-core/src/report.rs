@@ -5,7 +5,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::analytics::{format_hhmm, format_time_window};
+use crate::analytics::{deep_ratio_pct, format_hhmm, format_time_window};
+use crate::format::{
+    fmt_duration, fmt_duration_badge, focus_grade, format_deep_delta_vs, tr,
+};
 use crate::model::{
     ActivitySegment, Category, DaySummary, HeatmapDay, LanguageMode, PeriodSummary, ReportScope,
     ReportVerbosity, RhythmSummary,
@@ -33,43 +36,17 @@ impl From<ReportVerbosity> for ReportStyle {
 
 /// Format duration following `docs/DESIGN.md` Section 2.3 (`6h 42m`, `1h 05m`, `47m`, `<1m`).
 pub fn format_duration(secs: u32) -> String {
-    if secs == 0 {
-        return "0m".to_string();
-    }
-    if secs < 60 {
-        return "<1m".to_string();
-    }
-    let total_mins = (secs + 30) / 60;
-    let h = total_mins / 60;
-    let m = total_mins % 60;
-    if h > 0 {
-        format!("{h}h {m:02}m")
-    } else {
-        format!("{m}m")
-    }
+    fmt_duration(secs)
 }
 
 /// Compact badge duration (`87m` under 100m, `1h 42m` at >= 100m).
 pub fn format_duration_badge(secs: u32) -> String {
-    if secs < 60 {
-        return "<1m".to_string();
-    }
-    let total_mins = (secs + 30) / 60;
-    if total_mins < 100 {
-        format!("{total_mins}m")
-    } else {
-        format!("{}h {:02}m", total_mins / 60, total_mins % 60)
-    }
+    fmt_duration_badge(secs)
 }
 
 /// Human-readable Chinese Focus Quality grade (`docs/DESIGN.md` View 1 Col 4).
 pub fn focus_grade_zh(score: u8) -> &'static str {
-    match score {
-        80..=100 => "高度专注",
-        65..=79 => "稳健推进",
-        45..=64 => "轻度碎片",
-        _ => "频繁打断",
-    }
+    focus_grade(score, false)
 }
 
 /// Localize built-in Chinese tool/source display labels for English Markdown reports
@@ -86,16 +63,6 @@ fn localize_label_en(raw: &str) -> Cow<'_, str> {
                 Cow::Borrowed(raw)
             }
         }
-    }
-}
-
-/// Human-readable English Focus Quality grade.
-pub fn focus_grade_en(score: u8) -> &'static str {
-    match score {
-        80..=100 => "Deep Flow",
-        65..=79 => "Steady Focus",
-        45..=64 => "Mild Fragmentation",
-        _ => "High Fragmentation",
     }
 }
 
@@ -182,27 +149,15 @@ fn generate_markdown_report_styled_with_rules(
 
     let is_en = matches!(lang, LanguageMode::En);
     match scope {
-        ReportScope::Daily => {
-            if is_en {
-                render_daily_en(
-                    &effective_day,
-                    day,
-                    style,
-                    global_privacy,
-                    rules,
-                    redactor,
-                )
-            } else {
-                render_daily_zh(
-                    &effective_day,
-                    day,
-                    style,
-                    global_privacy,
-                    rules,
-                    redactor,
-                )
-            }
-        }
+        ReportScope::Daily => render_daily(
+            &effective_day,
+            day,
+            style,
+            global_privacy,
+            rules,
+            redactor,
+            is_en,
+        ),
         ReportScope::Weekly | ReportScope::Custom => {
             // Only redact/clone RhythmSummary when actually generating a Weekly/Custom report!
             let effective_rhythm: Cow<'_, RhythmSummary> = if active_redaction {
@@ -210,27 +165,16 @@ fn generate_markdown_report_styled_with_rules(
             } else {
                 Cow::Borrowed(rhythm)
             };
-            if is_en {
-                render_weekly_en(
-                    &effective_day,
-                    day,
-                    &effective_rhythm,
-                    style,
-                    global_privacy,
-                    rules,
-                    redactor,
-                )
-            } else {
-                render_weekly_zh(
-                    &effective_day,
-                    day,
-                    &effective_rhythm,
-                    style,
-                    global_privacy,
-                    rules,
-                    redactor,
-                )
-            }
+            render_weekly(
+                &effective_day,
+                day,
+                &effective_rhythm,
+                style,
+                global_privacy,
+                rules,
+                redactor,
+                is_en,
+            )
         }
     }
 }
@@ -294,335 +238,292 @@ fn resolve_report_category_rows(
         .collect()
 }
 
-fn format_deep_delta_zh(current_deep: u32, prev_deep: u32, basis: &str) -> String {
-    let delta = current_deep as i64 - prev_deep as i64;
-    let abs_secs = delta.unsigned_abs().min(u32::MAX as u64) as u32;
-    if abs_secs < 60 {
-        format!("，较{basis}持平")
-    } else if delta > 0 {
-        format!("，较{basis} +{}", format_duration(abs_secs))
+fn format_deep_delta_clause(
+    current_deep: u32,
+    prev_deep: u32,
+    basis_zh: &str,
+    basis_en: &str,
+    is_en: bool,
+) -> String {
+    let (label, _) = format_deep_delta_vs(current_deep, prev_deep, basis_zh, basis_en, is_en);
+    if is_en {
+        format!(", {label}")
     } else {
-        format!("，较{basis} -{}", format_duration(abs_secs))
+        format!("，{label}")
     }
 }
 
-fn format_deep_delta_en(current_deep: u32, prev_deep: u32, basis: &str) -> String {
-    let delta = current_deep as i64 - prev_deep as i64;
-    let abs_secs = delta.unsigned_abs().min(u32::MAX as u64) as u32;
-    if abs_secs < 60 {
-        format!(", flat vs {basis}")
-    } else if delta > 0 {
-        format!(", +{} vs {basis}", format_duration(abs_secs))
-    } else {
-        format!(", -{} vs {basis}", format_duration(abs_secs))
-    }
-}
-
-fn render_daily_zh(
+fn render_daily(
     day: &DaySummary,
     raw_day: &DaySummary,
     style: ReportStyle,
     privacy: bool,
     rules: Option<&crate::model::RulesConfig>,
     redactor: &mut Redactor,
+    is_en: bool,
 ) -> String {
     let mut out = String::with_capacity(1024);
-    let badge = if privacy { " [已脱敏]" } else { "" };
-    out.push_str(&format!("## {} 专注日报{badge}\n\n", day.date));
+    let badge = if privacy {
+        tr(is_en, " [已脱敏]", " [Privacy Mode]")
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "## {} {}{badge}\n",
+        day.date,
+        tr(is_en, "专注日报", "Daily Focus Report")
+    );
 
     if day.active_secs == 0 {
-        out.push_str("- 今日暂无活动记录。\n");
+        out.push_str(tr(
+            is_en,
+            "- 今日暂无活动记录。\n",
+            "- No tracked activity recorded for this day.\n",
+        ));
         return out;
     }
 
-    let deep_pct = pct(day.deep_focus_secs, day.active_secs);
+    let deep_pct = deep_ratio_pct(day.deep_focus_secs, day.active_secs);
     let avg_mins = day.avg_focus_span_secs as f64 / 60.0;
-
     let deep_delta = day
         .prev_day_deep_secs
-        .map(|prev| format_deep_delta_zh(day.deep_focus_secs, prev, "昨日"))
+        .map(|prev| format_deep_delta_clause(day.deep_focus_secs, prev, "昨日", "yesterday", is_en))
         .unwrap_or_default();
 
-    out.push_str(&format!(
-        "- 活跃时长：{} · 深度专注 {}（{}%{deep_delta}）\n",
-        format_duration(day.active_secs),
-        format_duration(day.deep_focus_secs),
-        deep_pct
-    ));
+    if is_en {
+        let _ = writeln!(
+            out,
+            "- **Active Time**: {} · Deep Focus {} ({deep_pct}%{deep_delta})",
+            format_duration(day.active_secs),
+            format_duration(day.deep_focus_secs),
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "- 活跃时长：{} · 深度专注 {}（{deep_pct}%{deep_delta}）",
+            format_duration(day.active_secs),
+            format_duration(day.deep_focus_secs),
+        );
+    }
 
     if day.focus_sessions.completed_rounds > 0 {
         let fs = &day.focus_sessions;
-        out.push_str(&format!(
-            "- 专注冲刺：完成 {} 轮 · 计划 {} / 实际 {} · 分心 {} 次\n",
-            fs.completed_rounds,
-            format_duration(fs.total_planned_secs),
-            format_duration(fs.total_actual_secs),
-            fs.total_distractions
-        ));
+        if is_en {
+            let _ = writeln!(
+                out,
+                "- **Focus Sprints**: {} completed · {} planned / {} actual · {} distractions",
+                fs.completed_rounds,
+                format_duration(fs.total_planned_secs),
+                format_duration(fs.total_actual_secs),
+                fs.total_distractions
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "- 专注冲刺：完成 {} 轮 · 计划 {} / 实际 {} · 分心 {} 次",
+                fs.completed_rounds,
+                format_duration(fs.total_planned_secs),
+                format_duration(fs.total_actual_secs),
+                fs.total_distractions
+            );
+        }
     }
 
     if let Some(ref best) = day.longest_deep {
         let win = format_time_window(best.start_sod, best.end_sod);
+        let dur_badge = format_duration_badge(best.focus_secs);
         let proj_tail = match best.primary_project.as_deref() {
-            Some(p) if !p.is_empty() => format!("（{p}）"),
-            _ => String::new(),
-        };
-        out.push_str(&format!(
-            "- 最长连续：{win} · {}{proj_tail}\n",
-            format_duration_badge(best.focus_secs)
-        ));
-    } else {
-        out.push_str("- 最长连续：暂无达标深度专注块\n");
-    }
-
-    out.push_str(&format!(
-        "- 切屏节奏：切换 {} 次（分心 {} 次）· 平均专注 {:.1}m\n",
-        day.context_switches,
-        day.focus_interruptions,
-        avg_mins
-    ));
-
-    // Top 3 Projects
-    if !day.projects.is_empty() {
-        out.push_str("\n### 主要项目投入\n");
-        let limit = match style {
-            ReportStyle::Compact => 3,
-            ReportStyle::Standard => 4,
-            ReportStyle::Detailed => 6,
-        };
-        for p in day.projects.iter().take(limit) {
-            out.push_str(&format!(
-                "- **{}**：{}（深度 {} · {}%）\n",
-                p.name,
-                format_duration(p.total_secs),
-                format_duration(p.deep_secs),
-                p.share_pct
-            ));
-        }
-    }
-
-    // Standard & Detailed: Deep Focus Blocks
-    if matches!(style, ReportStyle::Standard | ReportStyle::Detailed) && !day.deep_blocks.is_empty()
-    {
-        out.push_str("\n### 深度专注区块\n");
-        for b in &day.deep_blocks {
-            let win = format_time_window(b.start_sod, b.end_sod);
-            let proj = b
-                .primary_project
-                .as_deref()
-                .unwrap_or(b.primary_category.label_zh());
-            out.push_str(&format!(
-                "- `{win}` · **{}** · {}（{}）\n",
-                format_duration_badge(b.focus_secs),
-                proj,
-                b.primary_category.label_zh()
-            ));
-        }
-    }
-
-    // Standard & Detailed: Fragmentation insight
-    if matches!(style, ReportStyle::Standard | ReportStyle::Detailed) {
-        out.push_str("\n### 碎片化与节奏洞察\n");
-        out.push_str(&format!(
-            "- 有效切换 {} 次（其中专注被打断 {} 次，分心消耗 {}）；同项目工具协作切换 {} 次已自动豁免。\n",
-            day.context_switches,
-            day.focus_interruptions,
-            format_duration(day.distraction_secs),
-            day.intra_project_hops
-        ));
-        if day.meeting_secs > 0 || day.passive_media_secs > 0 {
-            out.push_str(&format!(
-                "- 会议与影音防护：会议 {} · 影音学习 {} · 离开/锁屏 {}。\n",
-                format_duration(day.meeting_secs),
-                format_duration(day.passive_media_secs),
-                format_duration(day.away_secs)
-            ));
-        }
-        out.push_str(&format!("- 节奏建议：{}\n", fragmentation_insight_zh(day)));
-    }
-
-    // Detailed: Category & Top App Breakdown
-    if matches!(style, ReportStyle::Detailed) {
-        let cats = resolve_report_category_rows(raw_day, rules, redactor, false);
-        if !cats.is_empty() {
-            out.push_str("\n### 分类时间分布\n");
-            for (label, secs) in cats {
-                out.push_str(&format!(
-                    "- {label}：{}（{}%）\n",
-                    format_duration(secs),
-                    pct(secs, day.active_secs)
-                ));
-            }
-        }
-        if !day.apps.is_empty() {
-            out.push_str("\n### 高频应用（Top 5）\n");
-            for app in day.apps.iter().take(5) {
-                let tag = if app.is_distraction {
-                    if app.switches > 0 {
-                        format!(" · 分心切入 ×{}", app.switches)
-                    } else {
-                        " · 分心".to_string()
-                    }
-                } else if app.is_passive_media {
-                    " · 会议/影音".to_string()
+            Some(p) if !p.is_empty() => {
+                if is_en {
+                    format!(" ({p})")
                 } else {
-                    String::new()
-                };
-                out.push_str(&format!(
-                    "- {}：{}{tag}\n",
-                    app.display_name,
-                    format_duration(app.total_secs)
-                ));
+                    format!("（{p}）")
+                }
             }
-        }
-    }
-
-    out
-}
-
-fn render_daily_en(
-    day: &DaySummary,
-    raw_day: &DaySummary,
-    style: ReportStyle,
-    privacy: bool,
-    rules: Option<&crate::model::RulesConfig>,
-    redactor: &mut Redactor,
-) -> String {
-    let mut out = String::with_capacity(1024);
-    let badge = if privacy { " [Privacy Mode]" } else { "" };
-    out.push_str(&format!("## {} Daily Focus Report{badge}\n\n", day.date));
-
-    if day.active_secs == 0 {
-        out.push_str("- No tracked activity recorded for this day.\n");
-        return out;
-    }
-
-    let deep_pct = pct(day.deep_focus_secs, day.active_secs);
-    let avg_mins = day.avg_focus_span_secs as f64 / 60.0;
-
-    let deep_delta = day
-        .prev_day_deep_secs
-        .map(|prev| format_deep_delta_en(day.deep_focus_secs, prev, "yesterday"))
-        .unwrap_or_default();
-
-    out.push_str(&format!(
-        "- **Active Time**: {} · Deep Focus {} ({}%{deep_delta})\n",
-        format_duration(day.active_secs),
-        format_duration(day.deep_focus_secs),
-        deep_pct
-    ));
-
-    if day.focus_sessions.completed_rounds > 0 {
-        let fs = &day.focus_sessions;
-        out.push_str(&format!(
-            "- **Focus Sprints**: {} completed · {} planned / {} actual · {} distractions\n",
-            fs.completed_rounds,
-            format_duration(fs.total_planned_secs),
-            format_duration(fs.total_actual_secs),
-            fs.total_distractions
-        ));
-    }
-
-    if let Some(ref best) = day.longest_deep {
-        let win = format_time_window(best.start_sod, best.end_sod);
-        let proj_tail = match best.primary_project.as_deref() {
-            Some(p) if !p.is_empty() => format!(" ({p})"),
             _ => String::new(),
         };
-        out.push_str(&format!(
-            "- **Longest Deep Block**: {win} · {}{proj_tail}\n",
-            format_duration_badge(best.focus_secs)
-        ));
+        if is_en {
+            let _ = writeln!(out, "- **Longest Deep Block**: {win} · {dur_badge}{proj_tail}");
+        } else {
+            let _ = writeln!(out, "- 最长连续：{win} · {dur_badge}{proj_tail}");
+        }
     } else {
-        out.push_str("- **Longest Deep Block**: None\n");
+        out.push_str(tr(
+            is_en,
+            "- 最长连续：暂无达标深度专注块\n",
+            "- **Longest Deep Block**: None\n",
+        ));
     }
 
-    out.push_str(&format!(
-        "- **Focus Cadence**: {} switches ({} distractions) · {:.1}m avg focus span\n",
-        day.context_switches,
-        day.focus_interruptions,
-        avg_mins
-    ));
+    if is_en {
+        let _ = writeln!(
+            out,
+            "- **Focus Cadence**: {} switches ({} distractions) · {:.1}m avg focus span",
+            day.context_switches, day.focus_interruptions, avg_mins
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "- 切屏节奏：切换 {} 次（分心 {} 次）· 平均专注 {:.1}m",
+            day.context_switches, day.focus_interruptions, avg_mins
+        );
+    }
 
     if !day.projects.is_empty() {
-        out.push_str("\n### Top Projects\n");
+        out.push_str(tr(is_en, "\n### 主要项目投入\n", "\n### Top Projects\n"));
         let limit = match style {
             ReportStyle::Compact => 3,
             ReportStyle::Standard => 4,
             ReportStyle::Detailed => 6,
         };
         for p in day.projects.iter().take(limit) {
-            out.push_str(&format!(
-                "- **{}**: {} (Deep {} · {}%)\n",
-                p.name,
-                format_duration(p.total_secs),
-                format_duration(p.deep_secs),
-                p.share_pct
-            ));
+            if is_en {
+                let _ = writeln!(
+                    out,
+                    "- **{}**: {} (Deep {} · {}%)",
+                    p.name,
+                    format_duration(p.total_secs),
+                    format_duration(p.deep_secs),
+                    p.share_pct
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "- **{}**：{}（深度 {} · {}%）",
+                    p.name,
+                    format_duration(p.total_secs),
+                    format_duration(p.deep_secs),
+                    p.share_pct
+                );
+            }
         }
     }
 
     if matches!(style, ReportStyle::Standard | ReportStyle::Detailed) && !day.deep_blocks.is_empty()
     {
-        out.push_str("\n### Deep Focus Blocks\n");
+        out.push_str(tr(is_en, "\n### 深度专注区块\n", "\n### Deep Focus Blocks\n"));
         for b in &day.deep_blocks {
             let win = format_time_window(b.start_sod, b.end_sod);
-            let proj = b
-                .primary_project
-                .as_deref()
-                .unwrap_or(b.primary_category.label_en());
-            out.push_str(&format!(
-                "- `{win}` · **{}** · {} ({})\n",
-                format_duration_badge(b.focus_secs),
-                proj,
+            let cat_lbl = if is_en {
                 b.primary_category.label_en()
-            ));
+            } else {
+                b.primary_category.label_zh()
+            };
+            let proj = b.primary_project.as_deref().unwrap_or(cat_lbl);
+            let dur_badge = format_duration_badge(b.focus_secs);
+            if is_en {
+                let _ = writeln!(out, "- `{win}` · **{dur_badge}** · {proj} ({cat_lbl})");
+            } else {
+                let _ = writeln!(out, "- `{win}` · **{dur_badge}** · {proj}（{cat_lbl}）");
+            }
         }
     }
 
     if matches!(style, ReportStyle::Standard | ReportStyle::Detailed) {
-        out.push_str("\n### Fragmentation & Flow Insight\n");
-        out.push_str(&format!(
-            "- {} context switches ({} focus interruptions, {} distraction time); {} intra-project tool hops exempted.\n",
-            day.context_switches,
-            day.focus_interruptions,
-            format_duration(day.distraction_secs),
-            day.intra_project_hops
+        out.push_str(tr(
+            is_en,
+            "\n### 碎片化与节奏洞察\n",
+            "\n### Fragmentation & Flow Insight\n",
         ));
-        out.push_str(&format!("- Insight: {}\n", fragmentation_insight_en(day)));
+        if is_en {
+            let _ = writeln!(
+                out,
+                "- {} context switches ({} focus interruptions, {} distraction time); {} intra-project tool hops exempted.",
+                day.context_switches,
+                day.focus_interruptions,
+                format_duration(day.distraction_secs),
+                day.intra_project_hops
+            );
+            if day.meeting_secs > 0 || day.passive_media_secs > 0 {
+                let _ = writeln!(
+                    out,
+                    "- Meeting & media guard: {} meeting · {} passive media · {} away.",
+                    format_duration(day.meeting_secs),
+                    format_duration(day.passive_media_secs),
+                    format_duration(day.away_secs)
+                );
+            }
+            let _ = writeln!(out, "- Insight: {}", fragmentation_insight(day, true));
+        } else {
+            let _ = writeln!(
+                out,
+                "- 有效切换 {} 次（其中专注被打断 {} 次，分心消耗 {}）；同项目工具协作切换 {} 次已自动豁免。",
+                day.context_switches,
+                day.focus_interruptions,
+                format_duration(day.distraction_secs),
+                day.intra_project_hops
+            );
+            if day.meeting_secs > 0 || day.passive_media_secs > 0 {
+                let _ = writeln!(
+                    out,
+                    "- 会议与影音防护：会议 {} · 影音学习 {} · 离开/锁屏 {}。",
+                    format_duration(day.meeting_secs),
+                    format_duration(day.passive_media_secs),
+                    format_duration(day.away_secs)
+                );
+            }
+            let _ = writeln!(out, "- 节奏建议：{}", fragmentation_insight(day, false));
+        }
     }
 
     if matches!(style, ReportStyle::Detailed) {
-        let cats = resolve_report_category_rows(raw_day, rules, redactor, true);
+        let cats = resolve_report_category_rows(raw_day, rules, redactor, is_en);
         if !cats.is_empty() {
-            out.push_str("\n### Category Breakdown\n");
+            out.push_str(tr(
+                is_en,
+                "\n### 分类时间分布\n",
+                "\n### Category Breakdown\n",
+            ));
             for (label, secs) in cats {
-                out.push_str(&format!(
-                    "- {label}: {} ({}%)\n",
-                    format_duration(secs),
-                    pct(secs, day.active_secs)
-                ));
+                let dur = format_duration(secs);
+                let share = deep_ratio_pct(secs, day.active_secs);
+                if is_en {
+                    let _ = writeln!(out, "- {label}: {dur} ({share}%)");
+                } else {
+                    let _ = writeln!(out, "- {label}：{dur}（{share}%）");
+                }
             }
         }
         if !day.apps.is_empty() {
-            out.push_str("\n### Top Applications\n");
+            out.push_str(tr(
+                is_en,
+                "\n### 高频应用（Top 5）\n",
+                "\n### Top Applications\n",
+            ));
             for (idx, app) in day.apps.iter().take(5).enumerate() {
-                let raw_cat_id = raw_day
-                    .apps
-                    .get(idx)
-                    .and_then(|a| a.category_id.as_deref())
-                    .or(app.category_id.as_deref());
-                let cat_lbl = if let Some(rcfg) = rules {
-                    let def = crate::rules::resolve_category(rcfg, app.category, raw_cat_id);
-                    redactor.category_name(&def)
+                let dur = format_duration(app.total_secs);
+                if is_en {
+                    let raw_cat_id = raw_day
+                        .apps
+                        .get(idx)
+                        .and_then(|a| a.category_id.as_deref())
+                        .or(app.category_id.as_deref());
+                    let cat_lbl = if let Some(rcfg) = rules {
+                        let def = crate::rules::resolve_category(rcfg, app.category, raw_cat_id);
+                        redactor.category_name(&def)
+                    } else {
+                        app.category.label_en().to_string()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "- {}: {dur} ({cat_lbl})",
+                        localize_label_en(&app.display_name)
+                    );
                 } else {
-                    app.category.label_en().to_string()
-                };
-                out.push_str(&format!(
-                    "- {}: {} ({cat_lbl})\n",
-                    localize_label_en(&app.display_name),
-                    format_duration(app.total_secs),
-                ));
+                    let tag = if app.is_distraction {
+                        if app.switches > 0 {
+                            format!(" · 分心切入 ×{}", app.switches)
+                        } else {
+                            " · 分心".to_string()
+                        }
+                    } else if app.is_passive_media {
+                        " · 会议/影音".to_string()
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(out, "- {}：{dur}{tag}", app.display_name);
+                }
             }
         }
     }
@@ -630,7 +531,7 @@ fn render_daily_en(
     out
 }
 
-fn render_weekly_zh(
+fn render_weekly(
     day: &DaySummary,
     raw_day: &DaySummary,
     rhythm: &RhythmSummary,
@@ -638,141 +539,114 @@ fn render_weekly_zh(
     privacy: bool,
     rules: Option<&crate::model::RulesConfig>,
     redactor: &mut Redactor,
+    is_en: bool,
 ) -> String {
     let recent: Vec<_> = rhythm.week_to_date().iter().collect();
     if recent.is_empty() {
-        return render_daily_zh(day, raw_day, style, privacy, rules, redactor);
+        return render_daily(day, raw_day, style, privacy, rules, redactor, is_en);
     }
 
-    let badge = if privacy { " [已脱敏]" } else { "" };
+    let badge = if privacy {
+        tr(is_en, " [已脱敏]", " [Privacy Mode]")
+    } else {
+        ""
+    };
     let first = &recent[0].date;
     let last = &recent[recent.len() - 1].date;
     let agg = aggregate_week(&recent);
 
     let mut out = String::with_capacity(1024);
-    out.push_str(&format!("## {first} – {last} 专注周报{badge}\n\n"));
-    out.push_str(&format!(
-        "- 本周活跃：{} · 深度专注 {}（{}% · 活跃 {} 天）\n",
-        format_duration(agg.active_secs),
-        format_duration(agg.deep_secs),
-        pct(agg.deep_secs, agg.active_secs),
-        agg.active_days
-    ));
-    if let Some((ref d_str, secs, s_sod, e_sod)) = agg.best_block {
-        out.push_str(&format!(
-            "- 最长单次专注：{d_str} {} · {}\n",
-            format_time_window(s_sod, e_sod),
-            format_duration_badge(secs)
-        ));
+    let _ = writeln!(
+        out,
+        "## {first} – {last} {}{badge}\n",
+        tr(is_en, "专注周报", "Weekly Focus Report")
+    );
+    let deep_pct = deep_ratio_pct(agg.deep_secs, agg.active_secs);
+    if is_en {
+        let _ = writeln!(
+            out,
+            "- **Total Active**: {} · Deep Focus {} ({deep_pct}% across {} active days)",
+            format_duration(agg.active_secs),
+            format_duration(agg.deep_secs),
+            agg.active_days
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "- 本周活跃：{} · 深度专注 {}（{deep_pct}% · 活跃 {} 天）",
+            format_duration(agg.active_secs),
+            format_duration(agg.deep_secs),
+            agg.active_days
+        );
     }
-    out.push_str(&format!(
-        "- 节奏统计：连续达标 {} 天 · 日均切换 {} 次 · 黄金时段 {:02}:00–{:02}:00\n",
-        rhythm.current_streak_days,
-        agg.avg_daily_switches,
-        rhythm.golden_window_start_hour,
-        rhythm.golden_window_end_hour
-    ));
-
-    if !agg.top_projects.is_empty() {
-        out.push_str("\n### 本周主要项目投入\n");
-        for (name, secs) in agg.top_projects.iter().take(3) {
-            out.push_str(&format!(
-                "- **{name}**：{}（{}%）\n",
-                format_duration(*secs),
-                pct(*secs, agg.active_secs)
-            ));
+    if let Some((ref d_str, secs, s_sod, e_sod)) = agg.best_block {
+        let win = format_time_window(s_sod, e_sod);
+        let dur_badge = format_duration_badge(secs);
+        if is_en {
+            let _ = writeln!(out, "- **Longest Deep Block**: {d_str} {win} · {dur_badge}");
+        } else {
+            let _ = writeln!(out, "- 最长单次专注：{d_str} {win} · {dur_badge}");
         }
     }
+    if is_en {
+        let _ = writeln!(
+            out,
+            "- **Focus Cadence**: {}d streak · {} avg switches/day · Peak window {:02}:00–{:02}:00",
+            rhythm.current_streak_days,
+            agg.avg_daily_switches,
+            rhythm.golden_window_start_hour,
+            rhythm.golden_window_end_hour
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "- 节奏统计：连续达标 {} 天 · 日均切换 {} 次 · 黄金时段 {:02}:00–{:02}:00",
+            rhythm.current_streak_days,
+            agg.avg_daily_switches,
+            rhythm.golden_window_start_hour,
+            rhythm.golden_window_end_hour
+        );
+    }
 
-    if matches!(style, ReportStyle::Standard | ReportStyle::Detailed) {
-        out.push_str("\n### 每日节奏明细\n");
-        for d in &recent {
-            if d.active_secs == 0 {
-                out.push_str(&format!("- `{}`：休整日\n", d.date));
+    if !agg.top_projects.is_empty() {
+        out.push_str(tr(is_en, "\n### 本周主要项目投入\n", "\n### Top Projects\n"));
+        for (name, secs) in agg.top_projects.iter().take(3) {
+            let dur = format_duration(*secs);
+            let share = deep_ratio_pct(*secs, agg.active_secs);
+            if is_en {
+                let _ = writeln!(out, "- **{name}**: {dur} ({share}%)");
             } else {
-                out.push_str(&format!(
-                    "- `{}`：活跃 {} · 深度 {}（{}%）· 切换 {} 次\n",
-                    d.date,
-                    format_duration(d.active_secs),
-                    format_duration(d.deep_focus_secs),
-                    pct(d.deep_focus_secs, d.active_secs),
-                    d.context_switches
-                ));
+                let _ = writeln!(out, "- **{name}**：{dur}（{share}%）");
             }
         }
     }
 
-    out
-}
-
-fn render_weekly_en(
-    day: &DaySummary,
-    raw_day: &DaySummary,
-    rhythm: &RhythmSummary,
-    style: ReportStyle,
-    privacy: bool,
-    rules: Option<&crate::model::RulesConfig>,
-    redactor: &mut Redactor,
-) -> String {
-    let recent: Vec<_> = rhythm.week_to_date().iter().collect();
-    if recent.is_empty() {
-        return render_daily_en(day, raw_day, style, privacy, rules, redactor);
-    }
-
-    let badge = if privacy { " [Privacy Mode]" } else { "" };
-    let first = &recent[0].date;
-    let last = &recent[recent.len() - 1].date;
-    let agg = aggregate_week(&recent);
-
-    let mut out = String::with_capacity(1024);
-    out.push_str(&format!("## {first} – {last} Weekly Focus Report{badge}\n\n"));
-    out.push_str(&format!(
-        "- **Total Active**: {} · Deep Focus {} ({}% across {} active days)\n",
-        format_duration(agg.active_secs),
-        format_duration(agg.deep_secs),
-        pct(agg.deep_secs, agg.active_secs),
-        agg.active_days
-    ));
-    if let Some((ref d_str, secs, s_sod, e_sod)) = agg.best_block {
-        out.push_str(&format!(
-            "- **Longest Deep Block**: {d_str} {} · {}\n",
-            format_time_window(s_sod, e_sod),
-            format_duration_badge(secs)
-        ));
-    }
-    out.push_str(&format!(
-        "- **Focus Cadence**: {}d streak · {} avg switches/day · Peak window {:02}:00–{:02}:00\n",
-        rhythm.current_streak_days,
-        agg.avg_daily_switches,
-        rhythm.golden_window_start_hour,
-        rhythm.golden_window_end_hour
-    ));
-
-    if !agg.top_projects.is_empty() {
-        out.push_str("\n### Top Projects\n");
-        for (name, secs) in agg.top_projects.iter().take(3) {
-            out.push_str(&format!(
-                "- **{name}**: {} ({}%)\n",
-                format_duration(*secs),
-                pct(*secs, agg.active_secs)
-            ));
-        }
-    }
-
     if matches!(style, ReportStyle::Standard | ReportStyle::Detailed) {
-        out.push_str("\n### Daily Breakdown\n");
+        out.push_str(tr(is_en, "\n### 每日节奏明细\n", "\n### Daily Breakdown\n"));
         for d in &recent {
             if d.active_secs == 0 {
-                out.push_str(&format!("- `{}`: Rest day\n", d.date));
+                if is_en {
+                    let _ = writeln!(out, "- `{}`: Rest day", d.date);
+                } else {
+                    let _ = writeln!(out, "- `{}`：休整日", d.date);
+                }
             } else {
-                out.push_str(&format!(
-                    "- `{}`: Active {} · Deep {} ({}%) · {} switches\n",
-                    d.date,
-                    format_duration(d.active_secs),
-                    format_duration(d.deep_focus_secs),
-                    pct(d.deep_focus_secs, d.active_secs),
-                    d.context_switches
-                ));
+                let act = format_duration(d.active_secs);
+                let deep = format_duration(d.deep_focus_secs);
+                let share = deep_ratio_pct(d.deep_focus_secs, d.active_secs);
+                if is_en {
+                    let _ = writeln!(
+                        out,
+                        "- `{}`: Active {act} · Deep {deep} ({share}%) · {} switches",
+                        d.date, d.context_switches
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "- `{}`：活跃 {act} · 深度 {deep}（{share}%）· 切换 {} 次",
+                        d.date, d.context_switches
+                    );
+                }
             }
         }
     }
@@ -841,8 +715,8 @@ fn aggregate_week(days: &[&HeatmapDay]) -> WeekAggregate {
     }
 }
 
-fn fragmentation_insight_zh(day: &DaySummary) -> String {
-    let deep_pct = pct(day.deep_focus_secs, day.active_secs);
+fn fragmentation_insight(day: &DaySummary, is_en: bool) -> String {
+    let deep_pct = deep_ratio_pct(day.deep_focus_secs, day.active_secs);
     let peak_switch_hour = day
         .hourly_switches
         .iter()
@@ -853,68 +727,64 @@ fn fragmentation_insight_zh(day: &DaySummary) -> String {
 
     if deep_pct >= 55 && day.focus_interruptions <= 8 {
         if let Some((h, cnt)) = peak_switch_hour {
+            if is_en {
+                format!(
+                    "Steady deep-focus cadence overall; context switching clustered around {} ({cnt} switches).",
+                    format_hhmm(h * 3600)
+                )
+            } else {
+                format!(
+                    "整体深度专注节奏稳健，仅 {:02}:00–{:02}:00 出现短暂集中切换（{cnt} 次），适合将消息集中处理。",
+                    h,
+                    (h + 1).min(24)
+                )
+            }
+        } else {
+            tr(
+                is_en,
+                "全天保持良好连续专注节奏，分心打断较少。",
+                "Sustained deep-focus rhythm with minimal interruptions throughout the day.",
+            )
+            .to_string()
+        }
+    } else if let Some((h, cnt)) = peak_switch_hour {
+        if is_en {
             format!(
-                "整体深度专注节奏稳健，仅 {:02}:00–{:02}:00 出现短暂集中切换（{cnt} 次），适合将消息集中处理。",
+                "Peak fragmentation occurred around {}–{} ({cnt} switches); batching chat replies can protect deep blocks.",
+                format_hhmm(h * 3600),
+                format_hhmm(((h + 1) * 3600).min(86_399))
+            )
+        } else {
+            format!(
+                "{:02}:00–{:02}:00 为碎片切换高峰（{cnt} 次），建议将该时段设为集中回复窗口以保护上午/下午深度块。",
                 h,
                 (h + 1).min(24)
             )
-        } else {
-            "全天保持良好连续专注节奏，分心打断较少。".to_string()
         }
-    } else if let Some((h, cnt)) = peak_switch_hour {
-        format!(
-            "{:02}:00–{:02}:00 为碎片切换高峰（{cnt} 次），建议将该时段设为集中回复窗口以保护上午/下午深度块。",
-            h,
-            (h + 1).min(24)
-        )
     } else if day.deep_blocks.is_empty() {
-        "今日尚未形成 ≥ 25 分钟连续深度专注块，建议开启免打扰完成至少一段完整工作流。".to_string()
-    } else {
-        format!(
-            "已完成 {} 段深度专注（最长 {}），减少即时聊天切入可进一步延长连续专注时长。",
-            day.deep_blocks.len(),
-            day.longest_deep
-                .as_ref()
-                .map_or_else(|| "0m".into(), |b| format_duration_badge(b.focus_secs))
+        tr(
+            is_en,
+            "今日尚未形成 ≥ 25 分钟连续深度专注块，建议开启免打扰完成至少一段完整工作流。",
+            "Aim for uninterrupted 25m+ deep work blocks by batching messaging checks.",
         )
-    }
-}
-
-fn fragmentation_insight_en(day: &DaySummary) -> String {
-    let deep_pct = pct(day.deep_focus_secs, day.active_secs);
-    let peak_switch_hour = day
-        .hourly_switches
-        .iter()
-        .enumerate()
-        .max_by_key(|&(_, &cnt)| cnt)
-        .filter(|&(_, &cnt)| cnt >= 4)
-        .map(|(h, cnt)| (h as u32, *cnt));
-
-    if deep_pct >= 55 && day.focus_interruptions <= 8 {
-        if let Some((h, cnt)) = peak_switch_hour {
+        .to_string()
+    } else {
+        let longest = day
+            .longest_deep
+            .as_ref()
+            .map_or_else(|| "0m".into(), |b| format_duration_badge(b.focus_secs));
+        if is_en {
             format!(
-                "Steady deep-focus cadence overall; context switching clustered around {} ({cnt} switches).",
-                format_hhmm(h * 3600)
+                "Completed {} deep-focus blocks (longest {longest}); batching chat replies can stretch continuous focus even further.",
+                day.deep_blocks.len()
             )
         } else {
-            "Sustained deep-focus rhythm with minimal interruptions throughout the day.".to_string()
+            format!(
+                "已完成 {} 段深度专注（最长 {longest}），减少即时聊天切入可进一步延长连续专注时长。",
+                day.deep_blocks.len()
+            )
         }
-    } else if let Some((h, cnt)) = peak_switch_hour {
-        format!(
-            "Peak fragmentation occurred around {}–{} ({cnt} switches); batching chat replies can protect deep blocks.",
-            format_hhmm(h * 3600),
-            format_hhmm(((h + 1) * 3600).min(86_399))
-        )
-    } else {
-        "Aim for uninterrupted 25m+ deep work blocks by batching messaging checks.".to_string()
     }
-}
-
-fn pct(part: u32, total: u32) -> u8 {
-    if total == 0 {
-        return 0;
-    }
-    ((part as u64 * 100 + total as u64 / 2) / total as u64).min(100) as u8
 }
 
 /// Export raw segments as RFC 4180 CSV, strictly respecting global Privacy Mode (`P`)
@@ -1055,7 +925,7 @@ pub fn generate_range_markdown_report(
     };
 
     let mut out = String::with_capacity(1024);
-    let deep_pct = pct(eff.deep_focus_secs, eff.active_secs);
+    let deep_pct = deep_ratio_pct(eff.deep_focus_secs, eff.active_secs);
     let avg_active = if eff.active_days > 0 {
         eff.active_secs / eff.active_days
     } else {
@@ -1066,30 +936,41 @@ pub fn generate_range_markdown_report(
     } else {
         0
     };
+    let is_week = eff.scope == crate::model::PeriodScope::Week;
+
+    let heading = if is_week {
+        tr(is_en, "专注周报", "Weekly Focus Report")
+    } else {
+        tr(is_en, "专注区间复盘", "Focus Range Report")
+    };
+    let _ = writeln!(out, "# {heading} · {} – {}{priv_tag}\n", eff.start_date, eff.end_date);
+    if eff.active_secs == 0 {
+        let _ = writeln!(
+            out,
+            "{}",
+            tr(
+                is_en,
+                "该日期区间暂无活动记录。",
+                "No tracked activity recorded in this date range."
+            )
+        );
+        return out;
+    }
+
+    let (basis_zh, basis_en) = if is_week {
+        ("上周", "last week")
+    } else {
+        ("上期", "prior period")
+    };
+    let deep_delta = eff
+        .prev_period_deep_secs
+        .map(|prev| format_deep_delta_clause(eff.deep_focus_secs, prev, basis_zh, basis_en, is_en))
+        .unwrap_or_default();
 
     if is_en {
         let _ = writeln!(
             out,
-            "# {} · {} – {}{priv_tag}\n",
-            if eff.scope == crate::model::PeriodScope::Week { "Weekly Focus Report" } else { "Focus Range Report" },
-            eff.start_date, eff.end_date
-        );
-        if eff.active_secs == 0 {
-            let _ = writeln!(out, "No tracked activity recorded in this date range.");
-            return out;
-        }
-        let period_basis_en = if eff.scope == crate::model::PeriodScope::Week {
-            "last week"
-        } else {
-            "prior period"
-        };
-        let deep_delta_en = eff
-            .prev_period_deep_secs
-            .map(|prev| format_deep_delta_en(eff.deep_focus_secs, prev, period_basis_en))
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "- **Span**: {} active / {} total days · **Active**: {} (avg {}/day) · **Deep Focus**: {} ({deep_pct}%, avg {}/day{deep_delta_en})",
+            "- **Span**: {} active / {} total days · **Active**: {} (avg {}/day) · **Deep Focus**: {} ({deep_pct}%, avg {}/day{deep_delta})",
             eff.active_days,
             eff.days_count,
             format_duration(eff.active_secs),
@@ -1097,43 +978,73 @@ pub fn generate_range_markdown_report(
             format_duration(eff.deep_focus_secs),
             format_duration(avg_deep),
         );
-        if let Some(ref best) = eff.longest_deep_block {
-            let date_lbl = eff.longest_deep_date.as_deref().unwrap_or(&eff.end_date);
-            let win = format_time_window(best.start_sod, best.end_sod);
-            let proj_part = best
-                .primary_project
-                .as_deref()
-                .map(|p| format!(" ({p})"))
-                .unwrap_or_default();
+    } else {
+        let _ = writeln!(
+            out,
+            "- **区间概览**：活跃 {} / {} 天 · **总活跃**：{}（日均 {}）· **深度专注**：{}（{deep_pct}%，日均 {}{deep_delta}）",
+            eff.active_days,
+            eff.days_count,
+            format_duration(eff.active_secs),
+            format_duration(avg_active),
+            format_duration(eff.deep_focus_secs),
+            format_duration(avg_deep),
+        );
+    }
+
+    if let Some(ref best) = eff.longest_deep_block {
+        let date_lbl = eff.longest_deep_date.as_deref().unwrap_or(&eff.end_date);
+        let win = format_time_window(best.start_sod, best.end_sod);
+        let dur_badge = format_duration_badge(best.focus_secs);
+        let proj_part = best
+            .primary_project
+            .as_deref()
+            .map(|p| if is_en { format!(" ({p})") } else { format!("（{p}）") })
+            .unwrap_or_default();
+        if is_en {
             let _ = writeln!(
                 out,
-                "- **Longest Deep Block**: {} on {date_lbl} ({win}){proj_part} · **Switches**: {} ({} interruptions)",
-                format_duration_badge(best.focus_secs),
-                eff.context_switches,
-                eff.focus_interruptions
+                "- **Longest Deep Block**: {dur_badge} on {date_lbl} ({win}){proj_part} · **Switches**: {} ({} interruptions)",
+                eff.context_switches, eff.focus_interruptions
             );
         } else {
             let _ = writeln!(
                 out,
-                "- **Context Switches**: {} ({} interruptions)",
+                "- **最长连续深度块**：{dur_badge}（{date_lbl} {win}）{proj_part} · **上下文切换**：{} 次（分心打断 {} 次）",
                 eff.context_switches, eff.focus_interruptions
             );
         }
-        if !eff.projects.is_empty() {
-            let limit = match style {
-                ReportStyle::Compact => 4,
-                ReportStyle::Standard => 6,
-                ReportStyle::Detailed => 10,
+    } else if is_en {
+        let _ = writeln!(
+            out,
+            "- **Context Switches**: {} ({} interruptions)",
+            eff.context_switches, eff.focus_interruptions
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "- **上下文切换**：{} 次（分心打断 {} 次）",
+            eff.context_switches, eff.focus_interruptions
+        );
+    }
+
+    if !eff.projects.is_empty() {
+        let limit = match style {
+            ReportStyle::Compact => 4,
+            ReportStyle::Standard => 6,
+            ReportStyle::Detailed => 10,
+        };
+        let _ = writeln!(out, "\n## {}\n", tr(is_en, "项目投入", "Projects"));
+        for p in eff.projects.iter().take(limit) {
+            let srcs = if p.sources.is_empty() {
+                String::new()
+            } else if is_en {
+                let mapped: Vec<Cow<'_, str>> =
+                    p.sources.iter().map(|s| localize_label_en(s)).collect();
+                format!(" · {}", mapped.join(" / "))
+            } else {
+                format!(" · {}", p.sources.join(" / "))
             };
-            let _ = writeln!(out, "\n## Projects\n");
-            for p in eff.projects.iter().take(limit) {
-                let srcs = if p.sources.is_empty() {
-                    String::new()
-                } else {
-                    let mapped: Vec<Cow<'_, str>> =
-                        p.sources.iter().map(|s| localize_label_en(s)).collect();
-                    format!(" · {}", mapped.join(" / "))
-                };
+            if is_en {
                 let _ = writeln!(
                     out,
                     "- **{}** — {} ({}%, Deep {}){srcs}",
@@ -1142,104 +1053,7 @@ pub fn generate_range_markdown_report(
                     p.share_pct,
                     format_duration(p.deep_secs),
                 );
-            }
-        }
-        if style != ReportStyle::Compact && !eff.daily_bars.is_empty() {
-            let _ = writeln!(out, "\n## Daily Breakdown\n");
-            let _ = writeln!(out, "| Date | Active | Deep Focus | Distraction |");
-            let _ = writeln!(out, "|---|---:|---:|---:|");
-            for bar in eff.daily_bars.iter().filter(|b| b.date <= eff.end_date) {
-                if bar.active_secs == 0 && eff.daily_bars.len() > 14 {
-                    continue;
-                }
-                let _ = writeln!(
-                    out,
-                    "| {} | {} | {} | {} |",
-                    bar.date,
-                    format_duration(bar.active_secs),
-                    format_duration(bar.deep_secs),
-                    format_duration(bar.distraction_secs),
-                );
-            }
-        }
-        if style == ReportStyle::Detailed && !eff.apps.is_empty() {
-            let _ = writeln!(out, "\n## Top Apps & Sites\n");
-            for a in eff.apps.iter().take(8) {
-                let _ = writeln!(
-                    out,
-                    "- **{}** — {} ({}, {} switches)",
-                    localize_label_en(&a.display_name),
-                    format_duration(a.total_secs),
-                    a.category.label_en(),
-                    a.switches
-                );
-            }
-        }
-    } else {
-        let _ = writeln!(
-            out,
-            "# {} · {} – {}{priv_tag}\n",
-            if eff.scope == crate::model::PeriodScope::Week { "专注周报" } else { "专注区间复盘" },
-            eff.start_date, eff.end_date
-        );
-        if eff.active_secs == 0 {
-            let _ = writeln!(out, "该日期区间暂无活动记录。");
-            return out;
-        }
-        let period_basis_zh = if eff.scope == crate::model::PeriodScope::Week {
-            "上周"
-        } else {
-            "上期"
-        };
-        let deep_delta_zh = eff
-            .prev_period_deep_secs
-            .map(|prev| format_deep_delta_zh(eff.deep_focus_secs, prev, period_basis_zh))
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "- **区间概览**：活跃 {} / {} 天 · **总活跃**：{}（日均 {}）· **深度专注**：{}（{deep_pct}%，日均 {}{deep_delta_zh}）",
-            eff.active_days,
-            eff.days_count,
-            format_duration(eff.active_secs),
-            format_duration(avg_active),
-            format_duration(eff.deep_focus_secs),
-            format_duration(avg_deep),
-        );
-        if let Some(ref best) = eff.longest_deep_block {
-            let date_lbl = eff.longest_deep_date.as_deref().unwrap_or(&eff.end_date);
-            let win = format_time_window(best.start_sod, best.end_sod);
-            let proj_part = best
-                .primary_project
-                .as_deref()
-                .map(|p| format!("（{p}）"))
-                .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "- **最长连续深度块**：{}（{date_lbl} {win}）{proj_part} · **上下文切换**：{} 次（分心打断 {} 次）",
-                format_duration_badge(best.focus_secs),
-                eff.context_switches,
-                eff.focus_interruptions
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "- **上下文切换**：{} 次（分心打断 {} 次）",
-                eff.context_switches, eff.focus_interruptions
-            );
-        }
-        if !eff.projects.is_empty() {
-            let limit = match style {
-                ReportStyle::Compact => 4,
-                ReportStyle::Standard => 6,
-                ReportStyle::Detailed => 10,
-            };
-            let _ = writeln!(out, "\n## 项目投入\n");
-            for p in eff.projects.iter().take(limit) {
-                let srcs = if p.sources.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {}", p.sources.join(" / "))
-                };
+            } else {
                 let _ = writeln!(
                     out,
                     "- **{}** — {}（占 {}%，深度 {}）{srcs}",
@@ -1250,27 +1064,52 @@ pub fn generate_range_markdown_report(
                 );
             }
         }
-        if style != ReportStyle::Compact && !eff.daily_bars.is_empty() {
-            let _ = writeln!(out, "\n## 逐日明细\n");
-            let _ = writeln!(out, "| 日期 | 活跃时长 | 深度专注 | 分心时长 |");
-            let _ = writeln!(out, "|---|---:|---:|---:|");
-            for bar in eff.daily_bars.iter().filter(|b| b.date <= eff.end_date) {
-                if bar.active_secs == 0 && eff.daily_bars.len() > 14 {
-                    continue;
-                }
+    }
+
+    if style != ReportStyle::Compact && !eff.daily_bars.is_empty() {
+        let _ = writeln!(out, "\n## {}\n", tr(is_en, "逐日明细", "Daily Breakdown"));
+        let _ = writeln!(
+            out,
+            "{}",
+            tr(
+                is_en,
+                "| 日期 | 活跃时长 | 深度专注 | 分心时长 |",
+                "| Date | Active | Deep Focus | Distraction |"
+            )
+        );
+        let _ = writeln!(out, "|---|---:|---:|---:|");
+        for bar in eff.daily_bars.iter().filter(|b| b.date <= eff.end_date) {
+            if bar.active_secs == 0 && eff.daily_bars.len() > 14 {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} |",
+                bar.date,
+                format_duration(bar.active_secs),
+                format_duration(bar.deep_secs),
+                format_duration(bar.distraction_secs),
+            );
+        }
+    }
+
+    if style == ReportStyle::Detailed && !eff.apps.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## {}\n",
+            tr(is_en, "高频应用与站点", "Top Apps & Sites")
+        );
+        for a in eff.apps.iter().take(8) {
+            if is_en {
                 let _ = writeln!(
                     out,
-                    "| {} | {} | {} | {} |",
-                    bar.date,
-                    format_duration(bar.active_secs),
-                    format_duration(bar.deep_secs),
-                    format_duration(bar.distraction_secs),
+                    "- **{}** — {} ({}, {} switches)",
+                    localize_label_en(&a.display_name),
+                    format_duration(a.total_secs),
+                    a.category.label_en(),
+                    a.switches
                 );
-            }
-        }
-        if style == ReportStyle::Detailed && !eff.apps.is_empty() {
-            let _ = writeln!(out, "\n## 高频应用与站点\n");
-            for a in eff.apps.iter().take(8) {
+            } else {
                 let _ = writeln!(
                     out,
                     "- **{}** — {}（{}，切换 {} 次）",

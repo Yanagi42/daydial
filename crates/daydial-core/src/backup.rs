@@ -11,14 +11,13 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, Local, Timelike};
 use serde::Serialize;
 
 use crate::model::BackupStats;
-use crate::storage::DataStore;
+use crate::storage::{rename_atomic_with_retry, sibling_temp_path, DataStore};
 
 const ZIP_LOCAL_HEADER_SIG: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_DIR_SIG: u32 = 0x0201_4b50;
@@ -26,8 +25,6 @@ const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP_VERSION_20: u16 = 20;
 const ZIP_FLAG_UTF8: u16 = 0x0800;
 const ZIP_METHOD_STORE: u16 = 0;
-
-static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -253,13 +250,7 @@ pub fn create_backup_zip(store: &DataStore, out_path: &Path) -> io::Result<Backu
             fs::create_dir_all(parent)?;
         }
     }
-    let pid = std::process::id();
-    let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let fname = out_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("daydial-backup.zip");
-    let tmp_path = out_path.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
+    let tmp_path = sibling_temp_path(out_path, "daydial-backup.zip");
 
     let write_res: io::Result<u64> = (|| {
         let file = File::create(&tmp_path)?;
@@ -348,26 +339,13 @@ pub fn create_backup_zip(store: &DataStore, out_path: &Path) -> io::Result<Backu
         }
     };
 
-    let mut last_err = None;
-    for attempt in 0..4u32 {
-        match fs::rename(&tmp_path, out_path) {
-            Ok(()) => {
-                return Ok(BackupStats {
-                    file_count,
-                    total_bytes,
-                    event_days,
-                    annotation_days,
-                });
-            }
-            Err(e) => {
-                last_err = Some(e);
-                std::thread::sleep(StdDuration::from_millis(3 * (attempt as u64 + 1)));
-            }
-        }
-    }
-
-    let _ = fs::remove_file(&tmp_path);
-    Err(last_err.unwrap_or_else(|| io::Error::other("atomic backup rename failed")))
+    rename_atomic_with_retry(&tmp_path, out_path)?;
+    Ok(BackupStats {
+        file_count,
+        total_bytes,
+        event_days,
+        annotation_days,
+    })
 }
 
 #[cfg(test)]
@@ -384,27 +362,7 @@ mod tests {
     };
     use crate::rules::default_rules_config;
     use crate::storage::DataDir;
-
-    struct TempDirGuard(PathBuf);
-    impl TempDirGuard {
-        fn new(label: &str) -> Self {
-            let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "daydial-backup-test-{}-{}-{}",
-                label,
-                std::process::id(),
-                seq
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::testutil::TempDirGuard;
 
     /// Minimal independent Store-only ZIP reader for unit-test roundtrip verification.
     fn parse_store_zip(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {

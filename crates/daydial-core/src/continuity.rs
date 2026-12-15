@@ -279,6 +279,168 @@ fn is_same_context<'a, S: ContinuitySeg<'a>>(prev: S, curr: S) -> bool {
         && same_browser_site
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GraceBudget {
+    grace_limit: i64,
+    away_grace: i64,
+    away_acc: i64,
+    total_acc: i64,
+}
+
+impl GraceBudget {
+    #[inline]
+    fn new(cfg: &CollectorConfig) -> Self {
+        let grace_limit = i64::from(cfg.deep_focus_grace_secs);
+        Self {
+            grace_limit,
+            away_grace: 60i64.min(grace_limit),
+            away_acc: 0,
+            total_acc: 0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.away_acc = 0;
+        self.total_acc = 0;
+    }
+
+    #[inline]
+    fn is_pending(&self) -> bool {
+        self.total_acc > 0
+    }
+
+    /// Charge an away segment or wall-clock gap (`dur >= 0`).
+    /// Returns `true` if the grace budget survived; `false` if it expired (and resets counters).
+    #[inline]
+    fn charge_away(&mut self, dur: i64, running: bool) -> bool {
+        let next_away = self.away_acc.saturating_add(dur);
+        let next_total = self.total_acc.saturating_add(dur);
+        if next_away > self.away_grace || next_total > self.grace_limit {
+            self.reset();
+            false
+        } else {
+            if running {
+                self.away_acc = next_away;
+                self.total_acc = next_total;
+            }
+            true
+        }
+    }
+
+    /// Charge an active detour segment (`dur >= 0`).
+    /// Returns `true` if the grace budget survived; `false` if it expired (and resets counters).
+    #[inline]
+    fn charge_detour(&mut self, dur: i64) -> bool {
+        let next_total = self.total_acc.saturating_add(dur);
+        if next_total > self.grace_limit {
+            self.reset();
+            false
+        } else {
+            self.total_acc = next_total;
+            true
+        }
+    }
+}
+
+struct FocusComponent {
+    comp_start: usize,
+    last_focus_idx: usize,
+    focus_secs: u32,
+    core_secs: u32,
+    potential_core_secs: u32,
+    span_secs: u32,
+}
+
+/// Extend a focus component starting at a `potential_core` index `start_idx`, bridging gaps,
+/// away spans, and active detours within `cfg`'s single-bucket grace budget.
+fn extend_focus_component<'a, S, G>(
+    start_idx: usize,
+    n: usize,
+    get: &G,
+    cfg: &CollectorConfig,
+) -> FocusComponent
+where
+    S: ContinuitySeg<'a>,
+    G: Fn(usize) -> S,
+{
+    let seg_i = get(start_idx);
+    let mut last_focus_idx = start_idx;
+    let mut state = FocusRunState::new();
+    let (first_contrib, _) = state.step_active(seg_i);
+    debug_assert_eq!(first_contrib, Contribution::Core);
+
+    let mut focus_secs: u32 = seg_i.dur();
+    let mut core_secs: u32 = seg_i.dur();
+    let mut potential_core_secs: u32 = seg_i.dur();
+
+    let mut j = start_idx + 1;
+    while j < n {
+        let mut k = j;
+        let mut probe_grace = GraceBudget::new(cfg);
+        let mut bridged: Option<(usize, FocusRunState<'a>, Contribution)> = None;
+
+        while k < n {
+            let prev_end = get(k - 1).end_ts();
+            let seg_k = get(k);
+            let gap = seg_k.start_ts().saturating_sub(prev_end);
+            if gap > 0 && !probe_grace.charge_away(gap, true) {
+                break;
+            }
+            if seg_k.is_counted_active() {
+                let mut probe_state = state;
+                let (contrib, _) = probe_state.step_active(seg_k);
+                if matches!(contrib, Contribution::Core | Contribution::Companion) {
+                    bridged = Some((k, probe_state, contrib));
+                    break;
+                }
+                if !probe_grace.charge_detour(i64::from(seg_k.dur())) {
+                    break;
+                }
+            } else if !probe_grace.charge_away(i64::from(seg_k.dur()), true) {
+                break;
+            }
+            k += 1;
+        }
+
+        if let Some((hit_k, next_state, contrib)) = bridged {
+            for m_idx in j..hit_k {
+                let mid_seg = get(m_idx);
+                if mid_seg.is_potential_core() {
+                    potential_core_secs = potential_core_secs.saturating_add(mid_seg.dur());
+                }
+            }
+            let hit_seg = get(hit_k);
+            state = next_state;
+            last_focus_idx = hit_k;
+            focus_secs = focus_secs.saturating_add(hit_seg.dur());
+            if contrib == Contribution::Core {
+                core_secs = core_secs.saturating_add(hit_seg.dur());
+            }
+            if hit_seg.is_potential_core() {
+                potential_core_secs = potential_core_secs.saturating_add(hit_seg.dur());
+            }
+            j = hit_k + 1;
+        } else {
+            break;
+        }
+    }
+
+    let span_secs = get(last_focus_idx)
+        .end_ts()
+        .saturating_sub(get(start_idx).start_ts())
+        .clamp(0, 86_400) as u32;
+
+    FocusComponent {
+        comp_start: start_idx,
+        last_focus_idx,
+        focus_secs,
+        core_secs,
+        potential_core_secs,
+        span_secs,
+    }
+}
+
 /// Shared transition, interruption, and average-focus-span scanner used identically by
 /// `analyze_day` and `LiveMetricsTracker` (zero heap allocations).
 pub fn scan_transitions_generic<'a, S, G, F>(
@@ -292,15 +454,11 @@ where
     G: Fn(usize) -> S,
     F: FnMut(usize, usize, bool),
 {
-    let grace_limit = cfg.deep_focus_grace_secs;
-    let away_grace = 60u32.min(grace_limit);
-
+    let mut grace = GraceBudget::new(cfg);
     let mut totals = TransitionTotals::default();
     let mut focus_runs_sum: u64 = 0;
     let mut focus_runs_count: u64 = 0;
     let mut current_focus_run_secs: u32 = 0;
-    let mut pending_grace_secs: u32 = 0;
-    let mut pending_away_or_gap_secs: u32 = 0;
     let mut prev_active: Option<(usize, S, bool)> = None;
     let mut last_seg_end_ts: Option<i64> = None;
     let mut state = FocusRunState::new();
@@ -312,8 +470,7 @@ where
                 focus_runs_count += 1;
                 current_focus_run_secs = 0;
             }
-            pending_grace_secs = 0;
-            pending_away_or_gap_secs = 0;
+            grace.reset();
             state.reset();
         };
     }
@@ -323,28 +480,15 @@ where
 
         if let Some(last_end) = last_seg_end_ts {
             let gap = item.start_ts().saturating_sub(last_end);
-            if gap > 0 {
-                let gap_u32 = gap.min(i64::from(u32::MAX)) as u32;
-                let next_away = pending_away_or_gap_secs.saturating_add(gap_u32);
-                let next_grace = pending_grace_secs.saturating_add(gap_u32);
-                if next_away > away_grace || next_grace > grace_limit {
-                    close_focus_run!();
-                    prev_active = None;
-                } else if state.running {
-                    pending_away_or_gap_secs = next_away;
-                    pending_grace_secs = next_grace;
-                }
+            if gap > 0 && !grace.charge_away(gap, state.running) {
+                close_focus_run!();
+                prev_active = None;
             }
         }
         last_seg_end_ts = Some(item.end_ts());
 
         if !item.is_counted_active() {
-            let next_away = pending_away_or_gap_secs.saturating_add(item.dur());
-            let next_grace = pending_grace_secs.saturating_add(item.dur());
-            if state.running && next_away <= away_grace && next_grace <= grace_limit {
-                pending_away_or_gap_secs = next_away;
-                pending_grace_secs = next_grace;
-            } else {
+            if !state.running || !grace.charge_away(i64::from(item.dur()), true) {
                 close_focus_run!();
                 prev_active = None;
             }
@@ -353,7 +497,7 @@ where
 
         let was_running = state.running;
         let anchor_before = state.anchor_project;
-        let in_grace_before = was_running && pending_grace_secs > 0;
+        let in_grace_before = was_running && grace.is_pending();
 
         let (contrib, step_kind) = state.step_active(item);
         let curr_is_focus = matches!(contrib, Contribution::Core | Contribution::Companion);
@@ -422,15 +566,9 @@ where
 
         if curr_is_focus {
             current_focus_run_secs = current_focus_run_secs.saturating_add(item.dur());
-            pending_grace_secs = 0;
-            pending_away_or_gap_secs = 0;
-        } else if state.running {
-            let next_grace = pending_grace_secs.saturating_add(item.dur());
-            if next_grace <= grace_limit {
-                pending_grace_secs = next_grace;
-            } else {
-                close_focus_run!();
-            }
+            grace.reset();
+        } else if state.running && !grace.charge_detour(i64::from(item.dur())) {
+            close_focus_run!();
         }
 
         prev_active = Some((idx, item, curr_is_focus));
@@ -470,47 +608,29 @@ pub fn replay_subwindow_contributions<'a, S, G, F>(
     if l > r {
         return;
     }
-    let grace_secs = i64::from(cfg.deep_focus_grace_secs);
-    let away_grace_secs = 60i64.min(grace_secs);
     let mut state = FocusRunState::new();
-    let mut away_acc = 0i64;
-    let mut non_focus_acc = 0i64;
+    let mut grace = GraceBudget::new(cfg);
 
     for idx in l..=r {
         let seg = get(idx);
         if idx > l {
             let gap = seg.start_ts().saturating_sub(get(idx - 1).end_ts());
-            if gap > 0 {
-                away_acc += gap;
-                if away_acc > away_grace_secs || away_acc.saturating_add(non_focus_acc) > grace_secs
-                {
-                    state.reset();
-                    away_acc = 0;
-                    non_focus_acc = 0;
-                }
+            if gap > 0 && !grace.charge_away(gap, state.running) {
+                state.reset();
             }
         }
         if !seg.is_counted_active() {
-            away_acc += i64::from(seg.dur());
-            if away_acc > away_grace_secs || away_acc.saturating_add(non_focus_acc) > grace_secs {
+            if !grace.charge_away(i64::from(seg.dur()), state.running) {
                 state.reset();
-                away_acc = 0;
-                non_focus_acc = 0;
             }
             on_seg(idx, Contribution::Away);
             continue;
         }
         let (contrib, _) = state.step_active(seg);
         if matches!(contrib, Contribution::Core | Contribution::Companion) {
-            away_acc = 0;
-            non_focus_acc = 0;
-        } else if state.running {
-            non_focus_acc += i64::from(seg.dur());
-            if away_acc.saturating_add(non_focus_acc) > grace_secs {
-                state.reset();
-                away_acc = 0;
-                non_focus_acc = 0;
-            }
+            grace.reset();
+        } else if state.running && !grace.charge_detour(i64::from(seg.dur())) {
+            state.reset();
         }
         on_seg(idx, contrib);
     }
@@ -532,100 +652,26 @@ pub fn scan_deep_focus_blocks_generic<'a, S, G, F>(
     F: FnMut(usize, usize, u32, u32),
 {
     let min_secs = cfg.deep_focus_min_secs.max(60);
-    let grace_secs = i64::from(cfg.deep_focus_grace_secs);
-    let away_grace_secs = 60i64.min(grace_secs);
 
     let mut i = 0usize;
     while i < n {
-        let seg_i = get(i);
-        if !seg_i.is_potential_core() {
+        if !get(i).is_potential_core() {
             i += 1;
             continue;
         }
 
-        let comp_start = i;
-        let mut last_focus_idx = i;
-        let mut state = FocusRunState::new();
-        let (first_contrib, _) = state.step_active(seg_i);
-        debug_assert_eq!(first_contrib, Contribution::Core);
+        let comp = extend_focus_component(i, n, &get, cfg);
 
-        let mut comp_focus: u32 = seg_i.dur();
-        let mut comp_core: u32 = seg_i.dur();
-        let mut potential_core_secs: u32 = seg_i.dur();
-
-        let mut j = i + 1;
-        while j < n {
-            let mut k = j;
-            let mut non_focus_dur: i64 = 0;
-            let mut away_or_gap_dur: i64 = 0;
-            let mut bridged: Option<(usize, FocusRunState<'a>, Contribution)> = None;
-
-            while k < n {
-                let prev_end = get(k - 1).end_ts();
-                let seg_k = get(k);
-                let gap = seg_k.start_ts().saturating_sub(prev_end);
-                if gap > 0 {
-                    away_or_gap_dur += gap;
-                }
-                if away_or_gap_dur > away_grace_secs
-                    || away_or_gap_dur.saturating_add(non_focus_dur) > grace_secs
-                {
-                    break;
-                }
-                if seg_k.is_counted_active() {
-                    let mut probe_state = state;
-                    let (contrib, _) = probe_state.step_active(seg_k);
-                    if matches!(contrib, Contribution::Core | Contribution::Companion) {
-                        bridged = Some((k, probe_state, contrib));
-                        break;
-                    }
-                    non_focus_dur += i64::from(seg_k.dur());
-                } else {
-                    away_or_gap_dur += i64::from(seg_k.dur());
-                }
-                if away_or_gap_dur > away_grace_secs
-                    || away_or_gap_dur.saturating_add(non_focus_dur) > grace_secs
-                {
-                    break;
-                }
-                k += 1;
-            }
-
-            if let Some((hit_k, next_state, contrib)) = bridged {
-                for m_idx in j..hit_k {
-                    let mid_seg = get(m_idx);
-                    if mid_seg.is_potential_core() {
-                        potential_core_secs = potential_core_secs.saturating_add(mid_seg.dur());
-                    }
-                }
-                let hit_seg = get(hit_k);
-                state = next_state;
-                last_focus_idx = hit_k;
-                comp_focus = comp_focus.saturating_add(hit_seg.dur());
-                if contrib == Contribution::Core {
-                    comp_core = comp_core.saturating_add(hit_seg.dur());
-                }
-                if hit_seg.is_potential_core() {
-                    potential_core_secs = potential_core_secs.saturating_add(hit_seg.dur());
-                }
-                j = hit_k + 1;
-            } else {
-                break;
-            }
-        }
-
-        let comp_span = get(last_focus_idx)
-            .end_ts()
-            .saturating_sub(get(comp_start).start_ts())
-            .clamp(0, 86_400) as u32;
-
-        if block_qualifies(comp_focus, comp_core, comp_span, min_secs) {
-            on_block(comp_start, last_focus_idx, comp_focus, comp_span);
-        } else if comp_focus >= min_secs && potential_core_secs.saturating_mul(2) >= min_secs {
+        if block_qualifies(comp.focus_secs, comp.core_secs, comp.span_secs, min_secs) {
+            on_block(comp.comp_start, comp.last_focus_idx, comp.focus_secs, comp.span_secs);
+        } else if comp.focus_secs >= min_secs
+            && comp.potential_core_secs.saturating_mul(2) >= min_secs
+        {
             // Slow path: component failed whole-span density or core share (e.g. toxic prefix/tail
             // or a short leading anchor from another group downgrading a subsequent 25m+ group anchor).
             // Extract all non-overlapping maximal qualifying sub-windows via clean empty-state replay.
-            let len = last_focus_idx - comp_start + 1;
+            let comp_start = comp.comp_start;
+            let len = comp.last_focus_idx - comp_start + 1;
             let mut pref_pot_focus = Vec::with_capacity(len + 1);
             let mut pref_pot_core = Vec::with_capacity(len + 1);
             let mut is_pot_core = Vec::with_capacity(len);
@@ -689,44 +735,31 @@ pub fn scan_deep_focus_blocks_generic<'a, S, G, F>(
                     let mut sub_core = seg_l.dur();
                     let span0 = seg_l.end_ts().saturating_sub(l_start).clamp(0, 86_400) as u32;
                     if block_qualifies(sub_focus, sub_core, span0, min_secs) {
-                        let better = match best {
-                            None => true,
-                            Some((_, _, bf, bspan)) => {
-                                sub_focus > bf || (sub_focus == bf && span0 > bspan)
-                            }
-                        };
+                        let better = best.is_none_or(|(_, _, bf, bspan)| {
+                            sub_focus > bf || (sub_focus == bf && span0 > bspan)
+                        });
                         if better {
                             best = Some((l, l, sub_focus, span0));
                         }
                     }
 
-                    let mut away_acc = 0i64;
-                    let mut non_focus_acc = 0i64;
+                    let mut sub_grace = GraceBudget::new(cfg);
                     for r in (l + 1)..=hi {
                         let prev_end = get(comp_start + r - 1).end_ts();
                         let seg_r = get(comp_start + r);
                         let gap = seg_r.start_ts().saturating_sub(prev_end);
-                        if gap > 0 {
-                            away_acc += gap;
-                        }
-                        if away_acc > away_grace_secs
-                            || away_acc.saturating_add(non_focus_acc) > grace_secs
-                        {
+                        if gap > 0 && !sub_grace.charge_away(gap, true) {
                             break;
                         }
                         if !seg_r.is_counted_active() {
-                            away_acc += i64::from(seg_r.dur());
-                            if away_acc > away_grace_secs
-                                || away_acc.saturating_add(non_focus_acc) > grace_secs
-                            {
+                            if !sub_grace.charge_away(i64::from(seg_r.dur()), true) {
                                 break;
                             }
                             continue;
                         }
                         let (contrib, _) = sub_state.step_active(seg_r);
                         if matches!(contrib, Contribution::Core | Contribution::Companion) {
-                            away_acc = 0;
-                            non_focus_acc = 0;
+                            sub_grace.reset();
                             sub_focus = sub_focus.saturating_add(seg_r.dur());
                             if contrib == Contribution::Core {
                                 sub_core = sub_core.saturating_add(seg_r.dur());
@@ -734,21 +767,15 @@ pub fn scan_deep_focus_blocks_generic<'a, S, G, F>(
                             let span =
                                 seg_r.end_ts().saturating_sub(l_start).clamp(0, 86_400) as u32;
                             if block_qualifies(sub_focus, sub_core, span, min_secs) {
-                                let better = match best {
-                                    None => true,
-                                    Some((_, _, bf, bspan)) => {
-                                        sub_focus > bf || (sub_focus == bf && span > bspan)
-                                    }
-                                };
+                                let better = best.is_none_or(|(_, _, bf, bspan)| {
+                                    sub_focus > bf || (sub_focus == bf && span > bspan)
+                                });
                                 if better {
                                     best = Some((l, r, sub_focus, span));
                                 }
                             }
-                        } else {
-                            non_focus_acc += i64::from(seg_r.dur());
-                            if away_acc.saturating_add(non_focus_acc) > grace_secs {
-                                break;
-                            }
+                        } else if !sub_grace.charge_detour(i64::from(seg_r.dur())) {
+                            break;
                         }
                     }
                 }
@@ -770,7 +797,7 @@ pub fn scan_deep_focus_blocks_generic<'a, S, G, F>(
             }
         }
 
-        i = last_focus_idx + 1;
+        i = comp.last_focus_idx + 1;
     }
 }
 
@@ -787,48 +814,27 @@ where
     S: ContinuitySeg<'a>,
     G: Fn(usize) -> S,
 {
-    let grace_limit = cfg.deep_focus_grace_secs;
-    let away_grace = 60u32.min(grace_limit);
-
+    let mut grace = GraceBudget::new(cfg);
     let mut state = FocusRunState::new();
     let mut run_start_unix: Option<i64> = None;
-    let mut pending_grace_secs: u32 = 0;
-    let mut pending_away_or_gap_secs: u32 = 0;
     let mut last_end_ts: Option<i64> = None;
     let mut last_eligible = false;
 
     let mut step_one = |seg: S| {
         if let Some(prev_end) = last_end_ts {
             let gap = seg.start_ts().saturating_sub(prev_end);
-            if gap > 0 {
-                let gap_u32 = gap.min(i64::from(u32::MAX)) as u32;
-                let next_away = pending_away_or_gap_secs.saturating_add(gap_u32);
-                let next_grace = pending_grace_secs.saturating_add(gap_u32);
-                if next_away > away_grace || next_grace > grace_limit {
-                    state.reset();
-                    run_start_unix = None;
-                    pending_grace_secs = 0;
-                    pending_away_or_gap_secs = 0;
-                    last_eligible = false;
-                } else if state.running {
-                    pending_away_or_gap_secs = next_away;
-                    pending_grace_secs = next_grace;
-                }
+            if gap > 0 && !grace.charge_away(gap, state.running) {
+                state.reset();
+                run_start_unix = None;
+                last_eligible = false;
             }
         }
         last_end_ts = Some(seg.end_ts().max(seg.start_ts()));
 
         if !seg.is_counted_active() {
-            let next_away = pending_away_or_gap_secs.saturating_add(seg.dur());
-            let next_grace = pending_grace_secs.saturating_add(seg.dur());
-            if state.running && next_away <= away_grace && next_grace <= grace_limit {
-                pending_away_or_gap_secs = next_away;
-                pending_grace_secs = next_grace;
-            } else {
+            if !state.running || !grace.charge_away(i64::from(seg.dur()), true) {
                 state.reset();
                 run_start_unix = None;
-                pending_grace_secs = 0;
-                pending_away_or_gap_secs = 0;
             }
             last_eligible = false;
             return;
@@ -840,21 +846,13 @@ where
             if !was_running || run_start_unix.is_none() {
                 run_start_unix = Some(seg.start_ts());
             }
-            pending_grace_secs = 0;
-            pending_away_or_gap_secs = 0;
+            grace.reset();
             last_eligible = true;
         } else {
             last_eligible = false;
-            if state.running {
-                let next_grace = pending_grace_secs.saturating_add(seg.dur());
-                if next_grace <= grace_limit {
-                    pending_grace_secs = next_grace;
-                } else {
-                    state.reset();
-                    run_start_unix = None;
-                    pending_grace_secs = 0;
-                    pending_away_or_gap_secs = 0;
-                }
+            if state.running && !grace.charge_detour(i64::from(seg.dur())) {
+                state.reset();
+                run_start_unix = None;
             }
         }
     };
@@ -895,101 +893,22 @@ where
         return None;
     }
     let min_secs = cfg.deep_focus_min_secs.max(60);
-    let grace_secs = i64::from(cfg.deep_focus_grace_secs);
-    let away_grace_secs = 60i64.min(grace_secs);
     let away_grace_u32 = 60u32.min(cfg.deep_focus_grace_secs);
 
     let last_active_idx = (0..n).rev().find(|&idx| get(idx).is_counted_active());
 
-    struct Candidate {
-        comp_start: usize,
-        last_focus_idx: usize,
-        focus_secs: u32,
-        core_secs: u32,
-        span_secs: u32,
-    }
-
-    let mut best: Option<Candidate> = None;
+    let mut best: Option<FocusComponent> = None;
     let mut i = 0usize;
     while i < n {
-        let seg_i = get(i);
-        if !seg_i.is_potential_core() {
+        if !get(i).is_potential_core() {
             i += 1;
             continue;
         }
-        let comp_start = i;
-        let mut last_focus_idx = i;
-        let mut state = FocusRunState::new();
-        let _ = state.step_active(seg_i);
-        let mut focus_secs = seg_i.dur();
-        let mut core_secs = seg_i.dur();
-
-        let mut j = i + 1;
-        while j < n {
-            let mut k = j;
-            let mut non_focus_dur = 0i64;
-            let mut away_or_gap_dur = 0i64;
-            let mut bridged: Option<(usize, FocusRunState<'a>, Contribution)> = None;
-
-            while k < n {
-                let prev_end = get(k - 1).end_ts();
-                let seg_k = get(k);
-                let gap = seg_k.start_ts().saturating_sub(prev_end);
-                if gap > 0 {
-                    away_or_gap_dur += gap;
-                }
-                if away_or_gap_dur > away_grace_secs
-                    || away_or_gap_dur.saturating_add(non_focus_dur) > grace_secs
-                {
-                    break;
-                }
-                if seg_k.is_counted_active() {
-                    let mut probe_state = state;
-                    let (contrib, _) = probe_state.step_active(seg_k);
-                    if matches!(contrib, Contribution::Core | Contribution::Companion) {
-                        bridged = Some((k, probe_state, contrib));
-                        break;
-                    }
-                    non_focus_dur += i64::from(seg_k.dur());
-                } else {
-                    away_or_gap_dur += i64::from(seg_k.dur());
-                }
-                if away_or_gap_dur > away_grace_secs
-                    || away_or_gap_dur.saturating_add(non_focus_dur) > grace_secs
-                {
-                    break;
-                }
-                k += 1;
-            }
-
-            if let Some((hit_k, next_state, contrib)) = bridged {
-                let hit_seg = get(hit_k);
-                state = next_state;
-                last_focus_idx = hit_k;
-                focus_secs = focus_secs.saturating_add(hit_seg.dur());
-                if contrib == Contribution::Core {
-                    core_secs = core_secs.saturating_add(hit_seg.dur());
-                }
-                j = hit_k + 1;
-            } else {
-                break;
-            }
+        let comp = extend_focus_component(i, n, &get, cfg);
+        i = comp.last_focus_idx + 1;
+        if comp.focus_secs >= 60 && best.as_ref().is_none_or(|b| comp.focus_secs > b.focus_secs) {
+            best = Some(comp);
         }
-
-        if focus_secs >= 60 && best.as_ref().is_none_or(|b| focus_secs > b.focus_secs) {
-            let span_secs = get(last_focus_idx)
-                .end_ts()
-                .saturating_sub(get(comp_start).start_ts())
-                .clamp(0, 86_400) as u32;
-            best = Some(Candidate {
-                comp_start,
-                last_focus_idx,
-                focus_secs,
-                core_secs,
-                span_secs,
-            });
-        }
-        i = last_focus_idx + 1;
     }
 
     let cand = best?;
