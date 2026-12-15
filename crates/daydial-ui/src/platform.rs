@@ -82,8 +82,12 @@ const AUTOSTART_NAME: PCWSTR = w!("DayDial");
 
 /// Public open-source repository URL (opened exclusively via Win32 `ShellExecuteW`, zero network DLLs).
 pub const GITHUB_REPO_URL: &str = "https://github.com/Yanagi42/daydial";
+/// Public latest releases URL (opened exclusively via Win32 `ShellExecuteW`, zero network DLLs).
+pub const GITHUB_RELEASES_URL: &str = "https://github.com/Yanagi42/daydial/releases/latest";
 /// Public issue tracker URL (opened exclusively via Win32 `ShellExecuteW`, zero network DLLs).
 pub const GITHUB_ISSUES_URL: &str = "https://github.com/Yanagi42/daydial/issues";
+/// Official Microsoft Store listing URI for MSIX builds (opened via Win32 `ShellExecuteW`).
+pub const MS_STORE_APP_URI: &str = "ms-windows-store://pdp/?ProductId=9P5R35GLT0PZ";
 /// Official Windows Settings URI for managing MSIX `windows.startupTask` autostart entries.
 pub const WINDOWS_STARTUP_APPS_URI: &str = "ms-settings:startupapps";
 
@@ -192,8 +196,8 @@ pub fn is_packaged_msix() -> bool {
     })
 }
 
-/// Validates that an external URI uses an explicitly allowlisted scheme (`https://` or `ms-settings:`)
-/// and contains no whitespace or control characters.
+/// Validates that an external URI uses an explicitly allowlisted scheme (`https://`,
+/// `ms-settings:`, or `ms-windows-store:`) and contains no whitespace or control characters.
 pub fn is_allowed_external_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty()
@@ -203,10 +207,12 @@ pub fn is_allowed_external_url(url: &str) -> bool {
     {
         return false;
     }
-    trimmed.starts_with("https://") || trimmed.starts_with("ms-settings:")
+    trimmed.starts_with("https://")
+        || trimmed.starts_with("ms-settings:")
+        || trimmed.starts_with("ms-windows-store:")
 }
 
-/// Opens an allowlisted external `https://` URL or `ms-settings:` Windows Settings page via Win32
+/// Opens an allowlisted external `https://`, `ms-settings:`, or `ms-windows-store:` URI via Win32
 /// `ShellExecuteW` without linking or loading any network DLLs (`winhttp`/`wininet`/`ws2_32`).
 pub fn open_external_url(url: &str) -> bool {
     let trimmed = url.trim();
@@ -220,10 +226,10 @@ pub fn open_external_url(url: &str) -> bool {
     // strings remaining live across the synchronous call; return value cast to `isize > 32` indicates
     // the shell successfully launched the handler.
     // Premises: `w!("open")` is a `'static` UTF-16 literal; `target` is a live NUL-terminated `Vec<u16>`
-    // validated by `is_allowed_external_url` to start with `https://` or `ms-settings:`.
+    // validated by `is_allowed_external_url` to start with `https://`, `ms-settings:`, or `ms-windows-store:`.
     // Still holds: `target` is not mutated or dropped before `ShellExecuteW` returns.
-    // Postcondition: delegates opening to the OS shell (default browser or Windows Settings) with zero
-    // network calls inside DayDial.
+    // Postcondition: delegates opening to the OS shell (default browser, Windows Settings, or Store)
+    // with zero network calls inside DayDial.
     unsafe {
         let res = ShellExecuteW(
             HWND::default(),
@@ -2288,7 +2294,9 @@ mod tests {
     #[test]
     fn external_url_allowlist_permits_only_https_and_ms_settings() {
         assert!(is_allowed_external_url(GITHUB_REPO_URL));
+        assert!(is_allowed_external_url(GITHUB_RELEASES_URL));
         assert!(is_allowed_external_url(GITHUB_ISSUES_URL));
+        assert!(is_allowed_external_url(MS_STORE_APP_URI));
         assert!(is_allowed_external_url(WINDOWS_STARTUP_APPS_URI));
         assert!(!is_allowed_external_url(""));
         assert!(!is_allowed_external_url("   "));

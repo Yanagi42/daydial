@@ -171,6 +171,7 @@ pub enum PanelAction {
     FocusTimerCmd(FocusTimerIpcCmd),
     OpenDataDir,
     OpenGithubRepo,
+    OpenReleaseNotes,
     OpenGithubIssues,
     ToggleAutostart,
     SetAutostart(bool),

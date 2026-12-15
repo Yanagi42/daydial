@@ -608,6 +608,7 @@ pub enum HitId {
     BackupLocalData,
     OpenDataDir,
     OpenGithubRepo,
+    OpenReleaseNotes,
     OpenGithubIssues,
     RuleFilterCatId(Option<String>),
     RuleFilterCustomOnly,

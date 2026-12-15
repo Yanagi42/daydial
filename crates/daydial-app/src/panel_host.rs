@@ -44,8 +44,8 @@ use daydial_ui::platform::{
     open_folder_in_explorer, outer_window_size_for_client_px, popover_rect_near_tray,
     probe_local_library_folders, prompt_pick_folder, prompt_save_file, read_self_private_mb,
     refresh_windows_text_scale_pct, set_autostart_enabled, to_wide_null, window_dpi_scale,
-    windows_text_scale_pct, FocusTimerIpcCmd, GITHUB_ISSUES_URL, GITHUB_REPO_URL,
-    WINDOWS_STARTUP_APPS_URI,
+    windows_text_scale_pct, FocusTimerIpcCmd, GITHUB_ISSUES_URL, GITHUB_RELEASES_URL,
+    GITHUB_REPO_URL, MS_STORE_APP_URI, WINDOWS_STARTUP_APPS_URI,
 };
 use daydial_ui::theme::theme_for;
 use daydial_ui::widgets::{
@@ -2616,6 +2616,21 @@ impl PanelHostState {
                         is_en,
                         "无法打开浏览器，请手动访问 github.com/Yanagi42/daydial",
                         "Could not open browser · visit github.com/Yanagi42/daydial",
+                    ));
+                }
+            }
+            PanelAction::OpenReleaseNotes => {
+                let is_en = self.snapshot.config.language.is_en();
+                let opened = if is_packaged_msix() {
+                    open_external_url(MS_STORE_APP_URI) || open_external_url(GITHUB_RELEASES_URL)
+                } else {
+                    open_external_url(GITHUB_RELEASES_URL)
+                };
+                if !opened {
+                    self.show_toast(tr(
+                        is_en,
+                        "无法打开浏览器，请手动访问 github.com/Yanagi42/daydial/releases/latest",
+                        "Could not open browser · visit github.com/Yanagi42/daydial/releases/latest",
                     ));
                 }
             }

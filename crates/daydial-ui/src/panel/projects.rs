@@ -2016,8 +2016,10 @@ fn draw_calm_preferences(
 
     let meta_y = star_r.bottom + 6.0;
     let issues_w = if is_en { 80.0 } else { 72.0 };
+    let updates_w = if is_en { 108.0 } else { 76.0 };
     let issues_r = rect_f(x0 + col_w - issues_w, meta_y, issues_w, 22.0);
-    let meta_w = (issues_r.left - 12.0 - (x0 + 4.0)).max(140.0);
+    let updates_r = rect_f(issues_r.left - 8.0 - updates_w, meta_y, updates_w, 22.0);
+    let meta_w = (updates_r.left - 12.0 - (x0 + 4.0)).max(140.0);
     let meta_txt = if is_en {
         format!(
             "DayDial v{} · MIT License · 100% Local & Zero Network",
@@ -2033,6 +2035,18 @@ fn draw_calm_preferences(
         rect_f(x0 + 4.0, meta_y + 3.0, meta_w, 16.0),
         theme.muted,
     );
+
+    if hov(&updates_r) {
+        fill_round_rect(rt, updates_r, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        tr(is_en, "检查新版 ›", "Check Updates ›"),
+        &fonts.ui_small_right,
+        rect_f(updates_r.left, updates_r.top, updates_w - 4.0, 22.0),
+        if hov(&updates_r) { theme.accent } else { theme.sub },
+    );
+    push_vp_hit(hits, updates_r, HitId::OpenReleaseNotes);
 
     if hov(&issues_r) {
         fill_round_rect(rt, issues_r, 6.0, theme.hover);
@@ -6249,6 +6263,7 @@ pub(crate) fn handle_click_with_anchor(
         }
         HitId::OpenDataDir => PanelAction::OpenDataDir,
         HitId::OpenGithubRepo => PanelAction::OpenGithubRepo,
+        HitId::OpenReleaseNotes => PanelAction::OpenReleaseNotes,
         HitId::OpenGithubIssues => PanelAction::OpenGithubIssues,
         HitId::RuleFilterCatId(cat_id) => {
             ui.rule_cat_id_filter = cat_id.clone();
@@ -7644,6 +7659,10 @@ mod tests {
         assert_eq!(
             handle_click_with_privacy(&HitId::OpenGithubRepo, &snap, false, &mut ui),
             PanelAction::OpenGithubRepo
+        );
+        assert_eq!(
+            handle_click_with_privacy(&HitId::OpenReleaseNotes, &snap, true, &mut ui),
+            PanelAction::OpenReleaseNotes
         );
         assert_eq!(
             handle_click_with_privacy(&HitId::OpenGithubIssues, &snap, true, &mut ui),
