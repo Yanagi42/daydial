@@ -28,13 +28,15 @@ use crate::panel::PanelAction;
 use crate::platform::FocusTimerIpcCmd;
 use crate::theme::{ColorF, Theme};
 use crate::widgets::{
-    active_daemon_timer, draw_card, draw_dual_bar, draw_h_divider, draw_hatched_round_rect,
-    draw_inset_well, draw_pill_badge, draw_play_icon, draw_primary_button,
-    draw_scrollbar, draw_secondary_button, draw_toggle_switch,
-    draw_tooltip_card_measured, fmt_countdown_mmss, fmt_duration, fmt_duration_badge,
-    fmt_sod_hhmm,
-    fmt_sod_range, fmt_weekday, tr, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry,
-    PanelUiState, ProjectPickerState, ProjectPickerTarget, TooltipLine,
+    active_daemon_timer, compute_timeline_window, cycle_visible_category,
+    draw_browser_uia_tip_banner, draw_card, draw_dual_bar, draw_h_divider,
+    draw_hatched_round_rect, draw_inset_well, draw_modal_close_button, draw_modal_frame,
+    draw_pill_badge, draw_play_icon, draw_primary_button, draw_scrollbar, draw_secondary_button,
+    draw_toggle_switch, draw_tooltip_card_measured, fmt_countdown_mmss, fmt_duration,
+    fmt_duration_badge, fmt_sod_hhmm, fmt_sod_range, fmt_weekday,
+    make_seeded_redactor as make_base_redactor, pct_u8, tr, CategoryPickerState,
+    CategoryPickerTarget, HitId, HitRegistry, PanelUiState, ProjectPickerState,
+    ProjectPickerTarget, TooltipLine,
 };
 
 const GUTTER: f32 = 14.0;
@@ -42,20 +44,6 @@ const HIT_TIMELINE_CUSTOM_CAT: u32 = 101;
 const HIT_PERIOD_BAR: u32 = 102;
 
 thread_local! {
-    /// Last rendered screen rects of each `TodayAppQuickCat(orig_idx)` pill for exact popover anchoring.
-    static TODAY_APP_PILL_RECTS: RefCell<HashMap<usize, D2D_RECT_F>> = RefCell::new(HashMap::new());
-    /// Optional custom-category legend filter ID (mutually exclusive with built-in `ui.timeline_cat_filter`).
-    static TIMELINE_CUSTOM_CAT_FILTER: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// Anchor rect of the clickable category pill inside a pinned timeline scrubber popover.
-    static POPOVER_CAT_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
-    /// Anchor rect of the per-segment override button inside a pinned timeline scrubber popover.
-    static POPOVER_SEG_CAT_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
-    /// Anchor rect of the per-segment project button inside a pinned timeline scrubber popover.
-    static POPOVER_SEG_PROJ_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
-    /// Anchor rect of the project selector pill inside the Offline Activity Sheet.
-    static OFFLINE_PROJ_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
-    /// Anchor rect of the hero Focus Sprint button for positioning the custom Focus Launcher Popover.
-    static FOCUS_BTN_ANCHOR: RefCell<Option<D2D_RECT_F>> = const { RefCell::new(None) };
     /// Last ribbon drag selection `[start_sod, end_sod]` so `+ 补录` auto-prefills the dragged span.
     static LAST_DRAG_SPAN_SOD: RefCell<Option<(u32, u32)>> = const { RefCell::new(None) };
     /// Dates corresponding to `HIT_PERIOD_BAR` indices for 1-click drilldown from Week/Month bars to Day.
@@ -66,6 +54,7 @@ pub(super) fn reset_day_filters(ui: &mut PanelUiState) {
     ui.selected_project = None;
     ui.selected_app = None;
     ui.timeline_cat_filter = None;
+    ui.timeline_custom_cat_filter = None;
     ui.pinned_timeline_idx = None;
     ui.hovered_timeline_idx = None;
     ui.pending_offline_undo = None;
@@ -74,7 +63,6 @@ pub(super) fn reset_day_filters(ui: &mut PanelUiState) {
     ui.app_scroll = 0.0;
     ui.popover_scroll = 0.0;
     ui.clear_timeline_drag();
-    set_custom_cat_filter(None);
     LAST_DRAG_SPAN_SOD.with(|span| *span.borrow_mut() = None);
 }
 
@@ -89,22 +77,6 @@ fn overlaps_recording(snapshot: &DashboardSnapshot, ui: &PanelUiState) -> bool {
             && b.start_sod < ui.offline_log_end_sod
             && b.end_sod > ui.offline_log_start_sod
     })
-}
-
-pub(super) fn has_custom_cat_filter() -> bool {
-    TIMELINE_CUSTOM_CAT_FILTER.with(|c| c.borrow().is_some())
-}
-
-pub(super) fn clear_custom_cat_filter() {
-    set_custom_cat_filter(None);
-}
-
-fn current_custom_cat_filter() -> Option<String> {
-    TIMELINE_CUSTOM_CAT_FILTER.with(|c| c.borrow().clone())
-}
-
-fn set_custom_cat_filter(id: Option<String>) {
-    TIMELINE_CUSTOM_CAT_FILTER.with(|c| *c.borrow_mut() = id);
 }
 
 #[derive(Clone, Copy)]
@@ -259,59 +231,21 @@ fn make_seeded_redactor(
     scope: PeriodScope,
     privacy_mode: bool,
 ) -> Redactor {
-    let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
-    if privacy_mode {
-        if let Some(p) = active_period(snapshot, scope) {
-            let p_names: Vec<&str> = p.projects.iter().map(|x| x.name.as_str()).collect();
-            redactor.seed_projects(p_names);
-        }
+    if !privacy_mode {
+        return make_base_redactor(snapshot, false);
+    }
+    if let Some(p) = active_period(snapshot, scope) {
+        let mut redactor = Redactor::new(true, snapshot.config.language);
+        let p_names: Vec<&str> = p.projects.iter().map(|x| x.name.as_str()).collect();
+        redactor.seed_projects(p_names);
         let day_names: Vec<&str> = snapshot.day.projects.iter().map(|p| p.name.as_str()).collect();
         redactor.seed_projects(day_names);
-        let cfg_names: Vec<&str> = snapshot
-            .rules
-            .projects
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect();
+        let cfg_names: Vec<&str> = snapshot.rules.projects.iter().map(|p| p.name.as_str()).collect();
         redactor.seed_projects(cfg_names);
+        redactor
+    } else {
+        make_base_redactor(snapshot, true)
     }
-    redactor
-}
-
-fn compute_timeline_window(day: &DaySummary, full_24h: bool) -> (u32, u32) {
-    if full_24h {
-        return (0, 86_400);
-    }
-    let mut min_sod = u32::MAX;
-    let mut max_sod = 0u32;
-    for blk in &day.timeline {
-        if blk.category.is_idle() || blk.state.is_away() || blk.duration_secs == 0 {
-            continue;
-        }
-        min_sod = min_sod.min(blk.start_sod);
-        max_sod = max_sod.max(blk.end_sod);
-    }
-    if min_sod >= max_sod {
-        return (8 * 3600, 20 * 3600);
-    }
-    let first_h = (min_sod / 3600).min(8);
-    let start_h = (first_h / 2) * 2;
-    let last_h = ((max_sod + 3599) / 3600).min(24);
-    let mut end_h = (last_h + 1).max(20).min(24);
-    if end_h % 2 != 0 && end_h < 24 {
-        end_h += 1;
-    }
-    if end_h <= start_h + 4 {
-        end_h = (start_h + 12).min(24);
-    }
-    (start_h * 3600, end_h * 3600)
-}
-
-fn pct_u8(part: u32, total: u32) -> u8 {
-    if total == 0 {
-        return 0;
-    }
-    ((part as u64 * 100 + total as u64 / 2) / total as u64).min(100) as u8
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,9 +274,6 @@ pub fn render(
     // --- Week / Month / Custom Aggregated Rollup Mode (`日 · 周 · 月 · 区间` toggle) ---
     if ui.period_scope != PeriodScope::Day {
         ui.timeline_ribbon_rect = None;
-        POPOVER_CAT_ANCHOR.with(|a| *a.borrow_mut() = None);
-        POPOVER_SEG_CAT_ANCHOR.with(|a| *a.borrow_mut() = None);
-        POPOVER_SEG_PROJ_ANCHOR.with(|a| *a.borrow_mut() = None);
 
         let empty_period = PeriodSummary {
             scope: ui.period_scope,
@@ -447,10 +378,6 @@ pub fn render(
     }
 
     // --- Single-Day Precision View ---
-    POPOVER_CAT_ANCHOR.with(|a| *a.borrow_mut() = None);
-    POPOVER_SEG_CAT_ANCHOR.with(|a| *a.borrow_mut() = None);
-    POPOVER_SEG_PROJ_ANCHOR.with(|a| *a.borrow_mut() = None);
-
     // Band A: Open-Canvas Editorial Hero Strip
     let kpi_tip = draw_kpi_strip(
         factories,
@@ -1117,7 +1044,6 @@ fn draw_hero_right_controls(
         fill_round_rect(rt, pill_r, 6.0, pill_bg);
         stroke_round_rect(rt, pill_r, 6.0, pill_fg.with_alpha(0.45), 0.9);
         draw_text(rt, &pill_txt, &fonts.mono_small_center, pill_r, pill_fg);
-        FOCUS_BTN_ANCHOR.with(|a| *a.borrow_mut() = Some(rect_f(pill_r.left, btn_y, r.right - pill_r.left, btn_h)));
         hits.push(pill_r, HitId::ToggleFocusPopover);
     } else {
         let quick_mins = snapshot.config.hotkeys.quick_focus_mins.clamp(1, 180);
@@ -1165,7 +1091,6 @@ fn draw_hero_right_controls(
         );
         draw_text(rt, "▾", &fonts.ui_micro_center, caret_r, theme.accent);
 
-        FOCUS_BTN_ANCHOR.with(|a| *a.borrow_mut() = Some(full_r));
         hits.push(main_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(quick_mins)));
         hits.push(caret_r, HitId::ToggleFocusPopover);
     }
@@ -2360,7 +2285,7 @@ fn draw_timeline_ribbon(
     let mut lx = r.right - 16.0;
 
     // Dynamic Interactive Category Legend (includes active custom categories + core built-ins!)
-    let custom_filter_id = current_custom_cat_filter();
+    let custom_filter_id = ui.timeline_custom_cat_filter.clone();
     let rules = &snapshot.rules;
     let mut legend_entries: Vec<(String, String, ColorF, ColorF, HitId)> = Vec::new();
     let core_cats = [
@@ -3063,7 +2988,6 @@ fn draw_scrubber_overlay(
             cat_fg,
             Some(cat_col.with_alpha(if pill_hov { 0.75 } else { 0.40 })),
         );
-        POPOVER_CAT_ANCHOR.with(|a| *a.borrow_mut() = Some(pill_r));
         hits.push(pill_r, HitId::TodayPopoverQuickCat);
 
         let left_lbl = match blk.project.as_deref().filter(|s| !s.is_empty()) {
@@ -3144,7 +3068,6 @@ fn draw_scrubber_overlay(
             seg_cat_r,
             if seg_cat_hov { theme.text } else { theme.sub },
         );
-        POPOVER_SEG_CAT_ANCHOR.with(|a| *a.borrow_mut() = Some(seg_cat_r));
         hits.push(seg_cat_r, HitId::TodayPopoverSegmentCat);
         fx = seg_cat_r.right + 3.0;
 
@@ -3160,7 +3083,6 @@ fn draw_scrubber_overlay(
             seg_proj_r,
             if seg_proj_hov { theme.text } else { theme.sub },
         );
-        POPOVER_SEG_PROJ_ANCHOR.with(|a| *a.borrow_mut() = Some(seg_proj_r));
         hits.push(seg_proj_r, HitId::TodayPopoverSegmentProject);
         fx = seg_proj_r.right + 3.0;
 
@@ -3254,25 +3176,11 @@ pub fn render_offline_log_modal(
     hits: &mut HitRegistry,
 ) {
     let is_en = snapshot.config.language.is_en();
-    let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.50 } else { 0.22 });
-    fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
-
     let is_edit = ui.offline_log_edit_orig.is_some();
     let card_w = (width_dip - 64.0).clamp(414.0, 492.0);
     let card_h = 304.0;
-    let cx = ((width_dip - card_w) * 0.5).floor();
-    let cy = ((height_dip - card_h) * 0.40).max(40.0).floor();
-    let card = rect_f(cx, cy, card_w, card_h);
+    let card = draw_modal_frame(rt, width_dip, height_dip, card_w, card_h, 0.40, 40.0, theme);
     ui.offline_log_card_bounds = Some(card);
-
-    fill_round_rect(
-        rt,
-        rect_f(cx + 3.0, cy + 8.0, card_w, card_h),
-        12.0,
-        ColorF::rgba(0, 0, 0, 0.34 * theme.shadow_alpha),
-    );
-    fill_round_rect(rt, card, 12.0, theme.surface);
-    stroke_round_rect(rt, card, 12.0, theme.border, 1.0);
 
     let pad = 18.0;
     // Header
@@ -3295,19 +3203,15 @@ pub fn render_offline_log_modal(
         rect_f(card.left + pad + if is_en { 158.0 } else { 104.0 }, card.top + 16.0, 96.0, 18.0),
         theme.muted,
     );
-    let close_r = rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0);
-    let close_hov = ui.is_hovered(&close_r);
-    if close_hov {
-        fill_round_rect(rt, close_r, 6.0, theme.hover);
-    }
-    draw_text(
+    draw_modal_close_button(
         rt,
-        "×",
-        &fonts.ui_section,
-        rect_f(close_r.left + 6.0, close_r.top + 1.0, 14.0, 20.0),
-        if close_hov { theme.text } else { theme.sub },
+        fonts,
+        theme,
+        rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0),
+        ui,
+        hits,
+        HitId::OfflineLogCancel,
     );
-    hits.push(close_r, HitId::OfflineLogCancel);
 
     // Row 1: 4 Quick Presets (auto-clamped so English labels never overflow right card edge)
     let mut px = card.left + pad;
@@ -3492,7 +3396,6 @@ pub fn render_offline_log_modal(
         if has_proj { theme.accent } else { theme.sub },
         Some(if has_proj { theme.accent.with_alpha(0.50) } else { theme.border }),
     );
-    OFFLINE_PROJ_ANCHOR.with(|a| *a.borrow_mut() = Some(proj_r));
     hits.push(proj_r, HitId::OfflineLogCycleProject);
 
     let overlaps = overlaps_recording(snapshot, ui);
@@ -3562,24 +3465,10 @@ pub fn render_segment_note_modal(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
-    let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.48 } else { 0.20 });
-    fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
-
     let card_w = (width_dip - 64.0).clamp(360.0, 430.0);
     let card_h = 160.0;
-    let cx = ((width_dip - card_w) * 0.5).floor();
-    let cy = ((height_dip - card_h) * 0.42).max(48.0).floor();
-    let card = rect_f(cx, cy, card_w, card_h);
+    let card = draw_modal_frame(rt, width_dip, height_dip, card_w, card_h, 0.42, 48.0, theme);
     ui.seg_note_card_bounds = Some(card);
-
-    fill_round_rect(
-        rt,
-        rect_f(cx + 3.0, cy + 8.0, card_w, card_h),
-        12.0,
-        ColorF::rgba(0, 0, 0, 0.32 * theme.shadow_alpha),
-    );
-    fill_round_rect(rt, card, 12.0, theme.surface);
-    stroke_round_rect(rt, card, 12.0, theme.border, 1.0);
 
     let pad = 18.0;
     let hdr_w = if is_en { 108.0 } else { 76.0 };
@@ -3607,19 +3496,15 @@ pub fn render_segment_note_modal(
         ),
         if privacy_mode { theme.amber_text } else { theme.muted },
     );
-    let close_r = rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0);
-    let close_hov = ui.is_hovered(&close_r);
-    if close_hov {
-        fill_round_rect(rt, close_r, 6.0, theme.hover);
-    }
-    draw_text(
+    draw_modal_close_button(
         rt,
-        "×",
-        &fonts.ui_section,
-        rect_f(close_r.left + 6.0, close_r.top + 1.0, 14.0, 20.0),
-        if close_hov { theme.text } else { theme.sub },
+        fonts,
+        theme,
+        rect_f(card.right - pad - 24.0, card.top + 13.0, 24.0, 24.0),
+        ui,
+        hits,
+        HitId::SegmentNoteCancel,
     );
-    hits.push(close_r, HitId::SegmentNoteCancel);
 
     let input_r = rect_f(card.left + pad, card.top + 48.0, card_w - pad * 2.0, 32.0);
     draw_inset_well(rt, input_r, 7.0, theme);
@@ -3721,8 +3606,8 @@ pub fn render_focus_launcher_popover(
     let active = active_daemon_timer(snapshot);
     let card_w = 260.0;
     let card_h = if active.is_some() { 202.0 } else { 156.0 };
-    let anchor = FOCUS_BTN_ANCHOR
-        .with(|a| *a.borrow())
+    let anchor = hits
+        .find_rect(|h| matches!(h, HitId::ToggleFocusPopover))
         .unwrap_or_else(|| rect_f(width_dip - card_w - 20.0, 108.0, 112.0, 28.0));
     let cx = (anchor.right - card_w).clamp(12.0, (width_dip - card_w - 12.0).max(12.0));
     let cy = (anchor.bottom + 6.0).clamp(48.0, (height_dip - card_h - 12.0).max(48.0));
@@ -3905,34 +3790,15 @@ pub fn render_project_dossier_modal(
     let mut redactor = make_seeded_redactor(snapshot, PeriodScope::Day, privacy_mode);
     let dossier = redactor.redact_project_dossier(raw_dossier);
 
-    let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.52 } else { 0.24 });
-    fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
-
     let card_w = (width_dip - 64.0).clamp(540.0, 720.0);
     let card_h = (height_dip - 56.0).clamp(390.0, 520.0);
-    let cx = ((width_dip - card_w) * 0.5).floor();
-    let cy = ((height_dip - card_h) * 0.5).floor();
-    let card = rect_f(cx, cy, card_w, card_h);
+    let card = draw_modal_frame(rt, width_dip, height_dip, card_w, card_h, 0.5, 0.0, theme);
     ui.dossier_card_bounds = Some(card);
-
-    fill_round_rect(
-        rt,
-        rect_f(cx + 3.0, cy + 8.0, card_w, card_h),
-        12.0,
-        ColorF::rgba(0, 0, 0, 0.34 * theme.shadow_alpha),
-    );
-    fill_round_rect(rt, card, 12.0, theme.surface);
-    stroke_round_rect(rt, card, 12.0, theme.border, 1.0);
 
     let pad = 20.0;
     // Header: Project Name + Sensitive Lock Pill + Window Days Toggle (`14天 | 30天 | 90天`) + Close
     let close_r = rect_f(card.right - pad - 24.0, card.top + 14.0, 24.0, 24.0);
-    let close_hov = ui.is_hovered(&close_r);
-    if close_hov {
-        fill_round_rect(rt, close_r, 6.0, theme.hover);
-    }
-    draw_text(rt, "×", &fonts.ui_section, rect_f(close_r.left + 6.0, close_r.top + 1.0, 14.0, 20.0), theme.sub);
-    hits.push(close_r, HitId::DossierClose);
+    draw_modal_close_button(rt, fonts, theme, close_r, ui, hits, HitId::DossierClose);
 
     let mut wx = close_r.left - 8.0;
     for days in [90u32, 30, 14] {
@@ -4503,7 +4369,6 @@ fn draw_apps_card(
     hits: &mut HitRegistry,
 ) -> Option<RowTooltip> {
     draw_card(rt, r, 12.0, theme);
-    TODAY_APP_PILL_RECTS.with(|m| m.borrow_mut().clear());
 
     let is_en = snapshot.config.language.is_en();
     let cw = r.right - r.left;
@@ -4546,7 +4411,7 @@ fn draw_apps_card(
     }
 
     // Active Filter Pill ONLY when a filter is active (zero inert header clutter!)
-    let custom_filter_id = current_custom_cat_filter();
+    let custom_filter_id = ui.timeline_custom_cat_filter.clone();
     let filter_x = r.left + if is_en { 112.0 } else { 64.0 };
     let filter_max_w = (sort_left - filter_x - 8.0).max(0.0);
     if let Some(sel_p) = ui.selected_project.as_deref() {
@@ -4610,54 +4475,21 @@ fn draw_apps_card(
     let show_uia_tip = day_for_drilldown.is_some() && should_show_browser_uia_tip(snapshot, ui);
     let mut extra_top = 0.0;
     if show_uia_tip {
-        let tip_r = rect_f(r.left + 14.0, r.top + header_h + 2.0, cw - 28.0, 26.0);
-        fill_round_rect(rt, tip_r, 6.0, theme.accent_soft);
-        draw_text(
+        draw_browser_uia_tip_banner(
             rt,
+            fonts,
+            theme,
+            rect_f(r.left + 14.0, r.top + header_h + 2.0, cw - 28.0, 26.0),
+            6.0,
             tr(
                 is_en,
                 "检测到浏览器未拆分站点 · 开启仅读主机名",
                 "Unsplit browser detected · Enable hostname-only split",
             ),
-            &fonts.ui_micro,
-            rect_f(tip_r.left + 10.0, tip_r.top, cw - 116.0, 26.0),
-            theme.sub,
+            is_en,
+            ui,
+            hits,
         );
-        let en_w = if is_en { 46.0 } else { 40.0 };
-        let en_r = rect_f(tip_r.right - 26.0 - en_w, tip_r.top + 3.0, en_w, 20.0);
-        let en_hov = ui.is_hovered(&en_r);
-        fill_round_rect(
-            rt,
-            en_r,
-            5.0,
-            if en_hov {
-                theme.accent
-            } else {
-                theme.accent.with_alpha(0.18)
-            },
-        );
-        draw_text(
-            rt,
-            tr(is_en, "开启", "Enable"),
-            &fonts.ui_micro_center,
-            en_r,
-            if en_hov { theme.surface } else { theme.accent },
-        );
-        hits.push(en_r, HitId::EnableBrowserUiaPrompt);
-
-        let dis_r = rect_f(tip_r.right - 22.0, tip_r.top + 3.0, 18.0, 20.0);
-        draw_text(
-            rt,
-            "×",
-            &fonts.ui_small_center,
-            dis_r,
-            if ui.is_hovered(&dis_r) {
-                theme.text
-            } else {
-                theme.muted
-            },
-        );
-        hits.push(dis_r, HitId::DismissBrowserUiaPrompt);
         extra_top = 32.0;
     }
 
@@ -4812,7 +4644,7 @@ fn draw_apps_card(
         let cat_fg = theme.palette_text(&cat_def.color_key);
 
         // Element 1: Crisp 18×18 Native Windows App Icon (or Swiss Monogram) — no cluttered left bar tick
-        let disp_app = redactor.app_display_name(&app.display_name, None);
+        let disp_app = redactor.app_display_name(&app.display_name, app.domain.as_deref());
         let exe_key = app.app_exe.to_ascii_lowercase();
         let full_path = if privacy_mode {
             None
@@ -4872,9 +4704,6 @@ fn draw_apps_card(
                     None
                 },
             );
-            TODAY_APP_PILL_RECTS.with(|m| {
-                m.borrow_mut().insert(*orig_idx, pill_r);
-            });
             pill_r_opt = Some(pill_r);
             left_limit = pill_x - 8.0;
         } else if ui.app_sort_interrupts && app.is_distraction && app.usage(project).1 >= 3 {
@@ -5056,6 +4885,16 @@ pub fn handle_click_with_privacy(
     privacy_mode: bool,
     ui: &mut PanelUiState,
 ) -> PanelAction {
+    handle_click_with_anchor(hit, None, snapshot, privacy_mode, ui)
+}
+
+pub(crate) fn handle_click_with_anchor(
+    hit: &HitId,
+    anchor_rect: Option<D2D_RECT_F>,
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+    ui: &mut PanelUiState,
+) -> PanelAction {
     match hit {
         HitId::FocusTimerCmd(cmd) => {
             ui.close_focus_popover();
@@ -5069,11 +4908,6 @@ pub fn handle_click_with_privacy(
                 ui.close_proj_picker();
                 ui.focus_popover_open = true;
             }
-            PanelAction::Redraw
-        }
-        HitId::FocusCustomMinsDelta(delta) => {
-            let next = (ui.focus_custom_mins as i32 + *delta).clamp(5, 180) as u32;
-            ui.focus_custom_mins = next;
             PanelAction::Redraw
         }
         HitId::ScrubberShield => PanelAction::None,
@@ -5160,29 +4994,13 @@ pub fn handle_click_with_privacy(
                 window_days: ui.dossier_window_days,
             }
         }
-        HitId::DossierWindowDays(days) => {
-            ui.dossier_window_days = *days;
-            ui.dossier_scroll = 0.0;
-            if !ui.dossier_project.is_empty() {
-                PanelAction::OpenProjectDossier {
-                    project: ui.dossier_project.clone(),
-                    window_days: *days,
-                }
-            } else {
-                PanelAction::Redraw
-            }
-        }
-        HitId::DossierClose => {
-            ui.close_dossier();
-            PanelAction::Redraw
-        }
         HitId::TimelineRangeToggle => {
             ui.timeline_24h = !ui.timeline_24h;
             ui.clear_timeline_drag();
             PanelAction::Redraw
         }
         HitId::TimelineCategoryFilter(cat) => {
-            set_custom_cat_filter(None);
+            ui.timeline_custom_cat_filter = None;
             if ui.timeline_cat_filter == Some(*cat) {
                 ui.timeline_cat_filter = None;
             } else {
@@ -5193,12 +5011,11 @@ pub fn handle_click_with_privacy(
         }
         HitId::Custom(HIT_TIMELINE_CUSTOM_CAT, cat_idx) => {
             if let Some(def) = snapshot.rules.categories.get(*cat_idx) {
-                let cur = current_custom_cat_filter();
-                if cur.as_deref() == Some(def.id.as_str()) {
-                    set_custom_cat_filter(None);
+                if ui.timeline_custom_cat_filter.as_deref() == Some(def.id.as_str()) {
+                    ui.timeline_custom_cat_filter = None;
                 } else {
                     ui.timeline_cat_filter = None;
-                    set_custom_cat_filter(Some(def.id.clone()));
+                    ui.timeline_custom_cat_filter = Some(def.id.clone());
                 }
                 ui.app_scroll = 0.0;
                 return PanelAction::Redraw;
@@ -5229,12 +5046,10 @@ pub fn handle_click_with_privacy(
                         blk.category,
                         blk.category_id.as_deref(),
                     );
-                    let anchor = POPOVER_CAT_ANCHOR
-                        .with(|a| *a.borrow())
-                        .unwrap_or_else(|| {
-                            let (mx, my) = ui.mouse_dip.unwrap_or((420.0, 290.0));
-                            rect_f(mx - 30.0, my - 9.0, 64.0, 18.0)
-                        });
+                    let anchor = anchor_rect.unwrap_or_else(|| {
+                        let (mx, my) = ui.mouse_dip.unwrap_or((420.0, 290.0));
+                        rect_f(mx - 30.0, my - 9.0, 64.0, 18.0)
+                    });
                     let target = if blk.is_manual {
                         CategoryPickerTarget::Segment {
                             date: snapshot.date.clone(),
@@ -5271,12 +5086,10 @@ pub fn handle_click_with_privacy(
                         blk.category,
                         blk.category_id.as_deref(),
                     );
-                    let anchor = POPOVER_SEG_CAT_ANCHOR
-                        .with(|a| *a.borrow())
-                        .unwrap_or_else(|| {
-                            let (mx, my) = ui.mouse_dip.unwrap_or((420.0, 320.0));
-                            rect_f(mx - 30.0, my - 9.0, 88.0, 19.0)
-                        });
+                    let anchor = anchor_rect.unwrap_or_else(|| {
+                        let (mx, my) = ui.mouse_dip.unwrap_or((420.0, 320.0));
+                        rect_f(mx - 30.0, my - 9.0, 88.0, 19.0)
+                    });
                     ui.cat_picker = Some(CategoryPickerState {
                         target: CategoryPickerTarget::Segment {
                             date: snapshot.date.clone(),
@@ -5306,12 +5119,10 @@ pub fn handle_click_with_privacy(
             }
             if let Some(idx) = ui.pinned_timeline_idx {
                 if let Some(blk) = snapshot.day.timeline.get(idx) {
-                    let anchor = POPOVER_SEG_PROJ_ANCHOR
-                        .with(|a| *a.borrow())
-                        .unwrap_or_else(|| {
-                            let (mx, my) = ui.mouse_dip.unwrap_or((420.0, 240.0));
-                            rect_f(mx - 28.0, my - 9.0, 62.0, 20.0)
-                        });
+                    let anchor = anchor_rect.unwrap_or_else(|| {
+                        let (mx, my) = ui.mouse_dip.unwrap_or((420.0, 240.0));
+                        rect_f(mx - 28.0, my - 9.0, 62.0, 20.0)
+                    });
                     ui.close_cat_picker();
                     ui.proj_picker_scroll = 0.0;
                     ui.proj_picker_new_text.clear();
@@ -5473,29 +5284,11 @@ pub fn handle_click_with_privacy(
             PanelAction::Redraw
         }
         HitId::OfflineLogCycleCat => {
-            let visible_cats: Vec<&daydial_core::model::CategoryDef> = snapshot
-                .rules
-                .categories
-                .iter()
-                .filter(|c| !c.hidden)
-                .collect();
-            if visible_cats.is_empty() {
-                ui.offline_log_cat = ui.offline_log_cat.next_assignable();
-                ui.offline_log_cat_id = Some(ui.offline_log_cat.builtin_id().to_string());
-            } else {
-                let cur_id = ui
-                    .offline_log_cat_id
-                    .as_deref()
-                    .unwrap_or_else(|| ui.offline_log_cat.builtin_id());
-                let cur_idx = visible_cats
-                    .iter()
-                    .position(|c| c.id.eq_ignore_ascii_case(cur_id))
-                    .unwrap_or(0);
-                let next = visible_cats[(cur_idx + 1) % visible_cats.len()];
-                ui.offline_log_cat_id = Some(next.id.clone());
-                ui.offline_log_cat =
-                    Category::from_builtin_id(&next.id).unwrap_or(Category::Uncategorized);
-            }
+            cycle_visible_category(
+                &snapshot.rules,
+                &mut ui.offline_log_cat,
+                &mut ui.offline_log_cat_id,
+            );
             PanelAction::Redraw
         }
         HitId::OfflineLogCycleProject => {
@@ -5510,9 +5303,7 @@ pub fn handle_click_with_privacy(
                     .into(),
                 );
             }
-            let anchor = OFFLINE_PROJ_ANCHOR
-                .with(|a| *a.borrow())
-                .unwrap_or_else(|| {
+            let anchor = anchor_rect.unwrap_or_else(|| {
                     let (mx, my) = ui.mouse_dip.unwrap_or((540.0, 380.0));
                     rect_f(mx - 48.0, my - 12.0, 120.0, 24.0)
                 });
@@ -5651,12 +5442,10 @@ pub fn handle_click_with_privacy(
                     app.category,
                     app.category_id.as_deref(),
                 );
-                let anchor = TODAY_APP_PILL_RECTS
-                    .with(|m| m.borrow().get(orig_idx).copied())
-                    .unwrap_or_else(|| {
-                        let (mx, my) = ui.mouse_dip.unwrap_or((760.0, 400.0));
-                        rect_f(mx - 30.0, my - 9.0, 60.0, 18.0)
-                    });
+                let anchor = anchor_rect.unwrap_or_else(|| {
+                    let (mx, my) = ui.mouse_dip.unwrap_or((760.0, 400.0));
+                    rect_f(mx - 30.0, my - 9.0, 60.0, 18.0)
+                });
                 ui.cat_picker = Some(CategoryPickerState {
                     target: CategoryPickerTarget::TodayApp {
                         app_exe: app.app_exe.clone(),
@@ -5733,46 +5522,13 @@ pub fn handle_click_with_privacy(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use daydial_core::demo::{build_demo_snapshot, default_demo_date};
     use daydial_core::model::{Category, DashboardSnapshot, DashboardTab, ReportScope, ReportVerbosity, ThemeMode};
 
-    use crate::d2d::{render_offscreen_png, D2DFactories, Fonts};
+    use crate::d2d::{D2DFactories, Fonts};
+    use crate::panel::test_support::render_panel_shot as render_shot;
     use crate::panel::{PanelAction, PanelView};
     use crate::widgets::HitId;
-
-    fn render_shot(
-        factories: &D2DFactories,
-        fonts: &Fonts,
-        view: &mut PanelView,
-        snap: &DashboardSnapshot,
-        w_dip: f32,
-        h_dip: f32,
-        dpi: f32,
-        name: &str,
-    ) {
-        let scale = dpi / 96.0;
-        let px_w = (w_dip * scale).round() as u32;
-        let px_h = (h_dip * scale).round() as u32;
-        let (out_path, keep) = match std::env::var("DAYDIAL_AUDIT_DIR") {
-            Ok(dir) if !dir.trim().is_empty() => (PathBuf::from(dir).join(name), true),
-            _ => (
-                std::env::temp_dir().join(format!("daydial_view_test_{}_{}", std::process::id(), name)),
-                false,
-            ),
-        };
-        render_offscreen_png(factories, px_w, px_h, dpi, &out_path, |rt| {
-            view.render_to_target(factories, rt, fonts, w_dip, h_dip, snap);
-        })
-        .expect("offscreen panel render");
-        let bytes = std::fs::read(&out_path).expect("read rendered png");
-        assert!(bytes.len() > 2048, "shot {name} too small: {}", bytes.len());
-        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-        if !keep {
-            let _ = std::fs::remove_file(&out_path);
-        }
-    }
 
     #[test]
     fn all_four_views_render_cleanly_at_default_and_min_dimensions() {
@@ -6266,7 +6022,7 @@ mod tests {
     #[test]
     fn english_language_mode_renders_all_tabs_popover_modals_and_share_exports_cleanly() {
         use crate::panel::popover::{POPOVER_H_DIP, POPOVER_W_DIP};
-        use crate::widgets::{ProjectsRightMode, SettingsCardMode};
+        use crate::widgets::ProjectsRightMode;
         use daydial_core::demo::{build_demo_project_dossier_with_rules, build_demo_range_summary};
         use daydial_core::model::{
             DaemonRuntimeState, FocusTimerPhase, LanguageMode, PeriodScope, PurgePreview,
@@ -6380,12 +6136,12 @@ mod tests {
         v_pref.ui.settings_subpage = crate::widgets::SettingsSubpage::FocusGroups;
         render_shot(&factories, &fonts, &mut v_pref, &snap, 1040.0, 680.0, 144.0, "en-fg.png");
         v_pref.ui.settings_subpage = crate::widgets::SettingsSubpage::RulesStudio;
-        for (right_mode, card_mode) in [
-            (ProjectsRightMode::Rules, SettingsCardMode::Collector),
-            (ProjectsRightMode::Categories, SettingsCardMode::Capsule),
+        for right_mode in [
+            ProjectsRightMode::Folders,
+            ProjectsRightMode::Rules,
+            ProjectsRightMode::Categories,
         ] {
             v_pref.ui.projects_right_mode = right_mode;
-            v_pref.ui.settings_card_mode = card_mode;
             render_shot(&factories, &fonts, &mut v_pref, &snap, 1040.0, 680.0, 144.0, "en-adv.png");
         }
         v_pref.ui.proj_editor_open = true;

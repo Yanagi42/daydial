@@ -10,14 +10,14 @@ use daydial_core::model::DashboardSnapshot;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
 use crate::d2d::{
-    draw_text, fill_rect, fill_round_rect, pop_clip, push_clip, rect_f, stroke_round_rect,
-    D2DFactories, DashFonts,
+    draw_text, fill_round_rect, pop_clip, push_clip, rect_f, stroke_round_rect, D2DFactories,
+    DashFonts,
 };
 use crate::panel::PanelAction;
-use crate::theme::{ColorF, Theme};
+use crate::theme::Theme;
 use crate::widgets::{
-    draw_h_divider, draw_inset_well, draw_pill_badge, draw_scrollbar, draw_search_icon,
-    fmt_duration, tr, HitId, HitRegistry, PanelUiState,
+    draw_h_divider, draw_inset_well, draw_modal_close_button, draw_modal_frame, draw_pill_badge,
+    draw_scrollbar, draw_search_icon, fmt_duration, tr, HitId, HitRegistry, PanelUiState,
 };
 
 fn fmt_unix_hhmm(unix: i64) -> String {
@@ -49,43 +49,16 @@ pub fn render(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
-    // Calm modal backdrop scrim
-    let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.50 } else { 0.22 });
-    fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
-
     let card_w = (width_dip - 64.0).clamp(440.0, 580.0);
     let card_h = (height_dip - 84.0).clamp(320.0, 430.0);
-    let cx = ((width_dip - card_w) * 0.5).floor();
-    let cy = ((height_dip - card_h) * 0.36).max(36.0).floor();
-    let card = rect_f(cx, cy, card_w, card_h);
+    let card = draw_modal_frame(rt, width_dip, height_dip, card_w, card_h, 0.36, 36.0, theme);
     ui.search_card_bounds = Some(card);
-
-    // Elevation shadow + opaque card body
-    fill_round_rect(
-        rt,
-        rect_f(cx + 3.0, cy + 8.0, card_w, card_h),
-        12.0,
-        ColorF::rgba(0, 0, 0, 0.34 * theme.shadow_alpha),
-    );
-    fill_round_rect(rt, card, 12.0, theme.surface);
-    stroke_round_rect(rt, card, 12.0, theme.border, 1.0);
 
     // --- Row 1: Search Input Bar + Close Button ---
     let pad = 16.0;
     let close_sz = 26.0;
     let close_r = rect_f(card.right - pad - close_sz, card.top + 15.0, close_sz, close_sz);
-    let close_hov = ui.is_hovered(&close_r);
-    if close_hov {
-        fill_round_rect(rt, close_r, 6.0, theme.hover);
-    }
-    draw_text(
-        rt,
-        "×",
-        &fonts.ui_section,
-        rect_f(close_r.left + 7.0, close_r.top + 2.0, 16.0, 22.0),
-        if close_hov { theme.text } else { theme.sub },
-    );
-    hits.push(close_r, HitId::SearchClose);
+    draw_modal_close_button(rt, fonts, theme, close_r, ui, hits, HitId::SearchClose);
 
     let input_box = rect_f(
         card.left + pad,

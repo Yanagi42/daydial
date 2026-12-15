@@ -9,21 +9,25 @@
 //!   user to adjust the item's category in `Rules & Categories` first.
 //! - Every path, group name, domain, and title routes through `Redactor` in Privacy Mode (`P`).
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use chrono::NaiveDate;
 use daydial_core::analytics::analyze_day;
 use daydial_core::demo::{build_demo_today_segments, default_demo_date};
 use daydial_core::model::{
-    ActivitySegment, AppPathDict, Category, CategoryDef, DashboardSnapshot, DomainSource,
-    FocusGroup, FocusRole, MatchRule, RuleSelector, RulesConfig, SegmentState,
-    MAX_ENABLED_FOCUS_GROUPS,
+    ActivitySegment, Category, CategoryDef, DashboardSnapshot, DomainSource, FocusGroup,
+    FocusRole, MatchRule, RuleSelector, RulesConfig, SegmentState, MAX_ENABLED_FOCUS_GROUPS,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::rules::{
     build_focus_group_id, ensure_builtin_categories, fold_install_folder_for_rule,
     is_browser_exe_ci, is_builtin_rule_modified_from_factory, is_system_os_directory,
     normalize_domain, normalize_win_path_key, remove_focus_group, set_focus_group_enabled,
-    split_selector_tokens, upsert_focus_group, PathIndex, RuleEngine,
+    split_selector_tokens, upsert_focus_group, RuleEngine,
 };
+use daydial_core::storage::build_rule_engine_from_snapshot;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
@@ -35,20 +39,111 @@ use crate::panel::projects::abbreviate_win_path_for_row;
 use crate::panel::PanelAction;
 use crate::theme::Theme;
 use crate::widgets::{
-    draw_card, draw_folder_icon, draw_h_divider, draw_inset_well, draw_pill_badge,
+    build_app_or_site_selector_text, draw_back_to_settings_button, draw_card, draw_folder_icon,
+    draw_folder_picker_button, draw_h_divider, draw_inset_well, draw_pill_badge,
     draw_primary_button, draw_scrollbar, draw_secondary_button, draw_toggle_switch,
-    draw_tooltip_card_measured, fmt_duration, known_non_system_folders_for_exe, tr,
-    FolderPickTarget, HitId, HitRegistry, PanelUiState, SettingsSubpage, TooltipLine,
+    draw_tooltip_card_measured, fmt_duration, is_sentinel_app_exe,
+    known_non_system_folders_for_exe, tr, FolderPickTarget, HitId, HitRegistry, PanelUiState,
+    SettingsSubpage, TooltipLine,
 };
 
 const GUTTER: f32 = 12.0;
+
+#[derive(Clone, PartialEq, Eq)]
+struct FocusGroupsCacheKey {
+    fingerprint: u64,
+    date: String,
+    selected_group_id: Option<String>,
+    draft_input: String,
+    privacy_mode: bool,
+    is_en: bool,
+    baseline: Option<(String, u32, u32)>,
+}
+
+#[derive(Clone)]
+struct FocusGroupsCacheValue {
+    preview: (u32, u32, u32, u32),
+    member_roles: Vec<Option<FocusRole>>,
+    quick_chips: Vec<RecentQuickChip>,
+}
+
+thread_local! {
+    /// Caches expensive per-frame `RuleEngine` builds, member role probes, quick-pick chips,
+    /// and today `analyze_day` previews so 60Hz mouse-hover redraws stay zero-cost.
+    static FOCUS_GROUPS_RENDER_CACHE: RefCell<Option<(FocusGroupsCacheKey, FocusGroupsCacheValue)>> =
+        const { RefCell::new(None) };
+}
+
+fn fingerprint_focus_groups_inputs(snapshot: &DashboardSnapshot, ui: &PanelUiState) -> u64 {
+    let mut h = DefaultHasher::new();
+    snapshot.date.hash(&mut h);
+    snapshot.is_demo.hash(&mut h);
+    snapshot.day.active_secs.hash(&mut h);
+    snapshot.day.deep_focus_secs.hash(&mut h);
+    snapshot.day.context_switches.hash(&mut h);
+    snapshot.day.timeline.len().hash(&mut h);
+    if let Some(last) = snapshot.day.timeline.last() {
+        last.start_unix.hash(&mut h);
+        last.end_unix.hash(&mut h);
+        last.app_exe.hash(&mut h);
+    }
+    snapshot.day.apps.len().hash(&mut h);
+    for a in snapshot.day.apps.iter().take(16) {
+        a.app_exe.hash(&mut h);
+        a.domain.hash(&mut h);
+        a.total_secs.hash(&mut h);
+        a.is_distraction.hash(&mut h);
+    }
+    snapshot
+        .period_week
+        .as_ref()
+        .map(|p| p.apps.len())
+        .hash(&mut h);
+    snapshot.app_path_dict.len().hash(&mut h);
+    snapshot.app_paths.len().hash(&mut h);
+    snapshot.config.collector.record_window_titles.hash(&mut h);
+    snapshot.config.collector.deep_focus_min_secs.hash(&mut h);
+    snapshot.config.collector.deep_focus_grace_secs.hash(&mut h);
+
+    snapshot.rules.categories.len().hash(&mut h);
+    for c in &snapshot.rules.categories {
+        c.id.hash(&mut h);
+        (c.focus_role as u8).hash(&mut h);
+        c.hidden.hash(&mut h);
+    }
+    snapshot.rules.rules.len().hash(&mut h);
+    for r in &snapshot.rules.rules {
+        r.id.hash(&mut h);
+        r.enabled.hash(&mut h);
+        r.priority.hash(&mut h);
+        (r.assign_category as u8).hash(&mut h);
+        r.category_id.hash(&mut h);
+        r.mark_distraction.hash(&mut h);
+        r.match_app.hash(&mut h);
+        r.match_domain.hash(&mut h);
+        r.match_path.hash(&mut h);
+        r.exclude_path.hash(&mut h);
+        r.match_title_contains.hash(&mut h);
+    }
+    snapshot.rules.focus_groups.len().hash(&mut h);
+    for g in &snapshot.rules.focus_groups {
+        g.id.hash(&mut h);
+        g.enabled.hash(&mut h);
+        g.members.len().hash(&mut h);
+        for m in &g.members {
+            m.format_editor_text().hash(&mut h);
+        }
+    }
+    ui.focus_group_selector_open.hash(&mut h);
+    ui.selected_focus_group_id.hash(&mut h);
+    h.finish()
+}
 
 /// Collects up to `limit` deduplicated `(short_label, dir_token, full_folded_dir)` folder chips
 /// for the 84px Rule Editor drawer and FocusGroups quick-pick palette.
 pub(crate) fn collect_observed_folder_chips(
     snapshot: &DashboardSnapshot,
     current_pattern: &str,
-    extra_suggestions: &[(String, String)],
     limit: usize,
 ) -> Vec<(String, String, String)> {
     let mut existing_path_keys: Vec<String> = Vec::new();
@@ -92,13 +187,6 @@ pub(crate) fn collect_observed_folder_chips(
         out.push((short_lbl, tok, folded));
     };
 
-    for (_, tok) in extra_suggestions {
-        if let Ok(sel) = RuleSelector::parse_editor_text(tok, false) {
-            for p in sel.match_path {
-                push_folded(p);
-            }
-        }
-    }
     for app in &snapshot.day.apps {
         for f in known_non_system_folders_for_exe(snapshot, &app.app_exe) {
             push_folded(f);
@@ -119,21 +207,6 @@ pub(crate) fn collect_observed_folder_chips(
         }
     }
     out
-}
-
-fn build_snapshot_rule_engine(snapshot: &DashboardSnapshot, rules_cfg: RulesConfig) -> RuleEngine {
-    if snapshot.app_path_dict.is_empty() && snapshot.app_paths.is_empty() {
-        RuleEngine::from_config(rules_cfg)
-    } else {
-        let dict = AppPathDict {
-            v: 1,
-            epoch: 0,
-            salt: [0, 0],
-            entries: snapshot.app_path_dict.clone(),
-        };
-        let path_idx = PathIndex::from_dict_and_legacy(&dict, &snapshot.app_paths);
-        RuleEngine::from_config_with_paths(rules_cfg, path_idx, Default::default())
-    }
 }
 
 fn has_observed_distraction_entry(
@@ -226,7 +299,7 @@ fn is_exempted_by_explicit_non_distracting_rule(
         mark_distraction: Some(true),
         ..MatchRule::default()
     });
-    let explicit_engine = build_snapshot_rule_engine(snapshot, explicit_cfg);
+    let explicit_engine = build_rule_engine_from_snapshot(snapshot, explicit_cfg);
     let cls = explicit_engine.classify_meta(seg);
     cls.category_id.as_deref() != Some(UNMATCHED_PROBE_CAT) && !cls.is_distraction
 }
@@ -308,7 +381,7 @@ fn probe_candidate_classification(
     domain: Option<&str>,
     display_name: &str,
 ) -> (FocusRole, bool) {
-    let engine = build_snapshot_rule_engine(snapshot, snapshot.rules.clone());
+    let engine = build_rule_engine_from_snapshot(snapshot, snapshot.rules.clone());
     probe_candidate_classification_with_engine(snapshot, &engine, app_exe, domain, display_name)
 }
 
@@ -650,6 +723,7 @@ fn extract_honest_browser_title_keyword(raw_title: &str) -> Option<String> {
 
 fn collect_recent_quick_chips(
     snapshot: &DashboardSnapshot,
+    engine: &RuleEngine,
     group: &FocusGroup,
     is_en: bool,
 ) -> Vec<RecentQuickChip> {
@@ -666,8 +740,6 @@ fn collect_recent_quick_chips(
         }
     };
 
-    let engine = build_snapshot_rule_engine(snapshot, snapshot.rules.clone());
-
     // 1. Recent Desktop Apps & Domain-known Web Sites from Today (and Week fallback)
     let app_sources = snapshot.day.apps.iter().chain(
         snapshot
@@ -681,7 +753,7 @@ fn collect_recent_quick_chips(
             break;
         }
         let exe = app.app_exe.trim();
-        if exe.is_empty() || exe == "__offline__" || exe == "offline" || exe == "__system__" {
+        if is_sentinel_app_exe(exe) {
             continue;
         }
         if let Some(ref dom) = app.domain.as_ref().filter(|d| !d.trim().is_empty()) {
@@ -698,7 +770,7 @@ fn collect_recent_quick_chips(
             let mins = (app.total_secs / 60).max(1);
             let (_, is_dist) = probe_candidate_classification_with_engine(
                 snapshot,
-                &engine,
+                engine,
                 "@browser",
                 Some(dom_clean),
                 dom_clean,
@@ -730,7 +802,7 @@ fn collect_recent_quick_chips(
                 app.display_name.clone()
             };
             let (_, is_dist) =
-                probe_candidate_classification_with_engine(snapshot, &engine, exe, None, &disp);
+                probe_candidate_classification_with_engine(snapshot, engine, exe, None, &disp);
             chips.push(RecentQuickChip::AppOrSite {
                 label: format!("+ {disp}"),
                 tooltip: format!("{sel_txt} ({exe})"),
@@ -788,7 +860,7 @@ fn collect_recent_quick_chips(
     }
 
     // 3. Smart-Folded Observed Non-System Tool Folders (`dir:...`)
-    for (short_lbl, tok, full_dir) in collect_observed_folder_chips(snapshot, "", &[], 3) {
+    for (short_lbl, tok, full_dir) in collect_observed_folder_chips(snapshot, "", 3) {
         if chips.len() >= 14 {
             break;
         }
@@ -879,7 +951,7 @@ fn compute_focus_group_today_preview(
     };
 
     let build_engine_for =
-        |rules_cfg: RulesConfig| -> RuleEngine { build_snapshot_rule_engine(snapshot, rules_cfg) };
+        |rules_cfg: RulesConfig| -> RuleEngine { build_rule_engine_from_snapshot(snapshot, rules_cfg) };
 
     if snapshot.is_demo {
         let segs = build_demo_today_segments(anchor);
@@ -997,18 +1069,7 @@ pub(crate) fn draw_focus_groups_subpage(
     let back_h = 26.0;
     let back_w = if is_en { 132.0 } else { 118.0 };
     let back_r = rect_f(body.left, body.top, back_w, back_h);
-    let back_hov = ui.is_hovered(&back_r);
-    if back_hov {
-        fill_round_rect(rt, back_r, 6.0, theme.hover);
-    }
-    draw_text(
-        rt,
-        tr(is_en, "‹ 返回偏好设置", "‹ Back to Settings"),
-        &fonts.ui_small_center,
-        back_r,
-        if back_hov { theme.text } else { theme.sub },
-    );
-    hits.push(back_r, HitId::SettingsSubpage(SettingsSubpage::Main));
+    draw_back_to_settings_button(rt, fonts, theme, body.left, body.top, back_h, is_en, ui, hits);
 
     let new_w = if is_en { 108.0 } else { 96.0 };
     let new_r = rect_f(body.right - new_w, body.top, new_w, back_h);
@@ -1064,8 +1125,57 @@ pub(crate) fn draw_focus_groups_subpage(
     let strip_r = rect_f(body.left, strip_y, bw, strip_h);
     draw_inset_well(rt, strip_r, 8.0, theme);
 
-    let (base_deep, after_deep, base_sw, after_sw) =
-        compute_focus_group_today_preview(snapshot, ui, is_en);
+    // Cache expensive `RuleEngine` + `analyze_day` + quick-pick probes across 60Hz hover redraws.
+    let selected_group = ui
+        .selected_focus_group_id
+        .as_deref()
+        .and_then(|id| snapshot.rules.focus_groups.iter().find(|g| g.id == id))
+        .cloned();
+    let cache_key = FocusGroupsCacheKey {
+        fingerprint: fingerprint_focus_groups_inputs(snapshot, ui),
+        date: snapshot.date.clone(),
+        selected_group_id: ui.selected_focus_group_id.clone(),
+        draft_input: if ui.focus_group_selector_open {
+            ui.focus_group_selector_input.trim().to_string()
+        } else {
+            String::new()
+        },
+        privacy_mode,
+        is_en,
+        baseline: ui.focus_group_today_baseline.clone(),
+    };
+    let cached = FOCUS_GROUPS_RENDER_CACHE.with(|cell| {
+        if let Some((ref k, ref v)) = *cell.borrow() {
+            if *k == cache_key {
+                return v.clone();
+            }
+        }
+        let preview = compute_focus_group_today_preview(snapshot, ui, is_en);
+        let (member_roles, quick_chips) = if let Some(ref group) = selected_group {
+            let role_engine = build_rule_engine_from_snapshot(snapshot, snapshot.rules.clone());
+            let roles = group
+                .members
+                .iter()
+                .map(|sel| probe_member_role(snapshot, &role_engine, sel))
+                .collect();
+            let chips = if privacy_mode {
+                Vec::new()
+            } else {
+                collect_recent_quick_chips(snapshot, &role_engine, group, is_en)
+            };
+            (roles, chips)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let val = FocusGroupsCacheValue {
+            preview,
+            member_roles,
+            quick_chips,
+        };
+        *cell.borrow_mut() = Some((cache_key, val.clone()));
+        val
+    });
+    let (base_deep, after_deep, base_sw, after_sw) = cached.preview;
     let improved = after_deep > base_deep || after_sw < base_sw;
     fill_circle(
         rt,
@@ -1311,11 +1421,6 @@ pub(crate) fn draw_focus_groups_subpage(
 
     // --- Right Column: Selected Focus Group Detail Studio (or Empty Onboarding) ---
     draw_card(rt, right_rect, 12.0, theme);
-    let selected_group = ui
-        .selected_focus_group_id
-        .as_deref()
-        .and_then(|id| snapshot.rules.focus_groups.iter().find(|g| g.id == id))
-        .cloned();
 
     let Some(group) = selected_group else {
         ui.focus_group_name_edit_rect = None;
@@ -1497,49 +1602,18 @@ pub(crate) fn draw_focus_groups_subpage(
     };
     let fbtn_r = rect_f(right_rect.left + 14.0, adv_y, fbtn_w, 24.0);
     let fbtn_hov = !privacy_mode && ui.is_hovered(&fbtn_r);
-    fill_round_rect(
+    draw_folder_picker_button(
+        factories,
         rt,
+        fonts,
+        theme,
         fbtn_r,
-        5.0,
-        if fbtn_hov {
-            theme.hover
-        } else {
-            theme.surface_subtle
-        },
+        fbtn_w <= 30.0,
+        privacy_mode,
+        fbtn_hov,
+        is_en,
+        theme.surface_subtle,
     );
-    stroke_round_rect(rt, fbtn_r, 5.0, theme.border, 1.0);
-    let fcol = if privacy_mode {
-        theme.muted
-    } else if fbtn_hov {
-        theme.accent
-    } else {
-        theme.sub
-    };
-    if fbtn_w <= 30.0 {
-        draw_folder_icon(
-            factories,
-            rt,
-            (fbtn_r.left + fbtn_r.right) * 0.5,
-            adv_y + 12.0,
-            4.6,
-            fcol,
-        );
-    } else {
-        draw_folder_icon(factories, rt, fbtn_r.left + 11.0, adv_y + 12.0, 4.3, fcol);
-        draw_text(
-            rt,
-            tr(is_en, "目录…", "Folder…"),
-            &fonts.ui_micro,
-            rect_f(fbtn_r.left + 19.0, adv_y, fbtn_w - 21.0, 24.0),
-            if privacy_mode {
-                theme.muted
-            } else if fbtn_hov {
-                theme.text
-            } else {
-                theme.sub
-            },
-        );
-    }
     hits.push(fbtn_r, HitId::FocusGroupPickFolder);
 
     let add_btn_w = if is_en { 66.0 } else { 62.0 };
@@ -1641,8 +1715,7 @@ pub(crate) fn draw_focus_groups_subpage(
 
     let mut cx = pad_l;
     let chip_h = 24.0;
-    let role_engine = build_snapshot_rule_engine(snapshot, snapshot.rules.clone());
-    let mut member_roles: Vec<Option<FocusRole>> = Vec::with_capacity(group.members.len());
+    let member_roles = &cached.member_roles;
     if group.members.is_empty() {
         draw_text(
             rt,
@@ -1657,8 +1730,7 @@ pub(crate) fn draw_focus_groups_subpage(
         );
     }
     for (idx, sel) in group.members.iter().enumerate() {
-        let m_role = probe_member_role(snapshot, &role_engine, sel);
-        member_roles.push(m_role);
+        let m_role = member_roles.get(idx).copied().flatten();
         let is_deep = m_role == Some(FocusRole::Deep);
         let is_dist = m_role == Some(FocusRole::Distraction);
         let base_lbl = format_selector_chip_label(sel, privacy_mode, is_en, redactor);
@@ -1862,7 +1934,7 @@ pub(crate) fn draw_focus_groups_subpage(
             cur_y += 20.0;
         }
 
-        let quick_chips = collect_recent_quick_chips(snapshot, &group, is_en);
+        let quick_chips = cached.quick_chips;
         if quick_chips.is_empty() {
             draw_text(
                 rt,
@@ -2227,27 +2299,7 @@ pub(crate) fn handle_focus_group_click(
             if privacy_mode {
                 return privacy_guard_msg();
             }
-            let sel_text = if let Some(dom) = domain.as_deref().filter(|s| !s.trim().is_empty()) {
-                RuleSelector {
-                    match_app: vec!["@browser".to_string()],
-                    match_domain: vec![dom.trim().to_string()],
-                    ..RuleSelector::default()
-                }
-                .format_editor_text()
-            } else if is_browser_exe_ci(app_exe) || app_exe.trim().eq_ignore_ascii_case("@browser")
-            {
-                RuleSelector {
-                    match_app: vec!["@browser".to_string()],
-                    ..RuleSelector::default()
-                }
-                .format_editor_text()
-            } else {
-                RuleSelector {
-                    match_app: vec![app_exe.clone()],
-                    ..RuleSelector::default()
-                }
-                .format_editor_text()
-            };
+            let sel_text = build_app_or_site_selector_text(app_exe, domain.as_deref());
             match stage_candidate_for_selected_focus_group(
                 app_exe,
                 domain.as_deref(),
@@ -2311,10 +2363,6 @@ pub(crate) fn handle_focus_group_click(
                 );
             }
             PanelAction::PickFolder(FolderPickTarget::FocusGroupSelector)
-        }
-        HitId::FocusGroupSelectorClear => {
-            ui.focus_group_selector_input.clear();
-            PanelAction::Redraw
         }
         HitId::FocusGroupSelectorAdd => {
             if privacy_mode {
@@ -2382,7 +2430,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::d2d::{render_offscreen_png, D2DFactories, Fonts};
+    use crate::d2d::{D2DFactories, Fonts};
+    use crate::panel::test_support::render_panel_shot;
     use crate::panel::{projects, PanelMode, PanelView};
     use crate::widgets::{CategoryPickerState, CategoryPickerTarget};
 
@@ -2425,23 +2474,19 @@ mod tests {
         );
         assert_eq!(saved_rule.exclude_path, vec![r"\\nas\Share\Temp"]);
 
-        // 2. Privacy Mode masks folder rules as `目录 [路径已隐藏]` / `Folder [path hidden]`
+        // 2. Single-path Scoop folding & multi-path observed folder chip detection (isolate from demo dict)
         let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-        // Single-path Scoop folding via `open_folder_rule_draft` (isolate from demo dict)
         snap.app_path_dict.clear();
         snap.app_paths.insert(
             "obsidian.exe".into(),
             r"C:\Users\secret_alice\scoop\apps\obsidian\current\Obsidian.exe".into(),
         );
-        view.open_folder_rule_draft("Obsidian.exe", "design_writing", &snap);
-        assert_eq!(view.ui.settings_subpage, SettingsSubpage::RulesStudio);
-        assert!(view.ui.rule_editor_open);
         assert_eq!(
-            view.ui.rule_editor_pattern,
-            r"dir:C:\Users\secret_alice\scoop\apps\obsidian"
+            known_non_system_folders_for_exe(&snap, "Obsidian.exe"),
+            vec![r"C:\Users\secret_alice\scoop\apps\obsidian".to_string()]
         );
 
-        // Multi-path (`>= 2` paths) `open_folder_rule_draft` prefills `python.exe` + 2 folder suggestion chips
+        // Multi-path (`>= 2` paths) produces 2 distinct folded folders & observed suggestion chips
         snap.app_path_dict.insert(
             PathId::new(101).unwrap(),
             AppPathDictEntry {
@@ -2458,9 +2503,13 @@ mod tests {
                 real: None,
             },
         );
-        view.open_folder_rule_draft("python.exe", "engineering", &snap);
-        assert_eq!(view.ui.rule_editor_pattern, "python.exe");
-        assert_eq!(view.ui.rule_editor_folder_suggestions.len(), 2);
+        assert_eq!(known_non_system_folders_for_exe(&snap, "python.exe").len(), 2);
+        let chips = collect_observed_folder_chips(&snap, "", 4);
+        assert!(chips.len() >= 2, "expected >= 2 observed folder chips, got {chips:?}");
+
+        view.ui.settings_subpage = SettingsSubpage::RulesStudio;
+        view.ui.rule_editor_open = true;
+        view.ui.rule_editor_pattern = "python.exe".into();
 
         // `append_picked_folder` deduplicates case-insensitively and folds Squirrel/Electron `app-1.2.3`
         assert!(view.append_picked_folder(
@@ -2489,7 +2538,6 @@ mod tests {
         assert!(view.ui.editor_generation > gen_before);
         assert!(!view.ui.rule_editor_open);
         assert!(view.ui.rule_editor_pattern.is_empty());
-        assert!(view.ui.rule_editor_folder_suggestions.is_empty());
         assert!(
             !view.append_picked_folder(FolderPickTarget::RuleEditor, Path::new(r"D:\Secret")),
             "append_picked_folder must reject paths while privacy_mode is true"
@@ -2633,12 +2681,7 @@ mod tests {
             anchor: rect_f(220.0, 180.0, 64.0, 20.0),
             current_cat_id: "engineering".into(),
         });
-        let tmp_png =
-            std::env::temp_dir().join(format!("daydial_fg_test_{}.png", std::process::id()));
-        render_offscreen_png(&factories, 440, 520, 96.0, &tmp_png, |rt| {
-            pop_view.render_to_target(&factories, rt, &fonts, 440.0, 520.0, &snap);
-        })
-        .expect("popover with contextual folder/focus-group menu renders");
+        render_panel_shot(&factories, &fonts, &mut pop_view, &snap, 440.0, 520.0, 96.0, "fg-pop.png");
         assert!(pop_view
             .hits
             .has_hit(|h| matches!(h, HitId::CatPickerSetScope(_))));
@@ -2655,10 +2698,7 @@ mod tests {
             empty_s.rules.focus_groups.clear();
             let mut v_empty = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
             v_empty.ui.settings_subpage = SettingsSubpage::FocusGroups;
-            render_offscreen_png(&factories, 1040, 680, 96.0, &tmp_png, |rt| {
-                v_empty.render_to_target(&factories, rt, &fonts, 1040.0, 680.0, &empty_s);
-            })
-            .expect("empty focus groups onboarding offscreen render");
+            render_panel_shot(&factories, &fonts, &mut v_empty, &empty_s, 1040.0, 680.0, 96.0, "fg-empty.png");
             assert!(v_empty
                 .hits
                 .has_hit(|h| matches!(h, HitId::FocusGroupCreateNew)));
@@ -2673,12 +2713,8 @@ mod tests {
             s.config.language = lang;
             let mut v = PanelView::new(DashboardTab::Projects, theme, priv_mode);
             v.ui.settings_subpage = SettingsSubpage::FocusGroups;
-            render_offscreen_png(&factories, w as u32, h as u32, 96.0, &tmp_png, |rt| {
-                v.render_to_target(&factories, rt, &fonts, w, h, &s);
-            })
-            .expect("focus groups offscreen render");
+            render_panel_shot(&factories, &fonts, &mut v, &s, w, h, 96.0, "fg-smoke.png");
         }
-        let _ = std::fs::remove_file(&tmp_png);
     }
 
     #[test]
@@ -2849,7 +2885,7 @@ mod tests {
             state: SegmentState::Active,
             path_id: None,
         }];
-        let eng = build_snapshot_rule_engine(&snap, snap.rules.clone());
+        let eng = build_rule_engine_from_snapshot(&snap, snap.rules.clone());
         let summary = analyze_day(date, &bili_only, &eng, &snap.config.collector);
         assert_eq!(summary.deep_focus_secs, 0);
         assert_eq!(summary.distraction_secs, 1_800);

@@ -25,7 +25,7 @@ use daydial_core::model::{
 use daydial_core::privacy::Redactor;
 use daydial_core::report::generate_snapshot_report;
 use daydial_core::rules::{
-    add_ignored_app, ensure_builtin_categories, fold_install_folder_for_rule, is_browser_exe_ci,
+    add_ignored_app, ensure_builtin_categories, fold_install_folder_for_rule,
     normalize_win_path_display, normalize_win_path_key, quick_assign_app_category,
     resolve_category, split_selector_tokens, suggest_picked_folder_options,
     upsert_plain_folder_rule,
@@ -43,15 +43,14 @@ use crate::d2d::{
 use crate::platform::FocusTimerIpcCmd;
 use crate::theme::{theme_for, Theme};
 use crate::widgets::{
-    build_focus_card_data, draw_category_picker_popover, draw_chevron, draw_collapse_icon,
-    draw_daydial_brand_mark, draw_export_icon, draw_h_divider, draw_lock_icon,
-    draw_project_picker_popover, draw_search_icon, draw_settings_icon, draw_share_focus_card,
-    draw_theme_icon, draw_toast_banner, draw_tooltip_card_measured, fmt_custom_range,
-    fmt_period_nav,
-    known_non_system_folders_for_exe, month_short_en, resolve_picker_app_context,
-    resolve_picker_scope_choices, tr, CategoryPickerState, CategoryPickerTarget, FolderPickTarget,
-    HitId, HitRegistry, PanelUiState, PickerScopeChoice, ProjectPickerTarget, ProjectsRightMode,
-    SettingsSubpage, TooltipLine,
+    build_app_or_site_selector_text, build_focus_card_data, draw_category_picker_popover,
+    draw_chevron, draw_collapse_icon, draw_daydial_brand_mark, draw_export_icon, draw_h_divider,
+    draw_lock_icon, draw_project_picker_popover, draw_search_icon, draw_settings_icon,
+    draw_share_focus_card, draw_theme_icon, draw_toast_banner, draw_tooltip_card_measured,
+    fmt_custom_range, fmt_period_nav, month_short_en, reference_today_str,
+    resolve_picker_app_context, resolve_picker_scope_choices, tr, CategoryPickerState,
+    CategoryPickerTarget, FolderPickTarget, HitId, HitRegistry, PanelUiState, PickerScopeChoice,
+    ProjectPickerTarget, ProjectsRightMode, SettingsSubpage, TooltipLine,
 };
 
 // ============================================================================
@@ -177,10 +176,6 @@ pub enum PanelAction {
     SetAutostart(bool),
     OpenDemo,
     PickFolder(FolderPickTarget),
-    OpenFolderRuleDraft {
-        app_exe: String,
-        category_id: String,
-    },
     OpenFocusGroupDraft {
         app_exe: String,
         domain: Option<String>,
@@ -299,83 +294,6 @@ impl PanelView {
         self.ui.toast_until = None;
     }
 
-    /// Switches to View 3 -> `RulesStudio` and opens the 84px Rule Editor drawer prefilled for
-    /// `app_exe`'s observed folder(s) (1 folder -> prefill folded `dir:...`; `>= 2` folders ->
-    /// prefill `app:<exe>` + offer clickable folder suggestion chips on row 2).
-    pub fn open_folder_rule_draft(
-        &mut self,
-        app_exe: &str,
-        category_id: &str,
-        snapshot: &DashboardSnapshot,
-    ) {
-        let is_en = snapshot.config.language.is_en();
-        if self.privacy_mode {
-            self.set_toast(tr(
-                is_en,
-                "隐私模式下不可创建目录规则，请先按 P 解锁",
-                "Unlock Privacy Mode (P) before creating folder rules",
-            ));
-            return;
-        }
-        let folders = known_non_system_folders_for_exe(snapshot, app_exe);
-        self.set_tab(DashboardTab::Projects);
-        self.ui.settings_subpage = SettingsSubpage::RulesStudio;
-        self.ui.projects_right_mode = ProjectsRightMode::Rules;
-        self.ui.cat_editor_open = false;
-        self.ui.cat_editor_id = None;
-        self.ui.rule_search_open = false;
-        self.ui.rule_search_edit_rect = None;
-        self.ui.rule_editor_open = true;
-        self.ui.rule_editor_edit_id = None;
-        self.ui.rule_editor_project.clear();
-        self.ui.bump_editor_generation();
-
-        let fallback_cat = Category::from_builtin_id(category_id).unwrap_or(Category::Engineering);
-        let def = resolve_category(&snapshot.rules, fallback_cat, Some(category_id));
-        self.ui.rule_editor_cat = Category::from_builtin_id(&def.id).unwrap_or(fallback_cat);
-        self.ui.rule_editor_cat_id = Some(def.id);
-        self.ui.rule_editor_distraction = def.focus_role == FocusRole::Distraction;
-
-        self.ui.rule_editor_folder_suggestions.clear();
-        if folders.len() == 1 {
-            let sel = RuleSelector {
-                match_path: vec![folders[0].clone()],
-                ..RuleSelector::default()
-            };
-            self.ui.rule_editor_pattern = sel.format_editor_text();
-        } else if folders.len() >= 2 {
-            let app_sel = RuleSelector {
-                match_app: vec![app_exe.trim().to_string()],
-                ..RuleSelector::default()
-            };
-            self.ui.rule_editor_pattern = app_sel.format_editor_text();
-            for f in folders.into_iter().take(4) {
-                let leaf = f
-                    .rsplit('\\')
-                    .find(|s| !s.is_empty())
-                    .unwrap_or(f.as_str())
-                    .to_string();
-                let tok = RuleSelector {
-                    match_path: vec![f],
-                    ..RuleSelector::default()
-                }
-                .format_editor_text();
-                self.ui.rule_editor_folder_suggestions.push((leaf, tok));
-            }
-            self.set_toast(tr(
-                is_en,
-                "检测到该进程有多个安装目录，请点击下方目录芯片选择",
-                "Multiple folders detected for this app — click a folder chip below",
-            ));
-        } else {
-            let app_sel = RuleSelector {
-                match_app: vec![app_exe.trim().to_string()],
-                ..RuleSelector::default()
-            };
-            self.ui.rule_editor_pattern = app_sel.format_editor_text();
-        }
-    }
-
     /// Switches to View 3 -> `FocusGroups` and adds `(app_exe, domain, display_name)` to the
     /// selected `FocusGroup` in 1 click when non-distracting. Distracting apps/sites are never
     /// silently exempted; the user is guided to change their category in Rules & Categories first.
@@ -414,26 +332,7 @@ impl PanelView {
         }
 
         let clean_dom = domain.map(str::trim).filter(|s| !s.is_empty());
-        let sel_text = if let Some(dom) = clean_dom {
-            RuleSelector {
-                match_app: vec!["@browser".to_string()],
-                match_domain: vec![dom.to_string()],
-                ..RuleSelector::default()
-            }
-            .format_editor_text()
-        } else if is_browser_exe_ci(app_exe) || app_exe.trim().eq_ignore_ascii_case("@browser") {
-            RuleSelector {
-                match_app: vec!["@browser".to_string()],
-                ..RuleSelector::default()
-            }
-            .format_editor_text()
-        } else {
-            RuleSelector {
-                match_app: vec![app_exe.trim().to_string()],
-                ..RuleSelector::default()
-            }
-            .format_editor_text()
-        };
+        let sel_text = build_app_or_site_selector_text(app_exe, clean_dom);
 
         let disp_label = if !display_name.trim().is_empty() {
             display_name.trim()
@@ -1567,7 +1466,6 @@ impl PanelView {
             let picker_hit = match &next_hit {
                 Some(HitId::CatPickerSetScope(_))
                 | Some(HitId::CatPickerSelect(_))
-                | Some(HitId::CatPickerFolderRule)
                 | Some(HitId::CatPickerManageFolders)
                 | Some(HitId::CatPickerAddToFocusGroup)
                 | Some(HitId::CatPickerManage)
@@ -1897,10 +1795,37 @@ impl PanelView {
         }
     }
 
+    fn apply_language_mode(&mut self, mode: LanguageMode, snapshot: &DashboardSnapshot) -> PanelAction {
+        self.ui.close_cat_picker();
+        self.ui.close_proj_picker();
+        self.ui.close_focus_popover();
+        let mut cfg = snapshot.config.clone();
+        cfg.language = mode;
+        self.is_en = mode.is_en();
+        self.set_toast(if mode.is_en() {
+            "Switched UI language to English"
+        } else {
+            "界面语言已切换为中文"
+        });
+        PanelAction::SaveConfig(cfg)
+    }
+
+    fn unwrap_toast_action(&mut self, act: PanelAction) -> PanelAction {
+        if let PanelAction::ShowToast(msg) = act {
+            self.set_toast(msg);
+            PanelAction::Redraw
+        } else {
+            act
+        }
+    }
+
     pub fn on_click(&mut self, x_dip: f32, y_dip: f32, snapshot: &DashboardSnapshot) -> PanelAction {
         self.is_en = snapshot.config.language.is_en();
         let is_en = self.is_en;
-        let hit_opt = self.hits.hit_test(x_dip, y_dip).cloned();
+        let (hit_opt, hit_rect_opt) = match self.hits.hit_test_with_rect(x_dip, y_dip) {
+            Some((h, r)) => (Some(h.clone()), Some(r)),
+            None => (None, None),
+        };
 
         // Topmost modal intercept: Floating Project Picker Popover
         if let Some(picker) = self.ui.proj_picker.clone() {
@@ -1966,20 +1891,6 @@ impl PanelView {
                     }
                     return PanelAction::Redraw;
                 }
-                Some(HitId::CatPickerFolderRule) => {
-                    self.ui.close_cat_picker();
-                    if let Some((app_exe, _, _)) =
-                        resolve_picker_app_context(&picker.target, snapshot)
-                    {
-                        let cat_id = picker.current_cat_id.clone();
-                        self.open_folder_rule_draft(&app_exe, &cat_id, snapshot);
-                        return PanelAction::OpenFolderRuleDraft {
-                            app_exe,
-                            category_id: cat_id,
-                        };
-                    }
-                    return PanelAction::Redraw;
-                }
                 Some(HitId::CatPickerAddToFocusGroup) => {
                     self.ui.close_cat_picker();
                     if let Some((app_exe, domain, display_name)) =
@@ -2035,7 +1946,13 @@ impl PanelView {
                     return PanelAction::Redraw;
                 }
                 _ => {
-                    self.ui.close_cat_picker();
+                    let inside = self
+                        .ui
+                        .cat_picker_bounds
+                        .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
+                    if !inside {
+                        self.ui.close_cat_picker();
+                    }
                     return PanelAction::Redraw;
                 }
             }
@@ -2087,9 +2004,7 @@ impl PanelView {
                         .search_card_bounds
                         .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
                     if !inside {
-                        self.ui.search_open = false;
-                        self.ui.search_edit_rect = None;
-                        self.ui.search_card_bounds = None;
+                        self.ui.close_search();
                     }
                     return PanelAction::Redraw;
                 }
@@ -2107,13 +2022,14 @@ impl PanelView {
                     | HitId::OfflineLogSave
                     | HitId::OfflineLogCancel),
                 ) => {
-                    let act =
-                        today::handle_click_with_privacy(h, snapshot, self.privacy_mode, &mut self.ui);
-                    if let PanelAction::ShowToast(msg) = act {
-                        self.set_toast(msg);
-                        return PanelAction::Redraw;
-                    }
-                    return act;
+                    let act = today::handle_click_with_anchor(
+                        h,
+                        hit_rect_opt,
+                        snapshot,
+                        self.privacy_mode,
+                        &mut self.ui,
+                    );
+                    return self.unwrap_toast_action(act);
                 }
                 _ => {
                     let inside = self
@@ -2121,10 +2037,7 @@ impl PanelView {
                         .offline_log_card_bounds
                         .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
                     if !inside {
-                        self.ui.offline_log_open = false;
-                        self.ui.offline_log_edit_orig = None;
-                        self.ui.offline_log_edit_rect = None;
-                        self.ui.offline_log_card_bounds = None;
+                        self.ui.close_offline_log();
                     }
                     return PanelAction::Redraw;
                 }
@@ -2133,8 +2046,9 @@ impl PanelView {
         if self.ui.seg_note_open {
             match hit_opt {
                 Some(ref h @ (HitId::SegmentNoteSave | HitId::SegmentNoteCancel)) => {
-                    return today::handle_click_with_privacy(
+                    return today::handle_click_with_anchor(
                         h,
+                        hit_rect_opt,
                         snapshot,
                         self.privacy_mode,
                         &mut self.ui,
@@ -2146,9 +2060,7 @@ impl PanelView {
                         .seg_note_card_bounds
                         .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
                     if !inside {
-                        self.ui.seg_note_open = false;
-                        self.ui.seg_note_edit_rect = None;
-                        self.ui.seg_note_card_bounds = None;
+                        self.ui.close_seg_note();
                     }
                     return PanelAction::Redraw;
                 }
@@ -2189,17 +2101,14 @@ impl PanelView {
                     | HitId::ProjectEditorSave
                     | HitId::ProjectEditorCancel),
                 ) => {
-                    let act = projects::handle_click_with_privacy(
+                    let act = projects::handle_click_with_anchor(
                         h,
+                        hit_rect_opt,
                         snapshot,
                         self.privacy_mode,
                         &mut self.ui,
                     );
-                    if let PanelAction::ShowToast(msg) = act {
-                        self.set_toast(msg);
-                        return PanelAction::Redraw;
-                    }
-                    return act;
+                    return self.unwrap_toast_action(act);
                 }
                 _ => {
                     let inside = self
@@ -2207,6 +2116,7 @@ impl PanelView {
                         .proj_editor_card_bounds
                         .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
                     if !inside {
+                        self.ui.bump_editor_generation();
                         self.ui.close_proj_editor();
                     }
                     return PanelAction::Redraw;
@@ -2216,17 +2126,14 @@ impl PanelView {
         if self.ui.purge_modal_open {
             match hit_opt {
                 Some(ref h @ (HitId::PurgeSelectApp(_) | HitId::PurgeConfirm | HitId::PurgeClose)) => {
-                    let act = projects::handle_click_with_privacy(
+                    let act = projects::handle_click_with_anchor(
                         h,
+                        hit_rect_opt,
                         snapshot,
                         self.privacy_mode,
                         &mut self.ui,
                     );
-                    if let PanelAction::ShowToast(msg) = act {
-                        self.set_toast(msg);
-                        return PanelAction::Redraw;
-                    }
-                    return act;
+                    return self.unwrap_toast_action(act);
                 }
                 _ => {
                     let inside = self
@@ -2356,49 +2263,25 @@ impl PanelView {
                 return PanelAction::ToggleTheme;
             }
             HitId::ToggleLanguage => {
-                self.ui.close_cat_picker();
-                self.ui.close_proj_picker();
-                self.ui.close_focus_popover();
-                let mut cfg = snapshot.config.clone();
-                let next = if cfg.language.is_en() {
+                let next = if snapshot.config.language.is_en() {
                     LanguageMode::Zh
                 } else {
                     LanguageMode::En
                 };
-                cfg.language = next;
-                self.is_en = next.is_en();
-                self.set_toast(if next.is_en() {
-                    "Switched UI language to English"
-                } else {
-                    "界面语言已切换为中文"
-                });
-                return PanelAction::SaveConfig(cfg);
+                return self.apply_language_mode(next, snapshot);
             }
             HitId::SetLanguage(mode) => {
                 if snapshot.config.language == *mode {
                     return PanelAction::Redraw;
                 }
-                self.ui.close_cat_picker();
-                self.ui.close_proj_picker();
-                self.ui.close_focus_popover();
-                let mut cfg = snapshot.config.clone();
-                cfg.language = *mode;
-                self.is_en = mode.is_en();
-                self.set_toast(if mode.is_en() {
-                    "Switched UI language to English"
-                } else {
-                    "界面语言已切换为中文"
-                });
-                return PanelAction::SaveConfig(cfg);
+                return self.apply_language_mode(*mode, snapshot);
             }
             HitId::ToggleSearch => {
                 self.ui.close_cat_picker();
                 self.ui.close_proj_picker();
                 self.ui.close_focus_popover();
                 if self.ui.search_open {
-                    self.ui.search_open = false;
-                    self.ui.search_edit_rect = None;
-                    self.ui.search_card_bounds = None;
+                    self.ui.close_search();
                     return PanelAction::Redraw;
                 }
                 self.ui.close_inline_editors();
@@ -2417,15 +2300,20 @@ impl PanelView {
 
         // Route to active view handler
         let action = if self.mode == PanelMode::Popover {
-            popover::handle_click(&hit, snapshot, &mut self.ui)
+            popover::handle_click_with_anchor(&hit, hit_rect_opt, snapshot, &mut self.ui)
         } else {
             match self.active_tab {
-                DashboardTab::Today => {
-                    today::handle_click_with_privacy(&hit, snapshot, self.privacy_mode, &mut self.ui)
-                }
-                DashboardTab::Rhythm => rhythm::handle_click(&hit, snapshot, &mut self.ui),
-                DashboardTab::Projects => projects::handle_click_with_privacy(
+                DashboardTab::Today => today::handle_click_with_anchor(
                     &hit,
+                    hit_rect_opt,
+                    snapshot,
+                    self.privacy_mode,
+                    &mut self.ui,
+                ),
+                DashboardTab::Rhythm => rhythm::handle_click(&hit, snapshot, &mut self.ui),
+                DashboardTab::Projects => projects::handle_click_with_anchor(
+                    &hit,
+                    hit_rect_opt,
                     snapshot,
                     self.privacy_mode,
                     &mut self.ui,
@@ -2591,13 +2479,13 @@ impl PanelView {
                 return PanelAction::Redraw;
             }
             if self.ui.timeline_cat_filter.is_some()
-                || today::has_custom_cat_filter()
+                || self.ui.timeline_custom_cat_filter.is_some()
                 || self.ui.selected_project.is_some()
                 || self.ui.selected_app.is_some()
                 || self.ui.pinned_timeline_idx.is_some()
             {
                 self.ui.timeline_cat_filter = None;
-                today::clear_custom_cat_filter();
+                self.ui.timeline_custom_cat_filter = None;
                 self.ui.selected_project = None;
                 self.ui.selected_app = None;
                 self.ui.pinned_timeline_idx = None;
@@ -2690,34 +2578,16 @@ impl PanelView {
         }
 
         match vk {
-            VK_1 => {
-                self.set_tab(DashboardTab::Today);
+            VK_1 | VK_2 | VK_3 | VK_4 => {
+                let tab = match vk {
+                    VK_1 => DashboardTab::Today,
+                    VK_2 => DashboardTab::Rhythm,
+                    VK_3 => DashboardTab::Projects,
+                    _ => DashboardTab::Share,
+                };
+                self.set_tab(tab);
                 if self.mode == PanelMode::Popover {
-                    PanelAction::ExpandToFull(DashboardTab::Today)
-                } else {
-                    PanelAction::Redraw
-                }
-            }
-            VK_2 => {
-                self.set_tab(DashboardTab::Rhythm);
-                if self.mode == PanelMode::Popover {
-                    PanelAction::ExpandToFull(DashboardTab::Rhythm)
-                } else {
-                    PanelAction::Redraw
-                }
-            }
-            VK_3 => {
-                self.set_tab(DashboardTab::Projects);
-                if self.mode == PanelMode::Popover {
-                    PanelAction::ExpandToFull(DashboardTab::Projects)
-                } else {
-                    PanelAction::Redraw
-                }
-            }
-            VK_4 => {
-                self.set_tab(DashboardTab::Share);
-                if self.mode == PanelMode::Popover {
-                    PanelAction::ExpandToFull(DashboardTab::Share)
+                    PanelAction::ExpandToFull(tab)
                 } else {
                     PanelAction::Redraw
                 }
@@ -2753,11 +2623,7 @@ impl PanelView {
     }
 
     fn reference_today_str(snapshot: &DashboardSnapshot) -> String {
-        if snapshot.is_demo && !snapshot.rhythm.anchor_date.is_empty() {
-            snapshot.rhythm.anchor_date.clone()
-        } else {
-            Local::now().format("%Y-%m-%d").to_string()
-        }
+        reference_today_str(snapshot)
     }
 
     fn is_at_latest_period(scope: PeriodScope, date_str: &str, today_str: &str) -> bool {
@@ -3099,7 +2965,7 @@ impl PanelView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::widgets::{fmt_period_nav_zh, CategoryPickerState, CategoryPickerTarget};
+    use crate::widgets::{fmt_period_nav, CategoryPickerState, CategoryPickerTarget};
     use daydial_core::demo::build_demo_snapshot;
 
     #[test]
@@ -3108,19 +2974,19 @@ mod tests {
         let snap = build_demo_snapshot(anchor, ThemeMode::Paper, false);
 
         assert_eq!(
-            fmt_period_nav_zh(PeriodScope::Day, "2026-12-01", "2026-12-01", false),
+            fmt_period_nav(PeriodScope::Day, "2026-12-01", "2026-12-01", false, false),
             "今日 · 12月1日"
         );
         assert_eq!(
-            fmt_period_nav_zh(PeriodScope::Week, "2026-12-01", "2026-12-01", false),
+            fmt_period_nav(PeriodScope::Week, "2026-12-01", "2026-12-01", false, false),
             "11月30日–12月1日"
         );
         assert_eq!(
-            fmt_period_nav_zh(PeriodScope::Week, "2026-12-01", "2026-12-01", true),
+            fmt_period_nav(PeriodScope::Week, "2026-12-01", "2026-12-01", true, false),
             "11/30–12/01"
         );
         assert_eq!(
-            fmt_period_nav_zh(PeriodScope::Month, "2026-12-01", "2026-12-01", false),
+            fmt_period_nav(PeriodScope::Month, "2026-12-01", "2026-12-01", false, false),
             "2026年12月"
         );
 
@@ -3464,8 +3330,10 @@ mod tests {
         view.hits.clear();
         view.hits
             .push(rect_f(0.0, 0.0, 400.0, 300.0), HitId::Tab(DashboardTab::Rhythm));
-        view.hits
-            .push(rect_f(110.0, 180.0, 180.0, 26.0), HitId::CatPickerFolderRule);
+        view.hits.push(
+            rect_f(110.0, 180.0, 180.0, 26.0),
+            HitId::CatPickerManageFolders,
+        );
         view.hits.push(
             rect_f(110.0, 210.0, 180.0, 26.0),
             HitId::CatPickerAddToFocusGroup,
@@ -3476,9 +3344,9 @@ mod tests {
         assert_eq!(view.ui.hover_hit, None);
         assert!(!view.cursor_is_hand());
 
-        // Hovering CatPickerFolderRule highlights row and activates hand cursor
+        // Hovering CatPickerManageFolders highlights row and activates hand cursor
         assert!(view.on_mouse_move(150.0, 190.0, &snap));
-        assert_eq!(view.ui.hover_hit, Some(HitId::CatPickerFolderRule));
+        assert_eq!(view.ui.hover_hit, Some(HitId::CatPickerManageFolders));
         assert!(view.cursor_is_hand());
 
         // Hovering CatPickerAddToFocusGroup highlights row and activates hand cursor
@@ -3651,5 +3519,89 @@ mod tests {
             .is_none());
 
         let _ = std::fs::remove_file(&tmp_png);
+    }
+
+    #[test]
+    fn cat_picker_bounds_keeps_inside_clicks_open_and_dismisses_outside_clicks() {
+        let snap = build_demo_snapshot(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), ThemeMode::Paper, false);
+        let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+        let pop_bounds = rect_f(100.0, 120.0, 220.0, 240.0);
+        view.ui.cat_picker = Some(CategoryPickerState {
+            target: CategoryPickerTarget::TodayApp {
+                app_exe: "Code.exe".into(),
+                domain: None,
+                display_name: "VS Code".into(),
+            },
+            anchor: rect_f(100.0, 96.0, 80.0, 20.0),
+            current_cat_id: "engineering".into(),
+        });
+        view.ui.cat_picker_bounds = Some(pop_bounds);
+        view.hits.clear();
+
+        // Clicking empty padding INSIDE the popover must NOT dismiss it
+        assert_eq!(view.on_click(110.0, 126.0, &snap), PanelAction::Redraw);
+        assert!(
+            view.ui.cat_picker.is_some(),
+            "clicking non-row padding inside cat_picker_bounds must keep picker open"
+        );
+
+        // Clicking OUTSIDE cat_picker_bounds dismisses it cleanly
+        assert_eq!(view.on_click(20.0, 20.0, &snap), PanelAction::Redraw);
+        assert!(view.ui.cat_picker.is_none());
+        assert!(view.ui.cat_picker_bounds.is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use daydial_core::model::DashboardSnapshot;
+
+    use crate::d2d::{render_offscreen_png, D2DFactories, Fonts};
+    use crate::panel::PanelView;
+
+    static SHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Renders `view` offscreen to PNG (saving into `DAYDIAL_AUDIT_DIR` when set, otherwise a
+    /// unique temp path removed after verifying non-empty PNG output) and updates `view.hits`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_panel_shot(
+        factories: &D2DFactories,
+        fonts: &Fonts,
+        view: &mut PanelView,
+        snap: &DashboardSnapshot,
+        w_dip: f32,
+        h_dip: f32,
+        dpi: f32,
+        file_name: &str,
+    ) {
+        let scale = dpi / 96.0;
+        let px_w = (w_dip * scale).round() as u32;
+        let px_h = (h_dip * scale).round() as u32;
+        let seq = SHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let (out_path, keep) = match std::env::var("DAYDIAL_AUDIT_DIR") {
+            Ok(dir) if !dir.trim().is_empty() => (PathBuf::from(dir).join(file_name), true),
+            _ => (
+                std::env::temp_dir().join(format!(
+                    "daydial_ui_test_{}_{}_{}",
+                    std::process::id(),
+                    seq,
+                    file_name
+                )),
+                false,
+            ),
+        };
+        render_offscreen_png(factories, px_w, px_h, dpi, &out_path, |rt| {
+            view.render_to_target(factories, rt, fonts, w_dip, h_dip, snap);
+        })
+        .unwrap_or_else(|e| panic!("offscreen panel render failed for {file_name}: {e:?}"));
+        let bytes = std::fs::read(&out_path).expect("read rendered png");
+        assert!(bytes.len() > 2048, "shot {file_name} too small: {}", bytes.len());
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        if !keep {
+            let _ = std::fs::remove_file(&out_path);
+        }
     }
 }

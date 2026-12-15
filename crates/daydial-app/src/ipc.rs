@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 
 use chrono::NaiveDate;
 use daydial_core::model::{DashboardTab, LanguageMode, ThemeMode};
-pub use daydial_ui::platform::FocusTimerIpcCmd;
+pub use daydial_ui::platform::{FocusTimerIpcCmd, MUTEX_DAEMON, MUTEX_PANEL};
 use daydial_ui::platform::{to_wide_null, SingleInstanceGuard};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
@@ -20,9 +20,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const CLASS_CAPSULE: PCWSTR = w!("DayDialCapsuleClass");
 pub const CLASS_PANEL: PCWSTR = w!("DayDialPanelClass");
-
-pub const MUTEX_DAEMON: PCWSTR = w!("Local\\DayDialDaemonV1");
-pub const MUTEX_PANEL: PCWSTR = w!("Local\\DayDialPanelV1");
 
 pub const RES_ICON_ACTIVE: u16 = 1;
 pub const RES_ICON_PRIVACY: u16 = 2;
@@ -107,22 +104,34 @@ pub fn acquire_isolated_guard(suffix: &str) -> Option<SingleInstanceGuard> {
     SingleInstanceGuard::acquire_named(PCWSTR(wide.as_ptr()))
 }
 
-pub fn post_to_class(class_name: PCWSTR, msg: u32, wparam: usize, lparam: isize) -> bool {
+fn find_window(class_name: PCWSTR) -> Option<HWND> {
     unsafe {
-        if let Ok(hwnd) = FindWindowW(class_name, None) {
-            if !hwnd.0.is_null() {
-                return PostMessageW(hwnd, msg, WPARAM(wparam), LPARAM(lparam)).is_ok();
-            }
-        }
+        FindWindowW(class_name, None)
+            .ok()
+            .filter(|hwnd| !hwnd.0.is_null())
     }
-    false
+}
+
+fn focus_and_post(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = PostMessageW(hwnd, msg, WPARAM(wparam), LPARAM(lparam));
+    }
+}
+
+pub fn post_to_class(class_name: PCWSTR, msg: u32, wparam: usize, lparam: isize) -> bool {
+    let Some(hwnd) = find_window(class_name) else {
+        return false;
+    };
+    unsafe { PostMessageW(hwnd, msg, WPARAM(wparam), LPARAM(lparam)).is_ok() }
 }
 
 pub fn broadcast_config_sync(exclude: HWND) {
-    unsafe {
-        for cls in [CLASS_CAPSULE, CLASS_PANEL] {
-            if let Ok(target) = FindWindowW(cls, None) {
-                if !target.0.is_null() && target != exclude {
+    for cls in [CLASS_CAPSULE, CLASS_PANEL] {
+        if let Some(target) = find_window(cls) {
+            if target != exclude {
+                unsafe {
                     let _ = PostMessageW(target, WM_APP_SYNC_CONFIG, WPARAM(0), LPARAM(0));
                 }
             }
@@ -153,21 +162,6 @@ pub fn send_daemon_focus_timer_cmd(cmd: FocusTimerIpcCmd) -> bool {
     post_to_class(CLASS_CAPSULE, WM_APP_FOCUS_TIMER, wparam, lparam)
 }
 
-/// Starts (`mins > 0`) or stops (`mins == 0`) the daemon's on-demand focus/break countdown.
-/// `is_break == false` starts a focus sprint; `is_break == true` starts a break countdown.
-/// Delegates to `send_daemon_focus_timer_cmd` for full backward compatibility.
-#[allow(dead_code)]
-pub fn send_daemon_focus_timer(mins: u32, is_break: bool) -> bool {
-    let cmd = if mins == 0 {
-        FocusTimerIpcCmd::Stop
-    } else if is_break {
-        FocusTimerIpcCmd::StartBreak(mins)
-    } else {
-        FocusTimerIpcCmd::StartFocus(mins)
-    };
-    send_daemon_focus_timer_cmd(cmd)
-}
-
 pub fn notify_panel_data_updated() -> bool {
     post_to_class(CLASS_PANEL, WM_APP_DATA_UPDATED, 0, 0)
 }
@@ -177,22 +171,16 @@ pub fn activate_existing_daemon(tab: DashboardTab) -> bool {
 }
 
 pub fn activate_existing_panel_mode(tab: DashboardTab, force_expanded: bool) -> bool {
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(CLASS_PANEL, None) {
-            if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-                let _ = PostMessageW(
-                    hwnd,
-                    WM_APP_ACTIVATE_INSTANCE,
-                    WPARAM(tab as usize),
-                    LPARAM(isize::from(force_expanded)),
-                );
-                return true;
-            }
-        }
-    }
-    false
+    let Some(hwnd) = find_window(CLASS_PANEL) else {
+        return false;
+    };
+    focus_and_post(
+        hwnd,
+        WM_APP_ACTIVATE_INSTANCE,
+        tab as usize,
+        isize::from(force_expanded),
+    );
+    true
 }
 
 pub fn activate_existing_panel(tab: DashboardTab) -> bool {
@@ -253,24 +241,37 @@ pub fn spawn_panel_process(args: &PanelSpawnArgs) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TogglePanelAction {
+    SpawnNew,
+    CloseExisting,
+    RestoreExisting,
+}
+
+fn decide_toggle_panel_action(
+    allow_multiple: bool,
+    has_existing: bool,
+    visible_open: bool,
+) -> TogglePanelAction {
+    if allow_multiple || !has_existing {
+        TogglePanelAction::SpawnNew
+    } else if visible_open {
+        TogglePanelAction::CloseExisting
+    } else {
+        TogglePanelAction::RestoreExisting
+    }
+}
+
 /// Opens `--panel` directly to the Offline Activity Sheet (or activates & opens it on an existing panel).
 pub fn open_or_focus_panel_offline_log(args: &PanelSpawnArgs) -> bool {
     if !args.allow_multiple {
-        // SAFETY: `CLASS_PANEL` is a static NUL-terminated UTF-16 window class name; posting
-        // `WM_APP_OPEN_OFFLINE_LOG` to our own panel window carries optional Unix timestamps.
-        unsafe {
-            if let Ok(hwnd) = FindWindowW(CLASS_PANEL, None) {
-                if !hwnd.0.is_null() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    let (w, l) = match args.offline_span {
-                        Some((s, e)) if e > s => (s as usize, e as isize),
-                        _ => (0usize, 0isize),
-                    };
-                    let _ = PostMessageW(hwnd, WM_APP_OPEN_OFFLINE_LOG, WPARAM(w), LPARAM(l));
-                    return true;
-                }
-            }
+        if let Some(hwnd) = find_window(CLASS_PANEL) {
+            let (w, l) = match args.offline_span {
+                Some((s, e)) if e > s => (s as usize, e as isize),
+                _ => (0usize, 0isize),
+            };
+            focus_and_post(hwnd, WM_APP_OPEN_OFFLINE_LOG, w, l);
+            return true;
         }
     }
     spawn_panel_process(args).is_ok()
@@ -286,26 +287,31 @@ pub fn open_or_focus_panel(args: &PanelSpawnArgs) -> bool {
 
 /// Toggles `--panel`: closes it if visible & not minimized (freeing 100% RAM), otherwise opens/restores.
 pub fn toggle_panel(args: &PanelSpawnArgs) -> bool {
-    unsafe {
-        if let Ok(existing) = FindWindowW(CLASS_PANEL, None) {
-            if !existing.0.is_null() {
-                if IsWindowVisible(existing).as_bool() && !IsIconic(existing).as_bool() {
-                    let _ = PostMessageW(existing, WM_CLOSE, WPARAM(0), LPARAM(0));
-                    return false;
+    let existing = if args.allow_multiple {
+        None
+    } else {
+        find_window(CLASS_PANEL)
+    };
+    let visible_open = existing.is_some_and(|hwnd| unsafe {
+        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+    });
+    match decide_toggle_panel_action(args.allow_multiple, existing.is_some(), visible_open) {
+        TogglePanelAction::CloseExisting => {
+            if let Some(hwnd) = existing {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
-                let _ = ShowWindow(existing, SW_RESTORE);
-                let _ = SetForegroundWindow(existing);
-                let _ = PostMessageW(
-                    existing,
-                    WM_APP_ACTIVATE_INSTANCE,
-                    WPARAM(args.tab as usize),
-                    LPARAM(0),
-                );
-                return true;
             }
+            false
         }
+        TogglePanelAction::RestoreExisting => {
+            if let Some(hwnd) = existing {
+                focus_and_post(hwnd, WM_APP_ACTIVATE_INSTANCE, args.tab as usize, 0);
+            }
+            true
+        }
+        TogglePanelAction::SpawnNew => spawn_panel_process(args).is_ok(),
     }
-    spawn_panel_process(args).is_ok()
 }
 
 /// Loads an embedded multi-resolution `.ico` resource from `daydial.exe` at exact pixel size.
@@ -354,5 +360,30 @@ mod tests {
         assert_eq!(FocusTimerIpcCmd::decode(0, 4), Some(FocusTimerIpcCmd::Stop));
         assert_eq!(FocusTimerIpcCmd::decode(0, 0), Some(FocusTimerIpcCmd::Stop));
         assert_eq!(FocusTimerIpcCmd::decode(0, 1), Some(FocusTimerIpcCmd::Stop));
+    }
+
+    #[test]
+    fn toggle_panel_respects_allow_multiple_and_visibility_states() {
+        assert_eq!(
+            decide_toggle_panel_action(true, true, true),
+            TogglePanelAction::SpawnNew,
+            "allow_multiple must never close or reuse an existing panel instance"
+        );
+        assert_eq!(
+            decide_toggle_panel_action(true, true, false),
+            TogglePanelAction::SpawnNew
+        );
+        assert_eq!(
+            decide_toggle_panel_action(false, false, false),
+            TogglePanelAction::SpawnNew
+        );
+        assert_eq!(
+            decide_toggle_panel_action(false, true, true),
+            TogglePanelAction::CloseExisting
+        );
+        assert_eq!(
+            decide_toggle_panel_action(false, true, false),
+            TogglePanelAction::RestoreExisting
+        );
     }
 }

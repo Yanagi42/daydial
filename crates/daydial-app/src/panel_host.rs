@@ -9,29 +9,28 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use chrono::{Days, Local, NaiveDate};
-use daydial_core::analytics::{analyze_day_with_overrides, effective_segments};
+use daydial_core::analytics::analyze_day_with_overrides;
 use daydial_core::backup::create_backup_zip;
 use daydial_core::card_svg::render_focus_card_svg;
 use daydial_core::demo::{
+    build_demo_csv_segments as core_build_demo_csv_segments,
     build_demo_project_dossier_with_rules, build_demo_range_summary, build_demo_snapshot,
-    build_demo_snapshot_with_rules, build_demo_today_segments, default_demo_date,
-    search_demo_history,
+    build_demo_snapshot_with_rules, default_demo_date, search_demo_history,
 };
-use daydial_core::merger::{local_date_of_unix, local_day_start_unix};
+use daydial_core::merger::local_date_of_unix;
 use daydial_core::model::{
     ActivitySegment, Category, DaemonRuntimeState, DashboardSnapshot, DashboardTab, DayAnnotation,
     FocusTimerPhase, LanguageMode, PeriodScope, PurgePreview, ReportScope, ReportVerbosity,
-    RulesConfig, SegmentState, ThemeMode, PANEL_BASE_SCALE, UI_SCALE_MAX_PCT, UI_SCALE_MIN_PCT,
+    RulesConfig, ThemeMode, PANEL_BASE_SCALE, UI_SCALE_MAX_PCT, UI_SCALE_MIN_PCT,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::{
     export_day_json, export_period_json, export_segments_csv_with_rules, generate_snapshot_report,
 };
 use daydial_core::rules::{merge_projects, upsert_project, RuleEngine};
-use daydial_core::storage::{DataDir, DataStore};
+use daydial_core::storage::{build_rule_engine_from_snapshot, DataDir, DataStore};
 use daydial_ui::d2d::{
-    create_d2d_factory, init_dwrite_and_fonts_bg, init_dwrite_and_fonts_bg_for_lang, D2DFactories,
-    Fonts, WindowSurface,
+    create_d2d_factory, init_dwrite_and_fonts_bg_for_lang, D2DFactories, Fonts, WindowSurface,
 };
 use daydial_ui::panel::popover::{POPOVER_H_DIP, POPOVER_W_DIP};
 use daydial_ui::panel::{
@@ -412,34 +411,67 @@ impl RuleEditControl {
     }
 }
 
+/// RAII guard for apartment-threaded COM initialization on the panel UI thread.
+struct ComStaGuard(bool);
+
+impl ComStaGuard {
+    fn init() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() })
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// RAII wrapper for a Win32 `HICON` loaded via `LoadImageW`, preventing handle leaks across early exits.
+struct OwnedIcon(HICON);
+
+impl OwnedIcon {
+    fn from_raw(h: HICON) -> Option<Self> {
+        (!h.0.is_null()).then_some(Self(h))
+    }
+
+    fn raw(&self) -> HICON {
+        self.0
+    }
+}
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
+        }
+    }
+}
+
 /// Modal file-save request deferred until `PANEL` `RefCell` borrow is released,
 /// preventing re-entrant borrow panics during `GetSaveFileNameW`'s nested Win32 modal loop.
 enum PendingSaveDialog {
-    Markdown {
+    TextFile {
         owner: HWND,
         default_name: String,
+        filter: &'static str,
+        ext: &'static str,
         content: String,
+        ok_zh: &'static str,
+        ok_en: &'static str,
+        err_zh: &'static str,
+        err_en: &'static str,
     },
     CardPng {
         owner: HWND,
         default_name: String,
         scope: ReportScope,
         theme: ThemeMode,
-    },
-    CardSvg {
-        owner: HWND,
-        default_name: String,
-        content: String,
-    },
-    DayJson {
-        owner: HWND,
-        default_name: String,
-        content: String,
-    },
-    Csv {
-        owner: HWND,
-        default_name: String,
-        content: String,
     },
     BackupZip {
         owner: HWND,
@@ -482,8 +514,7 @@ fn export_filename_stem(prefix: &str, scope: ReportScope, snapshot: &DashboardSn
     }
 }
 
-/// Builds demo CSV export segments aligned with `cli.rs` across Daily, Weekly, and Custom scopes:
-/// emits detailed segments on the detailed demo day and daily aggregate rows for active historical days.
+/// Builds demo CSV export segments aligned with `cli.rs` across Daily, Weekly, and Custom scopes.
 fn build_demo_csv_segments(
     snapshot: &DashboardSnapshot,
     scope: ReportScope,
@@ -495,53 +526,7 @@ fn build_demo_csv_segments(
         ReportScope::Custom => snapshot.period_custom.as_ref(),
         ReportScope::Daily => None,
     };
-    let Some(p) = period else {
-        return effective_segments(
-            current_date,
-            &build_demo_today_segments(current_date),
-            engine,
-        );
-    };
-    let demo_day = if scope == ReportScope::Custom {
-        default_demo_date()
-    } else {
-        current_date
-    };
-    let mut rows = Vec::new();
-    for bar in p.daily_bars.iter().filter(|b| b.date <= p.end_date) {
-        let Ok(date) = NaiveDate::parse_from_str(&bar.date, "%Y-%m-%d") else {
-            continue;
-        };
-        if date != demo_day {
-            if bar.active_secs > 0 {
-                let s = local_day_start_unix(date) + 8 * 3600;
-                rows.push(ActivitySegment {
-                    v: 1,
-                    s,
-                    e: s + i64::from(bar.active_secs),
-                    app: "demo".into(),
-                    name: "Demo daily total".into(),
-                    title: String::new(),
-                    proj: None,
-                    dom: None,
-                    src: None,
-                    cat: None,
-                    cat_id: None,
-                    note: None,
-                    manual: false,
-                    state: SegmentState::Active,
-                    path_id: None,
-                });
-            }
-        } else {
-            rows.extend(effective_segments(
-                date,
-                &build_demo_today_segments(date),
-                engine,
-            ));
-        }
-    }
-    rows
+    core_build_demo_csv_segments(period, current_date, scope == ReportScope::Custom, engine)
 }
 
 /// Upserts a project or migrates/renames an existing project (`orig_name != name`) in place so
@@ -629,8 +614,8 @@ struct PanelHostState {
     tracking_mouse: bool,
     ribbon_captured: bool,
     toast_until: Option<Instant>,
-    icon_big: HICON,
-    icon_sm: HICON,
+    _icon_big: Option<OwnedIcon>,
+    _icon_sm: Option<OwnedIcon>,
     cursor_arrow: HCURSOR,
     cursor_hand: HCURSOR,
 }
@@ -639,14 +624,6 @@ impl Drop for PanelHostState {
     fn drop(&mut self) {
         self.view.icon_cache.clear();
         self.surface.take();
-        unsafe {
-            if !self.icon_big.0.is_null() {
-                let _ = DestroyIcon(self.icon_big);
-            }
-            if !self.icon_sm.0.is_null() && self.icon_sm != self.icon_big {
-                let _ = DestroyIcon(self.icon_sm);
-            }
-        }
     }
 }
 
@@ -736,22 +713,24 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
         .unwrap_or_default()
     };
     match dialog {
-        PendingSaveDialog::Markdown {
+        PendingSaveDialog::TextFile {
             owner,
             default_name,
+            filter,
+            ext,
             content,
+            ok_zh,
+            ok_en,
+            err_zh,
+            err_en,
         } => {
-            let Some(path) = prompt_save_file(owner, &default_name, "Markdown (*.md)", "md") else {
+            let Some(path) = prompt_save_file(owner, &default_name, filter, ext) else {
                 return;
             };
             let msg = if std::fs::write(&path, &content).is_ok() {
-                if is_en {
-                    format!("Saved report: {}", shown_path(&path))
-                } else {
-                    format!("已保存报告：{}", shown_path(&path))
-                }
+                format!("{}{}", tr(is_en, ok_zh, ok_en), shown_path(&path))
             } else {
-                tr(is_en, "保存 Markdown 失败", "Failed to save Markdown").to_string()
+                tr(is_en, err_zh, err_en).to_string()
             };
             with_panel(|p| p.show_toast(msg));
         }
@@ -788,65 +767,6 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                     Err(_) => p.show_toast(tr(en, "导出 PNG 分享卡失败", "Failed to export PNG Focus Card")),
                 }
             });
-        }
-        PendingSaveDialog::CardSvg {
-            owner,
-            default_name,
-            content,
-        } => {
-            let Some(path) = prompt_save_file(owner, &default_name, "SVG Image (*.svg)", "svg")
-            else {
-                return;
-            };
-            let msg = if std::fs::write(&path, &content).is_ok() {
-                if is_en {
-                    format!("Saved vector SVG: {}", shown_path(&path))
-                } else {
-                    format!("已保存矢量 SVG：{}", shown_path(&path))
-                }
-            } else {
-                tr(is_en, "导出 SVG 失败", "Failed to export SVG").to_string()
-            };
-            with_panel(|p| p.show_toast(msg));
-        }
-        PendingSaveDialog::DayJson {
-            owner,
-            default_name,
-            content,
-        } => {
-            let Some(path) = prompt_save_file(owner, &default_name, "JSON (*.json)", "json")
-            else {
-                return;
-            };
-            let msg = if std::fs::write(&path, &content).is_ok() {
-                if is_en {
-                    format!("Exported JSON: {}", shown_path(&path))
-                } else {
-                    format!("已导出 JSON：{}", shown_path(&path))
-                }
-            } else {
-                tr(is_en, "导出 JSON 失败", "Failed to export JSON").to_string()
-            };
-            with_panel(|p| p.show_toast(msg));
-        }
-        PendingSaveDialog::Csv {
-            owner,
-            default_name,
-            content,
-        } => {
-            let Some(path) = prompt_save_file(owner, &default_name, "CSV (*.csv)", "csv") else {
-                return;
-            };
-            let msg = if std::fs::write(&path, &content).is_ok() {
-                if is_en {
-                    format!("Exported CSV: {}", shown_path(&path))
-                } else {
-                    format!("已导出 CSV：{}", shown_path(&path))
-                }
-            } else {
-                tr(is_en, "导出 CSV 失败", "Failed to export CSV").to_string()
-            };
-            with_panel(|p| p.show_toast(msg));
         }
         PendingSaveDialog::BackupZip {
             owner,
@@ -925,6 +845,95 @@ fn apply_pending_window_pos(hwnd: HWND, rect: Option<(i32, i32, i32, i32)>) {
             let _ = SetWindowPos(hwnd, None, wx, wy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
             let _ = InvalidateRect(hwnd, None, false);
         }
+    }
+}
+
+struct LoadedPanelSnapshot {
+    snapshot: DashboardSnapshot,
+    focus_group_today_baseline: Option<(String, u32, u32)>,
+    probed_library_dirs: Option<Vec<String>>,
+}
+
+/// Single snapshot loader shared by cold-start (`run_panel_internal`) and live/date reloads (`reload_date`).
+/// Guarantees consistent live-segment reclassification, Focus Group baseline calculation, Privacy Mode
+/// path scrubbing, and single `is_daemon_running()` IPC check on both Frame 1 and subsequent refreshes.
+#[allow(clippy::too_many_arguments)]
+fn load_panel_snapshot_for_date(
+    store: &DataStore,
+    date: NaiveDate,
+    today: NaiveDate,
+    theme: ThemeMode,
+    privacy: bool,
+    lang_override: Option<LanguageMode>,
+    autostart: bool,
+    self_test: bool,
+    cached_library_dirs: Option<&[String]>,
+) -> LoadedPanelSnapshot {
+    let mut snap = store.load_dashboard_snapshot(date, true);
+    let daemon_up = crate::ipc::is_daemon_running();
+    if date != today || !daemon_up {
+        snap.live = None;
+    }
+    if !daemon_up {
+        snap.daemon_runtime = None;
+    }
+    snap.config.theme = theme;
+    snap.config.privacy_mode = privacy;
+    snap.config.autostart = autostart;
+    let raw_lang = lang_override.unwrap_or(snap.config.language);
+    snap.config.language = if self_test {
+        raw_lang
+    } else {
+        raw_lang.resolve(is_os_ui_english())
+    };
+    let mut probed_library_dirs = None;
+    if privacy {
+        snap.app_paths.clear();
+        snap.app_path_dict.clear();
+        snap.detected_library_dirs.clear();
+    } else if !self_test {
+        let dirs = match cached_library_dirs {
+            Some(cached) => cached.to_vec(),
+            None => {
+                let probed = probe_local_library_folders();
+                probed_library_dirs = Some(probed.clone());
+                probed
+            }
+        };
+        snap.detected_library_dirs = dirs;
+    }
+    PanelHostState::reclassify_live_segment_in_memory(&mut snap);
+    let focus_group_today_baseline = if !snap.rules.focus_groups.is_empty() {
+        let mut base_rules = snap.rules.clone();
+        base_rules.focus_groups.clear();
+        let base_engine = build_rule_engine_from_snapshot(&snap, base_rules);
+        let raw_segs = store
+            .read_day_raw_with_live(date, snap.live.as_ref())
+            .unwrap_or_default();
+        let anns = store.read_day_annotations(date).unwrap_or_default();
+        let base_day = analyze_day_with_overrides(
+            date,
+            &raw_segs,
+            &anns,
+            &base_engine,
+            &snap.config.collector,
+        );
+        Some((
+            snap.date.clone(),
+            base_day.deep_focus_secs,
+            base_day.context_switches,
+        ))
+    } else {
+        Some((
+            snap.date.clone(),
+            snap.day.deep_focus_secs,
+            snap.day.context_switches,
+        ))
+    };
+    LoadedPanelSnapshot {
+        snapshot: snap,
+        focus_group_today_baseline,
+        probed_library_dirs,
     }
 }
 
@@ -1129,22 +1138,7 @@ impl PanelHostState {
     }
 
     fn reclassify_live_segment_in_memory(snap: &mut DashboardSnapshot) {
-        let engine = if snap.is_demo
-            || (snap.app_path_dict.is_empty() && snap.app_paths.is_empty())
-        {
-            RuleEngine::from_config(snap.rules.clone())
-        } else {
-            let dict = daydial_core::model::AppPathDict {
-                v: 1,
-                epoch: 0,
-                salt: [0, 0],
-                entries: snap.app_path_dict.clone(),
-            };
-            let path_index =
-                daydial_core::rules::PathIndex::from_dict_and_legacy(&dict, &snap.app_paths);
-            let aliases = daydial_core::storage::resolve_rule_path_aliases(&snap.rules);
-            RuleEngine::from_config_with_paths(snap.rules.clone(), path_index, aliases)
-        };
+        let engine = build_rule_engine_from_snapshot(snap, snap.rules.clone());
         if let Some(live) = &mut snap.live {
             if let Some(seg) = &mut live.current_segment {
                 let res = engine.classify(seg);
@@ -1396,66 +1390,22 @@ impl PanelHostState {
         } else {
             // All four views must describe the same date and live segment, including
             // refreshes triggered by timers, foreground activation and IPC.
-            let mut snap = self.store.load_dashboard_snapshot(clamped, true);
-            // A prior checkpoint is useful to totals even after the daemon has exited.
-            let daemon_up = crate::ipc::is_daemon_running();
-            if clamped != today || !daemon_up {
-                snap.live = None;
+            let loaded = load_panel_snapshot_for_date(
+                &self.store,
+                clamped,
+                today,
+                theme,
+                privacy,
+                None,
+                is_autostart_enabled(),
+                self.self_test,
+                self.probed_library_dirs.as_deref(),
+            );
+            if let Some(probed) = loaded.probed_library_dirs {
+                self.probed_library_dirs = Some(probed);
             }
-            if !daemon_up {
-                snap.daemon_runtime = None;
-            }
-            snap.config.theme = theme;
-            snap.config.privacy_mode = privacy;
-            snap.config.autostart = is_autostart_enabled();
-            if privacy {
-                snap.app_paths.clear();
-                snap.app_path_dict.clear();
-                snap.detected_library_dirs.clear();
-            } else {
-                let probed = self
-                    .probed_library_dirs
-                    .get_or_insert_with(probe_local_library_folders)
-                    .clone();
-                snap.detected_library_dirs = probed;
-            }
-            if !self.self_test {
-                snap.config.language = snap.config.language.resolve(is_os_ui_english());
-            }
-            Self::reclassify_live_segment_in_memory(&mut snap);
-            if !snap.rules.focus_groups.is_empty() {
-                let mut base_rules = snap.rules.clone();
-                base_rules.focus_groups.clear();
-                let base_engine = self.store.build_rule_engine(base_rules);
-                let mut raw_segs = self.store.read_day_segments(clamped).unwrap_or_default();
-                if let Some(ref live) = snap.live {
-                    if let Some(ref cur) = live.current_segment {
-                        if cur.e > cur.s {
-                            raw_segs.push(cur.clone());
-                        }
-                    }
-                }
-                let anns = self.store.read_day_annotations(clamped).unwrap_or_default();
-                let base_day = analyze_day_with_overrides(
-                    clamped,
-                    &raw_segs,
-                    &anns,
-                    &base_engine,
-                    &snap.config.collector,
-                );
-                self.view.ui.focus_group_today_baseline = Some((
-                    snap.date.clone(),
-                    base_day.deep_focus_secs,
-                    base_day.context_switches,
-                ));
-            } else {
-                self.view.ui.focus_group_today_baseline = Some((
-                    snap.date.clone(),
-                    snap.day.deep_focus_secs,
-                    snap.day.context_switches,
-                ));
-            }
-            self.snapshot = snap;
+            self.view.ui.focus_group_today_baseline = loaded.focus_group_today_baseline;
+            self.snapshot = loaded.snapshot;
         }
         self.view.is_en = self.snapshot.config.language.is_en();
         let _ = self.fonts.sync_language(&self.factories, self.view.is_en);
@@ -1582,6 +1532,519 @@ impl PanelHostState {
         self.build_rule_edit_sync_request(dpi)
     }
 
+    fn commit_rules_and_reload(&mut self, next_rules: RulesConfig) -> bool {
+        if self.is_demo {
+            self.demo_rules_edited = true;
+        }
+        self.snapshot.rules = next_rules;
+        let mut save_ok = true;
+        if !self.is_demo && !self.self_test {
+            save_ok = self.store.save_rules(&self.snapshot.rules).is_ok();
+            if save_ok {
+                let _ = notify_daemon_rules_changed();
+            }
+        }
+        self.reload_date(self.current_date);
+        save_ok
+    }
+
+    fn text_save_dialog(
+        &self,
+        default_name: String,
+        filter: &'static str,
+        ext: &'static str,
+        content: String,
+        ok_zh: &'static str,
+        ok_en: &'static str,
+        err_zh: &'static str,
+        err_en: &'static str,
+    ) -> PendingSaveDialog {
+        PendingSaveDialog::TextFile {
+            owner: self.hwnd,
+            default_name,
+            filter,
+            ext,
+            content,
+            ok_zh,
+            ok_en,
+            err_zh,
+            err_en,
+        }
+    }
+
+    fn handle_save_config_action(&mut self, cfg: daydial_core::model::AppConfig, ui_set_toast: bool) {
+        let prev = self.snapshot.config.clone();
+        let prev_privacy = self.view.privacy_mode;
+        self.snapshot.config = cfg;
+        self.view.theme_mode = self.snapshot.config.theme;
+        self.view.privacy_mode = self.snapshot.config.privacy_mode;
+        self.view.is_en = self.snapshot.config.language.is_en();
+        if self.snapshot.config.language != prev.language {
+            let _ = self.fonts.sync_language(&self.factories, self.view.is_en);
+        }
+        if prev_privacy != self.view.privacy_mode {
+            self.handle_privacy_mode_changed();
+        }
+        self.sync_dwm_frame();
+        if !self.persist_config_and_sync() {
+            return;
+        }
+        if self.snapshot.config.ui_scale_pct != prev.ui_scale_pct {
+            self.queue_ui_scale_resize_if_needed();
+        }
+        let is_en = self.snapshot.config.language.is_en();
+        let cur = &self.snapshot.config;
+        if cur.ui_scale_pct != prev.ui_scale_pct {
+            if cur.is_ui_scale_auto() {
+                let os_pct = windows_text_scale_pct();
+                self.show_toast(if os_pct > 100 {
+                    if is_en {
+                        format!("UI scale set to Auto ({os_pct}% OS text)")
+                    } else {
+                        format!("界面缩放已恢复自动（系统文本 {os_pct}%）")
+                    }
+                } else {
+                    tr(is_en, "界面缩放已恢复自动", "UI scale set to Auto").to_string()
+                });
+            } else {
+                let pct = cur.ui_scale_pct.clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT);
+                self.show_toast(if is_en {
+                    format!("UI scale set to {pct}%")
+                } else {
+                    format!("界面缩放已设为 {pct}%")
+                });
+            }
+        } else if cur.language != prev.language {
+            self.reload_date(self.current_date);
+            if ui_set_toast && self.view.toast_text.is_some() {
+                self.arm_toast_timer();
+                self.invalidate();
+            } else {
+                self.show_toast(tr(
+                    is_en,
+                    "界面语言已切换为中文",
+                    "Language switched to English",
+                ));
+            }
+        } else if cur.collector.daily_deep_goal_secs != prev.collector.daily_deep_goal_secs {
+            let hrs = (cur.collector.daily_deep_goal_secs / 3600).max(1);
+            self.reload_date(self.current_date);
+            self.show_toast(if is_en {
+                format!("Daily deep focus goal set to {hrs}h")
+            } else {
+                format!("已将每日深度目标调整为 {hrs} 小时")
+            });
+        } else if cur.collector.deep_focus_min_secs != prev.collector.deep_focus_min_secs {
+            let mins = (cur.collector.deep_focus_min_secs / 60).max(1);
+            self.reload_date(self.current_date);
+            self.show_toast(if is_en {
+                format!("Deep focus threshold set to {mins}m (history recalculated)")
+            } else {
+                format!("深度专注门槛已设为 {mins} 分钟（历史记录已实时重算）")
+            });
+        } else if cur.collector.deep_focus_grace_secs != prev.collector.deep_focus_grace_secs {
+            let g = cur.collector.deep_focus_grace_secs;
+            let lbl = if g >= 60 && g % 60 == 0 {
+                if is_en { format!("{}m", g / 60) } else { format!("{} 分钟", g / 60) }
+            } else if is_en {
+                format!("{g}s")
+            } else {
+                format!("{g} 秒")
+            };
+            self.reload_date(self.current_date);
+            self.show_toast(if is_en {
+                format!("Context-switch grace set to {lbl} (history recalculated)")
+            } else {
+                format!("切屏宽限期已设为 {lbl}（历史记录已实时重算）")
+            });
+        } else if cur.collector.retention_days != prev.collector.retention_days {
+            let d = cur.collector.retention_days;
+            if d == 0 {
+                self.show_toast(tr(
+                    is_en,
+                    "已关闭自动清理，永久保留本地记录",
+                    "Auto-purge off · keeping all local history",
+                ));
+            } else {
+                self.show_toast(if is_en {
+                    format!("Auto-retention set to last {d} days")
+                } else {
+                    format!("已设为自动保留近 {d} 天历史记录")
+                });
+            }
+        } else if cur.hotkeys != prev.hotkeys {
+            if cur.hotkeys.enabled {
+                let tp = cur.hotkeys.toggle_privacy.clone();
+                let qf = cur.hotkeys.quick_focus.clone();
+                self.show_toast(if is_en {
+                    format!("Global shortcuts updated (Privacy {tp} · Focus {qf})")
+                } else {
+                    format!("已更新全局快捷键（脱敏 {tp} · 专注 {qf}）")
+                });
+            } else {
+                self.show_toast(tr(is_en, "已关闭全局快捷键", "Global shortcuts disabled"));
+            }
+        } else if cur.capsule.visible != prev.capsule.visible {
+            self.show_toast(if cur.capsule.visible {
+                tr(is_en, "已开启常驻桌面浮条", "Always-on desktop pill enabled")
+            } else {
+                tr(
+                    is_en,
+                    "已切回仅托盘静默模式（计时与提醒时仍自动露头）",
+                    "Switched to tray-only mode (still surfaces on timers & nudges)",
+                )
+            });
+        } else if cur.capsule.display_mode != prev.capsule.display_mode {
+            let mode_lbl = cur.capsule.display_mode.label(is_en);
+            self.show_toast(if is_en {
+                format!("Desktop pill metric set to \"{mode_lbl}\"")
+            } else {
+                format!("常驻浮条已切换为「{mode_lbl}」视角")
+            });
+        } else if cur.capsule.auto_surface_distraction_mins
+            != prev.capsule.auto_surface_distraction_mins
+        {
+            let m = cur.capsule.auto_surface_distraction_mins;
+            if m == 0 {
+                self.show_toast(tr(is_en, "已关闭分心超时提醒", "Distraction nudge disabled"));
+            } else {
+                self.show_toast(if is_en {
+                    format!("Pill will nudge after {m}m of continuous distraction")
+                } else {
+                    format!("分心连续超过 {m} 分钟时将自动露头提醒")
+                });
+            }
+        } else if cur.capsule.auto_surface_stretch_mins != prev.capsule.auto_surface_stretch_mins {
+            let m = cur.capsule.auto_surface_stretch_mins;
+            if m == 0 {
+                self.show_toast(tr(is_en, "已关闭久坐用屏提醒", "Stretch reminder disabled"));
+            } else {
+                self.show_toast(if is_en {
+                    format!("Stretch reminder set to {m}m of continuous screen time")
+                } else {
+                    format!("连续用屏超过 {m} 分钟时将自动提醒休息")
+                });
+            }
+        } else if cur.capsule.auto_surface_temp_states != prev.capsule.auto_surface_temp_states {
+            self.show_toast(if cur.capsule.auto_surface_temp_states {
+                tr(
+                    is_en,
+                    "已开启暂停与脱敏状态自动露头",
+                    "Auto-surface on Pause & Redaction enabled",
+                )
+            } else {
+                tr(
+                    is_en,
+                    "已关闭暂停与脱敏状态自动露头",
+                    "Auto-surface on Pause & Redaction disabled",
+                )
+            });
+        } else if cur.collector.enable_browser_uia != prev.collector.enable_browser_uia {
+            self.show_toast(if cur.collector.enable_browser_uia {
+                tr(
+                    is_en,
+                    "已开启浏览器地址栏域名读取（仅主机名，立即生效）",
+                    "Browser domain capture enabled (hostname only, active now)",
+                )
+            } else {
+                tr(
+                    is_en,
+                    "已关闭浏览器地址栏域名读取",
+                    "Browser domain capture disabled",
+                )
+            });
+        } else if cur.collector.record_window_titles != prev.collector.record_window_titles {
+            self.show_toast(if cur.collector.record_window_titles {
+                tr(is_en, "已开启窗口标题记录", "Window title logging enabled")
+            } else {
+                tr(
+                    is_en,
+                    "已关闭原始窗口标题落盘（仍保留本地规则识别）",
+                    "Raw window title logging off (local rule matching stays active)",
+                )
+            });
+        } else if cur.collector.idle_timeout_secs != prev.collector.idle_timeout_secs {
+            let mins = (cur.collector.idle_timeout_secs / 60).max(1);
+            self.show_toast(if is_en {
+                format!("Idle timeout set to {mins}m")
+            } else {
+                format!("已保存离开判定阈值（{mins} 分钟）")
+            });
+        } else if ui_set_toast {
+            self.arm_toast_timer();
+            self.invalidate();
+        } else {
+            self.show_toast(tr(is_en, "配置已保存", "Settings saved"));
+        }
+    }
+
+    fn handle_focus_timer_action(&mut self, cmd: FocusTimerIpcCmd) {
+        let is_en = self.snapshot.config.language.is_en();
+        if self.is_demo {
+            let now_ts = Local::now().timestamp();
+            match cmd {
+                FocusTimerIpcCmd::StartFocus(mins) => {
+                    let secs = mins.clamp(1, 180) * 60;
+                    self.snapshot.daemon_runtime = Some(DaemonRuntimeState {
+                        timer_phase: FocusTimerPhase::Focusing,
+                        timer_remaining_secs: secs,
+                        timer_total_secs: secs,
+                        timer_ends_at_unix: Some(now_ts + secs as i64),
+                        updated_at: now_ts,
+                        ..DaemonRuntimeState::default()
+                    });
+                    self.show_toast(if is_en {
+                        format!("Demo preview: started {mins}m focus timer")
+                    } else {
+                        format!("演示模式预览：已启动 {mins} 分钟专注倒计时")
+                    });
+                }
+                FocusTimerIpcCmd::StartBreak(mins) => {
+                    let secs = mins.clamp(1, 60) * 60;
+                    self.snapshot.daemon_runtime = Some(DaemonRuntimeState {
+                        timer_phase: FocusTimerPhase::Breaking,
+                        timer_remaining_secs: secs,
+                        timer_total_secs: secs,
+                        timer_ends_at_unix: Some(now_ts + secs as i64),
+                        updated_at: now_ts,
+                        ..DaemonRuntimeState::default()
+                    });
+                    self.show_toast(if is_en {
+                        format!("Demo preview: started {mins}m break timer")
+                    } else {
+                        format!("演示模式预览：已启动 {mins} 分钟休息倒计时")
+                    });
+                }
+                FocusTimerIpcCmd::TogglePause => {
+                    if let Some(ref mut rt) = self.snapshot.daemon_runtime {
+                        if rt.timer_phase == FocusTimerPhase::Focusing {
+                            rt.timer_phase = FocusTimerPhase::Paused;
+                            self.show_toast(tr(
+                                is_en,
+                                "演示模式：已暂停专注倒计时",
+                                "Demo mode: focus timer paused",
+                            ));
+                        } else if rt.timer_phase == FocusTimerPhase::Paused {
+                            rt.timer_phase = FocusTimerPhase::Focusing;
+                            self.show_toast(tr(
+                                is_en,
+                                "演示模式：已继续专注倒计时",
+                                "Demo mode: focus timer resumed",
+                            ));
+                        }
+                    }
+                }
+                FocusTimerIpcCmd::ExtendFocus(mins) => {
+                    if let Some(ref mut rt) = self.snapshot.daemon_runtime {
+                        let add = mins.clamp(1, 60) * 60;
+                        rt.timer_phase = FocusTimerPhase::Focusing;
+                        rt.timer_remaining_secs = rt.timer_remaining_secs.saturating_add(add);
+                        rt.timer_total_secs = rt.timer_total_secs.saturating_add(add);
+                    }
+                    self.show_toast(if is_en {
+                        format!("Demo mode: extended by {mins}m")
+                    } else {
+                        format!("演示模式：已延长 {mins} 分钟")
+                    });
+                }
+                FocusTimerIpcCmd::Stop => {
+                    self.snapshot.daemon_runtime = None;
+                    self.show_toast(tr(is_en, "演示模式：已结束倒计时", "Demo mode: timer stopped"));
+                }
+            }
+        } else if send_daemon_focus_timer_cmd(cmd) {
+            let msg = match cmd {
+                FocusTimerIpcCmd::StartFocus(m) => {
+                    if is_en { format!("Started {m}m focus sprint") } else { format!("已开启 {m} 分钟专注倒计时") }
+                }
+                FocusTimerIpcCmd::StartBreak(m) => {
+                    if is_en { format!("Started {m}m break timer") } else { format!("已开启 {m} 分钟休息倒计时") }
+                }
+                FocusTimerIpcCmd::TogglePause => {
+                    tr(is_en, "已切换专注倒计时暂停/继续", "Toggled focus timer pause/resume").to_string()
+                }
+                FocusTimerIpcCmd::ExtendFocus(m) => {
+                    if is_en { format!("Extended focus sprint by {m}m") } else { format!("已延长当前专注 {m} 分钟") }
+                }
+                FocusTimerIpcCmd::Stop => {
+                    tr(is_en, "已结束当前倒计时", "Stopped active timer").to_string()
+                }
+            };
+            self.show_toast(msg);
+        } else {
+            self.show_toast(tr(
+                is_en,
+                "未检测到后台守护进程，请先运行 daydial.exe",
+                "Background daemon not running · start daydial.exe first",
+            ));
+        }
+    }
+
+    fn handle_save_rules_action(&mut self, rules: RulesConfig, ui_set_toast: bool) {
+        let is_en = self.snapshot.config.language.is_en();
+        let prev_cats = self.snapshot.rules.categories.clone();
+        let prev_builtin_total = self.snapshot.rules.rules.iter().filter(|r| r.builtin).count();
+        let prev_builtin_enabled = self
+            .snapshot
+            .rules
+            .rules
+            .iter()
+            .filter(|r| r.builtin && r.enabled)
+            .count();
+        let next_builtin_total = rules.rules.iter().filter(|r| r.builtin).count();
+        let next_builtin_enabled = rules
+            .rules
+            .iter()
+            .filter(|r| r.builtin && r.enabled)
+            .count();
+        let inferred_toast = if !ui_set_toast {
+            let mut toast_redactor =
+                Redactor::new(self.view.privacy_mode, self.snapshot.config.language);
+            if prev_builtin_total > 1 && next_builtin_total == 0 {
+                tr(
+                    is_en,
+                    "已清空全部内置规则（保留自定义规则，底部可随时恢复）",
+                    "Cleared all built-in rules (custom rules kept; restore anytime below)",
+                )
+                .to_string()
+            } else if next_builtin_total > prev_builtin_total + 1 {
+                tr(
+                    is_en,
+                    "已恢复内置默认规则并实时重算",
+                    "Restored built-in default rules & recalculated",
+                )
+                .to_string()
+            } else if prev_builtin_total == next_builtin_total
+                && prev_builtin_enabled > 1
+                && next_builtin_enabled == 0
+            {
+                tr(
+                    is_en,
+                    "已全部停用内置规则并实时重算",
+                    "Disabled all built-in rules & recalculated",
+                )
+                .to_string()
+            } else if prev_builtin_total == next_builtin_total
+                && prev_builtin_enabled == 0
+                && next_builtin_enabled > 1
+            {
+                tr(
+                    is_en,
+                    "已全部启用内置规则并实时重算",
+                    "Enabled all built-in rules & recalculated",
+                )
+                .to_string()
+            } else if rules.categories.len() > prev_cats.len() {
+                rules
+                    .categories
+                    .iter()
+                    .find(|c| !prev_cats.iter().any(|p| p.id == c.id))
+                    .map(|c| {
+                        let disp = toast_redactor.category_name(c);
+                        if is_en {
+                            format!("Created category \"{disp}\" & recalculated")
+                        } else {
+                            format!("已创建自定义分类「{disp}」并实时重算")
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        tr(is_en, "已创建自定义分类并实时重算", "Created category & recalculated")
+                            .to_string()
+                    })
+            } else if rules.categories.len() < prev_cats.len() {
+                tr(is_en, "已删除自定义分类并实时重算", "Deleted custom category & recalculated")
+                    .to_string()
+            } else if let Some(toggled) = rules.categories.iter().find(|c| {
+                prev_cats
+                    .iter()
+                    .find(|p| p.id == c.id)
+                    .is_some_and(|p| p.hidden != c.hidden)
+            }) {
+                let disp = toast_redactor.category_name(toggled);
+                if toggled.hidden {
+                    if is_en {
+                        format!("Hid category \"{disp}\" (history preserved)")
+                    } else {
+                        format!("已隐藏内置分类「{disp}」（历史记录保留）")
+                    }
+                } else if is_en {
+                    format!("Restored category \"{disp}\"")
+                } else {
+                    format!("已恢复显示分类「{disp}」")
+                }
+            } else if rules.categories != prev_cats {
+                tr(is_en, "已更新分类配置并实时重算", "Updated categories & recalculated")
+                    .to_string()
+            } else if rules.focus_groups != self.snapshot.rules.focus_groups {
+                tr(is_en, "已更新专注组合并实时重算", "Updated Focus Groups & recalculated")
+                    .to_string()
+            } else {
+                tr(is_en, "已保存规则并实时重算", "Saved rules & recalculated").to_string()
+            }
+        } else {
+            String::new()
+        };
+        if self.view.mode == PanelMode::Popover && self.view.active_tab == DashboardTab::Projects {
+            self.transition_mode(PanelMode::Expanded, Some(DashboardTab::Projects));
+        }
+        let save_ok = self.commit_rules_and_reload(rules);
+        let has_live_ui_toast = ui_set_toast
+            && self.view.toast_text.is_some()
+            && self.view.ui.toast_until.is_none_or(|u| u > Instant::now());
+        if !save_ok {
+            self.show_toast(tr(
+                is_en,
+                "保存规则文件失败，请检查数据目录权限",
+                "Failed to save rules.json · check folder permissions",
+            ));
+        } else if has_live_ui_toast {
+            self.arm_toast_timer();
+            self.invalidate();
+        } else {
+            self.show_toast(inferred_toast);
+        }
+    }
+
+    fn handle_export_csv_action(&self, scope: ReportScope) -> PendingSaveDialog {
+        let mut r = Redactor::for_export(
+            self.view.privacy_mode,
+            self.snapshot.config.language,
+            &self.snapshot.rules,
+        );
+        let engine = build_rule_engine_from_snapshot(&self.snapshot, self.snapshot.rules.clone());
+        let period_dates = |p: Option<&daydial_core::model::PeriodSummary>| {
+            p.and_then(|s| {
+                Some((
+                    NaiveDate::parse_from_str(&s.start_date, "%Y-%m-%d").ok()?,
+                    NaiveDate::parse_from_str(&s.end_date, "%Y-%m-%d").ok()?,
+                ))
+            })
+            .unwrap_or((self.current_date, self.current_date))
+        };
+        let (start_d, end_d) = match scope {
+            ReportScope::Weekly => period_dates(self.snapshot.period_week.as_ref()),
+            ReportScope::Custom => period_dates(self.snapshot.period_custom.as_ref()),
+            ReportScope::Daily => (self.current_date, self.current_date),
+        };
+        let segments = if self.is_demo {
+            build_demo_csv_segments(&self.snapshot, scope, self.current_date, &engine)
+        } else {
+            self.store.load_effective_range_segments(start_d, end_d)
+        };
+        let csv = export_segments_csv_with_rules(&segments, &engine, &mut r);
+        let stem = export_filename_stem("daydial-segments", scope, &self.snapshot);
+        self.text_save_dialog(
+            format!("{stem}.csv"),
+            "CSV (*.csv)",
+            "csv",
+            csv,
+            "已导出 CSV：",
+            "Exported CSV: ",
+            "导出 CSV 失败",
+            "Failed to export CSV",
+        )
+    }
+
     fn handle_action(
         &mut self,
         action: PanelAction,
@@ -1685,11 +2148,16 @@ impl PanelHostState {
             }
             PanelAction::SaveMarkdown(md) => {
                 let stem = export_filename_stem("daydial-report", self.view.ui.report_scope, &self.snapshot);
-                return Some(PendingSaveDialog::Markdown {
-                    owner: self.hwnd,
-                    default_name: format!("{stem}.md"),
-                    content: md,
-                });
+                return Some(self.text_save_dialog(
+                    format!("{stem}.md"),
+                    "Markdown (*.md)",
+                    "md",
+                    md,
+                    "已保存报告：",
+                    "Saved report: ",
+                    "保存 Markdown 失败",
+                    "Failed to save Markdown",
+                ));
             }
             PanelAction::ExportCardPng { scope, theme } => {
                 let stem = export_filename_stem("daydial-card", scope, &self.snapshot);
@@ -1702,15 +2170,22 @@ impl PanelHostState {
             }
             PanelAction::ExportCardSvg { scope, theme } => {
                 let card = daydial_ui::widgets::build_focus_card_data(
-                    &self.snapshot, scope, self.view.privacy_mode,
+                    &self.snapshot,
+                    scope,
+                    self.view.privacy_mode,
                 );
                 let svg = render_focus_card_svg(&card, theme);
                 let stem = export_filename_stem("daydial-card", scope, &self.snapshot);
-                return Some(PendingSaveDialog::CardSvg {
-                    owner: self.hwnd,
-                    default_name: format!("{stem}.svg"),
-                    content: svg,
-                });
+                return Some(self.text_save_dialog(
+                    format!("{stem}.svg"),
+                    "SVG Image (*.svg)",
+                    "svg",
+                    svg,
+                    "已保存矢量 SVG：",
+                    "Saved vector SVG: ",
+                    "导出 SVG 失败",
+                    "Failed to export SVG",
+                ));
             }
             PanelAction::ExportDayJson(scope) => {
                 let mut r = Redactor::for_export(
@@ -1719,403 +2194,35 @@ impl PanelHostState {
                     &self.snapshot.rules,
                 );
                 let json = match scope {
-                    ReportScope::Weekly => match self.snapshot.period_week.as_ref() {
-                        Some(week) => export_period_json(week, &mut r),
-                        None => export_day_json(&self.snapshot.day, &mut r),
-                    },
-                    ReportScope::Custom => match self.snapshot.period_custom.as_ref() {
-                        Some(custom) => export_period_json(custom, &mut r),
-                        None => export_day_json(&self.snapshot.day, &mut r),
-                    },
-                    ReportScope::Daily => export_day_json(&self.snapshot.day, &mut r),
-                };
-                let stem = export_filename_stem("daydial", scope, &self.snapshot);
-                return Some(PendingSaveDialog::DayJson {
-                    owner: self.hwnd,
-                    default_name: format!("{stem}.json"),
-                    content: json,
-                });
-            }
-            PanelAction::ExportCsv(scope) => {
-                let mut r = Redactor::for_export(
-                    self.view.privacy_mode,
-                    self.snapshot.config.language,
-                    &self.snapshot.rules,
-                );
-                let engine = if self.is_demo {
-                    RuleEngine::from_config(self.snapshot.rules.clone())
-                } else {
-                    self.store.build_rule_engine(self.snapshot.rules.clone())
-                };
-                let (start_d, end_d) = match scope {
                     ReportScope::Weekly => self
                         .snapshot
                         .period_week
                         .as_ref()
-                        .and_then(|p| {
-                            Some((
-                                NaiveDate::parse_from_str(&p.start_date, "%Y-%m-%d").ok()?,
-                                NaiveDate::parse_from_str(&p.end_date, "%Y-%m-%d").ok()?,
-                            ))
-                        })
-                        .unwrap_or((self.current_date, self.current_date)),
+                        .map(|w| export_period_json(w, &mut r))
+                        .unwrap_or_else(|| export_day_json(&self.snapshot.day, &mut r)),
                     ReportScope::Custom => self
                         .snapshot
                         .period_custom
                         .as_ref()
-                        .and_then(|p| {
-                            Some((
-                                NaiveDate::parse_from_str(&p.start_date, "%Y-%m-%d").ok()?,
-                                NaiveDate::parse_from_str(&p.end_date, "%Y-%m-%d").ok()?,
-                            ))
-                        })
-                        .unwrap_or((self.current_date, self.current_date)),
-                    ReportScope::Daily => (self.current_date, self.current_date),
+                        .map(|c| export_period_json(c, &mut r))
+                        .unwrap_or_else(|| export_day_json(&self.snapshot.day, &mut r)),
+                    ReportScope::Daily => export_day_json(&self.snapshot.day, &mut r),
                 };
-                let segments = if self.is_demo {
-                    build_demo_csv_segments(&self.snapshot, scope, self.current_date, &engine)
-                } else {
-                    self.store.load_effective_range_segments(start_d, end_d)
-                };
-                let csv = export_segments_csv_with_rules(&segments, &engine, &mut r);
-                let stem = export_filename_stem("daydial-segments", scope, &self.snapshot);
-                return Some(PendingSaveDialog::Csv {
-                    owner: self.hwnd,
-                    default_name: format!("{stem}.csv"),
-                    content: csv,
-                });
+                let stem = export_filename_stem("daydial", scope, &self.snapshot);
+                return Some(self.text_save_dialog(
+                    format!("{stem}.json"),
+                    "JSON (*.json)",
+                    "json",
+                    json,
+                    "已导出 JSON：",
+                    "Exported JSON: ",
+                    "导出 JSON 失败",
+                    "Failed to export JSON",
+                ));
             }
-            PanelAction::SaveConfig(cfg) => {
-                let prev_lang = self.snapshot.config.language;
-                let prev_ui_scale_pct = self.snapshot.config.ui_scale_pct;
-                let prev_uia = self.snapshot.config.collector.enable_browser_uia;
-                let prev_afk = self.snapshot.config.collector.idle_timeout_secs;
-                let prev_titles = self.snapshot.config.collector.record_window_titles;
-                let prev_goal = self.snapshot.config.collector.daily_deep_goal_secs;
-                let prev_deep_min = self.snapshot.config.collector.deep_focus_min_secs;
-                let prev_deep_grace = self.snapshot.config.collector.deep_focus_grace_secs;
-                let prev_retention = self.snapshot.config.collector.retention_days;
-                let prev_cap_vis = self.snapshot.config.capsule.visible;
-                let prev_cap_mode = self.snapshot.config.capsule.display_mode;
-                let prev_distract = self.snapshot.config.capsule.auto_surface_distraction_mins;
-                let prev_stretch = self.snapshot.config.capsule.auto_surface_stretch_mins;
-                let prev_temp = self.snapshot.config.capsule.auto_surface_temp_states;
-                let prev_hotkeys = self.snapshot.config.hotkeys.clone();
-                let prev_privacy = self.view.privacy_mode;
-                self.snapshot.config = cfg;
-                self.view.theme_mode = self.snapshot.config.theme;
-                self.view.privacy_mode = self.snapshot.config.privacy_mode;
-                self.view.is_en = self.snapshot.config.language.is_en();
-                if self.snapshot.config.language != prev_lang {
-                    let _ = self.fonts.sync_language(&self.factories, self.view.is_en);
-                }
-                if prev_privacy != self.view.privacy_mode {
-                    self.handle_privacy_mode_changed();
-                }
-                self.sync_dwm_frame();
-                if !self.persist_config_and_sync() {
-                    return None;
-                }
-                if self.snapshot.config.ui_scale_pct != prev_ui_scale_pct {
-                    self.queue_ui_scale_resize_if_needed();
-                }
-                let is_en = self.snapshot.config.language.is_en();
-                if self.snapshot.config.ui_scale_pct != prev_ui_scale_pct {
-                    if self.snapshot.config.is_ui_scale_auto() {
-                        let os_pct = windows_text_scale_pct();
-                        self.show_toast(if os_pct > 100 {
-                            if is_en {
-                                format!("UI scale set to Auto ({os_pct}% OS text)")
-                            } else {
-                                format!("界面缩放已恢复自动（系统文本 {os_pct}%）")
-                            }
-                        } else {
-                            tr(is_en, "界面缩放已恢复自动", "UI scale set to Auto").to_string()
-                        });
-                    } else {
-                        let pct = self
-                            .snapshot
-                            .config
-                            .ui_scale_pct
-                            .clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT);
-                        self.show_toast(if is_en {
-                            format!("UI scale set to {pct}%")
-                        } else {
-                            format!("界面缩放已设为 {pct}%")
-                        });
-                    }
-                } else if self.snapshot.config.language != prev_lang {
-                    self.reload_date(self.current_date);
-                    if ui_set_toast && self.view.toast_text.is_some() {
-                        self.arm_toast_timer();
-                        self.invalidate();
-                    } else {
-                        self.show_toast(tr(
-                            is_en,
-                            "界面语言已切换为中文",
-                            "Language switched to English",
-                        ));
-                    }
-                } else if self.snapshot.config.collector.daily_deep_goal_secs != prev_goal {
-                    self.reload_date(self.current_date);
-                    let hrs = (self.snapshot.config.collector.daily_deep_goal_secs / 3600).max(1);
-                    self.show_toast(if is_en {
-                        format!("Daily deep focus goal set to {hrs}h")
-                    } else {
-                        format!("已将每日深度目标调整为 {hrs} 小时")
-                    });
-                } else if self.snapshot.config.collector.deep_focus_min_secs != prev_deep_min {
-                    let mins = (self.snapshot.config.collector.deep_focus_min_secs / 60).max(1);
-                    self.reload_date(self.current_date);
-                    self.show_toast(if is_en {
-                        format!("Deep focus threshold set to {mins}m (history recalculated)")
-                    } else {
-                        format!("深度专注门槛已设为 {mins} 分钟（历史记录已实时重算）")
-                    });
-                } else if self.snapshot.config.collector.deep_focus_grace_secs != prev_deep_grace {
-                    let g = self.snapshot.config.collector.deep_focus_grace_secs;
-                    let lbl = if g >= 60 && g % 60 == 0 {
-                        if is_en { format!("{}m", g / 60) } else { format!("{} 分钟", g / 60) }
-                    } else if is_en {
-                        format!("{g}s")
-                    } else {
-                        format!("{g} 秒")
-                    };
-                    self.reload_date(self.current_date);
-                    self.show_toast(if is_en {
-                        format!("Context-switch grace set to {lbl} (history recalculated)")
-                    } else {
-                        format!("切屏宽限期已设为 {lbl}（历史记录已实时重算）")
-                    });
-                } else if self.snapshot.config.collector.retention_days != prev_retention {
-                    let d = self.snapshot.config.collector.retention_days;
-                    if d == 0 {
-                        self.show_toast(tr(
-                            is_en,
-                            "已关闭自动清理，永久保留本地记录",
-                            "Auto-purge off · keeping all local history",
-                        ));
-                    } else {
-                        self.show_toast(if is_en {
-                            format!("Auto-retention set to last {d} days")
-                        } else {
-                            format!("已设为自动保留近 {d} 天历史记录")
-                        });
-                    }
-                } else if self.snapshot.config.hotkeys != prev_hotkeys {
-                    if self.snapshot.config.hotkeys.enabled {
-                        self.show_toast(if is_en {
-                            format!(
-                                "Global shortcuts updated (Privacy {} · Focus {})",
-                                self.snapshot.config.hotkeys.toggle_privacy,
-                                self.snapshot.config.hotkeys.quick_focus
-                            )
-                        } else {
-                            format!(
-                                "已更新全局快捷键（脱敏 {} · 专注 {}）",
-                                self.snapshot.config.hotkeys.toggle_privacy,
-                                self.snapshot.config.hotkeys.quick_focus
-                            )
-                        });
-                    } else {
-                        self.show_toast(tr(is_en, "已关闭全局快捷键", "Global shortcuts disabled"));
-                    }
-                } else if self.snapshot.config.capsule.visible != prev_cap_vis {
-                    if self.snapshot.config.capsule.visible {
-                        self.show_toast(tr(is_en, "已开启常驻桌面浮条", "Always-on desktop pill enabled"));
-                    } else {
-                        self.show_toast(tr(
-                            is_en,
-                            "已切回仅托盘静默模式（计时与提醒时仍自动露头）",
-                            "Switched to tray-only mode (still surfaces on timers & nudges)",
-                        ));
-                    }
-                } else if self.snapshot.config.capsule.display_mode != prev_cap_mode {
-                    let mode_lbl = self.snapshot.config.capsule.display_mode.label(is_en);
-                    self.show_toast(if is_en {
-                        format!("Desktop pill metric set to \"{mode_lbl}\"")
-                    } else {
-                        format!("常驻浮条已切换为「{mode_lbl}」视角")
-                    });
-                } else if self.snapshot.config.capsule.auto_surface_distraction_mins != prev_distract {
-                    let m = self.snapshot.config.capsule.auto_surface_distraction_mins;
-                    if m == 0 {
-                        self.show_toast(tr(is_en, "已关闭分心超时提醒", "Distraction nudge disabled"));
-                    } else {
-                        self.show_toast(if is_en {
-                            format!("Pill will nudge after {m}m of continuous distraction")
-                        } else {
-                            format!("分心连续超过 {m} 分钟时将自动露头提醒")
-                        });
-                    }
-                } else if self.snapshot.config.capsule.auto_surface_stretch_mins != prev_stretch {
-                    let m = self.snapshot.config.capsule.auto_surface_stretch_mins;
-                    if m == 0 {
-                        self.show_toast(tr(is_en, "已关闭久坐用屏提醒", "Stretch reminder disabled"));
-                    } else {
-                        self.show_toast(if is_en {
-                            format!("Stretch reminder set to {m}m of continuous screen time")
-                        } else {
-                            format!("连续用屏超过 {m} 分钟时将自动提醒休息")
-                        });
-                    }
-                } else if self.snapshot.config.capsule.auto_surface_temp_states != prev_temp {
-                    if self.snapshot.config.capsule.auto_surface_temp_states {
-                        self.show_toast(tr(
-                            is_en,
-                            "已开启暂停与脱敏状态自动露头",
-                            "Auto-surface on Pause & Redaction enabled",
-                        ));
-                    } else {
-                        self.show_toast(tr(
-                            is_en,
-                            "已关闭暂停与脱敏状态自动露头",
-                            "Auto-surface on Pause & Redaction disabled",
-                        ));
-                    }
-                } else if self.snapshot.config.collector.enable_browser_uia != prev_uia {
-                    if self.snapshot.config.collector.enable_browser_uia {
-                        self.show_toast(tr(
-                            is_en,
-                            "已开启浏览器地址栏域名读取（仅主机名，立即生效）",
-                            "Browser domain capture enabled (hostname only, active now)",
-                        ));
-                    } else {
-                        self.show_toast(tr(
-                            is_en,
-                            "已关闭浏览器地址栏域名读取",
-                            "Browser domain capture disabled",
-                        ));
-                    }
-                } else if self.snapshot.config.collector.record_window_titles != prev_titles {
-                    if self.snapshot.config.collector.record_window_titles {
-                        self.show_toast(tr(is_en, "已开启窗口标题记录", "Window title logging enabled"));
-                    } else {
-                        self.show_toast(tr(
-                            is_en,
-                            "已关闭原始窗口标题落盘（仍保留本地规则识别）",
-                            "Raw window title logging off (local rule matching stays active)",
-                        ));
-                    }
-                } else if self.snapshot.config.collector.idle_timeout_secs != prev_afk {
-                    let mins = (self.snapshot.config.collector.idle_timeout_secs / 60).max(1);
-                    self.show_toast(if is_en {
-                        format!("Idle timeout set to {mins}m")
-                    } else {
-                        format!("已保存离开判定阈值（{mins} 分钟）")
-                    });
-                } else if ui_set_toast {
-                    self.arm_toast_timer();
-                    self.invalidate();
-                } else {
-                    self.show_toast(tr(is_en, "配置已保存", "Settings saved"));
-                }
-            }
-            PanelAction::FocusTimerCmd(cmd) => {
-                let is_en = self.snapshot.config.language.is_en();
-                if self.is_demo {
-                    let now_ts = Local::now().timestamp();
-                    match cmd {
-                        FocusTimerIpcCmd::StartFocus(mins) => {
-                            let secs = mins.clamp(1, 180) * 60;
-                            self.snapshot.daemon_runtime = Some(DaemonRuntimeState {
-                                timer_phase: FocusTimerPhase::Focusing,
-                                timer_remaining_secs: secs,
-                                timer_total_secs: secs,
-                                timer_ends_at_unix: Some(now_ts + secs as i64),
-                                updated_at: now_ts,
-                                ..DaemonRuntimeState::default()
-                            });
-                            self.show_toast(if is_en {
-                                format!("Demo preview: started {mins}m focus timer")
-                            } else {
-                                format!("演示模式预览：已启动 {mins} 分钟专注倒计时")
-                            });
-                        }
-                        FocusTimerIpcCmd::StartBreak(mins) => {
-                            let secs = mins.clamp(1, 60) * 60;
-                            self.snapshot.daemon_runtime = Some(DaemonRuntimeState {
-                                timer_phase: FocusTimerPhase::Breaking,
-                                timer_remaining_secs: secs,
-                                timer_total_secs: secs,
-                                timer_ends_at_unix: Some(now_ts + secs as i64),
-                                updated_at: now_ts,
-                                ..DaemonRuntimeState::default()
-                            });
-                            self.show_toast(if is_en {
-                                format!("Demo preview: started {mins}m break timer")
-                            } else {
-                                format!("演示模式预览：已启动 {mins} 分钟休息倒计时")
-                            });
-                        }
-                        FocusTimerIpcCmd::TogglePause => {
-                            if let Some(ref mut rt) = self.snapshot.daemon_runtime {
-                                if rt.timer_phase == FocusTimerPhase::Focusing {
-                                    rt.timer_phase = FocusTimerPhase::Paused;
-                                    self.show_toast(tr(
-                                        is_en,
-                                        "演示模式：已暂停专注倒计时",
-                                        "Demo mode: focus timer paused",
-                                    ));
-                                } else if rt.timer_phase == FocusTimerPhase::Paused {
-                                    rt.timer_phase = FocusTimerPhase::Focusing;
-                                    self.show_toast(tr(
-                                        is_en,
-                                        "演示模式：已继续专注倒计时",
-                                        "Demo mode: focus timer resumed",
-                                    ));
-                                }
-                            }
-                        }
-                        FocusTimerIpcCmd::ExtendFocus(mins) => {
-                            if let Some(ref mut rt) = self.snapshot.daemon_runtime {
-                                let add = mins.clamp(1, 60) * 60;
-                                rt.timer_phase = FocusTimerPhase::Focusing;
-                                rt.timer_remaining_secs = rt.timer_remaining_secs.saturating_add(add);
-                                rt.timer_total_secs = rt.timer_total_secs.saturating_add(add);
-                            }
-                            self.show_toast(if is_en {
-                                format!("Demo mode: extended by {mins}m")
-                            } else {
-                                format!("演示模式：已延长 {mins} 分钟")
-                            });
-                        }
-                        FocusTimerIpcCmd::Stop => {
-                            self.snapshot.daemon_runtime = None;
-                            self.show_toast(tr(
-                                is_en,
-                                "演示模式：已结束倒计时",
-                                "Demo mode: timer stopped",
-                            ));
-                        }
-                    }
-                } else if send_daemon_focus_timer_cmd(cmd) {
-                    let msg = match cmd {
-                        FocusTimerIpcCmd::StartFocus(m) => {
-                            if is_en { format!("Started {m}m focus sprint") } else { format!("已开启 {m} 分钟专注倒计时") }
-                        }
-                        FocusTimerIpcCmd::StartBreak(m) => {
-                            if is_en { format!("Started {m}m break timer") } else { format!("已开启 {m} 分钟休息倒计时") }
-                        }
-                        FocusTimerIpcCmd::TogglePause => {
-                            tr(is_en, "已切换专注倒计时暂停/继续", "Toggled focus timer pause/resume").to_string()
-                        }
-                        FocusTimerIpcCmd::ExtendFocus(m) => {
-                            if is_en { format!("Extended focus sprint by {m}m") } else { format!("已延长当前专注 {m} 分钟") }
-                        }
-                        FocusTimerIpcCmd::Stop => {
-                            tr(is_en, "已结束当前倒计时", "Stopped active timer").to_string()
-                        }
-                    };
-                    self.show_toast(msg);
-                } else {
-                    self.show_toast(tr(
-                        is_en,
-                        "未检测到后台守护进程，请先运行 daydial.exe",
-                        "Background daemon not running · start daydial.exe first",
-                    ));
-                }
-            }
+            PanelAction::ExportCsv(scope) => return Some(self.handle_export_csv_action(scope)),
+            PanelAction::SaveConfig(cfg) => self.handle_save_config_action(cfg, ui_set_toast),
+            PanelAction::FocusTimerCmd(cmd) => self.handle_focus_timer_action(cmd),
             PanelAction::SearchQuery { query, days } => {
                 self.view.ui.search_query = query;
                 self.view.ui.search_days = days;
@@ -2336,19 +2443,7 @@ impl PanelHostState {
                     aliases,
                 ) {
                     Ok(renamed) => {
-                        if self.is_demo {
-                            self.demo_rules_edited = true;
-                        }
-                        self.snapshot.rules = next_rules;
-                        let mut save_ok = true;
-                        if !self.is_demo && !self.self_test {
-                            save_ok = self.store.save_rules(&self.snapshot.rules).is_ok();
-                            if save_ok {
-                                let _ = notify_daemon_rules_changed();
-                            }
-                        }
-                        self.reload_date(self.current_date);
-                        if save_ok {
+                        if self.commit_rules_and_reload(next_rules) {
                             if renamed {
                                 let old = orig_name.as_deref().unwrap_or("");
                                 self.show_toast(if is_en {
@@ -2379,19 +2474,7 @@ impl PanelHostState {
                 let mut next_rules = self.snapshot.rules.clone();
                 match merge_projects(&mut next_rules, &source, &target) {
                     Ok(()) => {
-                        if self.is_demo {
-                            self.demo_rules_edited = true;
-                        }
-                        self.snapshot.rules = next_rules;
-                        let mut save_ok = true;
-                        if !self.is_demo && !self.self_test {
-                            save_ok = self.store.save_rules(&self.snapshot.rules).is_ok();
-                            if save_ok {
-                                let _ = notify_daemon_rules_changed();
-                            }
-                        }
-                        self.reload_date(self.current_date);
-                        if save_ok {
+                        if self.commit_rules_and_reload(next_rules) {
                             self.show_toast(if is_en {
                                 format!("Merged \"{source}\" into \"{target}\" & recalculated")
                             } else {
@@ -2417,18 +2500,14 @@ impl PanelHostState {
                         "Demo preview: exports local data folder as a .zip archive in live mode",
                     ));
                 } else {
-                    let default_name = format!(
-                        "daydial-backup-{}.zip",
-                        Local::now().format("%Y-%m-%d")
-                    );
                     return Some(PendingSaveDialog::BackupZip {
                         owner: self.hwnd,
-                        default_name,
+                        default_name: format!("daydial-backup-{}.zip", Local::now().format("%Y-%m-%d")),
                     });
                 }
             }
             PanelAction::PreviewPurgeApp(exe) => {
-                if self.is_demo || self.self_test {
+                self.view.ui.purge_preview = Some(if self.is_demo || self.self_test {
                     let secs = self
                         .view
                         .ui
@@ -2437,30 +2516,22 @@ impl PanelHostState {
                         .find(|(e, _, _)| e.eq_ignore_ascii_case(&exe))
                         .map(|(_, _, s)| *s)
                         .unwrap_or(0);
-                    self.view.ui.purge_preview = Some(PurgePreview {
+                    PurgePreview {
                         files: usize::from(secs > 0),
                         segments: usize::from(secs > 0) * 12,
                         total_secs: secs,
-                    });
+                    }
                 } else {
-                    self.view.ui.purge_preview = Some(self.store.preview_purge_app(&exe));
-                }
+                    self.store.preview_purge_app(&exe)
+                });
                 self.invalidate();
             }
             PanelAction::ConfirmPurgeApp(exe) => {
                 let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo || self.self_test {
-                    self.show_toast(tr(
-                        is_en,
-                        "演示模式不会清理本地事件文件",
-                        "Demo mode does not purge local event files",
-                    ));
+                    self.show_toast(tr(is_en, "演示模式不会清理本地事件文件", "Demo mode does not purge local event files"));
                 } else if self.view.privacy_mode {
-                    self.show_toast(tr(
-                        is_en,
-                        "请先关闭脱敏再清理数据",
-                        "Disable Redaction before purging data",
-                    ));
+                    self.show_toast(tr(is_en, "请先关闭脱敏再清理数据", "Disable Redaction before purging data"));
                 } else {
                     match self.store.purge_app(&exe) {
                         Ok((files, segs)) => {
@@ -2481,27 +2552,19 @@ impl PanelHostState {
                 }
             }
             PanelAction::PreviewPurgeRetention(days) => {
-                if self.is_demo || self.self_test {
-                    self.view.ui.purge_preview = Some(PurgePreview::default());
+                self.view.ui.purge_preview = Some(if self.is_demo || self.self_test {
+                    PurgePreview::default()
                 } else {
-                    self.view.ui.purge_preview = Some(self.store.preview_purge_before_days(days));
-                }
+                    self.store.preview_purge_before_days(days)
+                });
                 self.invalidate();
             }
             PanelAction::ConfirmPurgeRetention(days) => {
                 let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo || self.self_test {
-                    self.show_toast(tr(
-                        is_en,
-                        "演示模式不会清理本地事件文件",
-                        "Demo mode does not purge local event files",
-                    ));
+                    self.show_toast(tr(is_en, "演示模式不会清理本地事件文件", "Demo mode does not purge local event files"));
                 } else if self.view.privacy_mode {
-                    self.show_toast(tr(
-                        is_en,
-                        "请先关闭脱敏再清理数据",
-                        "Disable Redaction before purging data",
-                    ));
+                    self.show_toast(tr(is_en, "请先关闭脱敏再清理数据", "Disable Redaction before purging data"));
                 } else {
                     match self.store.purge_before_days(days) {
                         Ok(removed) => {
@@ -2541,147 +2604,7 @@ impl PanelHostState {
             PanelAction::ShowToast(msg) => {
                 self.show_toast(msg);
             }
-            PanelAction::SaveRules(rules) => {
-                let is_en = self.snapshot.config.language.is_en();
-                let prev_cats = self.snapshot.rules.categories.clone();
-                let prev_builtin_total = self.snapshot.rules.rules.iter().filter(|r| r.builtin).count();
-                let prev_builtin_enabled = self
-                    .snapshot
-                    .rules
-                    .rules
-                    .iter()
-                    .filter(|r| r.builtin && r.enabled)
-                    .count();
-                let next_builtin_total = rules.rules.iter().filter(|r| r.builtin).count();
-                let next_builtin_enabled = rules
-                    .rules
-                    .iter()
-                    .filter(|r| r.builtin && r.enabled)
-                    .count();
-                let inferred_toast = if !ui_set_toast {
-                    let mut toast_redactor =
-                        Redactor::new(self.view.privacy_mode, self.snapshot.config.language);
-                    if prev_builtin_total > 1 && next_builtin_total == 0 {
-                        tr(
-                            is_en,
-                            "已清空全部内置规则（保留自定义规则，底部可随时恢复）",
-                            "Cleared all built-in rules (custom rules kept; restore anytime below)",
-                        )
-                        .to_string()
-                    } else if next_builtin_total > prev_builtin_total + 1 {
-                        tr(
-                            is_en,
-                            "已恢复内置默认规则并实时重算",
-                            "Restored built-in default rules & recalculated",
-                        )
-                        .to_string()
-                    } else if prev_builtin_total == next_builtin_total
-                        && prev_builtin_enabled > 1
-                        && next_builtin_enabled == 0
-                    {
-                        tr(
-                            is_en,
-                            "已全部停用内置规则并实时重算",
-                            "Disabled all built-in rules & recalculated",
-                        )
-                        .to_string()
-                    } else if prev_builtin_total == next_builtin_total
-                        && prev_builtin_enabled == 0
-                        && next_builtin_enabled > 1
-                    {
-                        tr(
-                            is_en,
-                            "已全部启用内置规则并实时重算",
-                            "Enabled all built-in rules & recalculated",
-                        )
-                        .to_string()
-                    } else if rules.categories.len() > prev_cats.len() {
-                        rules
-                            .categories
-                            .iter()
-                            .find(|c| !prev_cats.iter().any(|p| p.id == c.id))
-                            .map(|c| {
-                                let disp = toast_redactor.category_name(c);
-                                if is_en {
-                                    format!("Created category \"{disp}\" & recalculated")
-                                } else {
-                                    format!("已创建自定义分类「{disp}」并实时重算")
-                                }
-                            })
-                            .unwrap_or_else(|| {
-                                tr(is_en, "已创建自定义分类并实时重算", "Created category & recalculated")
-                                    .to_string()
-                            })
-                    } else if rules.categories.len() < prev_cats.len() {
-                        tr(is_en, "已删除自定义分类并实时重算", "Deleted custom category & recalculated")
-                            .to_string()
-                    } else if let Some(toggled) = rules.categories.iter().find(|c| {
-                        prev_cats
-                            .iter()
-                            .find(|p| p.id == c.id)
-                            .is_some_and(|p| p.hidden != c.hidden)
-                    }) {
-                        let disp = toast_redactor.category_name(toggled);
-                        if toggled.hidden {
-                            if is_en {
-                                format!("Hid category \"{disp}\" (history preserved)")
-                            } else {
-                                format!("已隐藏内置分类「{disp}」（历史记录保留）")
-                            }
-                        } else if is_en {
-                            format!("Restored category \"{disp}\"")
-                        } else {
-                            format!("已恢复显示分类「{disp}」")
-                        }
-                    } else if rules.categories != prev_cats {
-                        tr(is_en, "已更新分类配置并实时重算", "Updated categories & recalculated")
-                            .to_string()
-                    } else if rules.focus_groups != self.snapshot.rules.focus_groups {
-                        tr(is_en, "已更新专注组合并实时重算", "Updated Focus Groups & recalculated")
-                            .to_string()
-                    } else {
-                        tr(is_en, "已保存规则并实时重算", "Saved rules & recalculated").to_string()
-                    }
-                } else {
-                    String::new()
-                };
-                if self.view.mode == PanelMode::Popover
-                    && self.view.active_tab == DashboardTab::Projects
-                {
-                    self.transition_mode(PanelMode::Expanded, Some(DashboardTab::Projects));
-                }
-                if self.is_demo {
-                    self.demo_rules_edited = true;
-                }
-                self.snapshot.rules = rules;
-                let mut save_ok = true;
-                if !self.is_demo && !self.self_test {
-                    save_ok = self.store.save_rules(&self.snapshot.rules).is_ok();
-                    if save_ok {
-                        let _ = notify_daemon_rules_changed();
-                    }
-                }
-                self.reload_date(self.current_date);
-                let has_live_ui_toast = ui_set_toast
-                    && self.view.toast_text.is_some()
-                    && self
-                        .view
-                        .ui
-                        .toast_until
-                        .is_none_or(|u| u > Instant::now());
-                if !save_ok {
-                    self.show_toast(tr(
-                        is_en,
-                        "保存规则文件失败，请检查数据目录权限",
-                        "Failed to save rules.json · check folder permissions",
-                    ));
-                } else if has_live_ui_toast {
-                    self.arm_toast_timer();
-                    self.invalidate();
-                } else {
-                    self.show_toast(inferred_toast);
-                }
-            }
+            PanelAction::SaveRules(rules) => self.handle_save_rules_action(rules, ui_set_toast),
             PanelAction::OpenDataDir => {
                 let _ = self.store.ensure_dirs();
                 open_folder_in_explorer(&self.store.dir().root);
@@ -2744,20 +2667,6 @@ impl PanelHostState {
                     owner: self.hwnd,
                     editor_generation: self.view.ui.editor_generation,
                 });
-            }
-            PanelAction::OpenFolderRuleDraft {
-                app_exe,
-                category_id,
-            } => {
-                if self.view.mode == PanelMode::Popover {
-                    self.transition_mode(PanelMode::Expanded, Some(DashboardTab::Projects));
-                    self.view
-                        .open_folder_rule_draft(&app_exe, &category_id, &self.snapshot);
-                }
-                if ui_set_toast || self.view.toast_text.is_some() {
-                    self.arm_toast_timer();
-                }
-                self.invalidate();
             }
             PanelAction::OpenFocusGroupDraft {
                 app_exe,
@@ -3424,8 +3333,8 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         } else {
             opt_lang.unwrap_or(cfg.language).resolve(is_os_ui_english())
         };
+        let today = Local::now().date_naive();
         let date = opt_date.unwrap_or_else(|| {
-            let today = Local::now().date_naive();
             if opt_offline_log {
                 resolve_offline_log_target_date(opt_offline_span, demo, default_demo_date(), today)
             } else if demo {
@@ -3434,34 +3343,34 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
                 today
             }
         });
-        let snap = if demo {
+        let loaded = if demo {
             let mut s = build_demo_snapshot(date, theme, privacy);
             s.config.language = resolved_lang;
             s.config.ui_scale_pct = cfg.ui_scale_pct;
-            s
+            PanelHostState::reclassify_live_segment_in_memory(&mut s);
+            LoadedPanelSnapshot {
+                snapshot: s,
+                focus_group_today_baseline: None,
+                probed_library_dirs: None,
+            }
         } else {
-            let mut s = store_bg.load_dashboard_snapshot(date, true);
-            if date != Local::now().date_naive() || !crate::ipc::is_daemon_running() {
-                s.live = None;
-            }
-            s.config.theme = theme;
-            s.config.privacy_mode = privacy;
-            s.config.language = resolved_lang;
-            s.config.autostart = autostart_now;
-            if privacy {
-                s.app_paths.clear();
-                s.app_path_dict.clear();
-                s.detected_library_dirs.clear();
-            } else if !self_test {
-                s.detected_library_dirs = probe_local_library_folders();
-            }
-            s
+            load_panel_snapshot_for_date(
+                &store_bg,
+                date,
+                today,
+                theme,
+                privacy,
+                Some(resolved_lang),
+                autostart_now,
+                self_test,
+                None,
+            )
         };
         let dwrite_init = init_dwrite_and_fonts_bg_for_lang(resolved_lang.is_en());
-        (date, snap, dwrite_init)
+        (date, loaded, dwrite_init)
     });
 
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    let _com = ComStaGuard::init();
 
     let initial_popover = opts.popover && !self_test && !opts.offline_log;
     let cursor_pos = get_cursor_pos();
@@ -3478,20 +3387,16 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
 
     unsafe {
         let Ok(hinst) = GetModuleHandleW(None) else {
-            if com_ok {
-                CoUninitialize();
-            }
             return 1;
         };
         let big_w = GetSystemMetricsForDpi(SM_CXICON, target_dpi_u32).max(32);
         let big_h = GetSystemMetricsForDpi(SM_CYICON, target_dpi_u32).max(32);
         let sm_w = GetSystemMetricsForDpi(SM_CXSMICON, target_dpi_u32).max(16);
         let sm_h = GetSystemMetricsForDpi(SM_CYSMICON, target_dpi_u32).max(16);
-        let icon_big = load_res_icon(RES_ICON_ACTIVE, big_w, big_h);
-        let icon_sm = {
-            let s = load_res_icon(RES_ICON_ACTIVE, sm_w, sm_h);
-            if s.0.is_null() { icon_big } else { s }
-        };
+        let icon_big = OwnedIcon::from_raw(load_res_icon(RES_ICON_ACTIVE, big_w, big_h));
+        let icon_sm = OwnedIcon::from_raw(load_res_icon(RES_ICON_ACTIVE, sm_w, sm_h));
+        let icon_big_raw = icon_big.as_ref().map_or(HICON::default(), OwnedIcon::raw);
+        let icon_sm_raw = icon_sm.as_ref().map_or(icon_big_raw, OwnedIcon::raw);
         let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let hand = LoadCursorW(None, IDC_HAND).unwrap_or(arrow);
 
@@ -3500,8 +3405,8 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(panel_wndproc),
             hInstance: hinst.into(),
-            hIcon: icon_big,
-            hIconSm: icon_sm,
+            hIcon: icon_big_raw,
+            hIconSm: icon_sm_raw,
             hCursor: arrow,
             lpszClassName: CLASS_PANEL,
             ..Default::default()
@@ -3553,15 +3458,6 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             hinst,
             None,
         ) else {
-            if !icon_big.0.is_null() {
-                let _ = DestroyIcon(icon_big);
-            }
-            if !icon_sm.0.is_null() && icon_sm != icon_big {
-                let _ = DestroyIcon(icon_sm);
-            }
-            if com_ok {
-                CoUninitialize();
-            }
             return 1;
         };
 
@@ -3580,15 +3476,6 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         // finishes snapshot loading & DirectWrite font initialization on another core.
         let Ok(d2d) = create_d2d_factory() else {
             let _ = DestroyWindow(hwnd);
-            if !icon_big.0.is_null() {
-                let _ = DestroyIcon(icon_big);
-            }
-            if !icon_sm.0.is_null() && icon_sm != icon_big {
-                let _ = DestroyIcon(icon_sm);
-            }
-            if com_ok {
-                CoUninitialize();
-            }
             return 1;
         };
 
@@ -3599,29 +3486,18 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         let init_dpi = (window_dpi_scale(hwnd) * 96.0 * initial_boot_scale).max(72.0);
         let mut surface = WindowSurface::new_from_d2d(&d2d, hwnd, cw, ch, init_dpi).ok();
 
-        let (current_date, snapshot, dwrite_res) = load_thread.join().unwrap_or_else(|_| {
-            let d = default_demo_date();
-            (
-                d,
-                build_demo_snapshot(d, ThemeMode::Paper, false),
-                init_dwrite_and_fonts_bg(),
-            )
-        });
-
-        let Ok(dwrite_init) = dwrite_res else {
+        // Never fall back silently to synthetic demo data while `is_demo == false`,
+        // which would risk persisting synthetic config/rules onto the user's real store.
+        let Ok((current_date, loaded, Ok(dwrite_init))) = load_thread.join() else {
             surface.take();
             let _ = DestroyWindow(hwnd);
-            if !icon_big.0.is_null() {
-                let _ = DestroyIcon(icon_big);
-            }
-            if !icon_sm.0.is_null() && icon_sm != icon_big {
-                let _ = DestroyIcon(icon_sm);
-            }
-            if com_ok {
-                CoUninitialize();
-            }
             return 1;
         };
+        let LoadedPanelSnapshot {
+            snapshot,
+            focus_group_today_baseline,
+            probed_library_dirs,
+        } = loaded;
         let (factories, fonts) = D2DFactories::from_d2d_and_dwrite_init(d2d, dwrite_init);
         let init_ui_scale = snapshot.config.effective_panel_scale(init_text_pct);
 
@@ -3666,16 +3542,11 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             PanelView::new(opts.tab, init_theme, init_privacy)
         };
         init_view.is_en = snapshot.config.language.is_en();
+        init_view.ui.focus_group_today_baseline = focus_group_today_baseline;
         if opts.offline_log && !self_test && !init_privacy {
             init_view.set_tab(DashboardTab::Today);
             panel_today::open_offline_log_sheet(&snapshot, &mut init_view.ui, opts.offline_span);
         }
-
-        let init_probed_libs = if demo || init_privacy || self_test {
-            None
-        } else {
-            Some(snapshot.detected_library_dirs.clone())
-        };
 
         let mut state = PanelHostState {
             hwnd,
@@ -3689,7 +3560,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             last_calendar_date: Local::now().date_naive(),
             is_demo: demo,
             demo_rules_edited: false,
-            probed_library_dirs: init_probed_libs,
+            probed_library_dirs,
             applied_ui_scale: init_ui_scale,
             pending_window_pos: None,
             self_test,
@@ -3700,14 +3571,11 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             tracking_mouse: false,
             ribbon_captured: false,
             toast_until: None,
-            icon_big,
-            icon_sm,
+            _icon_big: icon_big,
+            _icon_sm: icon_sm,
             cursor_arrow: arrow,
             cursor_hand: hand,
         };
-        if !demo && !crate::ipc::is_daemon_running() {
-            state.snapshot.daemon_runtime = None;
-        }
         state.refresh_recorded_apps();
         PANEL.with(|cell| *cell.borrow_mut() = Some(state));
 
@@ -3754,9 +3622,6 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             let _ = DestroyWindow(hwnd);
             PANEL.with(|cell| *cell.borrow_mut() = None);
             RULE_EDIT.with(|cell| *cell.borrow_mut() = RuleEditControl::default());
-            if com_ok {
-                CoUninitialize();
-            }
             return 0;
         }
 
@@ -3835,9 +3700,6 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
 
         PANEL.with(|cell| *cell.borrow_mut() = None);
         RULE_EDIT.with(|cell| *cell.borrow_mut() = RuleEditControl::default());
-        if com_ok {
-            CoUninitialize();
-        }
     }
 
     0
@@ -4073,5 +3935,107 @@ mod tests {
             assert!(((px_x / pointer_scale) - 920.0).abs() < 1e-4);
             assert!(((px_y / pointer_scale) - 40.0).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn load_panel_snapshot_for_date_computes_focus_group_baseline_for_cold_start() {
+        use daydial_core::model::{FocusGroup, MatchRule, RuleSelector, SegmentState};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "daydial-panel-coldstart-baseline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = DataStore::open(DataDir::resolve(Some(tmp.clone()), false));
+
+        let mut rules = daydial_core::rules::default_rules_config();
+        rules.rules.push(MatchRule {
+            id: "r-zotero".into(),
+            priority: 1200,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["Zotero.exe".into()],
+            assign_category: Category::DesignWriting,
+            category_id: Some("design_writing".into()),
+            mark_distraction: Some(false),
+            ..MatchRule::default()
+        });
+        rules.focus_groups.push(FocusGroup {
+            id: "fg-paper".into(),
+            name: "论文组".into(),
+            enabled: true,
+            members: vec![
+                RuleSelector {
+                    match_app: vec!["Zotero.exe".into()],
+                    ..RuleSelector::default()
+                },
+                RuleSelector {
+                    match_app: vec!["CustomReader.exe".into()],
+                    ..RuleSelector::default()
+                },
+            ],
+        });
+        store.save_rules(&rules).unwrap();
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let d0 = local_day_start_unix(d);
+        store
+            .append_segments(&[
+                ActivitySegment {
+                    v: 1,
+                    s: d0 + 36_000,
+                    e: d0 + 37_200,
+                    app: "Zotero.exe".into(),
+                    name: "Zotero".into(),
+                    title: "Zotero".into(),
+                    proj: None,
+                    dom: None,
+                    src: None,
+                    cat: Some(Category::DesignWriting),
+                    cat_id: Some("design_writing".into()),
+                    note: None,
+                    manual: false,
+                    state: SegmentState::Active,
+                    path_id: None,
+                },
+                ActivitySegment {
+                    v: 1,
+                    s: d0 + 37_200,
+                    e: d0 + 37_800,
+                    app: "CustomReader.exe".into(),
+                    name: "CustomReader".into(),
+                    title: "Paper Draft".into(),
+                    proj: None,
+                    dom: None,
+                    src: None,
+                    cat: Some(Category::Uncategorized),
+                    cat_id: None,
+                    note: None,
+                    manual: false,
+                    state: SegmentState::Active,
+                    path_id: None,
+                },
+            ])
+            .unwrap();
+
+        let loaded = load_panel_snapshot_for_date(
+            &store,
+            d,
+            d,
+            ThemeMode::Paper,
+            false,
+            Some(LanguageMode::Zh),
+            false,
+            true,
+            None,
+        );
+        assert_eq!(loaded.snapshot.day.deep_focus_secs, 1800);
+        assert_eq!(
+            loaded.focus_group_today_baseline,
+            Some(("2026-12-14".into(), 0, 1)),
+            "cold-start loader must compute Focus Group baseline identically to reload_date"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

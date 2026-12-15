@@ -8,11 +8,11 @@ use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::sync::OnceLock;
 
+use daydial_core::format::{fmt_countdown_mmss, fmt_duration, tr};
 use daydial_core::model::{
     CapsuleConfig, CapsuleDisplayMode, CapsuleStatus, Category, DockAnchor, FocusTimerPhase,
     LanguageMode, LiveCapsuleState, ThemeMode,
 };
-use crate::widgets::tr;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -205,24 +205,7 @@ const UTF16_STACK: usize = 64;
 
 #[inline]
 fn with_utf16<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
-    let mut stack = [0u16; UTF16_STACK];
-    let mut len = 0usize;
-    let mut overflow = false;
-    for u in text.encode_utf16() {
-        if len < UTF16_STACK {
-            stack[len] = u;
-            len += 1;
-        } else {
-            overflow = true;
-            break;
-        }
-    }
-    if !overflow {
-        f(&stack[..len])
-    } else {
-        let heap: Vec<u16> = text.encode_utf16().collect();
-        f(&heap)
-    }
+    crate::platform::with_utf16::<UTF16_STACK, R>(text, f)
 }
 
 unsafe fn create_bgra_dib_with_bits(
@@ -1116,32 +1099,6 @@ impl Drop for CpuCapsuleSurface {
 // Capsule Geometry & State Painting Helpers
 // ============================================================================
 
-fn fmt_capsule_dur(secs: u32) -> String {
-    if secs == 0 {
-        "0m".to_string()
-    } else if secs < 60 {
-        "<1m".to_string()
-    } else {
-        let mins = (secs + 30) / 60;
-        if mins < 60 {
-            format!("{mins}m")
-        } else {
-            format!("{}h {:02}m", mins / 60, mins % 60)
-        }
-    }
-}
-
-fn fmt_countdown_mmss(secs: u32) -> String {
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
-}
-
 fn fmt_goal_compact(secs: u32) -> String {
     let mins = secs.max(60) / 60;
     if mins % 60 == 0 {
@@ -1256,14 +1213,14 @@ fn capsule_timer_str_for(
             }
             _ => fmt_countdown_mmss(state.timer_remaining_secs),
         },
-        CapsuleStatus::DistractionAlert => fmt_capsule_dur(state.distraction_streak_secs),
-        CapsuleStatus::StretchAlert => fmt_capsule_dur(state.continuous_screen_secs),
-        CapsuleStatus::Idle => fmt_capsule_dur(state.today_active_secs),
+        CapsuleStatus::DistractionAlert => fmt_duration(state.distraction_streak_secs),
+        CapsuleStatus::StretchAlert => fmt_duration(state.continuous_screen_secs),
+        CapsuleStatus::Idle => fmt_duration(state.today_active_secs),
         CapsuleStatus::Paused => {
             if state.streak_secs > 0 {
-                fmt_capsule_dur(state.streak_secs)
+                fmt_duration(state.streak_secs)
             } else {
-                fmt_capsule_dur(state.today_active_secs)
+                fmt_duration(state.today_active_secs)
             }
         }
         _ => {
@@ -1275,19 +1232,19 @@ fn capsule_timer_str_for(
                 };
                 if state.today_deep_secs > 0 {
                     if compact {
-                        fmt_capsule_dur(state.today_deep_secs)
+                        fmt_duration(state.today_deep_secs)
                     } else {
                         format!(
                             "{}/{}",
-                            fmt_capsule_dur(state.today_deep_secs),
+                            fmt_duration(state.today_deep_secs),
                             fmt_goal_compact(goal)
                         )
                     }
                 } else {
-                    fmt_capsule_dur(state.today_active_secs)
+                    fmt_duration(state.today_active_secs)
                 }
             } else {
-                fmt_capsule_dur(state.streak_secs)
+                fmt_duration(state.streak_secs)
             }
         }
     }
@@ -1781,12 +1738,12 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
             if is_en {
                 format!(
                     "Distracted: {} (right-click to snooze 20m)",
-                    fmt_capsule_dur(state.distraction_streak_secs)
+                    fmt_duration(state.distraction_streak_secs)
                 )
             } else {
                 format!(
                     "当前连续分心: {}（右键可暂缓 20m）",
-                    fmt_capsule_dur(state.distraction_streak_secs)
+                    fmt_duration(state.distraction_streak_secs)
                 )
             }
         }
@@ -1794,12 +1751,12 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
             if is_en {
                 format!(
                     "Continuous screen: {} (time to stretch)",
-                    fmt_capsule_dur(state.continuous_screen_secs)
+                    fmt_duration(state.continuous_screen_secs)
                 )
             } else {
                 format!(
                     "已连续用屏: {}（起身活动一下吧）",
-                    fmt_capsule_dur(state.continuous_screen_secs)
+                    fmt_duration(state.continuous_screen_secs)
                 )
             }
         }
@@ -1809,12 +1766,12 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
                 if is_en {
                     format!(
                         "Status: Paused (auto-resumes in {})",
-                        fmt_capsule_dur(state.streak_secs)
+                        fmt_duration(state.streak_secs)
                     )
                 } else {
                     format!(
                         "当前状态: 已暂停（剩余 {} 自动恢复）",
-                        fmt_capsule_dur(state.streak_secs)
+                        fmt_duration(state.streak_secs)
                     )
                 }
             } else {
@@ -1830,13 +1787,13 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
             if is_en {
                 format!(
                     "Media/Meeting guard: {} (since {})",
-                    fmt_capsule_dur(state.streak_secs),
+                    fmt_duration(state.streak_secs),
                     since
                 )
             } else {
                 format!(
                     "影音/会议保护: {} ({} 起)",
-                    fmt_capsule_dur(state.streak_secs),
+                    fmt_duration(state.streak_secs),
                     since
                 )
             }
@@ -1845,35 +1802,35 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
             if is_en {
                 format!(
                     "Current streak: {} (since {})",
-                    fmt_capsule_dur(state.streak_secs),
+                    fmt_duration(state.streak_secs),
                     since
                 )
             } else {
                 format!(
                     "当前连续专注: {} ({} 起)",
-                    fmt_capsule_dur(state.streak_secs),
+                    fmt_duration(state.streak_secs),
                     since
                 )
             }
         }
     };
     let longest = if state.today_longest_deep_secs > 0 {
-        fmt_capsule_dur(state.today_longest_deep_secs)
+        fmt_duration(state.today_longest_deep_secs)
     } else {
         "—".to_string()
     };
     let line3 = if is_en {
         format!(
             "Today {} · Deep {} · Best {}",
-            fmt_capsule_dur(state.today_active_secs),
-            fmt_capsule_dur(state.today_deep_secs),
+            fmt_duration(state.today_active_secs),
+            fmt_duration(state.today_deep_secs),
             longest
         )
     } else {
         format!(
             "今日活跃 {} · 深度 {} · 最长 {}",
-            fmt_capsule_dur(state.today_active_secs),
-            fmt_capsule_dur(state.today_deep_secs),
+            fmt_duration(state.today_active_secs),
+            fmt_duration(state.today_deep_secs),
             longest
         )
     };
@@ -1979,10 +1936,12 @@ impl CapsuleRenderer {
         self.tooltip_surface = None;
     }
 
+    #[cfg(test)]
     pub fn has_surface(&self) -> bool {
         self.surface.is_some()
     }
 
+    #[cfg(test)]
     pub fn has_tooltip_surface(&self) -> bool {
         self.tooltip_surface.is_some()
     }
@@ -2427,63 +2386,13 @@ impl CapsuleRenderer {
     }
 
     /// Convenience RGBA8 variant of `render_contact_sheet_bgra` (swizzles B ↔ R).
+    #[cfg(test)]
     pub fn render_contact_sheet_rgba(dpi: f32) -> (i32, i32, Vec<u8>) {
         let (w, h, mut buf) = Self::render_contact_sheet_bgra(dpi);
         for px in buf.chunks_exact_mut(4) {
             px.swap(0, 2);
         }
         (w, h, buf)
-    }
-
-    /// Shows the native Win32 popup context menu for the Focus Capsule (`docs/DESIGN.md` 3.4).
-    /// Delegates to `show_context_menu_with_pause(..., None)` for backward compatibility.
-    pub fn show_context_menu(
-        hwnd: HWND,
-        cfg: &CapsuleConfig,
-        theme_mode: ThemeMode,
-        privacy_mode: bool,
-        autostart: bool,
-        paused: bool,
-    ) -> Option<CapsuleAction> {
-        Self::show_context_menu_with_pause(
-            hwnd,
-            cfg,
-            theme_mode,
-            privacy_mode,
-            autostart,
-            paused,
-            None,
-        )
-    }
-
-    /// Shows the native Win32 popup context menu with timed pause submenu (`30m / 1h / 手动恢复`)
-    /// or top-level resume item with remaining countdown when paused.
-    pub fn show_context_menu_with_pause(
-        hwnd: HWND,
-        cfg: &CapsuleConfig,
-        theme_mode: ThemeMode,
-        privacy_mode: bool,
-        autostart: bool,
-        paused: bool,
-        pause_remaining_secs: Option<u32>,
-    ) -> Option<CapsuleAction> {
-        Self::show_context_menu_full(
-            hwnd,
-            cfg,
-            ContextMenuState {
-                theme_mode,
-                language: LanguageMode::Auto,
-                privacy_mode,
-                autostart,
-                is_packaged_msix: false,
-                paused,
-                pause_remaining_secs,
-                timer_phase: FocusTimerPhase::Idle,
-                timer_remaining_secs: 0,
-                active_nudge: false,
-                recent_away_span: None,
-            },
-        )
     }
 
     /// Shows the tray / floating-pill Win32 context menu:
@@ -2517,7 +2426,7 @@ impl CapsuleRenderer {
             );
             let offline_lbl = match ms.recent_away_span {
                 Some((s, e)) if e > s => {
-                    let dur = fmt_capsule_dur(e.saturating_sub(s).clamp(0, u32::MAX as i64) as u32);
+                    let dur = fmt_duration(e.saturating_sub(s).clamp(0, u32::MAX as i64) as u32);
                     if is_en {
                         format!("Log Recent Away ({dur})…")
                     } else {
@@ -2703,9 +2612,9 @@ impl CapsuleRenderer {
                 let resume_lbl = match ms.pause_remaining_secs.filter(|&s| s > 0) {
                     Some(rem) => {
                         if is_en {
-                            format!("Resume Tracking ({} left)", fmt_capsule_dur(rem))
+                            format!("Resume Tracking ({} left)", fmt_duration(rem))
                         } else {
-                            format!("恢复自动记录 (剩余 {})", fmt_capsule_dur(rem))
+                            format!("恢复自动记录 (剩余 {})", fmt_duration(rem))
                         }
                     }
                     None => tr(is_en, "恢复自动记录", "Resume Tracking").to_string(),

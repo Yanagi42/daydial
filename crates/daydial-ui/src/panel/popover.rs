@@ -5,13 +5,10 @@
 //! scrubbing, a spacious ranked list with thin proportional bars and hover-only recategorize
 //! pills, and a quiet action footer for starting a focus sprint or expanding the full review.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use chrono::{Local, Timelike};
 use daydial_core::model::{DashboardSnapshot, DashboardTab, DaySummary, FocusTimerPhase};
 use daydial_core::privacy::Redactor;
-use daydial_core::rules::resolve_category;
+use daydial_core::rules::{is_browser_exe_ci, resolve_category};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
@@ -24,80 +21,17 @@ use crate::panel::PanelAction;
 use crate::platform::FocusTimerIpcCmd;
 use crate::theme::Theme;
 use crate::widgets::{
-    active_daemon_timer, draw_chevron, draw_daydial_brand_mark, draw_dual_bar, draw_expand_icon,
-    draw_h_divider, draw_hatched_round_rect, draw_pill_badge, draw_play_icon, draw_scrollbar,
+    active_daemon_timer, compute_timeline_window, draw_browser_uia_tip_banner, draw_chevron,
+    draw_daydial_brand_mark, draw_dual_bar, draw_expand_icon, draw_h_divider,
+    draw_hatched_round_rect, draw_pill_badge, draw_play_icon, draw_scrollbar,
     draw_secondary_button, draw_theme_icon, draw_tooltip_card_measured, fmt_countdown_mmss,
-    fmt_date_nav,
-    fmt_duration, fmt_sod_range, tr, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry,
-    PanelUiState, TooltipLine,
+    fmt_date_nav, fmt_duration, fmt_sod_range, make_seeded_redactor, pct_u8, reference_today_str,
+    tr, CategoryPickerState, CategoryPickerTarget, HitId, HitRegistry, PanelUiState, TooltipLine,
 };
 
 pub const POPOVER_W_DIP: f32 = 416.0;
 pub const POPOVER_H_DIP: f32 = 544.0;
 const PAD_X: f32 = 20.0;
-
-thread_local! {
-    static POPOVER_APP_PILL_RECTS: RefCell<HashMap<usize, D2D_RECT_F>> = RefCell::new(HashMap::new());
-}
-
-fn compute_window(day: &DaySummary, full_24h: bool) -> (u32, u32) {
-    if full_24h {
-        return (0, 86_400);
-    }
-    let mut min_sod = u32::MAX;
-    let mut max_sod = 0u32;
-    for blk in &day.timeline {
-        if blk.category.is_idle() || blk.state.is_away() || blk.duration_secs == 0 {
-            continue;
-        }
-        min_sod = min_sod.min(blk.start_sod);
-        max_sod = max_sod.max(blk.end_sod);
-    }
-    if min_sod >= max_sod {
-        return (8 * 3600, 20 * 3600);
-    }
-    let first_h = (min_sod / 3600).min(8);
-    let start_h = (first_h / 2) * 2;
-    let last_h = ((max_sod + 3599) / 3600).min(24);
-    let mut end_h = (last_h + 1).max(20).min(24);
-    if end_h % 2 != 0 && end_h < 24 {
-        end_h += 1;
-    }
-    if end_h <= start_h + 4 {
-        end_h = (start_h + 12).min(24);
-    }
-    (start_h * 3600, end_h * 3600)
-}
-
-fn reference_today_str(snapshot: &DashboardSnapshot) -> String {
-    if snapshot.is_demo && !snapshot.rhythm.anchor_date.is_empty() {
-        snapshot.rhythm.anchor_date.clone()
-    } else {
-        Local::now().format("%Y-%m-%d").to_string()
-    }
-}
-
-fn pct_u8(part: u32, total: u32) -> u8 {
-    if total == 0 {
-        return 0;
-    }
-    ((part as u64 * 100 + total as u64 / 2) / total as u64).min(100) as u8
-}
-
-pub(crate) fn is_browser_exe_lower(exe_lower: &str) -> bool {
-    matches!(
-        exe_lower,
-        "chrome.exe"
-            | "msedge.exe"
-            | "firefox.exe"
-            | "brave.exe"
-            | "arc.exe"
-            | "vivaldi.exe"
-            | "opera.exe"
-            | "zen.exe"
-            | "chromium.exe"
-    )
-}
 
 /// True only on real (non-demo) data when UIA hostname capture is OFF and an unsplit browser
 /// represents a meaningful share of today's activity (>= 15m or >= 25% of >= 5m active time).
@@ -116,7 +50,7 @@ pub(crate) fn should_show_browser_uia_tip(
         .day
         .apps
         .iter()
-        .filter(|a| a.domain.is_none() && is_browser_exe_lower(&a.app_exe.to_ascii_lowercase()))
+        .filter(|a| a.domain.is_none() && is_browser_exe_ci(&a.app_exe))
         .map(|a| a.total_secs)
         .sum();
     unsplit_browser_secs >= 900 || unsplit_browser_secs * 4 >= snapshot.day.active_secs
@@ -178,7 +112,6 @@ pub fn render(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
-    POPOVER_APP_PILL_RECTS.with(|m| m.borrow_mut().clear());
     ui.timeline_ribbon_rect = None;
 
     clear(rt, theme.bg);
@@ -198,18 +131,7 @@ pub fn render(
     }
 
     let is_en = snapshot.config.language.is_en();
-    let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
-    if privacy_mode {
-        let day_names: Vec<&str> = snapshot.day.projects.iter().map(|p| p.name.as_str()).collect();
-        redactor.seed_projects(day_names);
-        let cfg_names: Vec<&str> = snapshot
-            .rules
-            .projects
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect();
-        redactor.seed_projects(cfg_names);
-    }
+    let mut redactor = make_seeded_redactor(snapshot, privacy_mode);
 
     // =========================================================================
     // 1. Quiet Top Bar (`y = 0..46`)
@@ -538,7 +460,7 @@ pub fn render(
         theme.muted,
     );
 
-    let (win_s, win_e) = compute_window(day, ui.timeline_24h);
+    let (win_s, win_e) = compute_timeline_window(day, ui.timeline_24h);
     let win_span = (win_e - win_s).max(3600) as f32;
     let range_lbl = if ui.timeline_24h {
         "00:00–24:00".to_string()
@@ -847,54 +769,17 @@ pub fn render(
     let show_uia_tip = !show_proj && should_show_browser_uia_tip(snapshot, ui);
     let mut list_top = 252.0;
     if show_uia_tip {
-        let tip_r = rect_f(PAD_X, 250.0, inner_w, 28.0);
-        fill_round_rect(rt, tip_r, 7.0, theme.accent_soft);
-        draw_text(
+        draw_browser_uia_tip_banner(
             rt,
+            fonts,
+            theme,
+            rect_f(PAD_X, 250.0, inner_w, 28.0),
+            7.0,
             tr(is_en, "浏览器未拆分站点 · 仅读主机名", "Site split off · Hostname only"),
-            &fonts.ui_micro,
-            rect_f(tip_r.left + 10.0, tip_r.top, inner_w - 86.0, 28.0),
-            theme.sub,
+            is_en,
+            ui,
+            hits,
         );
-        let en_w = if is_en { 46.0 } else { 40.0 };
-        let en_r = rect_f(tip_r.right - 26.0 - en_w, tip_r.top + 4.0, en_w, 20.0);
-        let en_hov = ui.is_hovered(&en_r);
-        fill_round_rect(
-            rt,
-            en_r,
-            5.0,
-            if en_hov {
-                theme.accent
-            } else {
-                theme.accent.with_alpha(0.18)
-            },
-        );
-        draw_text(
-            rt,
-            tr(is_en, "开启", "Enable"),
-            &fonts.ui_micro_center,
-            en_r,
-            if en_hov {
-                theme.surface
-            } else {
-                theme.accent
-            },
-        );
-        hits.push(en_r, HitId::EnableBrowserUiaPrompt);
-
-        let dis_r = rect_f(tip_r.right - 22.0, tip_r.top + 4.0, 18.0, 20.0);
-        draw_text(
-            rt,
-            "×",
-            &fonts.ui_small_center,
-            dis_r,
-            if ui.is_hovered(&dis_r) {
-                theme.text
-            } else {
-                theme.muted
-            },
-        );
-        hits.push(dis_r, HitId::DismissBrowserUiaPrompt);
         list_top = 284.0;
     }
 
@@ -966,7 +851,7 @@ pub fn render(
     let fh = 28.0;
 
     // Live Daemon Focus Timer Controls OR Quick Focus Sprint Launchers (`25m / 45m / 60m`)
-    if let Some((phase, rem_secs, _, _)) = active_daemon_timer(snapshot) {
+    let left_end_x = if let Some((phase, rem_secs, _, _)) = active_daemon_timer(snapshot) {
         let is_paused = phase == FocusTimerPhase::Paused;
         let is_done = phase == FocusTimerPhase::FocusDone;
         let pill_bg = if is_paused {
@@ -1067,60 +952,7 @@ pub fn render(
             if stop_hov { theme.danger } else { theme.muted },
         );
         hits.push(stop_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::Stop));
-        let left_end_x = stop_r.right;
-
-        // Right secondary links (`节律/Rhythm`, `设置/Settings`, `完整面板 ›/Dashboard ›`)
-        let mut frx = w - PAD_X;
-        let full_w = if is_en { 76.0 } else { 68.0 };
-        let full_r = rect_f(frx - full_w, fy, full_w, fh);
-        let full_hov = ui.is_hovered(&full_r);
-        if full_hov {
-            fill_round_rect(rt, full_r, 6.0, theme.hover);
-        }
-        draw_text(
-            rt,
-            tr(is_en, "完整面板 ›", "Dashboard ›"),
-            &fonts.ui_small_center,
-            full_r,
-            if full_hov { theme.accent } else { theme.text },
-        );
-        hits.push(full_r, HitId::ExpandToFull(DashboardTab::Today));
-        frx -= full_w + 3.0;
-
-        let set_w = if is_en { 50.0 } else { 38.0 };
-        if frx - set_w >= left_end_x + 4.0 {
-            let set_r = rect_f(frx - set_w, fy, set_w, fh);
-            let set_hov = ui.is_hovered(&set_r);
-            if set_hov {
-                fill_round_rect(rt, set_r, 6.0, theme.hover);
-            }
-            draw_text(
-                rt,
-                tr(is_en, "设置", "Settings"),
-                &fonts.ui_small_center,
-                set_r,
-                if set_hov { theme.text } else { theme.sub },
-            );
-            hits.push(set_r, HitId::ExpandToFull(DashboardTab::Projects));
-            frx -= set_w + 2.0;
-
-            let rhy_w = if is_en { 46.0 } else { 38.0 };
-            if frx - rhy_w >= left_end_x + 4.0 {
-                let rhy_r = rect_f(frx - rhy_w, fy, rhy_w, fh);
-                let rhy_hov = ui.is_hovered(&rhy_r);
-                if rhy_hov {
-                    fill_round_rect(rt, rhy_r, 6.0, theme.hover);
-                }
-                draw_text(
-                    rt,
-                    tr(is_en, "节律", "Rhythm"),
-                    &fonts.ui_small_center,
-                    rhy_r,
-                    if rhy_hov { theme.text } else { theme.sub },
-                );
-                hits.push(rhy_r, HitId::ExpandToFull(DashboardTab::Rhythm));
-            }
-        }
+        stop_r.right
     } else {
         let f25_w = if is_en { 92.0 } else { 88.0 };
         let f25_r = rect_f(PAD_X, fy, f25_w, fh);
@@ -1172,59 +1004,59 @@ pub fn render(
             if f60_hov { theme.text } else { theme.sub },
         );
         hits.push(f60_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(60)));
-        let left_end_x = f60_r.right;
+        f60_r.right
+    };
 
-        // Right secondary links (`节律/Rhythm`, `设置/Settings`, `完整面板 ›/Dashboard ›`)
-        let mut frx = w - PAD_X;
-        let full_w = if is_en { 76.0 } else { 68.0 };
-        let full_r = rect_f(frx - full_w, fy, full_w, fh);
-        let full_hov = ui.is_hovered(&full_r);
-        if full_hov {
-            fill_round_rect(rt, full_r, 6.0, theme.hover);
+    // Right secondary links (`节律/Rhythm`, `设置/Settings`, `完整面板 ›/Dashboard ›`)
+    let mut frx = w - PAD_X;
+    let full_w = if is_en { 76.0 } else { 68.0 };
+    let full_r = rect_f(frx - full_w, fy, full_w, fh);
+    let full_hov = ui.is_hovered(&full_r);
+    if full_hov {
+        fill_round_rect(rt, full_r, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        tr(is_en, "完整面板 ›", "Dashboard ›"),
+        &fonts.ui_small_center,
+        full_r,
+        if full_hov { theme.accent } else { theme.text },
+    );
+    hits.push(full_r, HitId::ExpandToFull(DashboardTab::Today));
+    frx -= full_w + 3.0;
+
+    let set_w = if is_en { 50.0 } else { 38.0 };
+    if frx - set_w >= left_end_x + 4.0 {
+        let set_r = rect_f(frx - set_w, fy, set_w, fh);
+        let set_hov = ui.is_hovered(&set_r);
+        if set_hov {
+            fill_round_rect(rt, set_r, 6.0, theme.hover);
         }
         draw_text(
             rt,
-            tr(is_en, "完整面板 ›", "Dashboard ›"),
+            tr(is_en, "设置", "Settings"),
             &fonts.ui_small_center,
-            full_r,
-            if full_hov { theme.accent } else { theme.text },
+            set_r,
+            if set_hov { theme.text } else { theme.sub },
         );
-        hits.push(full_r, HitId::ExpandToFull(DashboardTab::Today));
-        frx -= full_w + 3.0;
+        hits.push(set_r, HitId::ExpandToFull(DashboardTab::Projects));
+        frx -= set_w + 2.0;
 
-        let set_w = if is_en { 50.0 } else { 38.0 };
-        if frx - set_w >= left_end_x + 4.0 {
-            let set_r = rect_f(frx - set_w, fy, set_w, fh);
-            let set_hov = ui.is_hovered(&set_r);
-            if set_hov {
-                fill_round_rect(rt, set_r, 6.0, theme.hover);
+        let rhy_w = if is_en { 46.0 } else { 38.0 };
+        if frx - rhy_w >= left_end_x + 4.0 {
+            let rhy_r = rect_f(frx - rhy_w, fy, rhy_w, fh);
+            let rhy_hov = ui.is_hovered(&rhy_r);
+            if rhy_hov {
+                fill_round_rect(rt, rhy_r, 6.0, theme.hover);
             }
             draw_text(
                 rt,
-                tr(is_en, "设置", "Settings"),
+                tr(is_en, "节律", "Rhythm"),
                 &fonts.ui_small_center,
-                set_r,
-                if set_hov { theme.text } else { theme.sub },
+                rhy_r,
+                if rhy_hov { theme.text } else { theme.sub },
             );
-            hits.push(set_r, HitId::ExpandToFull(DashboardTab::Projects));
-            frx -= set_w + 2.0;
-
-            let rhy_w = if is_en { 46.0 } else { 38.0 };
-            if frx - rhy_w >= left_end_x + 4.0 {
-                let rhy_r = rect_f(frx - rhy_w, fy, rhy_w, fh);
-                let rhy_hov = ui.is_hovered(&rhy_r);
-                if rhy_hov {
-                    fill_round_rect(rt, rhy_r, 6.0, theme.hover);
-                }
-                draw_text(
-                    rt,
-                    tr(is_en, "节律", "Rhythm"),
-                    &fonts.ui_small_center,
-                    rhy_r,
-                    if rhy_hov { theme.text } else { theme.sub },
-                );
-                hits.push(rhy_r, HitId::ExpandToFull(DashboardTab::Rhythm));
-            }
+            hits.push(rhy_r, HitId::ExpandToFull(DashboardTab::Rhythm));
         }
     }
 
@@ -1369,7 +1201,7 @@ fn render_popover_apps(
         let cat_soft = theme.palette_soft(&cat_def.color_key);
         let cat_fg = theme.palette_text(&cat_def.color_key);
 
-        let disp_app = redactor.app_display_name(&app.display_name, None);
+        let disp_app = redactor.app_display_name(&app.display_name, app.domain.as_deref());
         let exe_key = app.app_exe.to_ascii_lowercase();
         let full_path = if privacy_mode {
             None
@@ -1425,9 +1257,6 @@ fn render_popover_apps(
                     None
                 },
             );
-            POPOVER_APP_PILL_RECTS.with(|m| {
-                m.borrow_mut().insert(*orig_idx, pill_r);
-            });
             pill_hit_r = Some(pill_r);
             pill_r.left - 6.0
         } else {
@@ -1696,6 +1525,15 @@ pub fn handle_click(
     snapshot: &DashboardSnapshot,
     ui: &mut PanelUiState,
 ) -> PanelAction {
+    handle_click_with_anchor(hit, None, snapshot, ui)
+}
+
+pub(crate) fn handle_click_with_anchor(
+    hit: &HitId,
+    anchor_rect: Option<D2D_RECT_F>,
+    snapshot: &DashboardSnapshot,
+    ui: &mut PanelUiState,
+) -> PanelAction {
     match hit {
         HitId::PopoverListMode(show_proj) => {
             if ui.popover_show_projects != *show_proj {
@@ -1747,9 +1585,7 @@ pub fn handle_click(
         }
         HitId::PopoverAppQuickCat(idx) => {
             if let Some(app) = snapshot.day.apps.get(*idx) {
-                let anchor = POPOVER_APP_PILL_RECTS
-                    .with(|m| m.borrow().get(idx).copied())
-                    .unwrap_or_else(|| rect_f(220.0, 280.0, 56.0, 18.0));
+                let anchor = anchor_rect.unwrap_or_else(|| rect_f(220.0, 280.0, 56.0, 18.0));
                 let cur_def =
                     resolve_category(&snapshot.rules, app.category, app.category_id.as_deref());
                 ui.cat_picker = Some(CategoryPickerState {
@@ -1773,7 +1609,8 @@ pub fn handle_click(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::d2d::{render_offscreen_png, D2DFactories, Fonts};
+    use crate::d2d::{D2DFactories, Fonts};
+    use crate::panel::test_support::render_panel_shot;
     use crate::panel::{PanelMode, PanelView};
     use daydial_core::demo::{build_demo_snapshot, default_demo_date};
     use daydial_core::model::ThemeMode;
@@ -1803,17 +1640,18 @@ mod tests {
         let mut empty = DashboardSnapshot::default();
         empty.date = date.format("%Y-%m-%d").to_string();
 
-        let dir = std::env::temp_dir().join(format!("daydial_pop_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-
         let mut pv = PanelView::new_popover(ThemeMode::Paper, false);
         assert_eq!(pv.mode, PanelMode::Popover);
-        let p_light = dir.join("pop_light.png");
-        render_offscreen_png(&factories, 416, 544, 96.0, &p_light, |rt| {
-            pv.render_to_target(&factories, rt, &fonts, POPOVER_W_DIP, POPOVER_H_DIP, &snap);
-        })
-        .expect("popover light render");
-        assert!(std::fs::metadata(&p_light).unwrap().len() > 3000);
+        render_panel_shot(
+            &factories,
+            &fonts,
+            &mut pv,
+            &snap,
+            POPOVER_W_DIP,
+            POPOVER_H_DIP,
+            96.0,
+            "pop_light.png",
+        );
         if seeded_browser {
             assert_eq!(
                 pv.icon_cache.len(),
@@ -1821,11 +1659,16 @@ mod tests {
                 "popover browser-domain row should render native browser icon when not in privacy mode"
             );
             let mut pv_priv = PanelView::new_popover(ThemeMode::Paper, true);
-            let p_priv = dir.join("pop_priv.png");
-            render_offscreen_png(&factories, 416, 544, 96.0, &p_priv, |rt| {
-                pv_priv.render_to_target(&factories, rt, &fonts, POPOVER_W_DIP, POPOVER_H_DIP, &snap);
-            })
-            .expect("popover privacy render");
+            render_panel_shot(
+                &factories,
+                &fonts,
+                &mut pv_priv,
+                &snap,
+                POPOVER_W_DIP,
+                POPOVER_H_DIP,
+                96.0,
+                "pop_priv.png",
+            );
             assert!(
                 pv_priv.icon_cache.is_empty(),
                 "popover privacy mode must suppress native exe icon extraction"
@@ -1842,33 +1685,65 @@ mod tests {
             handle_click(&HitId::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(25)), &snap, &mut pv.ui),
             PanelAction::FocusTimerCmd(FocusTimerIpcCmd::StartFocus(25))
         );
-        let p_dark = dir.join("pop_dark.png");
         let mut pv_dark = PanelView::new_popover(ThemeMode::Obsidian, true);
         pv_dark.ui.popover_show_projects = true;
-        render_offscreen_png(&factories, 416, 544, 96.0, &p_dark, |rt| {
-            pv_dark.render_to_target(
-                &factories,
-                rt,
-                &fonts,
-                POPOVER_W_DIP,
-                POPOVER_H_DIP,
-                &snap_dark,
-            );
-        })
-        .expect("popover dark render");
+        render_panel_shot(
+            &factories,
+            &fonts,
+            &mut pv_dark,
+            &snap_dark,
+            POPOVER_W_DIP,
+            POPOVER_H_DIP,
+            96.0,
+            "pop_dark.png",
+        );
 
-        let p_empty = dir.join("pop_empty.png");
         let mut pv_empty = PanelView::new_popover(ThemeMode::Paper, false);
-        render_offscreen_png(&factories, 416, 544, 96.0, &p_empty, |rt| {
-            pv_empty.render_to_target(&factories, rt, &fonts, POPOVER_W_DIP, POPOVER_H_DIP, &empty);
-        })
-        .expect("popover empty render");
+        render_panel_shot(
+            &factories,
+            &fonts,
+            &mut pv_empty,
+            &empty,
+            POPOVER_W_DIP,
+            POPOVER_H_DIP,
+            96.0,
+            "pop_empty.png",
+        );
 
-        let _ = std::fs::remove_dir_all(&dir);
         if com_ok {
             unsafe {
                 CoUninitialize();
             }
         }
+    }
+
+    #[test]
+    fn browser_uia_tip_recognizes_all_core_browsers_via_is_browser_exe_ci() {
+        let mut snap = DashboardSnapshot::default();
+        snap.is_demo = false;
+        snap.config.collector.enable_browser_uia = false;
+        snap.day.active_secs = 2400;
+        snap.day.apps.push(daydial_core::model::AppBreakdown {
+            app_exe: "Waterfox.exe".into(),
+            display_name: "Waterfox".into(),
+            domain: None,
+            category: daydial_core::model::Category::ResearchWeb,
+            category_id: None,
+            total_secs: 1200,
+            avg_span_secs: 600,
+            switches: 2,
+            is_distraction: false,
+            is_passive_media: false,
+            project_usage: std::collections::BTreeMap::new(),
+            top_hint: String::new(),
+            project: None,
+        });
+        let ui = PanelUiState::default();
+        assert!(
+            should_show_browser_uia_tip(&snap, &ui),
+            "should_show_browser_uia_tip must recognize Waterfox via daydial_core::rules::is_browser_exe_ci"
+        );
+        snap.day.apps[0].app_exe = "floorp.exe".into();
+        assert!(should_show_browser_uia_tip(&snap, &ui));
     }
 }

@@ -29,8 +29,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -66,12 +66,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItem, SHQueryUserNotificationState, ShellExecuteW,
-    Shell_NotifyIconGetRect, Shell_NotifyIconW, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM,
-    FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
-    NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    NOTIFYICONIDENTIFIER, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-    SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, IShellItem, ShellExecuteW, Shell_NotifyIconW,
+    FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, RegisterWindowMessageW, HICON, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -243,8 +241,28 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn wide_pcwstr(buf: &[u16]) -> PCWSTR {
-    PCWSTR(buf.as_ptr())
+/// Encodes `text` as UTF-16 onto a stack buffer of `STACK_CAP` code units, falling back to
+/// heap allocation only when the encoded length exceeds `STACK_CAP`.
+#[inline]
+pub fn with_utf16<const STACK_CAP: usize, R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut stack = [0u16; STACK_CAP];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for unit in text.encode_utf16() {
+        if len < STACK_CAP {
+            stack[len] = unit;
+            len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        f(&stack[..len])
+    } else {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        f(&wide)
+    }
 }
 
 pub fn enable_dpi_awareness() {
@@ -515,13 +533,17 @@ impl SingleInstanceGuard {
     }
 
     pub fn acquire_daemon() -> Option<Self> {
-        Self::acquire_named(w!("Local\\DayDialDaemonV1"))
+        Self::acquire_named(MUTEX_DAEMON)
     }
 
     pub fn acquire_panel() -> Option<Self> {
-        Self::acquire_named(w!("Local\\DayDialPanelV1"))
+        Self::acquire_named(MUTEX_PANEL)
     }
 }
+
+/// Named Win32 mutexes used by single-instance guards and cross-process IPC presence checks.
+pub const MUTEX_DAEMON: PCWSTR = w!("Local\\DayDialDaemonV1");
+pub const MUTEX_PANEL: PCWSTR = w!("Local\\DayDialPanelV1");
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
@@ -533,40 +555,30 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-pub fn read_self_private_mb() -> f32 {
+fn read_self_memory_counters() -> Option<PROCESS_MEMORY_COUNTERS_EX> {
     unsafe {
         let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
         pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        if K32GetProcessMemoryInfo(
+        K32GetProcessMemoryInfo(
             GetCurrentProcess(),
             (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
             pmc.cb,
         )
         .as_bool()
-        {
-            pmc.PrivateUsage as f32 / (1024.0 * 1024.0)
-        } else {
-            0.0
-        }
+        .then_some(pmc)
     }
 }
 
+pub fn read_self_private_mb() -> f32 {
+    read_self_memory_counters()
+        .map(|pmc| pmc.PrivateUsage as f32 / (1024.0 * 1024.0))
+        .unwrap_or(0.0)
+}
+
 pub fn read_self_working_set_mb() -> f32 {
-    unsafe {
-        let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
-        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        if K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
-            pmc.cb,
-        )
-        .as_bool()
-        {
-            pmc.WorkingSetSize as f32 / (1024.0 * 1024.0)
-        } else {
-            0.0
-        }
-    }
+    read_self_memory_counters()
+        .map(|pmc| pmc.WorkingSetSize as f32 / (1024.0 * 1024.0))
+        .unwrap_or(0.0)
 }
 
 pub fn compact_heap_and_trim_working_set() {
@@ -627,7 +639,7 @@ fn resolve_dwm_set_window_attribute() -> Option<DwmSetWindowAttributeFn> {
     addr.map(|p| unsafe { transmute::<usize, DwmSetWindowAttributeFn>(p) })
 }
 
-pub fn apply_win11_frame(hwnd: HWND, dark: bool, caption_colorref: u32) {
+fn apply_win11_frame_attrs(hwnd: HWND, dark: bool, extra_attr_id: u32, extra_colorref: u32) {
     if hwnd.0.is_null() {
         return;
     }
@@ -653,8 +665,8 @@ pub fn apply_win11_frame(hwnd: HWND, dark: bool, caption_colorref: u32) {
         );
         let _ = set_attr(
             hwnd,
-            DWMWA_CAPTION_COLOR.0 as u32,
-            (&caption_colorref as *const u32).cast(),
+            extra_attr_id,
+            (&extra_colorref as *const u32).cast(),
             size_of::<u32>() as u32,
         );
         let no_anim: i32 = 1;
@@ -667,49 +679,17 @@ pub fn apply_win11_frame(hwnd: HWND, dark: bool, caption_colorref: u32) {
     }
 }
 
+pub fn apply_win11_frame(hwnd: HWND, dark: bool, caption_colorref: u32) {
+    apply_win11_frame_attrs(hwnd, dark, DWMWA_CAPTION_COLOR.0 as u32, caption_colorref);
+}
+
 /// Applies Win11 rounded corners, immersive dark mode, and crisp subtle hairline border to a
 /// borderless `WS_POPUP` tray popover window (preserving native Win11 DWM drop shadow).
 pub fn apply_win11_popover_frame(hwnd: HWND, dark: bool) {
     const DWMWA_BORDER_COLOR: u32 = 34;
-    if hwnd.0.is_null() {
-        return;
-    }
-    let Some(set_attr) = resolve_dwm_set_window_attribute() else {
-        return;
-    };
-    // SAFETY: `hwnd` is non-null; each attribute pointer points to a valid stack `i32`/`u32`
-    // whose exact byte length is passed as `cbAttribute`.
-    unsafe {
-        let dark_val: i32 = if dark { 1 } else { 0 };
-        let _ = set_attr(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE.0 as u32,
-            (&dark_val as *const i32).cast(),
-            size_of::<i32>() as u32,
-        );
-        let round: i32 = DWMWCP_ROUND.0;
-        let _ = set_attr(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE.0 as u32,
-            (&round as *const i32).cast(),
-            size_of::<i32>() as u32,
-        );
-        // Subtle theme-matched border COLORREF (0x00BBGGRR): #D7D4CC (Paper) / #2A2C34 (Obsidian)
-        let border_col: u32 = if dark { 0x0034_2C2A } else { 0x00CC_D4D7 };
-        let _ = set_attr(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&border_col as *const u32).cast(),
-            size_of::<u32>() as u32,
-        );
-        let no_anim: i32 = 1;
-        let _ = set_attr(
-            hwnd,
-            DWMWA_TRANSITIONS_FORCEDISABLED.0 as u32,
-            (&no_anim as *const i32).cast(),
-            size_of::<i32>() as u32,
-        );
-    }
+    // Subtle theme-matched border COLORREF (0x00BBGGRR): #D7D4CC (Paper) / #2A2C34 (Obsidian)
+    let border_col: u32 = if dark { 0x0034_2C2A } else { 0x00CC_D4D7 };
+    apply_win11_frame_attrs(hwnd, dark, DWMWA_BORDER_COLOR, border_col);
 }
 
 /// Converts desired client pixel dimensions `(client_w_px, client_h_px)` into exact outer window
@@ -917,21 +897,6 @@ pub fn monitor_work_center(work: RECT) -> (i32, i32) {
     ((work.left + work.right) / 2, (work.top + work.bottom) / 2)
 }
 
-/// Fast allocation-free work-area query for a screen point via `MonitorFromPoint` + `GetMonitorInfoW`.
-pub fn work_area_for_point(x: i32, y: i32) -> RECT {
-    // SAFETY: `MonitorFromPoint` always returns a valid `HMONITOR` with `MONITOR_DEFAULTTONEAREST`
-    // when at least one display exists; `info.cbSize` is initialized before `GetMonitorInfoW`.
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            return info.rcWork;
-        }
-    }
-    default_monitor_desc().work
-}
-
 fn default_monitor_desc() -> MonitorDesc {
     MonitorDesc {
         monitor: RECT {
@@ -947,13 +912,6 @@ fn default_monitor_desc() -> MonitorDesc {
             bottom: 1040,
         },
     }
-}
-
-pub fn monitor_index_for_point(x: i32, y: i32) -> Option<usize> {
-    let mons = get_monitors();
-    mons.iter().position(|m| {
-        x >= m.monitor.left && x < m.monitor.right && y >= m.monitor.top && y < m.monitor.bottom
-    })
 }
 
 /// Pure multi-monitor resolver supporting negative and vertically staggered screen coordinates.
@@ -984,32 +942,6 @@ pub fn monitor_index_and_desc_for_point(x: i32, y: i32) -> (usize, MonitorDesc) 
     monitor_index_and_desc_for_point_in_list(&mons, x, y)
 }
 
-pub fn monitor_index_for_hwnd(hwnd: HWND) -> usize {
-    let mons = get_monitors();
-    if hwnd.0.is_null() {
-        return 0;
-    }
-    unsafe {
-        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            let rc = info.rcMonitor;
-            if let Some(idx) = mons.iter().position(|m| {
-                m.monitor.left == rc.left
-                    && m.monitor.top == rc.top
-                    && m.monitor.right == rc.right
-                    && m.monitor.bottom == rc.bottom
-            }) {
-                return idx;
-            }
-            let (cx, cy) = monitor_work_center(info.rcWork);
-            return monitor_index_and_desc_for_point_in_list(&mons, cx, cy).0;
-        }
-    }
-    0
-}
-
 pub fn clamp_pos_to_monitor_work(
     work: RECT,
     x: i32,
@@ -1027,19 +959,6 @@ pub fn clamp_pos_to_monitor_work(
     let vx = (x + shadow_px).clamp(min_vx, max_vx);
     let vy = (y + shadow_px).clamp(min_vy, max_vy);
     (vx - shadow_px, vy - shadow_px)
-}
-
-pub fn clamp_pos_to_work_area(
-    x: i32,
-    y: i32,
-    px_w: i32,
-    px_h: i32,
-    shadow_px: i32,
-) -> (i32, i32) {
-    let cx = x + px_w / 2;
-    let cy = y + px_h / 2;
-    let (_, desc) = monitor_index_and_desc_for_point(cx, cy);
-    clamp_pos_to_monitor_work(desc.work, x, y, px_w, px_h, shadow_px)
 }
 
 /// Computes layered window `(win_x, win_y)` for a named `DockAnchor` on a given monitor work area.
@@ -1131,34 +1050,6 @@ pub fn reclamp_capsule_in_monitors_with_shadow(
     (pos, idx)
 }
 
-/// Pure multi-monitor re-clamp helper returning BOTH the rescued `(x, y)` AND target monitor index.
-/// - When `dock` is `Some(anchor)`, re-docks cleanly inside that monitor's work area.
-/// - When `dock` is `None` (custom position), clamps `(x, y)` strictly inside that work area.
-pub fn reclamp_capsule_in_monitors_with_index(
-    monitors: &[MonitorDesc],
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    dock: Option<DockAnchor>,
-    scale: f32,
-) -> ((i32, i32), usize) {
-    reclamp_capsule_in_monitors_with_shadow(monitors, x, y, w, h, dock, scale, 0)
-}
-
-/// Pure multi-monitor re-clamp helper (testable without changing live OS displays).
-pub fn reclamp_capsule_in_monitors(
-    monitors: &[MonitorDesc],
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    dock: Option<DockAnchor>,
-    scale: f32,
-) -> (i32, i32) {
-    reclamp_capsule_in_monitors_with_index(monitors, x, y, w, h, dock, scale).0
-}
-
 /// Re-clamps or re-docks the floating Focus Capsule safely inside the nearest active monitor's
 /// work area after `WM_DISPLAYCHANGE`, honoring layered `shadow_dip` padding.
 pub fn reclamp_capsule_to_monitor_with_shadow(
@@ -1185,30 +1076,6 @@ pub fn reclamp_capsule_to_monitor_with_shadow(
     let (pos, idx) =
         reclamp_capsule_in_monitors_with_shadow(&mons, x, y, w, h, dock, scale, shadow_px);
     (pos, idx, dpi)
-}
-
-/// Re-clamps or re-docks the floating Focus Capsule safely inside the nearest active monitor's
-/// work area after `WM_DISPLAYCHANGE`, returning `(rescued_pos, monitor_index, monitor_dpi)`.
-pub fn reclamp_capsule_to_monitor_with_index(
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    dock: Option<DockAnchor>,
-) -> ((i32, i32), usize, f32) {
-    reclamp_capsule_to_monitor_with_shadow(x, y, w, h, dock, 0.0, 1.0)
-}
-
-/// Re-clamps or re-docks the floating Focus Capsule safely inside the nearest active monitor's
-/// work area after `WM_DISPLAYCHANGE` (external monitor dock/undock or resolution scaling).
-pub fn reclamp_capsule_to_monitor(
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    dock: Option<DockAnchor>,
-) -> (i32, i32) {
-    reclamp_capsule_to_monitor_with_index(x, y, w, h, dock).0
 }
 
 pub fn is_pill_top_docked(
@@ -1288,25 +1155,8 @@ pub fn snap_dragged_pill_pos(
     (None, Some(settled_pos))
 }
 
-pub fn is_cursor_in_top_auto_hide_zone(
-    cursor: (i32, i32),
-    work_top: i32,
-    pill_pos: (i32, i32),
-    px_w: i32,
-    px_h: i32,
-    shadow_px: i32,
-    scale: f32,
-) -> bool {
-    let (cx, cy) = cursor;
-    let pad = (8.0 * scale).round() as i32;
-    let vl = pill_pos.0 + shadow_px;
-    let vr = pill_pos.0 + px_w - shadow_px;
-    let vb = pill_pos.1 + px_h - shadow_px;
-    cx >= vl - pad && cx <= vr + pad && cy >= work_top - 2 && cy <= vb + pad
-}
-
 // ============================================================================
-// Clipboard, File Dialog, Explorer, Fullscreen & Autostart
+// Clipboard, File Dialog, Explorer & Autostart
 // ============================================================================
 
 pub fn copy_text_to_clipboard_hwnd(hwnd: HWND, text: &str) -> bool {
@@ -1568,18 +1418,6 @@ pub fn prompt_pick_folder(owner: HWND) -> Option<PathBuf> {
         let slice = std::slice::from_raw_parts(ptr, len);
         let os = OsString::from_wide(slice);
         Some(PathBuf::from(os))
-    }
-}
-
-pub fn is_other_app_fullscreen() -> bool {
-    unsafe {
-        match SHQueryUserNotificationState() {
-            Ok(state) => matches!(
-                state,
-                QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
-            ),
-            Err(_) => false,
-        }
     }
 }
 
@@ -1938,21 +1776,6 @@ impl TrayIcon {
         }
     }
 
-    pub fn get_rect(&self) -> Option<RECT> {
-        if !self.active || self.hwnd.0.is_null() {
-            return None;
-        }
-        unsafe {
-            let mut id: NOTIFYICONIDENTIFIER = zeroed();
-            id.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
-            id.hWnd = self.hwnd;
-            id.uID = 1;
-            Shell_NotifyIconGetRect(&id)
-                .ok()
-                .filter(|r| r.right > r.left && r.bottom > r.top)
-        }
-    }
-
     pub fn remove(&mut self) {
         if !self.active || self.hwnd.0.is_null() {
             return;
@@ -2238,15 +2061,17 @@ mod tests {
         let right = mk_mon(1920, 0, 3840, 1080);
 
         // 1. Both monitors attached -> custom capsule on right monitor stays put
-        let kept = reclamp_capsule_in_monitors(&[primary, right], 2500, 300, 200, 52, None, 1.0);
+        let (kept, _) =
+            reclamp_capsule_in_monitors_with_shadow(&[primary, right], 2500, 300, 200, 52, None, 1.0, 0);
         assert_eq!(kept, (2500, 300));
 
         // 2. Right monitor undocked -> custom capsule clamps safely inside primary work area
-        let clamped_custom = reclamp_capsule_in_monitors(&[primary], 2500, 300, 200, 52, None, 1.0);
+        let (clamped_custom, _) =
+            reclamp_capsule_in_monitors_with_shadow(&[primary], 2500, 300, 200, 52, None, 1.0, 0);
         assert_eq!(clamped_custom, (1720, 300));
 
         // 3. Right monitor undocked with TopCenter dock -> cleanly re-centers on primary
-        let redocked = reclamp_capsule_in_monitors(
+        let (redocked, _) = reclamp_capsule_in_monitors_with_shadow(
             &[primary],
             2760,
             4,
@@ -2254,19 +2079,23 @@ mod tests {
             52,
             Some(DockAnchor::TopCenter),
             1.0,
+            0,
         );
         assert_eq!(redocked, ((1920 - 200) / 2, 4));
 
         // 4. Negative-coordinate left monitor undocked -> jumps cleanly into primary
-        let from_left = reclamp_capsule_in_monitors(&[primary], -900, 180, 200, 52, None, 1.0);
+        let (from_left, _) =
+            reclamp_capsule_in_monitors_with_shadow(&[primary], -900, 180, 200, 52, None, 1.0, 0);
         assert_eq!(from_left, (0, 180));
 
         // 5. 4K -> 1080p downscale -> bottom-right capsule stays inside new work area
-        let downscaled = reclamp_capsule_in_monitors(&[primary], 3600, 2000, 200, 52, None, 1.0);
+        let (downscaled, _) =
+            reclamp_capsule_in_monitors_with_shadow(&[primary], 3600, 2000, 200, 52, None, 1.0, 0);
         assert_eq!(downscaled, (1720, 1040 - 52));
 
         // 6. Live OS wrapper returns a sane coordinate within some active work area
-        let (rx, ry) = reclamp_capsule_to_monitor(99_999, 99_999, 200, 52, None);
+        let ((rx, ry), _, _) =
+            reclamp_capsule_to_monitor_with_shadow(99_999, 99_999, 200, 52, None, 0.0, 1.0);
         assert!(rx < 99_999 && ry < 99_999);
     }
 
@@ -2323,7 +2152,7 @@ mod tests {
         assert_eq!(idx_dead, 2);
 
         // 3. Undocking secondary monitor updates rescued monitor_index back to 0 cleanly
-        let ((rx, ry), rescued_idx) = reclamp_capsule_in_monitors_with_index(
+        let ((rx, ry), rescued_idx) = reclamp_capsule_in_monitors_with_shadow(
             &[primary],
             -960,
             4,
@@ -2331,6 +2160,7 @@ mod tests {
             52,
             Some(DockAnchor::TopCenter),
             1.0,
+            0,
         );
         assert_eq!(rescued_idx, 0);
         assert_eq!((rx, ry), ((1920 - 220) / 2, 4));

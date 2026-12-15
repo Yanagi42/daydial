@@ -8,14 +8,15 @@ use std::path::PathBuf;
 use chrono::{Duration, Local, NaiveDate, TimeZone, Timelike};
 use daydial_core::analytics::{
     build_focus_card_data_with_rules_in_lang, build_period_card_in_lang, deep_ratio_pct,
-    effective_segments, effective_segments_with_overrides,
+    effective_segments_with_overrides,
 };
 use daydial_core::backup::create_backup_zip;
 use daydial_core::card_svg::render_focus_card_svg;
 use daydial_core::demo::{
-    build_demo_range_summary, build_demo_rules_config, build_demo_snapshot,
-    build_demo_today_segments, default_demo_date, search_demo_history,
+    build_demo_csv_segments, build_demo_range_summary, build_demo_rules_config,
+    build_demo_snapshot, build_demo_today_segments, default_demo_date, search_demo_history,
 };
+pub use daydial_core::format::{fmt_duration, fmt_hhmm_sod as fmt_sod_hhmm};
 use daydial_core::merger::local_day_start_unix;
 use daydial_core::model::{
     ActivitySegment, Category, DashboardSnapshot, DashboardTab, DayAnnotation, DockAnchor,
@@ -24,7 +25,7 @@ use daydial_core::model::{
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::{
-    export_day_json, export_period_json, export_segments_csv_with_rules, format_duration,
+    export_day_json, export_period_json, export_segments_csv_with_rules,
     generate_range_markdown_report, generate_snapshot_report, ReportStyle,
 };
 use daydial_core::rules::{resolve_category, RuleEngine};
@@ -225,20 +226,33 @@ where
     let raw: Vec<String> = iter.into_iter().map(Into::into).collect();
     let mut args = raw.iter().cloned().peekable();
     while let Some(arg) = args.next() {
-        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        let (flag, inline) = if arg.starts_with("--") {
+            arg.split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)))
+        } else {
+            (arg.as_str(), None)
+        };
         if matches!(flag, "--date" | "--since" | "--until" | "--before" | "--app" | "--days") {
-            let value = inline.map(str::to_owned).or_else(|| {
-                args.next_if(|next| !next.starts_with("--"))
-            }).unwrap_or_default();
+            let value = inline
+                .map(str::to_owned)
+                .or_else(|| args.next_if(|next| !next.starts_with("--")))
+                .unwrap_or_default();
             let v = value.trim();
-            let parsed_date = || NaiveDate::parse_from_str(v, "%Y-%m-%d").ok()
-                .filter(|_| v.len() == 10);
+            let parsed_date = || {
+                NaiveDate::parse_from_str(v, "%Y-%m-%d")
+                    .ok()
+                    .filter(|_| v.len() == 10)
+            };
             let valid = match flag {
-                "--days" => v.parse::<u32>().ok().filter(|d| (1..=365).contains(d)).is_some_and(|d| {
-                    summary_days = d;
-                    days_explicit = Some(d);
-                    true
-                }),
+                "--days" => v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|d| (1..=365).contains(d))
+                    .is_some_and(|d| {
+                        summary_days = d;
+                        days_explicit = Some(d);
+                        true
+                    }),
                 "--app" if !v.is_empty() => purge_app_arg.replace(v.to_owned()).is_none(),
                 "--before" if purge_before_days.is_none() && opts.purge_before.is_none() => {
                     opts.purge_before = parsed_date();
@@ -253,119 +267,139 @@ where
             opts.invalid_argument |= !valid;
             continue;
         }
-        if let Some(v) = arg.strip_prefix("--tab=") {
-            if let Some(t) = DashboardTab::from_cli_str(v) {
-                opts.tab = t;
-            }
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--dock=") {
-            opts.dock = DockAnchor::from_cli_str(v);
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--lang=") {
-            opts.lang = parse_lang_mode(v);
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--from=") {
-            from_hhmm = Some(v.trim().to_string());
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--to=") {
-            to_hhmm = Some(v.trim().to_string());
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--mins=") {
-            if let Ok(m) = v.parse::<u32>() {
-                log_mins = Some(m.clamp(1, 1440));
-            }
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--cat=").or_else(|| arg.strip_prefix("--category=")) {
-            if !v.trim().is_empty() {
-                cat_arg = Some(v.trim().to_string());
-            }
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--project=") {
-            project_arg = Some(v.trim().to_string());
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--note=") {
-            note_arg = Some(v.to_string());
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--offline-from=") {
-            offline_from = v.parse::<i64>().ok();
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--offline-to=") {
-            offline_to = v.parse::<i64>().ok();
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--data-dir=") {
-            opts.data_dir = Some(PathBuf::from(v));
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--capture=")
-            .or_else(|| arg.strip_prefix("--capture-dir="))
-        {
-            opts.mode = RunMode::Capture;
-            opts.capture_dir = Some(PathBuf::from(v));
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--format=") {
-            export_format = ExportFormat::parse(v);
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--out=") {
-            export_out = Some(PathBuf::from(v));
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--svg=") {
-            export_format = Some(ExportFormat::Svg);
-            export_out = Some(PathBuf::from(v));
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--png=") {
-            export_format = Some(ExportFormat::Png);
-            export_out = Some(PathBuf::from(v));
-            continue;
-        }
 
-        match arg.as_str() {
-            "-h" | "--help" => {
-                opts.mode = RunMode::Help;
-                }
-            "-V" | "--version" => {
-                opts.mode = RunMode::Version;
-                }
-            "--panel" => {
-                opts.mode = RunMode::Panel;
-                }
-            "--popover" => {
-                opts.popover = true;
-            }
-            "--self-test" => {
-                opts.mode = RunMode::SelfTest;
-                }
-            "--self-test-panel" => {
-                opts.mode = RunMode::SelfTestPanel;
-                }
-            "--self-test-quick" => opts.self_test_quick = true,
+        // Unified `--flag=value` / `--flag value` value-taking options.
+        let mut take_val = || inline.map(str::to_owned).or_else(|| args.next());
+        let mut handled_value_flag = true;
+        match flag {
             "--capture" | "--capture-dir" => {
                 opts.mode = RunMode::Capture;
-                    if let Some(dir) = args.next() {
+                if let Some(dir) = take_val() {
                     opts.capture_dir = Some(PathBuf::from(dir));
                 }
             }
             "--scale" => {
-                if let Some(v) = args.next() {
+                if let Some(v) = take_val() {
                     if let Ok(s) = v.parse::<f32>() {
                         opts.capture_scale = s.clamp(1.0, 3.0);
                     }
                 }
             }
+            "--format" => {
+                if let Some(v) = take_val() {
+                    export_format = ExportFormat::parse(&v);
+                }
+            }
+            "--out" | "-o" if inline.is_none() || flag == "--out" => {
+                if let Some(p) = take_val() {
+                    export_out = Some(PathBuf::from(p));
+                }
+            }
+            "--svg" | "--png" | "--md" | "--csv" => {
+                export_format = Some(match flag {
+                    "--svg" => ExportFormat::Svg,
+                    "--png" => ExportFormat::Png,
+                    "--md" => ExportFormat::Markdown,
+                    _ => ExportFormat::Csv,
+                });
+                let path = inline
+                    .map(str::to_owned)
+                    .or_else(|| args.next_if(|n| !n.starts_with('-')));
+                if let Some(p) = path {
+                    export_out = Some(PathBuf::from(p));
+                }
+            }
+            "--json" => {
+                opts.json = true;
+                export_format = Some(ExportFormat::Json);
+                if let Some(p) = inline {
+                    export_out = Some(PathBuf::from(p));
+                } else if matches!(opts.mode, RunMode::Cli(CliCommand::Export { .. })) {
+                    if let Some(p) = args.next_if(|n| !n.starts_with('-')) {
+                        export_out = Some(PathBuf::from(p));
+                    }
+                }
+            }
+            "--data-dir" => {
+                if let Some(dir) = take_val() {
+                    opts.data_dir = Some(PathBuf::from(dir));
+                }
+            }
+            "--tab" => {
+                if let Some(t) = take_val() {
+                    if let Some(parsed) = DashboardTab::from_cli_str(&t) {
+                        opts.tab = parsed;
+                    }
+                }
+            }
+            "--dock" => {
+                if let Some(d) = take_val() {
+                    opts.dock = DockAnchor::from_cli_str(&d);
+                }
+            }
+            "--lang" => {
+                if let Some(v) = take_val() {
+                    opts.lang = parse_lang_mode(&v);
+                }
+            }
+            "--from" => {
+                if let Some(v) = take_val() {
+                    from_hhmm = Some(v.trim().to_string());
+                }
+            }
+            "--to" => {
+                if let Some(v) = take_val() {
+                    to_hhmm = Some(v.trim().to_string());
+                }
+            }
+            "--mins" => {
+                if let Some(v) = take_val() {
+                    if let Ok(m) = v.parse::<u32>() {
+                        log_mins = Some(m.clamp(1, 1440));
+                    }
+                }
+            }
+            "--cat" | "--category" => {
+                if let Some(v) = take_val() {
+                    if !v.trim().is_empty() {
+                        cat_arg = Some(v.trim().to_string());
+                    }
+                }
+            }
+            "--project" => {
+                if let Some(v) = take_val() {
+                    project_arg = Some(v.trim().to_string());
+                }
+            }
+            "--note" => {
+                if let Some(v) = take_val() {
+                    note_arg = Some(v);
+                }
+            }
+            "--offline-from" => {
+                if let Some(v) = take_val() {
+                    offline_from = v.parse::<i64>().ok();
+                }
+            }
+            "--offline-to" => {
+                if let Some(v) = take_val() {
+                    offline_to = v.parse::<i64>().ok();
+                }
+            }
+            _ => handled_value_flag = false,
+        }
+        if handled_value_flag {
+            continue;
+        }
+
+        match arg.as_str() {
+            "-h" | "--help" => opts.mode = RunMode::Help,
+            "-V" | "--version" => opts.mode = RunMode::Version,
+            "--panel" => opts.mode = RunMode::Panel,
+            "--popover" => opts.popover = true,
+            "--self-test" => opts.mode = RunMode::SelfTest,
+            "--self-test-panel" => opts.mode = RunMode::SelfTestPanel,
+            "--self-test-quick" => opts.self_test_quick = true,
             "--demo" => opts.demo = true,
             "--light" => opts.theme = Some(ThemeMode::Paper),
             "--dark" => opts.theme = Some(ThemeMode::Obsidian),
@@ -373,17 +407,6 @@ where
             "--no-privacy" | "--no-redact" => opts.privacy = Some(false),
             "--portable" => opts.portable = true,
             "--allow-multiple" => opts.allow_multiple = true,
-            "--json" => {
-                opts.json = true;
-                export_format = Some(ExportFormat::Json);
-                if args.peek().is_some_and(|n| !n.starts_with('-')) {
-                    if matches!(opts.mode, RunMode::Cli(CliCommand::Export { .. })) {
-                        if let Some(p) = args.next() {
-                            export_out = Some(PathBuf::from(p));
-                        }
-                    }
-                }
-            }
             "--no-ui" => opts.no_ui = true,
             "--silent" | "--background" | "--autostart" => opts.silent = true,
             "--capsule" => opts.show_capsule = Some(true),
@@ -406,115 +429,7 @@ where
             "--no-top-auto-hide" => opts.top_auto_hide = Some(false),
             "--tray-hover" => opts.tray_hover = Some(true),
             "--no-tray-hover" => opts.tray_hover = Some(false),
-            "--format" => {
-                if let Some(v) = args.next() {
-                    export_format = ExportFormat::parse(&v);
-                }
-            }
-            "--svg" => {
-                export_format = Some(ExportFormat::Svg);
-                if args.peek().is_some_and(|n| !n.starts_with('-')) {
-                    if let Some(p) = args.next() {
-                        export_out = Some(PathBuf::from(p));
-                    }
-                }
-            }
-            "--png" => {
-                export_format = Some(ExportFormat::Png);
-                if args.peek().is_some_and(|n| !n.starts_with('-')) {
-                    if let Some(p) = args.next() {
-                        export_out = Some(PathBuf::from(p));
-                    }
-                }
-            }
-            "--md" => {
-                export_format = Some(ExportFormat::Markdown);
-                if args.peek().is_some_and(|n| !n.starts_with('-')) {
-                    if let Some(p) = args.next() {
-                        export_out = Some(PathBuf::from(p));
-                    }
-                }
-            }
-            "--csv" => {
-                export_format = Some(ExportFormat::Csv);
-                if args.peek().is_some_and(|n| !n.starts_with('-')) {
-                    if let Some(p) = args.next() {
-                        export_out = Some(PathBuf::from(p));
-                    }
-                }
-            }
-            "--out" | "-o" => {
-                if let Some(p) = args.next() {
-                    export_out = Some(PathBuf::from(p));
-                }
-            }
-            "--data-dir" => {
-                if let Some(dir) = args.next() {
-                    opts.data_dir = Some(PathBuf::from(dir));
-                }
-            }
-            "--tab" => {
-                if let Some(t) = args.next() {
-                    if let Some(parsed) = DashboardTab::from_cli_str(&t) {
-                        opts.tab = parsed;
-                    }
-                }
-            }
-            "--dock" => {
-                if let Some(d) = args.next() {
-                    opts.dock = DockAnchor::from_cli_str(&d);
-                }
-            }
-            "--lang" => {
-                if let Some(v) = args.next() {
-                    opts.lang = parse_lang_mode(&v);
-                }
-            }
-            "--from" => {
-                if let Some(v) = args.next() {
-                    from_hhmm = Some(v.trim().to_string());
-                }
-            }
-            "--to" => {
-                if let Some(v) = args.next() {
-                    to_hhmm = Some(v.trim().to_string());
-                }
-            }
-            "--mins" => {
-                if let Some(v) = args.next() {
-                    if let Ok(m) = v.parse::<u32>() {
-                        log_mins = Some(m.clamp(1, 1440));
-                    }
-                }
-            }
-            "--cat" | "--category" => {
-                if let Some(v) = args.next() {
-                    if !v.trim().is_empty() {
-                        cat_arg = Some(v.trim().to_string());
-                    }
-                }
-            }
-            "--project" => {
-                if let Some(v) = args.next() {
-                    project_arg = Some(v.trim().to_string());
-                }
-            }
-            "--note" => {
-                if let Some(v) = args.next() {
-                    note_arg = Some(v);
-                }
-            }
             "--offline-log" => opts.offline_log = true,
-            "--offline-from" => {
-                if let Some(v) = args.next() {
-                    offline_from = v.parse::<i64>().ok();
-                }
-            }
-            "--offline-to" => {
-                if let Some(v) = args.next() {
-                    offline_to = v.parse::<i64>().ok();
-                }
-            }
             "today" if !explicit_subcommand => {
                 opts.mode = RunMode::Cli(CliCommand::Today);
                 explicit_subcommand = true;
@@ -828,15 +743,6 @@ pub fn attach_console_if_needed() {
     }
 }
 
-pub fn fmt_duration(secs: u32) -> String {
-    format_duration(secs)
-}
-
-pub fn fmt_sod_hhmm(sod: u32) -> String {
-    let clamped = sod.min(86_399);
-    format!("{:02}:{:02}", clamped / 3600, (clamped % 3600) / 60)
-}
-
 fn render_hourly_sparkline(hourly_active: &[u32; 24], hourly_deep: &[u32; 24]) -> String {
     const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let mut s = String::with_capacity(64);
@@ -998,47 +904,26 @@ fn find_recent_domain(
     live: Option<&LiveState>,
     segments: &[ActivitySegment],
 ) -> Option<RecentDomainInfo> {
-    if let Some(seg) = live.and_then(|l| l.current_segment.as_ref()) {
-        if let Some(dom) = seg.dom.as_deref().filter(|d| !d.trim().is_empty()) {
-            if seg.src == Some(DomainSource::Uia) {
-                return Some(RecentDomainInfo {
-                    domain: dom.to_string(),
-                    source: DomainSource::Uia,
-                    is_live: true,
-                });
+    let scan = |uia_only: bool| -> Option<RecentDomainInfo> {
+        let extract = |seg: &ActivitySegment, is_live: bool| {
+            let dom = seg.dom.as_deref().filter(|d| !d.trim().is_empty())?;
+            if uia_only && seg.src != Some(DomainSource::Uia) {
+                return None;
             }
-        }
-    }
-    for seg in segments.iter().rev() {
-        if let Some(dom) = seg.dom.as_deref().filter(|d| !d.trim().is_empty()) {
-            if seg.src == Some(DomainSource::Uia) {
-                return Some(RecentDomainInfo {
-                    domain: dom.to_string(),
-                    source: DomainSource::Uia,
-                    is_live: false,
-                });
-            }
-        }
-    }
-    if let Some(seg) = live.and_then(|l| l.current_segment.as_ref()) {
-        if let Some(dom) = seg.dom.as_deref().filter(|d| !d.trim().is_empty()) {
-            return Some(RecentDomainInfo {
+            Some(RecentDomainInfo {
                 domain: dom.to_string(),
                 source: seg.src.unwrap_or(DomainSource::Title),
-                is_live: true,
-            });
+                is_live,
+            })
+        };
+        if let Some(seg) = live.and_then(|l| l.current_segment.as_ref()) {
+            if let Some(found) = extract(seg, true) {
+                return Some(found);
+            }
         }
-    }
-    for seg in segments.iter().rev() {
-        if let Some(dom) = seg.dom.as_deref().filter(|d| !d.trim().is_empty()) {
-            return Some(RecentDomainInfo {
-                domain: dom.to_string(),
-                source: seg.src.unwrap_or(DomainSource::Title),
-                is_live: false,
-            });
-        }
-    }
-    None
+        segments.iter().rev().find_map(|seg| extract(seg, false))
+    };
+    scan(true).or_else(|| scan(false))
 }
 
 fn format_domain_line(info: &RecentDomainInfo, redactor: &mut Redactor) -> String {
@@ -1242,6 +1127,35 @@ fn redact_live_and_segments_for_domain_scan(
     (clean_live, clean_segs)
 }
 
+fn resolve_recent_domain_for_cli(
+    opts: &AppOptions,
+    snap: &DashboardSnapshot,
+    store: &DataStore,
+    redactor: &mut Redactor,
+) -> (RuleEngine, Option<LiveState>, Option<RecentDomainInfo>) {
+    let date = cli_anchor(opts);
+    let engine = if opts.demo {
+        RuleEngine::from_config(snap.rules.clone())
+    } else {
+        store.build_rule_engine(snap.rules.clone())
+    };
+    let (segs, eff_live) = if opts.demo {
+        (build_demo_today_segments(date), snap.live.clone())
+    } else {
+        let raw = store
+            .read_day_raw_with_live(date, snap.live.as_ref())
+            .unwrap_or_default();
+        let anns = store.read_day_annotations(date).unwrap_or_default();
+        let eff_segs = effective_segments_with_overrides(date, &raw, &anns, &engine);
+        let eff_live = resolve_live_with_annotations(snap.live.as_ref(), date, &anns, &engine);
+        (eff_segs, eff_live)
+    };
+    let (scan_live, scan_segs) =
+        redact_live_and_segments_for_domain_scan(eff_live.as_ref(), &segs, &engine, redactor);
+    let recent_domain = find_recent_domain(scan_live.as_ref(), &scan_segs);
+    (engine, eff_live, recent_domain)
+}
+
 fn run_today(opts: &AppOptions) -> i32 {
     let (snap, store) = load_cli_snapshot(opts, false);
     let privacy = snap.config.privacy_mode;
@@ -1253,30 +1167,7 @@ fn run_today(opts: &AppOptions) -> i32 {
         return 0;
     }
 
-    let date = opts.date.unwrap_or_else(|| {
-        if opts.demo {
-            default_demo_date()
-        } else {
-            Local::now().date_naive()
-        }
-    });
-    let engine = if opts.demo {
-        RuleEngine::from_config(snap.rules.clone())
-    } else {
-        store.build_rule_engine(snap.rules.clone())
-    };
-    let (segs, eff_live) = if opts.demo {
-        (build_demo_today_segments(date), snap.live.clone())
-    } else {
-        let raw = store.read_day_with_live(date, snap.live.as_ref()).unwrap_or_default();
-        let anns = store.read_day_annotations(date).unwrap_or_default();
-        let eff_segs = effective_segments_with_overrides(date, &raw, &anns, &engine);
-        let eff_live = resolve_live_with_annotations(snap.live.as_ref(), date, &anns, &engine);
-        (eff_segs, eff_live)
-    };
-    let (scan_live, scan_segs) =
-        redact_live_and_segments_for_domain_scan(eff_live.as_ref(), &segs, &engine, &mut redactor);
-    let recent_domain = find_recent_domain(scan_live.as_ref(), &scan_segs);
+    let (_, _, recent_domain) = resolve_recent_domain_for_cli(opts, &snap, &store, &mut redactor);
     let body = format_today_text(&snap, recent_domain.as_ref(), &mut redactor);
     print!("{body}");
     0
@@ -1393,33 +1284,10 @@ fn run_status(opts: &AppOptions) -> i32 {
     let (snap, store) = load_cli_snapshot(opts, false);
     let daemon_running = is_daemon_running();
     let panel_running = is_panel_running();
-    let live = snap.live.clone();
-    let date = opts.date.unwrap_or_else(|| {
-        if opts.demo {
-            default_demo_date()
-        } else {
-            Local::now().date_naive()
-        }
-    });
-    let engine = if opts.demo {
-        RuleEngine::from_config(snap.rules.clone())
-    } else {
-        store.build_rule_engine(snap.rules.clone())
-    };
-    let (today_segs, live) = if opts.demo {
-        (build_demo_today_segments(date), live)
-    } else {
-        let segs = store.read_day_with_live(date, snap.live.as_ref()).unwrap_or_default();
-        let anns = store.read_day_annotations(date).unwrap_or_default();
-        let eff_segs = effective_segments_with_overrides(date, &segs, &anns, &engine);
-        let eff_live = resolve_live_with_annotations(live.as_ref(), date, &anns, &engine);
-        (eff_segs, eff_live)
-    };
     let privacy = snap.config.privacy_mode;
     let mut redactor = Redactor::for_export(privacy, snap.config.language, &snap.rules);
-    let (scan_live, scan_segs) =
-        redact_live_and_segments_for_domain_scan(live.as_ref(), &today_segs, &engine, &mut redactor);
-    let recent_domain = find_recent_domain(scan_live.as_ref(), &scan_segs);
+    let (engine, live, recent_domain) =
+        resolve_recent_domain_for_cli(opts, &snap, &store, &mut redactor);
 
     if opts.json {
         let mut payload = serde_json::json!({
@@ -1568,54 +1436,26 @@ fn run_export(
             } else {
                 store.build_rule_engine(snap.rules.clone())
             };
-            let live = if opts.demo { None } else { store.load_live_state() };
             let anchor = cli_anchor(opts);
-            let mut rows = Vec::new();
-            let dates: Vec<_> = match period {
-                Some(p) => p.daily_bars.iter()
-                    .filter(|bar| bar.date <= p.end_date)
-                    .filter_map(|bar| bar.date.parse::<NaiveDate>().ok().map(|d| (d, bar.active_secs)))
-                    .collect(),
-                None => vec![(anchor, snap.day.active_secs)],
-            };
-            for (date, active) in dates {
-                if opts.demo {
-                    let demo_day = if range.is_some() { default_demo_date() } else { anchor };
-                    if date != demo_day {
-                        // Demo history stores daily aggregates, not individual window events.
-                        if active > 0 {
-                            let s = local_day_start_unix(date) + 8 * 3600;
-                            rows.push(ActivitySegment {
-                                v: 1, s, e: s + i64::from(active),
-                                app: "demo".into(), name: "Demo daily total".into(),
-                                title: String::new(), proj: None, dom: None, src: None,
-                                cat: None, cat_id: None, note: None, manual: false,
-                                state: daydial_core::model::SegmentState::Active,
-                                path_id: None,
-                            });
-                        }
-                        continue;
+            let rows = if opts.demo {
+                build_demo_csv_segments(period, anchor, range.is_some(), &engine)
+            } else {
+                let live = store.load_live_state();
+                let (start, end) = match period {
+                    Some(p) => (
+                        p.start_date.parse::<NaiveDate>().unwrap_or(anchor),
+                        p.end_date.parse::<NaiveDate>().unwrap_or(anchor),
+                    ),
+                    None => (anchor, anchor),
+                };
+                match store.try_load_effective_range_segments(start, end, &engine, live.as_ref()) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        eprintln!("daydial: cannot read activity for {start}..={end}: {e}");
+                        return 1;
                     }
-                    let raw = build_demo_today_segments(date);
-                    rows.extend(effective_segments(date, &raw, &engine));
-                } else {
-                    let raw = match store.read_day_with_live(date, live.as_ref()) {
-                        Ok(raw) => raw,
-                        Err(e) => {
-                            eprintln!("daydial: cannot read activity for {date}: {e}");
-                            return 1;
-                        }
-                    };
-                    let anns = match store.read_day_annotations(date) {
-                        Ok(anns) => anns,
-                        Err(e) => {
-                            eprintln!("daydial: cannot read annotations for {date}: {e}");
-                            return 1;
-                        }
-                    };
-                    rows.extend(effective_segments_with_overrides(date, &raw, &anns, &engine));
                 }
-            }
+            };
             let content = export_segments_csv_with_rules(&rows, &engine, &mut redactor);
             write_or_print(out, content.as_bytes(), privacy)
         }
@@ -1659,7 +1499,7 @@ fn run_export(
             };
             let res = (|| -> windows::core::Result<()> {
                 let factories = daydial_ui::d2d::D2DFactories::new()?;
-                let fonts = daydial_ui::d2d::Fonts::new(&factories)?;
+                let fonts = daydial_ui::d2d::Fonts::new_for_lang(&factories, lang.is_en())?;
                 fonts.prewarm(&factories)?;
                 daydial_ui::PanelView::export_focus_card_png(
                     &factories,
@@ -2441,6 +2281,41 @@ mod tests {
         assert_eq!(o.mode, RunMode::Capture);
         assert_eq!(o.capture_dir, Some(PathBuf::from("shots")));
         assert!(o.allow_multiple);
+
+        // Inline `=` syntax works uniformly across --scale, --md, --csv, --json
+        let cap = parse_args_from(["--capture=shots2", "--scale=2.0"]);
+        assert_eq!(cap.mode, RunMode::Capture);
+        assert_eq!(cap.capture_dir, Some(PathBuf::from("shots2")));
+        assert!((cap.capture_scale - 2.0).abs() < 1e-4);
+
+        let md = parse_args_from(["export", "--md=day.md"]);
+        assert_eq!(
+            md.mode,
+            RunMode::Cli(CliCommand::Export {
+                format: ExportFormat::Markdown,
+                scope: ReportScope::Daily,
+                out: Some(PathBuf::from("day.md")),
+            })
+        );
+        let csv = parse_args_from(["export", "--csv=day.csv"]);
+        assert_eq!(
+            csv.mode,
+            RunMode::Cli(CliCommand::Export {
+                format: ExportFormat::Csv,
+                scope: ReportScope::Daily,
+                out: Some(PathBuf::from("day.csv")),
+            })
+        );
+        let js = parse_args_from(["export", "--json=day.json"]);
+        assert_eq!(
+            js.mode,
+            RunMode::Cli(CliCommand::Export {
+                format: ExportFormat::Json,
+                scope: ReportScope::Daily,
+                out: Some(PathBuf::from("day.json")),
+            })
+        );
+        assert!(js.json);
     }
 
     #[test]

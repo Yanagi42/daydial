@@ -24,12 +24,86 @@ use daydial_ui::panel::popover::{POPOVER_H_DIP, POPOVER_W_DIP};
 use daydial_ui::panel::{PanelView, DEFAULT_H_DIP, DEFAULT_W_DIP};
 use daydial_ui::platform::enable_dpi_awareness;
 use daydial_ui::widgets::{
-    CategoryPickerState, CategoryPickerTarget, ProjectsRightMode,
-    SettingsCardMode, SettingsSubpage,
+    CategoryPickerState, CategoryPickerTarget, ProjectsRightMode, SettingsSubpage,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
 use crate::cli::{attach_console_if_needed, AppOptions};
+
+struct CaptureCtx<'a> {
+    out_dir: &'a std::path::Path,
+    factories: &'a D2DFactories,
+    fonts: &'a Fonts,
+    w_px: u32,
+    h_px: u32,
+    dpi: f32,
+}
+
+impl CaptureCtx<'_> {
+    fn view(
+        &self,
+        filename: &str,
+        pw: u32,
+        ph: u32,
+        shot_dpi: f32,
+        mut view: PanelView,
+        snap: &DashboardSnapshot,
+    ) -> windows::core::Result<()> {
+        let s = (shot_dpi / 96.0).max(1.0);
+        let path = self.out_dir.join(filename);
+        render_offscreen_png(self.factories, pw, ph, shot_dpi, &path, |rt| {
+            view.render_to_target(
+                self.factories,
+                rt,
+                self.fonts,
+                pw as f32 / s,
+                ph as f32 / s,
+                snap,
+            );
+        })?;
+        println!("  [OK] {}", path.display());
+        Ok(())
+    }
+
+    fn panel_sized(
+        &self,
+        filename: &str,
+        pw: u32,
+        ph: u32,
+        shot_dpi: f32,
+        tab: DashboardTab,
+        theme: ThemeMode,
+        privacy: bool,
+        snap: &DashboardSnapshot,
+        configure: impl FnOnce(&mut PanelView),
+    ) -> windows::core::Result<()> {
+        let mut view = PanelView::new(tab, theme, privacy);
+        configure(&mut view);
+        self.view(filename, pw, ph, shot_dpi, view, snap)
+    }
+
+    fn panel(
+        &self,
+        filename: &str,
+        tab: DashboardTab,
+        theme: ThemeMode,
+        privacy: bool,
+        snap: &DashboardSnapshot,
+        configure: impl FnOnce(&mut PanelView),
+    ) -> windows::core::Result<()> {
+        self.panel_sized(
+            filename,
+            self.w_px,
+            self.h_px,
+            self.dpi,
+            tab,
+            theme,
+            privacy,
+            snap,
+            configure,
+        )
+    }
+}
 
 pub fn run_capture(opts: &AppOptions) -> i32 {
     attach_console_if_needed();
@@ -91,33 +165,13 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             .max_by_key(|(_, b)| b.duration_secs)
             .map(|(i, _)| i);
 
-        let capture_panel = |filename: &str,
-                             pw: u32,
-                             ph: u32,
-                             shot_dpi: f32,
-                             tab: DashboardTab,
-                             theme: ThemeMode,
-                             privacy: bool,
-                             snap: &daydial_core::model::DashboardSnapshot,
-                             toast: Option<&str>,
-                             hover_tl: Option<usize>,
-                             hover_hm: Option<&str>|
-         -> windows::core::Result<()> {
-            let mut view = PanelView::new(tab, theme, privacy);
-            if let Some(t) = toast {
-                view.set_capture_toast(t, privacy);
-            }
-            view.hovered_timeline_idx = hover_tl;
-            view.hovered_heatmap_date = hover_hm.map(str::to_string);
-            let s = (shot_dpi / 96.0).max(1.0);
-            let w_dip = pw as f32 / s;
-            let h_dip = ph as f32 / s;
-            let path = out_dir.join(filename);
-            render_offscreen_png(&factories, pw, ph, shot_dpi, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, w_dip, h_dip, snap);
-            })?;
-            println!("  [OK] {}", path.display());
-            Ok(())
+        let ctx = CaptureCtx {
+            out_dir: &out_dir,
+            factories: &factories,
+            fonts: &fonts,
+            w_px,
+            h_px,
+            dpi,
         };
 
         // 00: Primary 416×544 Tray Popover (Light, Dark, Privacy)
@@ -126,116 +180,36 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             ("00-popover-dark.png", ThemeMode::Obsidian, false, &snap_dark),
             ("00-popover-privacy-light.png", ThemeMode::Paper, true, &snap_priv_light),
         ] {
-            let mut pv = PanelView::new_popover(theme, privacy);
-            let path = out_dir.join(fname);
-            render_offscreen_png(&factories, pop_w_px, pop_h_px, dpi, &path, |rt| {
-                pv.render_to_target(&factories, rt, &fonts, POPOVER_W_DIP, POPOVER_H_DIP, snap);
-            })?;
-            println!("  [OK] {}", path.display());
+            ctx.view(fname, pop_w_px, pop_h_px, dpi, PanelView::new_popover(theme, privacy), snap)?;
         }
 
         // 01: View 1 Today Light (scrubber pinned on longest deep block)
-        capture_panel(
-            "01-today-light.png",
-            w_px,
-            h_px,
-            dpi,
-            DashboardTab::Today,
-            ThemeMode::Paper,
-            false,
-            &snap_light,
-            None,
-            longest_idx,
-            None,
-        )?;
+        ctx.panel("01-today-light.png", DashboardTab::Today, ThemeMode::Paper, false, &snap_light, |v| {
+            v.hovered_timeline_idx = longest_idx;
+        })?;
         // 02: View 1 Today Dark
-        capture_panel(
-            "02-today-dark.png",
-            w_px,
-            h_px,
-            dpi,
-            DashboardTab::Today,
-            ThemeMode::Obsidian,
-            false,
-            &snap_dark,
-            None,
-            None,
-            None,
-        )?;
+        ctx.panel("02-today-dark.png", DashboardTab::Today, ThemeMode::Obsidian, false, &snap_dark, |_| {})?;
         // 03: View 1 Privacy Active Light + persistent amber privacy toast
-        capture_panel(
-            "03-privacy-active-light.png",
-            w_px,
-            h_px,
-            dpi,
-            DashboardTab::Today,
-            ThemeMode::Paper,
-            true,
-            &snap_priv_light,
-            Some(if is_en {
-                "Redaction ON · UI & exports anonymized"
-            } else {
-                "已开启脱敏 · 面板与导出已匿名"
-            }),
-            None,
-            None,
-        )?;
+        let priv_toast = if is_en {
+            "Redaction ON · UI & exports anonymized"
+        } else {
+            "已开启脱敏 · 面板与导出已匿名"
+        };
+        ctx.panel("03-privacy-active-light.png", DashboardTab::Today, ThemeMode::Paper, true, &snap_priv_light, |v| {
+            v.set_capture_toast(priv_toast, true);
+        })?;
         // 04: View 2 Rhythm Dark (Personal Best hovered in Day Spotlight)
-        capture_panel(
-            "04-rhythm-dark.png",
-            w_px,
-            h_px,
-            dpi,
-            DashboardTab::Rhythm,
-            ThemeMode::Obsidian,
-            false,
-            &snap_dark,
-            None,
-            None,
-            pb_date.as_deref(),
-        )?;
+        ctx.panel("04-rhythm-dark.png", DashboardTab::Rhythm, ThemeMode::Obsidian, false, &snap_dark, |v| {
+            v.hovered_heatmap_date = pb_date.clone();
+        })?;
         // 05: View 2 Rhythm Light
-        capture_panel(
-            "05-rhythm-light.png",
-            w_px,
-            h_px,
-            dpi,
-            DashboardTab::Rhythm,
-            ThemeMode::Paper,
-            false,
-            &snap_light,
-            None,
-            None,
-            pb_date.as_deref(),
-        )?;
+        ctx.panel("05-rhythm-light.png", DashboardTab::Rhythm, ThemeMode::Paper, false, &snap_light, |v| {
+            v.hovered_heatmap_date = pb_date.clone();
+        })?;
         // 06: View 3 Projects & Rules Light
-        capture_panel(
-            "06-projects-rules-light.png",
-            w_px,
-            h_px,
-            dpi,
-            DashboardTab::Projects,
-            ThemeMode::Paper,
-            false,
-            &snap_light,
-            None,
-            None,
-            None,
-        )?;
+        ctx.panel("06-projects-rules-light.png", DashboardTab::Projects, ThemeMode::Paper, false, &snap_light, |_| {})?;
         // 07: View 4 Share & Reports Dark (Privacy ON)
-        capture_panel(
-            "07-share-reports-dark.png",
-            w_px,
-            h_px,
-            dpi,
-            DashboardTab::Share,
-            ThemeMode::Obsidian,
-            true,
-            &snap_priv_dark,
-            None,
-            None,
-            None,
-        )?;
+        ctx.panel("07-share-reports-dark.png", DashboardTab::Share, ThemeMode::Obsidian, true, &snap_priv_dark, |_| {})?;
         // 08: Exported 3x Shareable Focus Card PNG + standalone Light/Dark SVGs
         let card_png_main = out_dir.join("08-share-card-exported.png");
         let card_png_priv = out_dir.join("share-card-privacy.png");
@@ -297,61 +271,13 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
         println!("  [OK] {}", sheet_alias.display());
 
         // 10: Minimum width 880x580 @ 100% DPI (96 DPI) edge-case audit
-        capture_panel(
-            "10-min-width-880.png",
-            880,
-            580,
-            96.0,
-            DashboardTab::Today,
-            ThemeMode::Paper,
-            true,
-            &snap_priv_light,
-            None,
-            None,
-            None,
-        )?;
+        ctx.panel_sized("10-min-width-880.png", 880, 580, 96.0, DashboardTab::Today, ThemeMode::Paper, true, &snap_priv_light, |_| {})?;
         // 11: View 3 Projects & Rules Dark
-        capture_panel(
-            "11-projects-rules-dark.png",
-            w_px,
-            h_px,
-            dpi,
-            DashboardTab::Projects,
-            ThemeMode::Obsidian,
-            false,
-            &snap_dark,
-            None,
-            None,
-            None,
-        )?;
+        ctx.panel("11-projects-rules-dark.png", DashboardTab::Projects, ThemeMode::Obsidian, false, &snap_dark, |_| {})?;
         // 12: View 4 Share & Reports Light
-        capture_panel(
-            "12-share-reports-light.png",
-            w_px,
-            h_px,
-            dpi,
-            DashboardTab::Share,
-            ThemeMode::Paper,
-            false,
-            &snap_light,
-            None,
-            None,
-            None,
-        )?;
+        ctx.panel("12-share-reports-light.png", DashboardTab::Share, ThemeMode::Paper, false, &snap_light, |_| {})?;
         // 13: Empty / First-Run State Light
-        capture_panel(
-            "13-empty-state-light.png",
-            w_px,
-            h_px,
-            dpi,
-            DashboardTab::Today,
-            ThemeMode::Paper,
-            false,
-            &snap_empty,
-            None,
-            None,
-            None,
-        )?;
+        ctx.panel("13-empty-state-light.png", DashboardTab::Today, ThemeMode::Paper, false, &snap_empty, |_| {})?;
         // 14: View 1 Week Rollup Light (`日 | 周 | 月` Week scope + full 7-day stacked bars)
         {
             let full_week_end = anchor
@@ -359,77 +285,44 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
                 .unwrap_or(anchor);
             let mut snap_week_light = build_demo_snapshot(full_week_end, ThemeMode::Paper, false);
             snap_week_light.config.language = cap_lang;
-            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
-            view.ui.period_scope = PeriodScope::Week;
-            let s = (dpi / 96.0).max(1.0);
-            let w_dip = w_px as f32 / s;
-            let h_dip = h_px as f32 / s;
-            let path = out_dir.join("14-week-light.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, w_dip, h_dip, &snap_week_light);
+            ctx.panel("14-week-light.png", DashboardTab::Today, ThemeMode::Paper, false, &snap_week_light, |v| {
+                v.ui.period_scope = PeriodScope::Week;
             })?;
-            println!("  [OK] {}", path.display());
         }
         // Minimum-size layout checks, including overflow in the ignored app list.
-        for advanced in [false, true] {
-            let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            view.ui.settings_subpage = if advanced {
-                SettingsSubpage::RulesStudio
-            } else {
-                SettingsSubpage::Main
-            };
-            let path = out_dir.join(if advanced { "17-min-rules.png" } else { "16-min-settings.png" });
+        {
             let mut sample = snap_light.clone();
             sample.rules.ignore_apps.extend((0..16).map(|i| format!("sample-{i}.exe")));
-            render_offscreen_png(&factories, 840, 540, 96.0, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, 840.0, 540.0, &sample);
-            })?;
-            println!("  [OK] {}", path.display());
+            for (subpage, name) in [
+                (SettingsSubpage::Main, "16-min-settings.png"),
+                (SettingsSubpage::RulesStudio, "17-min-rules.png"),
+            ] {
+                ctx.panel_sized(name, 840, 540, 96.0, DashboardTab::Projects, ThemeMode::Paper, false, &sample, |v| {
+                    v.ui.settings_subpage = subpage;
+                })?;
+            }
         }
         for (tab, name) in [
             (DashboardTab::Today, "18-min-day.png"),
             (DashboardTab::Rhythm, "19-min-rhythm.png"),
             (DashboardTab::Share, "20-min-weekly-share.png"),
         ] {
-            let mut view = PanelView::new(tab, ThemeMode::Paper, true);
-            view.ui.card_scope = ReportScope::Weekly;
-            view.ui.report_scope = ReportScope::Weekly;
-            let path = out_dir.join(name);
-            render_offscreen_png(&factories, 840, 540, 96.0, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, 840.0, 540.0, &snap_light);
+            ctx.panel_sized(name, 840, 540, 96.0, tab, ThemeMode::Paper, true, &snap_light, |v| {
+                v.ui.card_scope = ReportScope::Weekly;
+                v.ui.report_scope = ReportScope::Weekly;
             })?;
-            println!("  [OK] {}", path.display());
         }
-        {
-            let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            view.ui.settings_subpage = SettingsSubpage::RulesStudio;
-            view.ui.settings_card_mode = SettingsCardMode::Capsule;
-            let s = (dpi / 96.0).max(1.0);
-            let w_dip = w_px as f32 / s;
-            let h_dip = h_px as f32 / s;
-            let path = out_dir.join("15-projects-capsule-light.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, w_dip, h_dip, &snap_light);
-            })?;
-            println!("  [OK] {}", path.display());
-        }
+        // 15: View 3 Calm Preferences scrolled to Card 2 (Focus Capsule display mode & nudges)
+        ctx.panel("15-projects-capsule-light.png", DashboardTab::Projects, ThemeMode::Paper, false, &snap_light, |v| {
+            v.ui.settings_subpage = SettingsSubpage::Main;
+            v.ui.preferences_scroll = 360.0;
+        })?;
 
         // Wave 2 visual QA captures (21..26): pinned scrubber above track, custom range,
         // project dossier modal, running focus timer, scrolled preferences & 840x540 dossier.
-        let s_main = (dpi / 96.0).max(1.0);
-        let w_dip_main = w_px as f32 / s_main;
-        let h_dip_main = h_px as f32 / s_main;
-
-        // 21: Pinned timeline scrubber (rendered ABOVE track, zero occlusion of cards below)
-        {
-            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
-            view.ui.pinned_timeline_idx = longest_idx;
-            let path = out_dir.join("21-today-pinned-scrubber.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, w_dip_main, h_dip_main, &snap_light);
-            })?;
-            println!("  [OK] {}", path.display());
-        }
+        ctx.panel("21-today-pinned-scrubber.png", DashboardTab::Today, ThemeMode::Paper, false, &snap_light, |v| {
+            v.ui.pinned_timeline_idx = longest_idx;
+        })?;
 
         // 22: Custom 14-day range rollup (`PeriodScope::Custom`)
         {
@@ -440,31 +333,23 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
                 anchor,
                 &snap_custom.rules,
             ));
-            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
-            view.ui.period_scope = PeriodScope::Custom;
-            view.ui.custom_range_start = Some(start_d.format("%Y-%m-%d").to_string());
-            view.ui.custom_range_end = Some(anchor.format("%Y-%m-%d").to_string());
-            let path = out_dir.join("22-today-custom-range.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, w_dip_main, h_dip_main, &snap_custom);
+            ctx.panel("22-today-custom-range.png", DashboardTab::Today, ThemeMode::Paper, false, &snap_custom, |v| {
+                v.ui.period_scope = PeriodScope::Custom;
+                v.ui.custom_range_start = Some(start_d.format("%Y-%m-%d").to_string());
+                v.ui.custom_range_end = Some(anchor.format("%Y-%m-%d").to_string());
             })?;
-            println!("  [OK] {}", path.display());
         }
 
         // 23: Single-Project Cross-Day Dossier Modal (Light, 1040×680)
         {
             let dossier =
                 build_demo_project_dossier_with_rules("Q4-架构设计", anchor, 30, &snap_light.rules);
-            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
-            view.ui.dossier_open = true;
-            view.ui.dossier_project = "Q4-架构设计".to_string();
-            view.ui.dossier_window_days = 30;
-            view.ui.dossier_data = Some(dossier);
-            let path = out_dir.join("23-project-dossier-light.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, w_dip_main, h_dip_main, &snap_light);
+            ctx.panel("23-project-dossier-light.png", DashboardTab::Today, ThemeMode::Paper, false, &snap_light, |v| {
+                v.ui.dossier_open = true;
+                v.ui.dossier_project = "Q4-架构设计".to_string();
+                v.ui.dossier_window_days = 30;
+                v.ui.dossier_data = Some(dossier);
             })?;
-            println!("  [OK] {}", path.display());
         }
 
         // 24: Today with active daemon focus countdown in Hero header
@@ -478,12 +363,7 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
                 updated_at: chrono::Local::now().timestamp(),
                 ..DaemonRuntimeState::default()
             });
-            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
-            let path = out_dir.join("24-today-focus-running.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, w_dip_main, h_dip_main, &snap_focus);
-            })?;
-            println!("  [OK] {}", path.display());
+            ctx.panel("24-today-focus-running.png", DashboardTab::Today, ThemeMode::Paper, false, &snap_focus, |_| {})?;
         }
 
         // 25: Scrollable Preferences showing Global Hotkeys, Ignored Apps, Retention & Backup
@@ -503,30 +383,22 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
                 ),
                 ..DaemonRuntimeState::default()
             });
-            let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            view.ui.settings_subpage = SettingsSubpage::Main;
-            view.ui.preferences_scroll = 260.0;
-            let path = out_dir.join("25-preferences-scrolled-light.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, w_dip_main, h_dip_main, &snap_pref);
+            ctx.panel("25-preferences-scrolled-light.png", DashboardTab::Projects, ThemeMode::Paper, false, &snap_pref, |v| {
+                v.ui.settings_subpage = SettingsSubpage::Main;
+                v.ui.preferences_scroll = 260.0;
             })?;
-            println!("  [OK] {}", path.display());
         }
 
         // 26: Minimum 840×540 Project Dossier Modal edge-case check
         {
             let dossier =
                 build_demo_project_dossier_with_rules("daydial-rs", anchor, 30, &snap_light.rules);
-            let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
-            view.ui.dossier_open = true;
-            view.ui.dossier_project = "daydial-rs".to_string();
-            view.ui.dossier_window_days = 30;
-            view.ui.dossier_data = Some(dossier);
-            let path = out_dir.join("26-min-840-dossier.png");
-            render_offscreen_png(&factories, 840, 540, 96.0, &path, |rt| {
-                view.render_to_target(&factories, rt, &fonts, 840.0, 540.0, &snap_light);
+            ctx.panel_sized("26-min-840-dossier.png", 840, 540, 96.0, DashboardTab::Today, ThemeMode::Paper, false, &snap_light, |v| {
+                v.ui.dossier_open = true;
+                v.ui.dossier_project = "daydial-rs".to_string();
+                v.ui.dossier_window_days = 30;
+                v.ui.dossier_data = Some(dossier);
             })?;
-            println!("  [OK] {}", path.display());
         }
 
         // Wave 3 (v0.4.2) visual QA captures (27..32): FocusGroups Studio (Light/Dark/840x540)
@@ -588,18 +460,11 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
                     priority: 1000,
                     enabled: true,
                     builtin: false,
-                    match_app: vec![],
-                    match_domain: vec![],
-                    match_title_contains: vec![],
                     match_path: vec!["D:\\SteamLibrary\\steamapps\\common".into()],
-                    exclude_app: vec![],
-                    exclude_domain: vec![],
-                    exclude_title_contains: vec![],
-                    exclude_path: vec![],
                     assign_category: Category::MediaMeeting,
                     category_id: Some("media_meeting".into()),
-                    assign_project: None,
                     mark_distraction: Some(true),
+                    ..MatchRule::default()
                 },
             );
             fg_rules.rules.insert(
@@ -610,17 +475,12 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
                     enabled: true,
                     builtin: false,
                     match_app: vec!["python.exe".into()],
-                    match_domain: vec![],
-                    match_title_contains: vec![],
                     match_path: vec!["D:\\Work\\daydial-rs".into()],
-                    exclude_app: vec![],
-                    exclude_domain: vec![],
-                    exclude_title_contains: vec![],
-                    exclude_path: vec![],
                     assign_category: Category::Engineering,
                     category_id: Some("engineering".into()),
                     assign_project: Some("daydial-rs".into()),
                     mark_distraction: Some(false),
+                    ..MatchRule::default()
                 },
             );
 
@@ -642,103 +502,39 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             snap_fg_dark.app_paths = snap_fg_light.app_paths.clone();
 
             // 27: FocusGroups Studio (Paper Light)
-            let mut v_fg_l = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            v_fg_l.ui.settings_subpage = SettingsSubpage::FocusGroups;
-            let p27 = out_dir.join("27-focus-groups-light.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &p27, |rt| {
-                v_fg_l.render_to_target(
-                    &factories,
-                    rt,
-                    &fonts,
-                    w_dip_main,
-                    h_dip_main,
-                    &snap_fg_light,
-                );
+            ctx.panel("27-focus-groups-light.png", DashboardTab::Projects, ThemeMode::Paper, false, &snap_fg_light, |v| {
+                v.ui.settings_subpage = SettingsSubpage::FocusGroups;
             })?;
-            println!("  [OK] {}", p27.display());
-
             // 28: FocusGroups Studio (Obsidian Dark)
-            let mut v_fg_d = PanelView::new(DashboardTab::Projects, ThemeMode::Obsidian, false);
-            v_fg_d.ui.settings_subpage = SettingsSubpage::FocusGroups;
-            v_fg_d.ui.selected_focus_group_id = Some("fg-72be9104".into());
-            let p28 = out_dir.join("28-focus-groups-dark.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &p28, |rt| {
-                v_fg_d.render_to_target(
-                    &factories,
-                    rt,
-                    &fonts,
-                    w_dip_main,
-                    h_dip_main,
-                    &snap_fg_dark,
-                );
+            ctx.panel("28-focus-groups-dark.png", DashboardTab::Projects, ThemeMode::Obsidian, false, &snap_fg_dark, |v| {
+                v.ui.settings_subpage = SettingsSubpage::FocusGroups;
+                v.ui.selected_focus_group_id = Some("fg-72be9104".into());
             })?;
-            println!("  [OK] {}", p28.display());
-
             // 29: Rules Studio with 84px Folder Drawer Open + Folder Icons (Paper Light)
-            let mut v_rl_l = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            v_rl_l.ui.settings_subpage = SettingsSubpage::RulesStudio;
-            v_rl_l.ui.projects_right_mode = ProjectsRightMode::Rules;
-            v_rl_l.ui.rule_editor_open = true;
-            v_rl_l.ui.rule_editor_pattern = "dir:\"D:\\Work\\daydial-rs\" python.exe".into();
-            v_rl_l.ui.rule_editor_project = "daydial-rs".into();
-            let p29 = out_dir.join("29-rules-folder-drawer-light.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &p29, |rt| {
-                v_rl_l.render_to_target(
-                    &factories,
-                    rt,
-                    &fonts,
-                    w_dip_main,
-                    h_dip_main,
-                    &snap_fg_light,
-                );
+            ctx.panel("29-rules-folder-drawer-light.png", DashboardTab::Projects, ThemeMode::Paper, false, &snap_fg_light, |v| {
+                v.ui.settings_subpage = SettingsSubpage::RulesStudio;
+                v.ui.projects_right_mode = ProjectsRightMode::Rules;
+                v.ui.rule_editor_open = true;
+                v.ui.rule_editor_pattern = "dir:\"D:\\Work\\daydial-rs\" python.exe".into();
+                v.ui.rule_editor_project = "daydial-rs".into();
             })?;
-            println!("  [OK] {}", p29.display());
-
             // 30: Rules Studio with 84px Folder Drawer Open + Folder Icons (Obsidian Dark)
-            let mut v_rl_d = PanelView::new(DashboardTab::Projects, ThemeMode::Obsidian, false);
-            v_rl_d.ui.settings_subpage = SettingsSubpage::RulesStudio;
-            v_rl_d.ui.projects_right_mode = ProjectsRightMode::Rules;
-            v_rl_d.ui.rule_editor_open = true;
-            v_rl_d.ui.rule_editor_pattern =
-                "dir:C:\\Program Files\\WindowsApps\\Claude_*_pzs8sxrjxfjjc".into();
-            let p30 = out_dir.join("30-rules-folder-drawer-dark.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &p30, |rt| {
-                v_rl_d.render_to_target(
-                    &factories,
-                    rt,
-                    &fonts,
-                    w_dip_main,
-                    h_dip_main,
-                    &snap_fg_dark,
-                );
+            ctx.panel("30-rules-folder-drawer-dark.png", DashboardTab::Projects, ThemeMode::Obsidian, false, &snap_fg_dark, |v| {
+                v.ui.settings_subpage = SettingsSubpage::RulesStudio;
+                v.ui.projects_right_mode = ProjectsRightMode::Rules;
+                v.ui.rule_editor_open = true;
+                v.ui.rule_editor_pattern =
+                    "dir:C:\\Program Files\\WindowsApps\\Claude_*_pzs8sxrjxfjjc".into();
             })?;
-            println!("  [OK] {}", p30.display());
-
             // 31: Minimum 840×540 FocusGroups Studio responsive check
-            let mut v_fg_min = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            v_fg_min.ui.settings_subpage = SettingsSubpage::FocusGroups;
-            let p31 = out_dir.join("31-min-840-focus-groups.png");
-            render_offscreen_png(&factories, 840, 540, 96.0, &p31, |rt| {
-                v_fg_min.render_to_target(&factories, rt, &fonts, 840.0, 540.0, &snap_fg_light);
+            ctx.panel_sized("31-min-840-focus-groups.png", 840, 540, 96.0, DashboardTab::Projects, ThemeMode::Paper, false, &snap_fg_light, |v| {
+                v.ui.settings_subpage = SettingsSubpage::FocusGroups;
             })?;
-            println!("  [OK] {}", p31.display());
-
             // 32: Privacy Mode (`P`) redaction check on RulesStudio with folder rules
-            let mut v_rl_priv = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, true);
-            v_rl_priv.ui.settings_subpage = SettingsSubpage::RulesStudio;
-            v_rl_priv.ui.projects_right_mode = ProjectsRightMode::Rules;
-            let p32 = out_dir.join("32-rules-folder-privacy.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &p32, |rt| {
-                v_rl_priv.render_to_target(
-                    &factories,
-                    rt,
-                    &fonts,
-                    w_dip_main,
-                    h_dip_main,
-                    &snap_fg_light,
-                );
+            ctx.panel("32-rules-folder-privacy.png", DashboardTab::Projects, ThemeMode::Paper, true, &snap_fg_light, |v| {
+                v.ui.settings_subpage = SettingsSubpage::RulesStudio;
+                v.ui.projects_right_mode = ProjectsRightMode::Rules;
             })?;
-            println!("  [OK] {}", p32.display());
 
             // Wave 4 (Zero-Code Batch Folder Classification UX) visual QA captures (33..37):
             // 1-click detected libraries (`Steam 游戏库` -> `游戏与娱乐`, `D:\Games`, `Scoop 软件库`, `D:\Tools`),
@@ -789,97 +585,38 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
             snap_fux_priv.config.language = cap_lang;
 
             // 33: Zero-Code Folders Studio (Paper Light — unconfigured Steam Library 1-click CTA + active folder rules)
-            let mut v_fux_l = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            v_fux_l.ui.settings_subpage = SettingsSubpage::RulesStudio;
-            v_fux_l.ui.projects_right_mode = ProjectsRightMode::Folders;
-            let p33 = out_dir.join("33-folders-studio-light.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &p33, |rt| {
-                v_fux_l.render_to_target(
-                    &factories,
-                    rt,
-                    &fonts,
-                    w_dip_main,
-                    h_dip_main,
-                    &snap_fux_light,
-                );
+            ctx.panel("33-folders-studio-light.png", DashboardTab::Projects, ThemeMode::Paper, false, &snap_fux_light, |v| {
+                v.ui.settings_subpage = SettingsSubpage::RulesStudio;
+                v.ui.projects_right_mode = ProjectsRightMode::Folders;
             })?;
-            println!("  [OK] {}", p33.display());
-
             // 34: Zero-Code Folders Studio (Obsidian Dark)
-            let mut v_fux_d = PanelView::new(DashboardTab::Projects, ThemeMode::Obsidian, false);
-            v_fux_d.ui.settings_subpage = SettingsSubpage::RulesStudio;
-            v_fux_d.ui.projects_right_mode = ProjectsRightMode::Folders;
-            let p34 = out_dir.join("34-folders-studio-dark.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &p34, |rt| {
-                v_fux_d.render_to_target(
-                    &factories,
-                    rt,
-                    &fonts,
-                    w_dip_main,
-                    h_dip_main,
-                    &snap_fux_dark,
-                );
+            ctx.panel("34-folders-studio-dark.png", DashboardTab::Projects, ThemeMode::Obsidian, false, &snap_fux_dark, |v| {
+                v.ui.settings_subpage = SettingsSubpage::RulesStudio;
+                v.ui.projects_right_mode = ProjectsRightMode::Folders;
             })?;
-            println!("  [OK] {}", p34.display());
-
             // 35: Minimum 840×540 Zero-Code Folders Studio responsive layout check
-            let mut v_fux_min = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            v_fux_min.ui.settings_subpage = SettingsSubpage::RulesStudio;
-            v_fux_min.ui.projects_right_mode = ProjectsRightMode::Folders;
-            let p35 = out_dir.join("35-min-840-folders-studio.png");
-            render_offscreen_png(&factories, 840, 540, 96.0, &p35, |rt| {
-                v_fux_min.render_to_target(
-                    &factories,
-                    rt,
-                    &fonts,
-                    840.0,
-                    540.0,
-                    &snap_fux_light,
-                );
+            ctx.panel_sized("35-min-840-folders-studio.png", 840, 540, 96.0, DashboardTab::Projects, ThemeMode::Paper, false, &snap_fux_light, |v| {
+                v.ui.settings_subpage = SettingsSubpage::RulesStudio;
+                v.ui.projects_right_mode = ProjectsRightMode::Folders;
             })?;
-            println!("  [OK] {}", p35.display());
-
             // 36: Privacy Mode (`P`) Zero-Leak Folders Studio check (`目录 [路径已隐藏]`, discoveries hidden)
-            let mut v_fux_priv = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, true);
-            v_fux_priv.ui.settings_subpage = SettingsSubpage::RulesStudio;
-            v_fux_priv.ui.projects_right_mode = ProjectsRightMode::Folders;
-            let p36 = out_dir.join("36-folders-studio-privacy.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &p36, |rt| {
-                v_fux_priv.render_to_target(
-                    &factories,
-                    rt,
-                    &fonts,
-                    w_dip_main,
-                    h_dip_main,
-                    &snap_fux_priv,
-                );
+            ctx.panel("36-folders-studio-privacy.png", DashboardTab::Projects, ThemeMode::Paper, true, &snap_fux_priv, |v| {
+                v.ui.settings_subpage = SettingsSubpage::RulesStudio;
+                v.ui.projects_right_mode = ProjectsRightMode::Folders;
             })?;
-            println!("  [OK] {}", p36.display());
-
             // 37: Today In-Place Category Picker Scope Bar (`[仅 VS Code]` vs `[📁 上级 D:\Tools]` & Steam scope)
-            let mut v_today_scope = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
-            v_today_scope.ui.cat_picker_scope_idx = 1;
-            v_today_scope.ui.cat_picker = Some(CategoryPickerState {
-                target: CategoryPickerTarget::TodayApp {
-                    app_exe: "Blender.exe".into(),
-                    domain: None,
-                    display_name: "Blender".into(),
-                },
-                anchor: rect_f(720.0, 290.0, 68.0, 22.0),
-                current_cat_id: "design_writing".into(),
-            });
-            let p37 = out_dir.join("37-today-picker-folder-scope.png");
-            render_offscreen_png(&factories, w_px, h_px, dpi, &p37, |rt| {
-                v_today_scope.render_to_target(
-                    &factories,
-                    rt,
-                    &fonts,
-                    w_dip_main,
-                    h_dip_main,
-                    &snap_fux_light,
-                );
+            ctx.panel("37-today-picker-folder-scope.png", DashboardTab::Today, ThemeMode::Paper, false, &snap_fux_light, |v| {
+                v.ui.cat_picker_scope_idx = 1;
+                v.ui.cat_picker = Some(CategoryPickerState {
+                    target: CategoryPickerTarget::TodayApp {
+                        app_exe: "Blender.exe".into(),
+                        domain: None,
+                        display_name: "Blender".into(),
+                    },
+                    anchor: rect_f(720.0, 290.0, 68.0, 22.0),
+                    current_cat_id: "design_writing".into(),
+                });
             })?;
-            println!("  [OK] {}", p37.display());
         }
 
         Ok(())

@@ -5,12 +5,17 @@
 use std::f32::consts::PI;
 use std::time::Instant;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate};
 use daydial_core::analytics::period_date_range;
+pub use daydial_core::format::{
+    fmt_countdown_mmss, fmt_duration, fmt_duration_badge, fmt_hhmm_sod as fmt_sod_hhmm,
+    fmt_time_window_sod as fmt_sod_range, focus_grade, tr,
+};
 use daydial_core::model::{
-    CapsuleDisplayMode, Category, CategoryDef, DashboardSnapshot, DashboardTab, FocusCardData,
-    FocusRole, FocusTimerPhase, LanguageMode, PeriodScope, ProjectDossier, PurgePreview,
-    ReportScope, ReportVerbosity, SearchHit, ThemeMode,
+    CapsuleDisplayMode, Category, CategoryDef, DashboardSnapshot, DashboardTab, DaySummary,
+    FocusCardData, FocusRole, FocusTimerPhase, LanguageMode, PeriodScope, ProjectDossier,
+    PurgePreview, ReportScope, ReportVerbosity, RuleSelector, RulesConfig, SearchHit, ThemeMode,
+    OFFLINE_APP_EXE,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::rules::{
@@ -33,16 +38,6 @@ use crate::theme::{ColorF, Theme};
 // Shared Bilingual Tabular Formatters
 // ============================================================================
 
-/// Zero-allocation bilingual static string selector.
-#[inline]
-pub const fn tr(is_en: bool, zh: &'static str, en: &'static str) -> &'static str {
-    if is_en {
-        en
-    } else {
-        zh
-    }
-}
-
 /// 3-letter English month abbreviation (`1..=12` -> `"Jan".."Dec"`).
 pub const fn month_short_en(month: u32) -> &'static str {
     match month {
@@ -60,47 +55,6 @@ pub const fn month_short_en(month: u32) -> &'static str {
         12 => "Dec",
         _ => "",
     }
-}
-
-/// Tabular duration string: `"6h 42m"`, `"47m"`, `"<1m"`, `"0m"`.
-pub fn fmt_duration(secs: u32) -> String {
-    if secs == 0 {
-        return "0m".to_string();
-    }
-    if secs < 60 {
-        return "<1m".to_string();
-    }
-    let total_mins = (secs + 30) / 60;
-    let h = total_mins / 60;
-    let m = total_mins % 60;
-    if h > 0 {
-        format!("{h}h {m:02}m")
-    } else {
-        format!("{m}m")
-    }
-}
-
-/// Compact badge duration used on timeline deep-focus brackets (`"87m"` under 100m, else `"1h 42m"`).
-pub fn fmt_duration_badge(secs: u32) -> String {
-    let mins = (secs + 30) / 60;
-    if mins < 100 {
-        format!("{mins}m")
-    } else {
-        format!("{}h {:02}m", mins / 60, mins % 60)
-    }
-}
-
-/// Seconds-of-day `[0..86400]` -> `"HH:MM"`.
-pub fn fmt_sod_hhmm(sod: u32) -> String {
-    let clamped = sod.min(86_399);
-    let h = clamped / 3600;
-    let m = (clamped % 3600) / 60;
-    format!("{h:02}:{m:02}")
-}
-
-/// Time window formatted with en-dash (`"10:15–11:42"`).
-pub fn fmt_sod_range(start_sod: u32, end_sod: u32) -> String {
-    format!("{}–{}", fmt_sod_hhmm(start_sod), fmt_sod_hhmm(end_sod))
 }
 
 pub fn fmt_weekday(date_str: &str, is_en: bool) -> &'static str {
@@ -128,10 +82,6 @@ pub fn fmt_weekday(date_str: &str, is_en: bool) -> &'static str {
             chrono::Weekday::Sun => "周日",
         }
     }
-}
-
-pub fn fmt_weekday_zh(date_str: &str) -> &'static str {
-    fmt_weekday(date_str, false)
 }
 
 /// Bilingual date navigator label (`"Today · Dec 1"` / `"今日 · 12月1日"`, `"Yesterday · Nov 30"`, or `"Nov 28 · Fri"`).
@@ -163,23 +113,6 @@ pub fn fmt_date_nav(date_str: &str, today_str: &str, is_en: bool) -> String {
     format!("{md} · {}", fmt_weekday(date_str, is_en))
 }
 
-/// Date navigator label: `"今日 · 12月1日"`, `"昨日 · 11月30日"`, or `"11月28日 · 周五"`.
-pub fn fmt_date_nav_zh(date_str: &str, today_str: &str) -> String {
-    fmt_date_nav(date_str, today_str, false)
-}
-
-/// Seconds -> `"MM:SS"` (or `"H:MM:SS"` when >= 60m) for live focus countdown display.
-pub fn fmt_countdown_mmss(secs: u32) -> String {
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
-}
-
 /// Computes live effective daemon focus-timer state `(phase, remaining_secs, total_secs, distractions)`.
 /// Returns `None` when no daemon runtime is active or the timer is `Idle`.
 pub fn active_daemon_timer(snapshot: &DashboardSnapshot) -> Option<(FocusTimerPhase, u32, u32, u32)> {
@@ -190,7 +123,7 @@ pub fn active_daemon_timer(snapshot: &DashboardSnapshot) -> Option<(FocusTimerPh
     let remaining = match rt.timer_phase {
         FocusTimerPhase::Focusing | FocusTimerPhase::Breaking => {
             if let Some(ends_at) = rt.timer_ends_at_unix {
-                let now = chrono::Local::now().timestamp();
+                let now = Local::now().timestamp();
                 ends_at.saturating_sub(now).clamp(0, u32::MAX as i64) as u32
             } else {
                 rt.timer_remaining_secs
@@ -202,14 +135,7 @@ pub fn active_daemon_timer(snapshot: &DashboardSnapshot) -> Option<(FocusTimerPh
     Some((rt.timer_phase, remaining, rt.timer_total_secs, rt.timer_distractions))
 }
 
-/// Formats an inclusive custom range `[start, end]` concisely in Chinese or English.
-pub fn fmt_custom_range(start_str: &str, end_str: &str, compact: bool, is_en: bool) -> String {
-    let (Ok(s), Ok(e)) = (
-        NaiveDate::parse_from_str(start_str, "%Y-%m-%d"),
-        NaiveDate::parse_from_str(end_str, "%Y-%m-%d"),
-    ) else {
-        return format!("{start_str}–{end_str}");
-    };
+fn fmt_naive_date_range(s: NaiveDate, e: NaiveDate, compact: bool, is_en: bool) -> String {
     if compact {
         format!("{:02}/{:02}–{:02}/{:02}", s.month(), s.day(), e.month(), e.day())
     } else if is_en {
@@ -231,9 +157,15 @@ pub fn fmt_custom_range(start_str: &str, end_str: &str, compact: bool, is_en: bo
     }
 }
 
-/// Formats an inclusive custom range `[start, end]` concisely in Chinese.
-pub fn fmt_custom_range_zh(start_str: &str, end_str: &str, compact: bool) -> String {
-    fmt_custom_range(start_str, end_str, compact, false)
+/// Formats an inclusive custom range `[start, end]` concisely in Chinese or English.
+pub fn fmt_custom_range(start_str: &str, end_str: &str, compact: bool, is_en: bool) -> String {
+    let (Ok(s), Ok(e)) = (
+        NaiveDate::parse_from_str(start_str, "%Y-%m-%d"),
+        NaiveDate::parse_from_str(end_str, "%Y-%m-%d"),
+    ) else {
+        return format!("{start_str}–{end_str}");
+    };
+    fmt_naive_date_range(s, e, compact, is_en)
 }
 
 /// Bilingual period-aware Date Navigator label.
@@ -252,25 +184,7 @@ pub fn fmt_period_nav(
             };
             let today = NaiveDate::parse_from_str(today_str, "%Y-%m-%d").unwrap_or(anchor);
             let (s, e) = period_date_range(PeriodScope::Week, anchor, today);
-            if compact {
-                format!("{:02}/{:02}–{:02}/{:02}", s.month(), s.day(), e.month(), e.day())
-            } else if is_en {
-                if s.month() == e.month() {
-                    format!("{} {}–{}", month_short_en(s.month()), s.day(), e.day())
-                } else {
-                    format!(
-                        "{} {} – {} {}",
-                        month_short_en(s.month()),
-                        s.day(),
-                        month_short_en(e.month()),
-                        e.day()
-                    )
-                }
-            } else if s.month() == e.month() {
-                format!("{}月{}日–{}日", s.month(), s.day(), e.day())
-            } else {
-                format!("{}月{}日–{}月{}日", s.month(), s.day(), e.month(), e.day())
-            }
+            fmt_naive_date_range(s, e, compact, is_en)
         }
         PeriodScope::Month => {
             let Ok(anchor) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
@@ -286,43 +200,129 @@ pub fn fmt_period_nav(
     }
 }
 
-/// Period-aware Date Navigator label (`Day` -> `"今日 · 12月1日"`, `Week` -> `"11月30日–12月1日"`
-/// or compact `"11/30–12/01"` at narrow widths, `Month` -> `"2026年12月"`).
-pub fn fmt_period_nav_zh(
-    scope: PeriodScope,
-    date_str: &str,
-    today_str: &str,
-    compact: bool,
-) -> String {
-    fmt_period_nav(scope, date_str, today_str, compact, false)
+/// Rounded percentage `0..=100` (`part / total`).
+#[inline]
+pub(crate) fn pct_u8(part: u32, total: u32) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    ((part as u64 * 100 + total as u64 / 2) / total as u64).min(100) as u8
 }
 
-/// Concise Focus Quality grade label (`docs/DESIGN.md` Section 4.3).
-pub const fn focus_grade(score: u8, is_en: bool) -> &'static str {
-    if is_en {
-        if score >= 80 {
-            "Deep Flow"
-        } else if score >= 65 {
-            "Steady"
-        } else if score >= 45 {
-            "Fragmented"
-        } else {
-            "Interrupted"
-        }
-    } else if score >= 80 {
-        "高度专注"
-    } else if score >= 65 {
-        "稳健推进"
-    } else if score >= 45 {
-        "轻度碎片"
+/// Reference "today" date string (demo anchor date when `snapshot.is_demo`, else local calendar date).
+pub(crate) fn reference_today_str(snapshot: &DashboardSnapshot) -> String {
+    if snapshot.is_demo && !snapshot.rhythm.anchor_date.is_empty() {
+        snapshot.rhythm.anchor_date.clone()
     } else {
-        "频繁打断"
+        Local::now().format("%Y-%m-%d").to_string()
     }
 }
 
-/// Concise Focus Quality grade label (`docs/DESIGN.md` Section 4.3).
-pub const fn focus_grade_zh(score: u8) -> &'static str {
-    focus_grade(score, false)
+/// Auto-zoomed timeline `[start_sod, end_sod]` window for a day (or `[0, 86400]` when `full_24h`).
+pub(crate) fn compute_timeline_window(day: &DaySummary, full_24h: bool) -> (u32, u32) {
+    if full_24h {
+        return (0, 86_400);
+    }
+    let mut min_sod = u32::MAX;
+    let mut max_sod = 0u32;
+    for blk in &day.timeline {
+        if blk.category.is_idle() || blk.state.is_away() || blk.duration_secs == 0 {
+            continue;
+        }
+        min_sod = min_sod.min(blk.start_sod);
+        max_sod = max_sod.max(blk.end_sod);
+    }
+    if min_sod >= max_sod {
+        return (8 * 3600, 20 * 3600);
+    }
+    let first_h = (min_sod / 3600).min(8);
+    let start_h = (first_h / 2) * 2;
+    let last_h = ((max_sod + 3599) / 3600).min(24);
+    let mut end_h = (last_h + 1).max(20).min(24);
+    if end_h % 2 != 0 && end_h < 24 {
+        end_h += 1;
+    }
+    if end_h <= start_h + 4 {
+        end_h = (start_h + 12).min(24);
+    }
+    (start_h * 3600, end_h * 3600)
+}
+
+/// True when `app_exe` is empty or one of DayDial's synthetic non-executable sentinels
+/// (`__offline__`, `offline`, `__system__`).
+#[inline]
+pub(crate) fn is_sentinel_app_exe(exe: &str) -> bool {
+    let t = exe.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case(OFFLINE_APP_EXE)
+        || t.eq_ignore_ascii_case("offline")
+        || t.eq_ignore_ascii_case("__system__")
+}
+
+/// Builds a `Redactor` deterministically seeded with today's projects and configured projects
+/// so redacted `Project A / B / ...` labels match across Today, Popover, and Projects views.
+pub(crate) fn make_seeded_redactor(snapshot: &DashboardSnapshot, privacy_mode: bool) -> Redactor {
+    let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
+    if privacy_mode {
+        let day_names: Vec<&str> = snapshot.day.projects.iter().map(|p| p.name.as_str()).collect();
+        redactor.seed_projects(day_names);
+        let cfg_names: Vec<&str> = snapshot
+            .rules
+            .projects
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        redactor.seed_projects(cfg_names);
+    }
+    redactor
+}
+
+/// Advances `(cat, cat_id)` to the next non-hidden category in `rules.categories`
+/// (falling back to `Category::next_assignable()` if `categories` is empty).
+pub(crate) fn cycle_visible_category(
+    rules: &RulesConfig,
+    cat: &mut Category,
+    cat_id: &mut Option<String>,
+) {
+    let visible_cats: Vec<&CategoryDef> = rules.categories.iter().filter(|c| !c.hidden).collect();
+    if visible_cats.is_empty() {
+        *cat = cat.next_assignable();
+        *cat_id = Some(cat.builtin_id().to_string());
+    } else {
+        let cur_id = cat_id.as_deref().unwrap_or_else(|| cat.builtin_id());
+        let cur_idx = visible_cats
+            .iter()
+            .position(|c| c.id.eq_ignore_ascii_case(cur_id))
+            .unwrap_or(0);
+        let next = visible_cats[(cur_idx + 1) % visible_cats.len()];
+        *cat_id = Some(next.id.clone());
+        *cat = Category::from_builtin_id(&next.id).unwrap_or(Category::Uncategorized);
+    }
+}
+
+/// Formats a canonical selector expression for an app or browser site (`app:@browser dom:...`,
+/// `app:@browser`, or `app:<exe>`).
+pub(crate) fn build_app_or_site_selector_text(app_exe: &str, domain: Option<&str>) -> String {
+    if let Some(dom) = domain.map(str::trim).filter(|s| !s.is_empty()) {
+        RuleSelector {
+            match_app: vec!["@browser".to_string()],
+            match_domain: vec![dom.to_string()],
+            ..RuleSelector::default()
+        }
+        .format_editor_text()
+    } else if is_browser_exe_ci(app_exe) || app_exe.trim().eq_ignore_ascii_case("@browser") {
+        RuleSelector {
+            match_app: vec!["@browser".to_string()],
+            ..RuleSelector::default()
+        }
+        .format_editor_text()
+    } else {
+        RuleSelector {
+            match_app: vec![app_exe.trim().to_string()],
+            ..RuleSelector::default()
+        }
+        .format_editor_text()
+    }
 }
 
 /// Builds a `FocusCardData` snapshot for View 4 preview & PNG/SVG export via `daydial-core`'s
@@ -400,14 +400,6 @@ pub enum ProjectsRightMode {
     Folders,
     Rules,
     Categories,
-}
-
-/// Bottom-left settings card sub-tab inside View 3 (`采集设置` | `浮条与提醒`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsCardMode {
-    #[default]
-    Collector,
-    Capsule,
 }
 
 /// Semantic target for the unified Floating Category Picker Popover.
@@ -594,7 +586,6 @@ pub enum HitId {
     SettingsToggleRecordTitles,
     SettingsRemoveIgnoredApp(String),
     SettingsNextIgnored(usize),
-    SettingsCardMode(SettingsCardMode),
     SettingsSubpage(SettingsSubpage),
     SettingsToggleCapsuleVisible,
     SettingsCapsuleDisplayMode(CapsuleDisplayMode),
@@ -618,7 +609,6 @@ pub enum HitId {
     OpenDataDir,
     OpenGithubRepo,
     OpenGithubIssues,
-    RuleFilterCat(Option<Category>),
     RuleFilterCatId(Option<String>),
     RuleFilterCustomOnly,
     RuleFilterDistraction,
@@ -687,12 +677,10 @@ pub enum HitId {
     FocusGroupSelectorFocus,
     FocusGroupPickFolder,
     FocusGroupSelectorAdd,
-    FocusGroupSelectorClear,
 
     // Unified Floating Category Picker Popover (top Z-layer)
     CatPickerSetScope(usize),
     CatPickerSelect(String),
-    CatPickerFolderRule,
     CatPickerManageFolders,
     CatPickerAddToFocusGroup,
     CatPickerManage,
@@ -740,24 +728,29 @@ impl HitRegistry {
         self.regions.push(HitRegion { rect, id });
     }
 
-    /// Reverse-order hit test so topmost popovers/overlays take priority over cards underneath.
-    pub fn hit_test(&self, x: f32, y: f32) -> Option<&HitId> {
+    /// Reverse-order hit test returning both the winning `HitId` and its exact rendered DIP rect.
+    pub fn hit_test_with_rect(&self, x: f32, y: f32) -> Option<(&HitId, D2D_RECT_F)> {
         self.regions
             .iter()
             .rev()
             .find(|r| hit_rect(&r.rect, x, y))
-            .map(|r| &r.id)
+            .map(|r| (&r.id, r.rect))
+    }
+
+    /// Reverse-order hit test so topmost popovers/overlays take priority over cards underneath.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<&HitId> {
+        self.hit_test_with_rect(x, y).map(|(id, _)| id)
     }
 
     pub fn is_empty(&self) -> bool {
         self.regions.is_empty()
     }
 
+    #[cfg(test)]
     pub fn has_hit(&self, pred: impl Fn(&HitId) -> bool) -> bool {
         self.regions.iter().any(|r| pred(&r.id))
     }
 
-    #[cfg(test)]
     pub fn find_rect(&self, pred: impl Fn(&HitId) -> bool) -> Option<D2D_RECT_F> {
         self.regions.iter().rev().find(|r| pred(&r.id)).map(|r| r.rect)
     }
@@ -802,6 +795,7 @@ pub struct PanelUiState {
     pub custom_range_end: Option<String>,
     pub timeline_24h: bool,
     pub timeline_cat_filter: Option<Category>,
+    pub timeline_custom_cat_filter: Option<String>,
     pub selected_project: Option<String>,
     pub selected_app: Option<(String, Option<String>)>,
     pub browser_uia_tip_dismissed: bool,
@@ -840,14 +834,12 @@ pub struct PanelUiState {
     pub projects_split_x: f32,
     pub ignored_offset: usize,
     pub projects_right_mode: ProjectsRightMode,
-    pub settings_card_mode: SettingsCardMode,
     pub project_list_scroll: f32,
     pub folders_scroll: f32,
     /// Newly picked folder rule `(rule_id, Vec<(chip_zh, chip_en, pattern)>)` for 1-click level widening/narrowing.
     pub folders_recent_picked: Option<(String, Vec<(String, String, String)>)>,
     pub rules_scroll: f32,
     pub categories_scroll: f32,
-    pub rule_cat_filter: Option<Category>,
     pub rule_cat_id_filter: Option<String>,
     pub rule_custom_only: bool,
     pub rule_distraction_only: bool,
@@ -865,7 +857,6 @@ pub struct PanelUiState {
     pub rule_editor_distraction: bool,
     pub rule_editor_project: String,
     pub rule_editor_edit_rect: Option<D2D_RECT_F>,
-    pub rule_editor_folder_suggestions: Vec<(String, String)>,
     /// Inline Category Editor state (reuses `rule_editor_edit_rect` & `rule_editor_pattern`
     /// so `panel_host`'s single native Win32 `EDIT` control works with zero new windows!).
     pub cat_editor_open: bool,
@@ -906,7 +897,6 @@ pub struct PanelUiState {
     pub purge_selected_app: Option<(String, String)>,
     pub purge_retention_days: Option<u32>,
     pub purge_preview: Option<PurgePreview>,
-    pub purge_confirmed_step: bool,
 
     // View 4: Share & Reports
     pub card_scope: ReportScope,
@@ -976,6 +966,7 @@ impl Default for PanelUiState {
             custom_range_end: None,
             timeline_24h: false,
             timeline_cat_filter: None,
+            timeline_custom_cat_filter: None,
             selected_project: None,
             selected_app: None,
             browser_uia_tip_dismissed: false,
@@ -1008,13 +999,11 @@ impl Default for PanelUiState {
             projects_split_x: 400.0,
             ignored_offset: 0,
             projects_right_mode: ProjectsRightMode::Folders,
-            settings_card_mode: SettingsCardMode::Collector,
             project_list_scroll: 0.0,
             folders_scroll: 0.0,
             folders_recent_picked: None,
             rules_scroll: 0.0,
             categories_scroll: 0.0,
-            rule_cat_filter: None,
             rule_cat_id_filter: None,
             rule_custom_only: false,
             rule_distraction_only: false,
@@ -1032,7 +1021,6 @@ impl Default for PanelUiState {
             rule_editor_distraction: false,
             rule_editor_project: String::new(),
             rule_editor_edit_rect: None,
-            rule_editor_folder_suggestions: Vec::new(),
             cat_editor_open: false,
             cat_editor_id: None,
             cat_editor_color: "teal".to_string(),
@@ -1065,7 +1053,6 @@ impl Default for PanelUiState {
             purge_selected_app: None,
             purge_retention_days: None,
             purge_preview: None,
-            purge_confirmed_step: false,
             card_scope: ReportScope::Daily,
             card_theme_override: None,
             report_scope: ReportScope::Daily,
@@ -1119,17 +1106,12 @@ impl PanelUiState {
             .unwrap_or(false)
     }
 
-    /// Returns the topmost inline text editor and its target DIP rect (if open & laid out).
-    ///
-    /// Returns `None` while a floating Category/Project picker (non-create mode), focus launcher,
-    /// project dossier, or purge modal covers the underlying editor: a native Win32 child `EDIT`
-    /// is never clipped by `WS_CLIPCHILDREN` Direct2D popovers, so hiding it prevents punching a
-    /// hole through the popover or hijacking clicks meant for menu items.
-    pub fn active_inline_edit(&self) -> Option<(InlineEditKind, D2D_RECT_F)> {
+    /// Single source of truth for which inline/modal text editor currently owns the native Win32
+    /// `EDIT` control (if any), honoring blocking popovers (`cat_picker`, non-create `proj_picker`,
+    /// `focus_popover`, `dossier`, `purge_modal`).
+    fn active_inline_kind(&self) -> Option<InlineEditKind> {
         if self.proj_picker.is_some() && self.proj_picker_new_mode {
-            return self
-                .proj_picker_new_edit_rect
-                .map(|r| (InlineEditKind::ProjectQuickNew, r));
+            return Some(InlineEditKind::ProjectQuickNew);
         }
         if self.cat_picker.is_some()
             || self.proj_picker.is_some()
@@ -1140,120 +1122,98 @@ impl PanelUiState {
             return None;
         }
         if self.search_open {
-            return self.search_edit_rect.map(|r| (InlineEditKind::Search, r));
+            return Some(InlineEditKind::Search);
         }
         if self.proj_editor_open {
-            return if self.proj_editor_focus == 1 {
-                self.proj_editor_aliases_rect
-                    .map(|r| (InlineEditKind::ProjectEditorAliases, r))
+            return Some(if self.proj_editor_focus == 1 {
+                InlineEditKind::ProjectEditorAliases
             } else {
-                self.proj_editor_name_rect
-                    .map(|r| (InlineEditKind::ProjectEditorName, r))
-            };
+                InlineEditKind::ProjectEditorName
+            });
         }
         if self.offline_log_open {
-            return self
-                .offline_log_edit_rect
-                .map(|r| (InlineEditKind::OfflineLog, r));
+            return Some(InlineEditKind::OfflineLog);
         }
         if self.seg_note_open {
-            return self
-                .seg_note_edit_rect
-                .map(|r| (InlineEditKind::SegmentNote, r));
+            return Some(InlineEditKind::SegmentNote);
         }
         if self.cat_editor_open {
-            return self
-                .rule_editor_edit_rect
-                .map(|r| (InlineEditKind::Category, r));
+            return Some(InlineEditKind::Category);
         }
         if self.rule_editor_open {
-            return self
-                .rule_editor_edit_rect
-                .map(|r| (InlineEditKind::Rule, r));
+            return Some(InlineEditKind::Rule);
         }
         if self.rule_search_open {
-            return self
-                .rule_search_edit_rect
-                .map(|r| (InlineEditKind::RuleSearch, r));
+            return Some(InlineEditKind::RuleSearch);
         }
         if self.settings_subpage == SettingsSubpage::FocusGroups {
             if self.focus_group_name_open {
-                return self
-                    .focus_group_name_edit_rect
-                    .map(|r| (InlineEditKind::FocusGroupName, r));
+                return Some(InlineEditKind::FocusGroupName);
             }
             if self.focus_group_selector_open {
-                return self
-                    .focus_group_selector_edit_rect
-                    .map(|r| (InlineEditKind::FocusGroupSelector, r));
+                return Some(InlineEditKind::FocusGroupSelector);
             }
         }
         None
     }
 
+    /// Returns the topmost inline text editor and its target DIP rect (if open & laid out).
+    pub fn active_inline_edit(&self) -> Option<(InlineEditKind, D2D_RECT_F)> {
+        let kind = self.active_inline_kind()?;
+        let rect = match kind {
+            InlineEditKind::ProjectQuickNew => self.proj_picker_new_edit_rect,
+            InlineEditKind::Search => self.search_edit_rect,
+            InlineEditKind::ProjectEditorName => self.proj_editor_name_rect,
+            InlineEditKind::ProjectEditorAliases => self.proj_editor_aliases_rect,
+            InlineEditKind::OfflineLog => self.offline_log_edit_rect,
+            InlineEditKind::SegmentNote => self.seg_note_edit_rect,
+            InlineEditKind::Category | InlineEditKind::Rule => self.rule_editor_edit_rect,
+            InlineEditKind::RuleSearch => self.rule_search_edit_rect,
+            InlineEditKind::FocusGroupName => self.focus_group_name_edit_rect,
+            InlineEditKind::FocusGroupSelector => self.focus_group_selector_edit_rect,
+        }?;
+        Some((kind, rect))
+    }
+
     /// Reads the text buffer currently owned by the active native Win32 `EDIT` control.
     pub fn active_inline_text(&self) -> &str {
-        if self.proj_picker.is_some() && self.proj_picker_new_mode {
-            &self.proj_picker_new_text
-        } else if self.search_open {
-            &self.search_query
-        } else if self.proj_editor_open {
-            if self.proj_editor_focus == 1 {
-                &self.proj_editor_aliases
-            } else {
-                &self.proj_editor_name
-            }
-        } else if self.offline_log_open {
-            &self.offline_log_title
-        } else if self.seg_note_open {
-            &self.seg_note_text
-        } else if self.cat_editor_open || self.rule_editor_open {
-            &self.rule_editor_pattern
-        } else if self.rule_search_open {
-            &self.rule_search_query
-        } else if self.settings_subpage == SettingsSubpage::FocusGroups && self.focus_group_name_open
-        {
-            &self.focus_group_name_input
-        } else if self.settings_subpage == SettingsSubpage::FocusGroups
-            && self.focus_group_selector_open
-        {
-            &self.focus_group_selector_input
-        } else {
-            &self.rule_editor_pattern
+        match self.active_inline_kind() {
+            Some(InlineEditKind::ProjectQuickNew) => &self.proj_picker_new_text,
+            Some(InlineEditKind::Search) => &self.search_query,
+            Some(InlineEditKind::ProjectEditorName) => &self.proj_editor_name,
+            Some(InlineEditKind::ProjectEditorAliases) => &self.proj_editor_aliases,
+            Some(InlineEditKind::OfflineLog) => &self.offline_log_title,
+            Some(InlineEditKind::SegmentNote) => &self.seg_note_text,
+            Some(InlineEditKind::Category | InlineEditKind::Rule) => &self.rule_editor_pattern,
+            Some(InlineEditKind::RuleSearch) => &self.rule_search_query,
+            Some(InlineEditKind::FocusGroupName) => &self.focus_group_name_input,
+            Some(InlineEditKind::FocusGroupSelector) => &self.focus_group_selector_input,
+            None => "",
         }
     }
 
     /// Updates the text buffer currently owned by the active native Win32 `EDIT` control.
     pub fn set_active_inline_text(&mut self, text: String) {
-        if self.proj_picker.is_some() && self.proj_picker_new_mode {
-            self.proj_picker_new_text = text;
-        } else if self.search_open {
-            self.search_query = text;
-            self.search_scroll = 0.0;
-        } else if self.proj_editor_open {
-            if self.proj_editor_focus == 1 {
-                self.proj_editor_aliases = text;
-            } else {
-                self.proj_editor_name = text;
+        match self.active_inline_kind() {
+            Some(InlineEditKind::ProjectQuickNew) => self.proj_picker_new_text = text,
+            Some(InlineEditKind::Search) => {
+                self.search_query = text;
+                self.search_scroll = 0.0;
             }
-        } else if self.offline_log_open {
-            self.offline_log_title = text;
-        } else if self.seg_note_open {
-            self.seg_note_text = text;
-        } else if self.cat_editor_open || self.rule_editor_open {
-            self.rule_editor_pattern = text;
-        } else if self.rule_search_open {
-            self.rule_search_query = text;
-            self.rules_scroll = 0.0;
-        } else if self.settings_subpage == SettingsSubpage::FocusGroups && self.focus_group_name_open
-        {
-            self.focus_group_name_input = text;
-        } else if self.settings_subpage == SettingsSubpage::FocusGroups
-            && self.focus_group_selector_open
-        {
-            self.focus_group_selector_input = text;
-        } else {
-            self.rule_editor_pattern = text;
+            Some(InlineEditKind::ProjectEditorName) => self.proj_editor_name = text,
+            Some(InlineEditKind::ProjectEditorAliases) => self.proj_editor_aliases = text,
+            Some(InlineEditKind::OfflineLog) => self.offline_log_title = text,
+            Some(InlineEditKind::SegmentNote) => self.seg_note_text = text,
+            Some(InlineEditKind::Category | InlineEditKind::Rule) => {
+                self.rule_editor_pattern = text;
+            }
+            Some(InlineEditKind::RuleSearch) => {
+                self.rule_search_query = text;
+                self.rules_scroll = 0.0;
+            }
+            Some(InlineEditKind::FocusGroupName) => self.focus_group_name_input = text,
+            Some(InlineEditKind::FocusGroupSelector) => self.focus_group_selector_input = text,
+            None => {}
         }
     }
 
@@ -1269,26 +1229,29 @@ impl PanelUiState {
 
     /// True whenever any inline/modal text editor actively owns the native Win32 `EDIT` control.
     pub fn active_text_editor_open(&self) -> bool {
-        if self.proj_picker.is_some() && self.proj_picker_new_mode {
-            return true;
-        }
-        if self.cat_picker.is_some()
-            || self.proj_picker.is_some()
-            || self.focus_popover_open
-            || self.dossier_open
-            || self.purge_modal_open
-        {
-            return false;
-        }
-        self.rule_editor_open
-            || self.rule_search_open
-            || self.cat_editor_open
-            || self.proj_editor_open
-            || self.search_open
-            || self.offline_log_open
-            || self.seg_note_open
-            || (self.settings_subpage == SettingsSubpage::FocusGroups
-                && (self.focus_group_name_open || self.focus_group_selector_open))
+        self.active_inline_kind().is_some()
+    }
+
+    pub fn close_search(&mut self) {
+        self.bump_editor_generation();
+        self.search_open = false;
+        self.search_edit_rect = None;
+        self.search_card_bounds = None;
+    }
+
+    pub fn close_offline_log(&mut self) {
+        self.bump_editor_generation();
+        self.offline_log_open = false;
+        self.offline_log_edit_orig = None;
+        self.offline_log_edit_rect = None;
+        self.offline_log_card_bounds = None;
+    }
+
+    pub fn close_seg_note(&mut self) {
+        self.bump_editor_generation();
+        self.seg_note_open = false;
+        self.seg_note_edit_rect = None;
+        self.seg_note_card_bounds = None;
     }
 
     pub fn close_cat_picker(&mut self) {
@@ -1338,7 +1301,6 @@ impl PanelUiState {
         self.purge_selected_app = None;
         self.purge_retention_days = None;
         self.purge_preview = None;
-        self.purge_confirmed_step = false;
     }
 
     /// Closes and clears editors that may hold sensitive plaintext (segment notes, custom rule
@@ -1354,7 +1316,6 @@ impl PanelUiState {
         self.rule_editor_edit_id = None;
         self.rule_editor_pattern.clear();
         self.rule_editor_project.clear();
-        self.rule_editor_folder_suggestions.clear();
         self.folders_recent_picked = None;
         self.rule_search_open = false;
         self.rule_search_query.clear();
@@ -1388,7 +1349,6 @@ impl PanelUiState {
         self.bump_editor_generation();
         self.rule_editor_open = false;
         self.rule_editor_edit_id = None;
-        self.rule_editor_folder_suggestions.clear();
         self.rule_search_open = false;
         self.rule_search_edit_rect = None;
         self.cat_editor_open = false;
@@ -1426,10 +1386,7 @@ impl PanelUiState {
         } else if self.focus_popover_open {
             self.close_focus_popover();
         } else if self.search_open {
-            self.bump_editor_generation();
-            self.search_open = false;
-            self.search_edit_rect = None;
-            self.search_card_bounds = None;
+            self.close_search();
         } else if self.purge_modal_open {
             self.close_purge_modal();
         } else if self.proj_editor_open {
@@ -1438,16 +1395,9 @@ impl PanelUiState {
         } else if self.dossier_open {
             self.close_dossier();
         } else if self.seg_note_open {
-            self.bump_editor_generation();
-            self.seg_note_open = false;
-            self.seg_note_edit_rect = None;
-            self.seg_note_card_bounds = None;
+            self.close_seg_note();
         } else if self.offline_log_open {
-            self.bump_editor_generation();
-            self.offline_log_open = false;
-            self.offline_log_edit_orig = None;
-            self.offline_log_edit_rect = None;
-            self.offline_log_card_bounds = None;
+            self.close_offline_log();
         } else if self.cat_editor_open {
             self.bump_editor_generation();
             self.cat_editor_open = false;
@@ -1458,7 +1408,6 @@ impl PanelUiState {
             self.rule_editor_open = false;
             self.rule_editor_edit_id = None;
             self.rule_editor_edit_rect = None;
-            self.rule_editor_folder_suggestions.clear();
         } else if self.rule_search_open {
             self.bump_editor_generation();
             self.rule_search_open = false;
@@ -2092,23 +2041,299 @@ pub fn draw_checkmark(
 }
 
 // ============================================================================
+// Shared Modal / Popover / Chrome Primitives
+// ============================================================================
+
+/// Computes an auto-flipped floating popover rect anchored to `anchor` and clamped to viewport.
+pub(crate) fn compute_popover_rect(
+    anchor: D2D_RECT_F,
+    pop_w: f32,
+    pop_h: f32,
+    window_w: f32,
+    window_h: f32,
+) -> D2D_RECT_F {
+    let raw_x = if anchor.left + pop_w <= window_w - 12.0 {
+        anchor.left
+    } else {
+        anchor.right - pop_w
+    };
+    let px = raw_x.clamp(12.0, (window_w - pop_w - 12.0).max(12.0));
+
+    let raw_y = if anchor.bottom + 4.0 + pop_h <= window_h - 12.0 {
+        anchor.bottom + 4.0
+    } else {
+        anchor.top - 4.0 - pop_h
+    };
+    let py = raw_y.clamp(52.0, (window_h - pop_h - 12.0).max(52.0));
+    rect_f(px, py, pop_w, pop_h)
+}
+
+/// Paints a floating picker card shell (elevation shadow + opaque surface + tooltip overlay + border).
+pub(crate) fn draw_floating_popover_shell(
+    rt: &ID2D1RenderTarget,
+    r: D2D_RECT_F,
+    theme: &Theme,
+    double_shadow: bool,
+) {
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    fill_round_rect(
+        rt,
+        rect_f(r.left + 2.0, r.top + 5.0, w, h),
+        8.0,
+        ColorF::rgba(0, 0, 0, 0.28 * theme.shadow_alpha),
+    );
+    if double_shadow {
+        fill_round_rect(
+            rt,
+            rect_f(r.left + 1.0, r.top + 2.0, w, h),
+            8.0,
+            ColorF::rgba(0, 0, 0, 0.14 * theme.shadow_alpha),
+        );
+    }
+    fill_round_rect(rt, r, 8.0, theme.surface);
+    fill_round_rect(rt, r, 8.0, theme.tooltip_bg);
+    stroke_round_rect(rt, r, 8.0, theme.border, 1.0);
+}
+
+/// Paints a calm modal backdrop scrim + centered elevated surface card and returns the card rect.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_modal_frame(
+    rt: &ID2D1RenderTarget,
+    width_dip: f32,
+    height_dip: f32,
+    card_w: f32,
+    card_h: f32,
+    y_factor: f32,
+    min_y: f32,
+    theme: &Theme,
+) -> D2D_RECT_F {
+    let scrim = ColorF::rgba(0, 0, 0, if theme.is_dark { 0.52 } else { 0.24 });
+    fill_rect(rt, rect_f(0.0, 0.0, width_dip, height_dip), scrim);
+
+    let cx = ((width_dip - card_w) * 0.5).floor();
+    let cy = ((height_dip - card_h) * y_factor).max(min_y).floor();
+    let card = rect_f(cx, cy, card_w, card_h);
+
+    fill_round_rect(
+        rt,
+        rect_f(cx + 3.0, cy + 8.0, card_w, card_h),
+        12.0,
+        ColorF::rgba(0, 0, 0, 0.34 * theme.shadow_alpha),
+    );
+    fill_round_rect(rt, card, 12.0, theme.surface);
+    stroke_round_rect(rt, card, 12.0, theme.border, 1.0);
+    card
+}
+
+/// Paints the top-right `×` close button of a modal sheet and registers `hit_id`.
+pub(crate) fn draw_modal_close_button(
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    ui: &PanelUiState,
+    hits: &mut HitRegistry,
+    hit_id: HitId,
+) {
+    let hov = ui.is_hovered(&r);
+    if hov {
+        fill_round_rect(rt, r, 6.0, theme.hover);
+    }
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    draw_text(
+        rt,
+        "×",
+        &fonts.ui_section,
+        rect_f(r.left + (w - 14.0) * 0.5, r.top + (h - 22.0) * 0.5, 16.0, 22.0),
+        if hov { theme.text } else { theme.sub },
+    );
+    hits.push(r, hit_id);
+}
+
+/// Contextual zero-nag banner inviting the user to enable hostname-only browser site splitting.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_browser_uia_tip_banner(
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    tip_r: D2D_RECT_F,
+    rad: f32,
+    label: &str,
+    is_en: bool,
+    ui: &PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let tip_h = tip_r.bottom - tip_r.top;
+    let btn_y = tip_r.top + ((tip_h - 20.0) * 0.5).floor();
+    let en_w = if is_en { 46.0 } else { 40.0 };
+    let en_r = rect_f(tip_r.right - 26.0 - en_w, btn_y, en_w, 20.0);
+    let dis_r = rect_f(tip_r.right - 22.0, btn_y, 18.0, 20.0);
+
+    fill_round_rect(rt, tip_r, rad, theme.accent_soft);
+    draw_text(
+        rt,
+        label,
+        &fonts.ui_micro,
+        rect_f(tip_r.left + 10.0, tip_r.top, (en_r.left - tip_r.left - 14.0).max(40.0), tip_h),
+        theme.sub,
+    );
+    let en_hov = ui.is_hovered(&en_r);
+    fill_round_rect(
+        rt,
+        en_r,
+        5.0,
+        if en_hov {
+            theme.accent
+        } else {
+            theme.accent.with_alpha(0.18)
+        },
+    );
+    draw_text(
+        rt,
+        tr(is_en, "开启", "Enable"),
+        &fonts.ui_micro_center,
+        en_r,
+        if en_hov { theme.surface } else { theme.accent },
+    );
+    hits.push(en_r, HitId::EnableBrowserUiaPrompt);
+
+    draw_text(
+        rt,
+        "×",
+        &fonts.ui_small_center,
+        dis_r,
+        if ui.is_hovered(&dis_r) {
+            theme.text
+        } else {
+            theme.muted
+        },
+    );
+    hits.push(dis_r, HitId::DismissBrowserUiaPrompt);
+}
+
+/// Renders the compact `[📁 目录…]` / icon-only native folder picker button used in Rules & Focus Groups.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_folder_picker_button(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    r: D2D_RECT_F,
+    compact: bool,
+    privacy_mode: bool,
+    hovered: bool,
+    is_en: bool,
+    base_fill: ColorF,
+) {
+    let h = r.bottom - r.top;
+    let cy = r.top + h * 0.5;
+    fill_round_rect(
+        rt,
+        r,
+        5.0,
+        if privacy_mode {
+            theme.surface_subtle
+        } else if hovered {
+            theme.hover
+        } else {
+            base_fill
+        },
+    );
+    stroke_round_rect(rt, r, 5.0, theme.border, 1.0);
+    let icon_col = if privacy_mode {
+        theme.muted
+    } else if hovered {
+        theme.accent
+    } else {
+        theme.sub
+    };
+    if compact {
+        draw_folder_icon(factories, rt, (r.left + r.right) * 0.5, cy, 4.7, icon_col);
+    } else {
+        draw_folder_icon(factories, rt, r.left + 11.0, cy, 4.3, icon_col);
+        draw_text(
+            rt,
+            tr(is_en, "目录…", "Folder…"),
+            &fonts.ui_micro,
+            rect_f(r.left + 19.0, r.top, (r.right - r.left - 21.0).max(16.0), h),
+            if privacy_mode {
+                theme.muted
+            } else if hovered {
+                theme.text
+            } else {
+                theme.sub
+            },
+        );
+    }
+}
+
+/// Renders the `‹ 返回偏好设置` / `‹ Back to Settings` subpage navigation button.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_back_to_settings_button(
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    left: f32,
+    top: f32,
+    height: f32,
+    is_en: bool,
+    ui: &PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let back_w = if is_en { 132.0 } else { 118.0 };
+    let back_r = rect_f(left, top, back_w, height);
+    let back_hov = ui.is_hovered(&back_r);
+    if back_hov {
+        fill_round_rect(rt, back_r, 6.0, theme.hover);
+    }
+    draw_text(
+        rt,
+        tr(is_en, "‹ 返回偏好设置", "‹ Back to Settings"),
+        &fonts.ui_small_center,
+        back_r,
+        if back_hov { theme.text } else { theme.sub },
+    );
+    hits.push(back_r, HitId::SettingsSubpage(SettingsSubpage::Main));
+}
+
+// ============================================================================
 // Unified Floating Category Picker Popover (Top Z-Layer)
 // ============================================================================
+
+/// Iterates all raw executable paths recorded for `app_exe` across `app_path_dict` and legacy `app_paths`.
+fn for_each_raw_path_for_exe(
+    snapshot: &DashboardSnapshot,
+    app_exe: &str,
+    mut f: impl FnMut(&str),
+) {
+    let target = app_exe.trim();
+    if is_sentinel_app_exe(target) {
+        return;
+    }
+    for entry in snapshot.app_path_dict.values() {
+        if entry.exe.eq_ignore_ascii_case(target) {
+            f(&entry.path);
+        }
+    }
+    if let Some(p) = snapshot.app_paths.get(&target.to_ascii_lowercase()) {
+        f(p);
+    } else {
+        for (k, p) in &snapshot.app_paths {
+            if k.eq_ignore_ascii_case(target) {
+                f(p);
+            }
+        }
+    }
+}
 
 /// Collects deduplicated, smart-folded non-system directories observed for `app_exe`
 /// across `snapshot.app_path_dict` and `snapshot.app_paths`.
 pub fn known_non_system_folders_for_exe(snapshot: &DashboardSnapshot, app_exe: &str) -> Vec<String> {
-    let target = app_exe.trim();
-    if target.is_empty()
-        || target.eq_ignore_ascii_case("__offline__")
-        || target.eq_ignore_ascii_case("offline")
-        || target.eq_ignore_ascii_case("__system__")
-    {
-        return Vec::new();
-    }
     let mut out: Vec<String> = Vec::new();
     let mut seen_keys: Vec<String> = Vec::new();
-    let mut push_raw = |raw_path: &str| {
+    for_each_raw_path_for_exe(snapshot, app_exe, |raw_path| {
         if raw_path.trim().is_empty() || is_system_os_directory(raw_path) {
             return;
         }
@@ -2122,21 +2347,7 @@ pub fn known_non_system_folders_for_exe(snapshot: &DashboardSnapshot, app_exe: &
                 out.push(folded);
             }
         }
-    };
-    for entry in snapshot.app_path_dict.values() {
-        if entry.exe.eq_ignore_ascii_case(target) {
-            push_raw(&entry.path);
-        }
-    }
-    if let Some(p) = snapshot.app_paths.get(&target.to_ascii_lowercase()) {
-        push_raw(p);
-    } else {
-        for (k, p) in &snapshot.app_paths {
-            if k.eq_ignore_ascii_case(target) {
-                push_raw(p);
-            }
-        }
-    }
+    });
     out
 }
 
@@ -2152,11 +2363,7 @@ pub fn resolve_picker_app_context(
             display_name,
         } => {
             let clean = app_exe.trim();
-            if clean.is_empty()
-                || clean == "__offline__"
-                || clean == "offline"
-                || clean == "__system__"
-            {
+            if is_sentinel_app_exe(clean) {
                 None
             } else {
                 Some((clean.to_string(), domain.clone(), display_name.clone()))
@@ -2173,11 +2380,7 @@ pub fn resolve_picker_app_context(
                 .timeline
                 .iter()
                 .find(|b| b.start_unix == *start_unix && b.end_unix == *end_unix)?;
-            if blk.is_manual
-                || blk.app_exe == "__offline__"
-                || blk.app_exe == "offline"
-                || blk.app_exe == "__system__"
-            {
+            if blk.is_manual || is_sentinel_app_exe(&blk.app_exe) {
                 return None;
             }
             let disp = if label.trim().is_empty() {
@@ -2195,41 +2398,19 @@ pub fn resolve_picker_app_context(
 
 /// Collects deduplicated raw non-system executable paths observed for `app_exe`.
 pub fn raw_non_system_paths_for_exe(snapshot: &DashboardSnapshot, app_exe: &str) -> Vec<String> {
-    let target = app_exe.trim();
-    if target.is_empty()
-        || target.eq_ignore_ascii_case("__offline__")
-        || target.eq_ignore_ascii_case("offline")
-        || target.eq_ignore_ascii_case("__system__")
-    {
-        return Vec::new();
-    }
     let mut out: Vec<String> = Vec::new();
     let mut seen_keys: Vec<String> = Vec::new();
-    let mut push_raw = |raw_path: &str| {
+    for_each_raw_path_for_exe(snapshot, app_exe, |raw_path| {
         let norm = normalize_win_path_display(raw_path);
         if norm.is_empty() || is_system_os_directory(&norm) {
             return;
-        };
+        }
         let key = norm.to_lowercase();
         if !seen_keys.contains(&key) {
             seen_keys.push(key);
             out.push(norm);
         }
-    };
-    for entry in snapshot.app_path_dict.values() {
-        if entry.exe.eq_ignore_ascii_case(target) {
-            push_raw(&entry.path);
-        }
-    }
-    if let Some(p) = snapshot.app_paths.get(&target.to_ascii_lowercase()) {
-        push_raw(p);
-    } else {
-        for (k, p) in &snapshot.app_paths {
-            if k.eq_ignore_ascii_case(target) {
-                push_raw(p);
-            }
-        }
-    }
+    });
     out
 }
 
@@ -2252,12 +2433,7 @@ pub fn resolve_picker_scope_choices(
         return Vec::new();
     };
     let clean_exe = app_exe.trim();
-    if clean_exe.is_empty()
-        || clean_exe.eq_ignore_ascii_case("__offline__")
-        || clean_exe.eq_ignore_ascii_case("offline")
-        || clean_exe.eq_ignore_ascii_case("__system__")
-        || is_browser_exe_ci(clean_exe)
-    {
+    if is_sentinel_app_exe(clean_exe) || is_browser_exe_ci(clean_exe) {
         return Vec::new();
     }
     let raw_paths = raw_non_system_paths_for_exe(snapshot, clean_exe);
@@ -2484,42 +2660,10 @@ pub fn draw_category_picker_popover(
     let has_scroll = content_h > list_h + 1.0;
     let pop_h = pad_t + scope_bar_h + list_h + div_h + extra_foot_h + pad_b;
 
-    // Auto-flip X (left-aligned to anchor, flip right-aligned near right edge)
-    let raw_x = if picker.anchor.left + pop_w <= window_w - 12.0 {
-        picker.anchor.left
-    } else {
-        picker.anchor.right - pop_w
-    };
-    let px = raw_x.clamp(12.0, (window_w - pop_w - 12.0).max(12.0));
-
-    // Auto-flip Y (below anchor by default; flip upward if near bottom edge)
-    let raw_y = if picker.anchor.bottom + 4.0 + pop_h <= window_h - 12.0 {
-        picker.anchor.bottom + 4.0
-    } else {
-        picker.anchor.top - 4.0 - pop_h
-    };
-    let py = raw_y.clamp(52.0, (window_h - pop_h - 12.0).max(52.0));
-
-    let pop_r = rect_f(px, py, pop_w, pop_h);
+    let pop_r = compute_popover_rect(picker.anchor, pop_w, pop_h, window_w, window_h);
+    let (px, py) = (pop_r.left, pop_r.top);
     ui.cat_picker_bounds = Some(pop_r);
-
-    // 2-layer crisp Swiss elevation shadow
-    fill_round_rect(
-        rt,
-        rect_f(px + 2.0, py + 5.0, pop_w, pop_h),
-        8.0,
-        ColorF::rgba(0, 0, 0, 0.28 * theme.shadow_alpha),
-    );
-    fill_round_rect(
-        rt,
-        rect_f(px + 1.0, py + 2.0, pop_w, pop_h),
-        8.0,
-        ColorF::rgba(0, 0, 0, 0.14 * theme.shadow_alpha),
-    );
-    // Opaque chassis undercoat prevents underlying row pills from bleeding through `tooltip_bg`
-    fill_round_rect(rt, pop_r, 8.0, theme.surface);
-    fill_round_rect(rt, pop_r, 8.0, theme.tooltip_bg);
-    stroke_round_rect(rt, pop_r, 8.0, theme.border, 1.0);
+    draw_floating_popover_shell(rt, pop_r, theme, true);
 
     // Top In-Place Scope Bar (`作用范围`: `[仅 <App名>]` vs `[📁 Steam 游戏库]` / `[📁 上级目录]`)
     if has_scope_bar {
@@ -2918,33 +3062,10 @@ pub fn draw_project_picker_popover(
 
     let pop_h = pad_t + hdr_h + list_h + div_h + new_h + clear_h + pad_b;
 
-    let raw_x = if picker.anchor.left + pop_w <= window_w - 12.0 {
-        picker.anchor.left
-    } else {
-        picker.anchor.right - pop_w
-    };
-    let px = raw_x.clamp(12.0, (window_w - pop_w - 12.0).max(12.0));
-
-    let raw_y = if picker.anchor.bottom + 4.0 + pop_h <= window_h - 12.0 {
-        picker.anchor.bottom + 4.0
-    } else {
-        picker.anchor.top - 4.0 - pop_h
-    };
-    let py = raw_y.clamp(52.0, (window_h - pop_h - 12.0).max(52.0));
-
-    let pop_r = rect_f(px, py, pop_w, pop_h);
+    let pop_r = compute_popover_rect(picker.anchor, pop_w, pop_h, window_w, window_h);
+    let (px, py) = (pop_r.left, pop_r.top);
     ui.proj_picker_bounds = Some(pop_r);
-
-    // Elevation shadow + opaque card body
-    fill_round_rect(
-        rt,
-        rect_f(px + 2.0, py + 5.0, pop_w, pop_h),
-        8.0,
-        ColorF::rgba(0, 0, 0, 0.28 * theme.shadow_alpha),
-    );
-    fill_round_rect(rt, pop_r, 8.0, theme.surface);
-    fill_round_rect(rt, pop_r, 8.0, theme.tooltip_bg);
-    stroke_round_rect(rt, pop_r, 8.0, theme.border, 1.0);
+    draw_floating_popover_shell(rt, pop_r, theme, false);
 
     let mut cur_y = py + pad_t;
     if let Some(src) = merge_src {
@@ -3153,51 +3274,6 @@ pub fn draw_hatched_round_rect(
         x += step;
     }
     pop_clip(rt);
-}
-
-/// Swiss drafting overhead bracket marking an uninterrupted Deep Focus block (`>= 25m`).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_focus_bracket(
-    rt: &ID2D1RenderTarget,
-    fonts: &DashFonts,
-    x0: f32,
-    x1: f32,
-    y_top: f32,
-    label: &str,
-    theme: &Theme,
-) {
-    let span = x1 - x0;
-    if span < 8.0 {
-        return;
-    }
-    let line_y = snap_half(y_top + 10.0);
-    let tick_b = line_y + 3.5;
-    let col = theme.accent;
-
-    draw_line(rt, snap_half(x0), line_y, snap_half(x0), tick_b, col, 1.4);
-    draw_line(rt, snap_half(x1), line_y, snap_half(x1), tick_b, col, 1.4);
-
-    if span >= 34.0 && !label.is_empty() {
-        let lbl_w = (label.len() as f32 * 6.2 + 8.0).min(span - 8.0);
-        let mid = (x0 + x1) * 0.5;
-        let gap_l = mid - lbl_w * 0.5;
-        let gap_r = mid + lbl_w * 0.5;
-        if gap_l > x0 + 2.0 {
-            draw_line(rt, x0, line_y, gap_l, line_y, col, 1.4);
-        }
-        if x1 > gap_r + 2.0 {
-            draw_line(rt, gap_r, line_y, x1, line_y, col, 1.4);
-        }
-        draw_text(
-            rt,
-            label,
-            &fonts.mono_small_center,
-            rect_f(gap_l - 2.0, y_top + 1.5, lbl_w + 4.0, 14.0),
-            col,
-        );
-    } else {
-        draw_line(rt, x0, line_y, x1, line_y, col, 1.4);
-    }
 }
 
 /// Clean horizontal progress bar.
@@ -4019,15 +4095,15 @@ mod tests {
         assert_eq!(fmt_countdown_mmss(125), "02:05");
         assert_eq!(fmt_countdown_mmss(3665), "1:01:05");
         assert_eq!(
-            fmt_custom_range_zh("2026-11-18", "2026-12-01", false),
+            fmt_custom_range("2026-11-18", "2026-12-01", false, false),
             "11月18日–12月1日"
         );
         assert_eq!(
-            fmt_custom_range_zh("2026-11-18", "2026-12-01", true),
+            fmt_custom_range("2026-11-18", "2026-12-01", true, false),
             "11/18–12/01"
         );
         assert_eq!(
-            fmt_custom_range_zh("2026-12-01", "2026-12-07", false),
+            fmt_custom_range("2026-12-01", "2026-12-07", false, false),
             "12月1日–7日"
         );
     }
@@ -4083,6 +4159,7 @@ mod tests {
         assert!(ui.active_text_editor_open());
 
         // Opening ProjectPicker (non-create mode) or CategoryPicker hides underlying native EDIT
+        // and prevents stale EN_CHANGE text writes from mutating hidden buffers!
         ui.proj_picker = Some(ProjectPickerState {
             target: ProjectPickerTarget::OfflineLog,
             anchor: r,
@@ -4090,6 +4167,10 @@ mod tests {
         });
         assert!(ui.active_inline_edit().is_none());
         assert!(!ui.active_text_editor_open());
+        assert_eq!(ui.active_inline_text(), "");
+        ui.set_active_inline_text("should-not-overwrite".into());
+        assert_eq!(ui.offline_log_title, "架构评审讨论");
+        assert!(ui.rule_editor_pattern.is_empty());
 
         // Entering quick-new mode inside ProjectPicker mounts ProjectQuickNew EDIT
         ui.proj_picker_new_mode = true;

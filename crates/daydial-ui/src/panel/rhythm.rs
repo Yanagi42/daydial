@@ -15,8 +15,9 @@ use crate::panel::PanelAction;
 use crate::theme::{ColorF, Theme};
 use crate::widgets::{
     draw_card, draw_h_divider, draw_inset_well, draw_pill_badge, draw_tooltip_card,
-    draw_v_divider, fmt_duration, fmt_duration_badge, fmt_sod_range, fmt_weekday, month_short_en,
-    tr, HitId, HitRegistry, PanelUiState, TooltipLine,
+    draw_v_divider, fmt_duration, fmt_duration_badge, fmt_sod_range, fmt_weekday,
+    make_seeded_redactor, month_short_en, pct_u8, tr, HitId, HitRegistry, PanelUiState,
+    TooltipLine,
 };
 
 const GUTTER: f32 = 14.0;
@@ -25,29 +26,6 @@ struct ChartTooltip {
     anchor_x: f32,
     anchor_y: f32,
     lines: Vec<TooltipLine>,
-}
-
-fn make_seeded_redactor(snapshot: &DashboardSnapshot, privacy_mode: bool) -> Redactor {
-    let mut redactor = Redactor::new(privacy_mode, snapshot.config.language);
-    if privacy_mode {
-        let day_names: Vec<&str> = snapshot.day.projects.iter().map(|p| p.name.as_str()).collect();
-        redactor.seed_projects(day_names);
-        let cfg_names: Vec<&str> = snapshot
-            .rules
-            .projects
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect();
-        redactor.seed_projects(cfg_names);
-    }
-    redactor
-}
-
-fn pct_u8(part: u32, total: u32) -> u8 {
-    if total == 0 {
-        return 0;
-    }
-    ((part as u64 * 100 + total as u64 / 2) / total as u64).min(100) as u8
 }
 
 fn metric_level(day: &HeatmapDay, metric: u8) -> u8 {

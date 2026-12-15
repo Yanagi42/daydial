@@ -8,7 +8,6 @@ description = "Zero-D2D CPU-SDF resident Focus Capsule and on-demand Direct2D/Di
 [dependencies]
 daydial-core = { path = "../daydial-core" }
 chrono.workspace = true
-serde_json.workspace = true
 windows = { workspace = true, features = [
     "Foundation_Numerics",
     "Win32_Foundation",
@@ -27,7 +26,6 @@ windows = { workspace = true, features = [
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
-    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",

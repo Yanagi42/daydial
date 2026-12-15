@@ -295,24 +295,7 @@ fn create_dwrite_factory_dynamic() -> Result<IDWriteFactory> {
 
 #[inline]
 fn with_utf16<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
-    let mut stack = [0u16; UTF16_STACK_CAP];
-    let mut len = 0usize;
-    let mut overflow = false;
-    for unit in text.encode_utf16() {
-        if len < UTF16_STACK_CAP {
-            stack[len] = unit;
-            len += 1;
-        } else {
-            overflow = true;
-            break;
-        }
-    }
-    if !overflow {
-        f(&stack[..len])
-    } else {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        f(&wide)
-    }
+    crate::platform::with_utf16::<UTF16_STACK_CAP, R>(text, f)
 }
 
 #[derive(Default)]
@@ -462,11 +445,6 @@ impl RingArcCache {
         let idx = self.next_evict % self.slots.len();
         self.slots[idx] = Some((key, geo));
         self.next_evict = (idx + 1) % self.slots.len();
-    }
-
-    fn clear(&mut self) {
-        self.slots = [None, None, None, None];
-        self.next_evict = 0;
     }
 }
 
@@ -643,11 +621,6 @@ impl D2DFactories {
         Ok(Self::from_parts(d2d, dwrite))
     }
 
-    pub fn clear_caches(&self) {
-        self.measure_cache.borrow_mut().clear_and_shrink();
-        self.ring_arc_cache.borrow_mut().clear();
-    }
-
     fn get_or_build_ring_arc(
         &self,
         radius: f32,
@@ -770,31 +743,6 @@ impl D2DFactories {
             }
             Ok(fmt)
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn make_format(
-        &self,
-        family: PCWSTR,
-        size: f32,
-        weight: DWRITE_FONT_WEIGHT,
-        h_align: DWRITE_TEXT_ALIGNMENT,
-        v_align: DWRITE_PARAGRAPH_ALIGNMENT,
-        ellipsis: bool,
-        wrap: bool,
-    ) -> Result<IDWriteTextFormat> {
-        Self::make_format_with_dwrite(
-            &self.dwrite,
-            None,
-            family,
-            w!("zh-CN"),
-            size,
-            weight,
-            h_align,
-            v_align,
-            ellipsis,
-            wrap,
-        )
     }
 
     pub fn clear_measure_cache(&self) {
@@ -1080,10 +1028,6 @@ impl Fonts {
         let borrow = self.dash.borrow();
         Ok(f_draw(borrow.as_ref().expect("DashFonts initialized")))
     }
-
-    pub fn release(&mut self) {
-        *self.dash.get_mut() = None;
-    }
 }
 
 // ============================================================================
@@ -1216,26 +1160,6 @@ impl WindowSurface {
                 let _guard = enter_brush_scope(&base, &self.solid_brush, &self.grad_cache);
                 draw_fn(&base);
             }
-            rt.EndDraw(None, None)
-        }
-    }
-
-    pub fn render_clip<F>(&self, clip_dip: D2D_RECT_F, draw_fn: F) -> Result<()>
-    where
-        F: FnOnce(&ID2D1RenderTarget),
-    {
-        unsafe {
-            let Some(rt) = &self.rt else {
-                return Ok(());
-            };
-            rt.BeginDraw();
-            let base: ID2D1RenderTarget = Interface::cast(rt)?;
-            base.PushAxisAlignedClip(&clip_dip, D2D1_ANTIALIAS_MODE_ALIASED);
-            {
-                let _guard = enter_brush_scope(&base, &self.solid_brush, &self.grad_cache);
-                draw_fn(&base);
-            }
-            base.PopAxisAlignedClip();
             rt.EndDraw(None, None)
         }
     }
@@ -2029,23 +1953,6 @@ impl AppIconCache {
         }
     }
 
-    /// Extracts (or returns cached) premultiplied `32×32` BGRA pixels for a real `.exe` path.
-    pub fn load_bgra_for_path(&mut self, cache_key: &str, full_path: &str) -> Option<&[u8]> {
-        let key = cache_key.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return None;
-        }
-        if !self.pixels.contains_key(&key) {
-            if self.pixels.len() >= APP_ICON_CACHE_MAX {
-                self.pixels.clear();
-                self.bitmaps.clear();
-            }
-            let extracted = extract_exe_icon_bgra32(full_path);
-            self.pixels.insert(key.clone(), extracted);
-        }
-        self.pixels.get(&key).and_then(|v| v.as_deref())
-    }
-
     /// Returns a render-target-bound `ID2D1Bitmap` for `(app_exe, full_path)`, if extractable.
     pub fn get_or_create_bitmap(
         &mut self,
@@ -2145,6 +2052,7 @@ fn monogram_glyph_stack<'a>(
 
 /// Picks a clean 1-character Swiss monogram glyph for web domains, UWP, or `--demo` fallback.
 /// Browser-domain labels like `"Edge · Bilibili"` or `"Brave · GitHub"` use the site initial (`B`/`G`).
+#[cfg(test)]
 pub fn monogram_glyph_for(display_name: &str, app_exe: &str) -> String {
     let mut buf = [0u8; 16];
     monogram_glyph_stack(display_name, app_exe, &mut buf).to_string()

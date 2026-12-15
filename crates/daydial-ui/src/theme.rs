@@ -57,6 +57,7 @@ impl ColorF {
     }
 
     /// Relative luminance per WCAG 2.1 (sRGB linearized).
+    #[cfg(test)]
     pub fn relative_luminance(self) -> f32 {
         fn lin(c: f32) -> f32 {
             let c = c.clamp(0.0, 1.0);
@@ -70,6 +71,7 @@ impl ColorF {
     }
 
     /// WCAG 2.1 contrast ratio against an opaque background color.
+    #[cfg(test)]
     pub fn contrast_ratio(self, bg: ColorF) -> f32 {
         let l1 = self.relative_luminance();
         let l2 = bg.relative_luminance();
@@ -248,38 +250,6 @@ impl Theme {
         }
     }
 
-    /// Resolves the live soft pill background of a built-in or custom category via `RulesConfig`.
-    pub fn category_def_soft(
-        &self,
-        rules: &RulesConfig,
-        cat: Category,
-        cat_id: Option<&str>,
-    ) -> ColorF {
-        if cat.is_idle() && cat_id.is_none() {
-            return self.surface_subtle;
-        }
-        let def = resolve_category(rules, cat, cat_id);
-        if def.id == "idle_afk" {
-            self.surface_subtle
-        } else {
-            self.palette_soft(&def.color_key)
-        }
-    }
-
-    /// Resolves the WCAG AA+ foreground pill text color of a built-in or custom category.
-    pub fn category_def_text(
-        &self,
-        rules: &RulesConfig,
-        cat: Category,
-        cat_id: Option<&str>,
-    ) -> ColorF {
-        if cat.is_idle() && cat_id.is_none() {
-            return self.sub;
-        }
-        let def = resolve_category(rules, cat, cat_id);
-        self.palette_text(&def.color_key)
-    }
-
     pub const fn category_color(&self, cat: Category) -> ColorF {
         match cat {
             Category::DeepFocus => self.cat_deep_focus,
@@ -291,11 +261,6 @@ impl Theme {
             Category::Uncategorized => self.cat_uncategorized,
             Category::IdleAfk => self.surface_subtle,
         }
-    }
-
-    pub const fn category_soft(&self, cat: Category) -> ColorF {
-        let a = if self.is_dark { 0.15 } else { 0.12 };
-        self.category_color(cat).with_alpha(a)
     }
 
     /// 5-step Chronometer Emerald intensity ramp (`0..=4`) for View 2's 20-week heatmap.
@@ -312,28 +277,6 @@ impl Theme {
             2 => self.accent.with_alpha(0.48),
             3 => self.accent.with_alpha(0.74),
             _ => self.accent.with_alpha(0.98),
-        }
-    }
-
-    /// Semantic color for Focus Quality Index (`0..=100`).
-    pub const fn focus_score_color(&self, score: u8) -> ColorF {
-        if score >= 75 {
-            self.accent
-        } else if score >= 50 {
-            self.amber_text
-        } else {
-            self.danger
-        }
-    }
-
-    /// Semantic color for daily context switch count.
-    pub const fn switches_color(&self, switches: u32) -> ColorF {
-        if switches > 75 {
-            self.danger
-        } else if switches > 45 {
-            self.amber_text
-        } else {
-            self.text
         }
     }
 
