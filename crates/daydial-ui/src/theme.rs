@@ -93,6 +93,7 @@ pub fn palette_label_zh(color_key: &str) -> &'static str {
         "violet" => "岩紫",
         "coral" => "珊瑚",
         "slate" => "青铜",
+        "rose" => "玫瑰",
         "emerald" => "翠绿",
         "teal" => "松石",
         "indigo" => "靛蓝",
@@ -108,6 +109,7 @@ pub fn palette_label_en(color_key: &str) -> &'static str {
         "violet" => "Violet",
         "coral" => "Coral",
         "slate" => "Bronze",
+        "rose" => "Rose",
         "emerald" => "Emerald",
         "teal" => "Teal",
         "indigo" => "Indigo",
@@ -154,7 +156,8 @@ pub struct Theme {
     pub cat_comms_chat: ColorF,
     pub cat_media_meeting: ColorF,
     pub cat_uncategorized: ColorF,
-    // Additional curated Swiss custom category swatches (`teal`, `indigo`)
+    // Additional curated Swiss category swatches (`rose`, `teal`, `indigo`)
+    pub swatch_rose: ColorF,
     pub swatch_teal: ColorF,
     pub swatch_indigo: ColorF,
     // Resident floating capsule tokens
@@ -169,7 +172,7 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// Maps any of the 8 curated Swiss dual-theme swatch keys (plus `"muted"`) to its exact
+    /// Maps any of the 9 curated Swiss dual-theme swatch keys (plus `"muted"`) to its exact
     /// Light (`Warm Paper`) or Dark (`Obsidian Studio`) color — pixel-identical to `card_svg::color_key_hex`.
     pub fn palette_color(&self, color_key: &str) -> ColorF {
         match color_key.trim().to_ascii_lowercase().as_str() {
@@ -178,6 +181,7 @@ impl Theme {
             "violet" => self.cat_research_web,
             "coral" => self.cat_comms_chat,
             "slate" => self.cat_media_meeting,
+            "rose" => self.swatch_rose,
             "emerald" => self.cat_deep_focus,
             "teal" => self.swatch_teal,
             "indigo" => self.swatch_indigo,
@@ -190,7 +194,7 @@ impl Theme {
         let base = self.palette_color(color_key);
         let is_muted = !matches!(
             color_key.trim().to_ascii_lowercase().as_str(),
-            "steel" | "amber" | "violet" | "coral" | "slate" | "emerald" | "teal" | "indigo"
+            "steel" | "amber" | "violet" | "coral" | "slate" | "rose" | "emerald" | "teal" | "indigo"
         );
         let a = match (self.is_dark, is_muted) {
             (true, true) => 0.16,
@@ -209,6 +213,7 @@ impl Theme {
             ("violet", false) => ColorF::rgb(90, 77, 130),
             ("coral", false) => ColorF::rgb(166, 66, 50), // deep signal coral (> 5.0:1)
             ("slate", false) => ColorF::rgb(115, 86, 61), // deep bronze (> 5.0:1)
+            ("rose", false) => ColorF::rgb(158, 38, 80),  // #9E2650 (> 6.0:1 over soft wash)
             ("emerald", false) => self.accent, // #1B7A5E (> 4.8:1 over soft wash)
             ("teal", false) => ColorF::rgb(22, 108, 110),
             ("indigo", false) => self.swatch_indigo, // #3F519A (> 6.5:1)
@@ -217,6 +222,7 @@ impl Theme {
             ("violet", true) => ColorF::rgb(174, 162, 214), // #AEA2D6 (> 5.8:1)
             ("coral", true) => ColorF::rgb(235, 138, 118), // #EB8A76 (> 5.8:1)
             ("slate", true) => ColorF::rgb(194, 163, 134), // #C2A386 (> 6.0:1)
+            ("rose", true) => ColorF::rgb(240, 134, 170),  // #F086AA (> 5.8:1 over dark soft wash)
             ("emerald", true) => self.accent,              // #3FB58E (> 6.0:1)
             ("teal", true) => self.swatch_teal,            // #4BB6B8 (> 6.2:1)
             ("indigo", true) => ColorF::rgb(144, 162, 232), // #90A2E8 (> 5.8:1)
@@ -368,6 +374,7 @@ pub const THEME_PAPER: Theme = Theme {
     cat_comms_chat: ColorF::rgb(194, 90, 71),       // #C25A47 coral
     cat_media_meeting: ColorF::rgb(138, 106, 78),   // #8A6A4E slate
     cat_uncategorized: ColorF::rgb(154, 150, 140),  // #9A968C muted
+    swatch_rose: ColorF::rgb(184, 59, 102),         // #B83B66 rose
     swatch_teal: ColorF::rgb(28, 124, 125),         // #1C7C7D teal
     swatch_indigo: ColorF::rgb(63, 81, 154),        // #3F519A indigo
     pill_bg_top: ColorF::rgba(255, 255, 255, 0.95),
@@ -407,6 +414,7 @@ pub const THEME_OBSIDIAN: Theme = Theme {
     cat_comms_chat: ColorF::rgb(223, 122, 102),     // #DF7A66 coral
     cat_media_meeting: ColorF::rgb(179, 146, 116),  // #B39274 slate
     cat_uncategorized: ColorF::rgb(94, 96, 104),    // #5E6068 muted
+    swatch_rose: ColorF::rgb(224, 108, 147),        // #E06C93 rose
     swatch_teal: ColorF::rgb(75, 182, 184),         // #4BB6B8 teal
     swatch_indigo: ColorF::rgb(123, 142, 219),      // #7B8EDB indigo
     pill_bg_top: ColorF::rgba(25, 26, 31, 0.94),

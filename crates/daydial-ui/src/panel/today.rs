@@ -1867,204 +1867,128 @@ fn fmt_hhmm_sod(sod: u32) -> String {
     format!("{h:02}:{m:02}")
 }
 
-/// Inspects `day.timeline` when `day.deep_focus_secs == 0` to find the user's closest near-miss
-/// focus stretch and explain in plain language why it stopped short of `deep_focus_min_secs`.
-fn diagnose_best_near_deep_stretch(
+/// Formats `DaySummary.near_deep_diagnostic` (computed by `daydial_core::continuity`) into a
+/// concise bilingual explanation when `day.deep_focus_secs == 0`.
+fn format_near_deep_diagnostic(
     day: &DaySummary,
-    rules: &RulesConfig,
     min_secs: u32,
-    grace_secs: u32,
     is_today: bool,
     is_en: bool,
     redactor: &mut Redactor,
 ) -> Option<(u32, String)> {
-    use daydial_core::model::FocusRole;
+    use daydial_core::model::FocusFailure;
 
-    let tl = &day.timeline;
-    if tl.is_empty() {
+    let diag = day.near_deep_diagnostic.as_ref()?;
+    let focus_secs = diag.focus_secs;
+    if focus_secs < 60 {
         return None;
     }
-    let away_grace = 60u32.min(grace_secs);
-    let is_deep_blk = |b: &daydial_core::model::TimelineBlock| -> bool {
-        !b.state.is_away()
-            && !b.state.is_passive_or_meeting()
-            && !b.is_distraction
-            && resolve_category(rules, b.category, b.category_id.as_deref()).focus_role
-                == FocusRole::Deep
-    };
-    let is_companion_blk =
-        |b: &daydial_core::model::TimelineBlock, anchor_proj: Option<&str>| -> bool {
-            if b.state.is_away() || b.state.is_passive_or_meeting() || b.is_distraction {
-                return false;
-            }
-            let role = resolve_category(rules, b.category, b.category_id.as_deref()).focus_role;
-            if role == FocusRole::Deep {
-                return true;
-            }
-            if role != FocusRole::Neutral {
-                return false;
-            }
-            if let (Some(a), Some(p)) = (anchor_proj, b.project.as_deref()) {
-                return a.eq_ignore_ascii_case(p);
-            }
-            let exe = b.app_exe.to_ascii_lowercase();
-            exe.contains("gemini")
-                || exe.contains("chatgpt")
-                || exe.contains("claude")
-                || b.domain.as_deref().is_some_and(|d| {
-                    let dl = d.to_ascii_lowercase();
-                    dl.contains("chatgpt")
-                        || dl.contains("claude")
-                        || dl.contains("gemini")
-                        || dl.contains("docs.rs")
-                        || dl.contains("github.com")
-                })
-        };
-
-    let last_active_idx = tl.iter().rposition(|b| !b.state.is_away());
-    let mut best: Option<(u32, u32, u32, usize)> = None;
-
-    let mut i = 0usize;
-    while i < tl.len() {
-        if !is_deep_blk(&tl[i]) {
-            i += 1;
-            continue;
-        }
-        let mut last_f = i;
-        let mut anchor = tl[i].project.as_deref();
-        let mut j = i + 1;
-        while j < tl.len() {
-            let mut k = j;
-            let mut away_acc = 0u32;
-            let mut non_focus_acc = 0u32;
-            let mut bridged = false;
-            while k < tl.len() {
-                let gap = tl[k].start_sod.saturating_sub(tl[k - 1].end_sod);
-                away_acc = away_acc.saturating_add(gap);
-                if away_acc > away_grace || away_acc.saturating_add(non_focus_acc) > grace_secs {
-                    break;
-                }
-                if is_deep_blk(&tl[k]) || is_companion_blk(&tl[k], anchor) {
-                    bridged = true;
-                    break;
-                }
-                if tl[k].state.is_away() {
-                    away_acc = away_acc.saturating_add(tl[k].duration_secs);
-                } else {
-                    non_focus_acc = non_focus_acc.saturating_add(tl[k].duration_secs);
-                }
-                k += 1;
-            }
-            if bridged {
-                last_f = k;
-                if is_deep_blk(&tl[k]) && tl[k].project.is_some() {
-                    anchor = tl[k].project.as_deref();
-                } else if anchor.is_none() && tl[k].project.is_some() {
-                    anchor = tl[k].project.as_deref();
-                }
-                j = k + 1;
-            } else {
-                break;
-            }
-        }
-
-        let mut focus_secs = 0u32;
-        let mut run_anchor = tl[i].project.as_deref();
-        for blk in &tl[i..=last_f] {
-            if is_deep_blk(blk) {
-                focus_secs = focus_secs.saturating_add(blk.duration_secs);
-                if blk.project.is_some() {
-                    run_anchor = blk.project.as_deref();
-                }
-            } else if is_companion_blk(blk, run_anchor) {
-                focus_secs = focus_secs.saturating_add(blk.duration_secs);
-                if run_anchor.is_none() && blk.project.is_some() {
-                    run_anchor = blk.project.as_deref();
-                }
-            }
-        }
-
-        if focus_secs >= 60 && best.is_none_or(|(bs, _, _, _)| focus_secs > bs) {
-            best = Some((focus_secs, tl[i].start_sod, tl[last_f].end_sod, last_f));
-        }
-        i = last_f + 1;
-    }
-
-    let (focus_secs, s_sod, e_sod, last_f) = best?;
-    let win = fmt_sod_range(s_sod, e_sod);
+    let win = fmt_sod_range(diag.start_sod, diag.end_sod);
     let rem_mins = min_secs.saturating_sub(focus_secs).div_ceil(60).max(1);
+    let min_mins = min_secs.div_ceil(60);
 
-    let detail = if is_today && Some(last_f) == last_active_idx {
-        if is_en {
-            format!(
-                "Closest today: {} in {win} (in progress, {rem_mins}m more to qualify)",
-                fmt_duration(focus_secs)
-            )
-        } else {
-            format!("今日最接近：{win} 已攒 {}（正在进行，再坚持 {rem_mins}m 达标）", fmt_duration(focus_secs))
-        }
-    } else if last_f + 1 < tl.len() {
-        let next = &tl[last_f + 1];
-        let gap = next.start_sod.saturating_sub(e_sod);
-        if gap > away_grace || next.state.is_away() {
-            let away_dur = if next.state.is_away() {
-                gap.saturating_add(next.duration_secs)
-            } else {
-                gap
-            };
-            if is_en {
+    let detail = match &diag.failure {
+        FocusFailure::BelowMinimum { in_progress_at_tail } => {
+            if is_today && *in_progress_at_tail {
+                if is_en {
+                    format!(
+                        "Closest today: {} in {win} (in progress, {rem_mins}m more to qualify)",
+                        fmt_duration(focus_secs)
+                    )
+                } else {
+                    format!(
+                        "今日最接近：{win} 已攒 {}（正在进行，再坚持 {rem_mins}m 达标）",
+                        fmt_duration(focus_secs)
+                    )
+                }
+            } else if is_en {
                 format!(
-                    "Closest today: {} ({win}), {rem_mins}m short · away {} at {}",
-                    fmt_duration(focus_secs),
-                    fmt_duration(away_dur.max(60)),
-                    fmt_hhmm_sod(e_sod)
+                    "Closest today: {} ({win}), {rem_mins}m short of {min_mins}m threshold",
+                    fmt_duration(focus_secs)
                 )
             } else {
                 format!(
-                    "今日最接近：{}（{win}），差 {rem_mins}m · {} 锁屏/离开 {} 中断",
-                    fmt_duration(focus_secs),
-                    fmt_hhmm_sod(e_sod),
-                    fmt_duration(away_dur.max(60))
-                )
-            }
-        } else {
-            let mut detour = next.duration_secs;
-            let mut m = last_f + 2;
-            while m < tl.len() && !is_deep_blk(&tl[m]) && !tl[m].state.is_away() {
-                detour = detour.saturating_add(tl[m].duration_secs);
-                m += 1;
-            }
-            let app_lbl = redactor.app_display_name(&next.app_name, next.domain.as_deref());
-            if is_en {
-                format!(
-                    "Closest today: {} ({win}), switched to {} for {} at {} (over grace)",
-                    fmt_duration(focus_secs),
-                    app_lbl,
-                    fmt_duration(detour),
-                    fmt_hhmm_sod(next.start_sod)
-                )
-            } else {
-                format!(
-                    "今日最接近：{}（{win}），{} 切去 {} {} 超出宽限",
-                    fmt_duration(focus_secs),
-                    fmt_hhmm_sod(next.start_sod),
-                    app_lbl,
-                    fmt_duration(detour)
+                    "今日最接近：{}（{win}），差 {rem_mins}m 满 {min_mins}m 门槛",
+                    fmt_duration(focus_secs)
                 )
             }
         }
-    } else if is_en {
-        format!(
-            "Closest today: {} ({win}), {rem_mins}m short of {}m threshold",
-            fmt_duration(focus_secs),
-            min_secs.div_ceil(60)
-        )
-    } else {
-        format!(
-            "今日最接近：{}（{win}），差 {rem_mins}m 满 {}m 门槛",
-            fmt_duration(focus_secs),
-            min_secs.div_ceil(60)
-        )
+        FocusFailure::LowDensity { density_pct } => {
+            if is_en {
+                format!(
+                    "Closest today: {} ({win}), {density_pct}% focus density (< 85%)",
+                    fmt_duration(focus_secs)
+                )
+            } else {
+                format!(
+                    "今日最接近：{}（{win}），区间专注占比 {density_pct}% 未满 85%",
+                    fmt_duration(focus_secs)
+                )
+            }
+        }
+        FocusFailure::InsufficientCore { core_secs } => {
+            if is_en {
+                format!(
+                    "Closest today: {} ({win}), core focus {} (< 50%)",
+                    fmt_duration(focus_secs),
+                    fmt_duration(*core_secs)
+                )
+            } else {
+                format!(
+                    "今日最接近：{}（{win}），核心专注 {} 未满 50%",
+                    fmt_duration(focus_secs),
+                    fmt_duration(*core_secs)
+                )
+            }
+        }
+        FocusFailure::GraceExpired {
+            is_away,
+            at_sod,
+            break_secs,
+            breaker_app_name,
+            breaker_domain,
+        } => {
+            if *is_away {
+                if is_en {
+                    format!(
+                        "Closest today: {} ({win}), away {} at {} (over grace)",
+                        fmt_duration(focus_secs),
+                        fmt_duration((*break_secs).max(60)),
+                        fmt_hhmm_sod(*at_sod)
+                    )
+                } else {
+                    format!(
+                        "今日最接近：{}（{win}），{} 锁屏/离开 {} 超出宽限",
+                        fmt_duration(focus_secs),
+                        fmt_hhmm_sod(*at_sod),
+                        fmt_duration((*break_secs).max(60))
+                    )
+                }
+            } else {
+                let raw_app = breaker_app_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(if is_en { "other app" } else { "其他应用" });
+                let app_lbl = redactor.app_display_name(raw_app, breaker_domain.as_deref());
+                if is_en {
+                    format!(
+                        "Closest today: {} ({win}), switched to {} for {} at {} (over grace)",
+                        fmt_duration(focus_secs),
+                        app_lbl,
+                        fmt_duration(*break_secs),
+                        fmt_hhmm_sod(*at_sod)
+                    )
+                } else {
+                    format!(
+                        "今日最接近：{}（{win}），{} 切去 {} {} 超出宽限",
+                        fmt_duration(focus_secs),
+                        fmt_hhmm_sod(*at_sod),
+                        app_lbl,
+                        fmt_duration(*break_secs)
+                    )
+                }
+            }
+        }
     };
 
     Some((focus_secs, detail))
@@ -2177,15 +2101,7 @@ fn draw_kpi_strip(
 
     let is_today = !snapshot.is_demo && snapshot.date == Local::now().format("%Y-%m-%d").to_string();
     let near_miss = if day.deep_focus_secs == 0 && day.active_secs > 0 {
-        diagnose_best_near_deep_stretch(
-            day,
-            &snapshot.rules,
-            deep_focus_min_secs.max(60),
-            grace_secs,
-            is_today,
-            is_en,
-            redactor,
-        )
+        format_near_deep_diagnostic(day, deep_focus_min_secs.max(60), is_today, is_en, redactor)
     } else {
         None
     };
@@ -2481,9 +2397,16 @@ fn draw_timeline_ribbon(
             HitId::TimelineCategoryFilter(cat),
         ));
     }
-    // Append any user-created custom categories that actually appear in today's timeline/apps
+    // Append any non-core categories (e.g. built-in `games_play` or user custom categories)
+    // that actually appear in today's timeline/apps (or are currently filtered)
     for (cat_idx, def) in rules.categories.iter().enumerate() {
-        if def.builtin {
+        let is_core_or_special = core_cats
+            .iter()
+            .any(|c| c.builtin_id().eq_ignore_ascii_case(&def.id))
+            || def.id.eq_ignore_ascii_case("uncategorized")
+            || def.id.eq_ignore_ascii_case("deep_focus")
+            || def.id.eq_ignore_ascii_case("idle_afk");
+        if is_core_or_special {
             continue;
         }
         let used_today = day.timeline.iter().any(|b| {
@@ -2492,7 +2415,8 @@ fn draw_timeline_ribbon(
             .apps
             .iter()
             .any(|a| a.category_id.as_deref() == Some(def.id.as_str()));
-        if used_today && legend_entries.len() < 7 {
+        let is_filtered = custom_filter_id.as_deref() == Some(def.id.as_str());
+        if (used_today || is_filtered) && legend_entries.len() < 7 {
             legend_entries.push((
                 def.id.clone(),
                 redactor.category_short_name(def),
@@ -6215,6 +6139,7 @@ mod tests {
                     note: None,
                     manual: false,
                     state: SegmentState::Active,
+                    path_id: None,
                 }),
                 ..LiveState::default()
             }),
@@ -6449,10 +6374,12 @@ mod tests {
         });
         render_shot(&factories, &fonts, &mut v_today, &snap, 1040.0, 680.0, 144.0, "en-search.png");
 
-        // 3. Preferences Advanced Studio modes + Project Editor + Purge modal in English
+        // 3. Preferences Advanced Studio & FocusGroups subpages + Project Editor + Purge modal in English
         let mut v_pref = PanelView::new(DashboardTab::Projects, ThemeMode::Obsidian, false);
         v_pref.is_en = true;
-        v_pref.ui.settings_advanced_open = true;
+        v_pref.ui.settings_subpage = crate::widgets::SettingsSubpage::FocusGroups;
+        render_shot(&factories, &fonts, &mut v_pref, &snap, 1040.0, 680.0, 144.0, "en-fg.png");
+        v_pref.ui.settings_subpage = crate::widgets::SettingsSubpage::RulesStudio;
         for (right_mode, card_mode) in [
             (ProjectsRightMode::Rules, SettingsCardMode::Collector),
             (ProjectsRightMode::Categories, SettingsCardMode::Capsule),

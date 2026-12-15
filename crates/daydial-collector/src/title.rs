@@ -933,14 +933,51 @@ fn parse_browser(title: &str, ctx: &mut ParsedContext) {
         ctx.category_hint = Some(Category::ResearchWeb);
         return;
     }
-    if page.ends_with(" - 豆包") || page == "豆包" {
+    if page.ends_with(" - 豆包") || page == "豆包" || contains_ascii_ci(page, "doubao.com") {
         ctx.site = Some("doubao.com".into());
         ctx.category_hint = Some(Category::ResearchWeb);
         return;
     }
-    if page.contains("Kimi.ai") || page.ends_with(" - Kimi") || page == "Kimi" {
+    if contains_ascii_ci(page, "kimi.ai")
+        || contains_ascii_ci(page, "kimi.moonshot.cn")
+        || page.ends_with(" - Kimi")
+        || page.eq_ignore_ascii_case("Kimi")
+    {
         ctx.site = Some("kimi.moonshot.cn".into());
         ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if page.contains("中国知网") || contains_ascii_ci_word(page, "cnki") {
+        ctx.site = Some("cnki.net".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if contains_ascii_ci(page, "google scholar")
+        || contains_ascii_ci(page, "scholar.google.")
+        || page.contains("谷歌学术")
+    {
+        ctx.site = Some("scholar.google.com".into());
+        ctx.category_hint = Some(Category::ResearchWeb);
+        return;
+    }
+    if contains_ascii_ci(page, "overleaf") {
+        ctx.site = Some("overleaf.com".into());
+        ctx.category_hint = Some(Category::DesignWriting);
+        return;
+    }
+    if contains_ascii_ci(page, "dribbble") {
+        ctx.site = Some("dribbble.com".into());
+        ctx.category_hint = Some(Category::DesignWriting);
+        return;
+    }
+    if contains_ascii_ci(page, "localhost:") {
+        ctx.site = Some("localhost".into());
+        ctx.category_hint = Some(Category::Engineering);
+        return;
+    }
+    if page.contains("127.0.0.1:") {
+        ctx.site = Some("127.0.0.1".into());
+        ctx.category_hint = Some(Category::Engineering);
         return;
     }
     if page.contains("通义千问") || page.ends_with(" - 通义") {
@@ -1003,7 +1040,12 @@ fn parse_browser(title: &str, ctx: &mut ParsedContext) {
         ctx.category_hint = Some(Category::ResearchWeb);
         return;
     }
-    if page.contains("arXiv:") || page.ends_with(" - arXiv") {
+    if contains_ascii_ci(page, "arxiv:")
+        || contains_ascii_ci(page, "arxiv.org")
+        || page.ends_with(" - arXiv")
+        || page.ends_with(" | arXiv")
+        || page.eq_ignore_ascii_case("arXiv")
+    {
         ctx.site = Some("arxiv.org".into());
         ctx.category_hint = Some(Category::ResearchWeb);
         return;
@@ -1049,6 +1091,33 @@ fn parse_browser(title: &str, ctx: &mut ParsedContext) {
         ctx.site = Some("github.com".into());
         ctx.category_hint = Some(Category::Engineering);
     }
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn contains_ascii_ci_word(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    for (idx, w) in hb.windows(nb.len()).enumerate() {
+        if w.eq_ignore_ascii_case(nb) {
+            let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+            let right_ok = idx + nb.len() == hb.len() || !hb[idx + nb.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn strip_browser_chrome(title: &str) -> &str {
@@ -2328,5 +2397,80 @@ mod tests {
             "⠋ 这是一个非常非常长而且超过三十二个字符的终端任务标题用于验证截断上限",
         );
         assert!(long_bucket.chars().count() <= 32);
+    }
+
+    #[test]
+    fn browser_title_parses_academic_design_ai_and_localhost_domains_zero_plugin() {
+        let cases = [
+            (
+                "深度学习在大模型中的应用 - 中国知网 - Microsoft Edge",
+                "cnki.net",
+                Category::ResearchWeb,
+            ),
+            (
+                "文献检索 - CNKI - Google Chrome",
+                "cnki.net",
+                Category::ResearchWeb,
+            ),
+            (
+                "attention mechanism - Google Scholar - Microsoft Edge",
+                "scholar.google.com",
+                Category::ResearchWeb,
+            ),
+            (
+                "transformer - 谷歌学术 - Google Chrome",
+                "scholar.google.com",
+                Category::ResearchWeb,
+            ),
+            (
+                "[2401.12345] Scaling Laws | arXiv - Brave",
+                "arxiv.org",
+                Category::ResearchWeb,
+            ),
+            (
+                "Thesis_2026 - Overleaf, Online LaTeX Editor - Google Chrome",
+                "overleaf.com",
+                Category::DesignWriting,
+            ),
+            (
+                "Swiss Dashboard UI - Dribbble - Microsoft Edge",
+                "dribbble.com",
+                Category::DesignWriting,
+            ),
+            (
+                "长文本论文总结 - Kimi - Microsoft Edge",
+                "kimi.moonshot.cn",
+                Category::ResearchWeb,
+            ),
+            (
+                "代码重构助手 - 豆包 - Google Chrome",
+                "doubao.com",
+                Category::ResearchWeb,
+            ),
+            (
+                "localhost:5173/dashboard - Google Chrome",
+                "localhost",
+                Category::Engineering,
+            ),
+            (
+                "127.0.0.1:8080/api/docs - Microsoft Edge",
+                "127.0.0.1",
+                Category::Engineering,
+            ),
+        ];
+
+        for (raw_title, expected_site, expected_cat) in cases {
+            let ctx = parse_window_context("msedge.exe", "Microsoft Edge", raw_title);
+            assert_eq!(
+                ctx.site.as_deref(),
+                Some(expected_site),
+                "failed site inference for `{raw_title}`"
+            );
+            assert_eq!(
+                ctx.category_hint,
+                Some(expected_cat),
+                "failed category hint for `{raw_title}`"
+            );
+        }
     }
 }

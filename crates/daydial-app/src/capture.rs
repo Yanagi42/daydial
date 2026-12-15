@@ -11,19 +11,22 @@ use daydial_core::analytics::build_focus_card_data_with_rules_in_lang;
 use daydial_core::card_svg::render_focus_card_svg;
 use daydial_core::demo::{
     build_demo_project_dossier_with_rules, build_demo_range_summary, build_demo_snapshot,
-    default_demo_date,
+    build_demo_snapshot_with_rules, default_demo_date,
 };
 use daydial_core::model::{
-    DaemonRuntimeState, DashboardSnapshot, DashboardTab, FocusTimerPhase, LanguageMode,
-    PeriodScope, ReportScope, ThemeMode,
+    Category, DaemonRuntimeState, DashboardSnapshot, DashboardTab, FocusGroup, FocusTimerPhase,
+    LanguageMode, MatchRule, PeriodScope, ReportScope, RuleSelector, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
 use daydial_ui::capsule::CapsuleRenderer;
-use daydial_ui::d2d::{encode_bgra_png_wic, render_offscreen_png, D2DFactories, Fonts};
+use daydial_ui::d2d::{encode_bgra_png_wic, render_offscreen_png, rect_f, D2DFactories, Fonts};
 use daydial_ui::panel::popover::{POPOVER_H_DIP, POPOVER_W_DIP};
 use daydial_ui::panel::{PanelView, DEFAULT_H_DIP, DEFAULT_W_DIP};
 use daydial_ui::platform::enable_dpi_awareness;
-use daydial_ui::widgets::SettingsCardMode;
+use daydial_ui::widgets::{
+    CategoryPickerState, CategoryPickerTarget, ProjectsRightMode,
+    SettingsCardMode, SettingsSubpage,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
 use crate::cli::{attach_console_if_needed, AppOptions};
@@ -370,7 +373,11 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
         // Minimum-size layout checks, including overflow in the ignored app list.
         for advanced in [false, true] {
             let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            view.ui.settings_advanced_open = advanced;
+            view.ui.settings_subpage = if advanced {
+                SettingsSubpage::RulesStudio
+            } else {
+                SettingsSubpage::Main
+            };
             let path = out_dir.join(if advanced { "17-min-rules.png" } else { "16-min-settings.png" });
             let mut sample = snap_light.clone();
             sample.rules.ignore_apps.extend((0..16).map(|i| format!("sample-{i}.exe")));
@@ -395,7 +402,7 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
         }
         {
             let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            view.ui.settings_advanced_open = true;
+            view.ui.settings_subpage = SettingsSubpage::RulesStudio;
             view.ui.settings_card_mode = SettingsCardMode::Capsule;
             let s = (dpi / 96.0).max(1.0);
             let w_dip = w_px as f32 / s;
@@ -497,7 +504,7 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
                 ..DaemonRuntimeState::default()
             });
             let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-            view.ui.settings_advanced_open = false;
+            view.ui.settings_subpage = SettingsSubpage::Main;
             view.ui.preferences_scroll = 260.0;
             let path = out_dir.join("25-preferences-scrolled-light.png");
             render_offscreen_png(&factories, w_px, h_px, dpi, &path, |rt| {
@@ -520,6 +527,359 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
                 view.render_to_target(&factories, rt, &fonts, 840.0, 540.0, &snap_light);
             })?;
             println!("  [OK] {}", path.display());
+        }
+
+        // Wave 3 (v0.4.2) visual QA captures (27..32): FocusGroups Studio (Light/Dark/840x540)
+        // and 84px Folder Rules Studio Drawer + Privacy Mode path redaction.
+        {
+            let app_sel = |exe: &str| RuleSelector {
+                match_app: vec![exe.to_string()],
+                ..RuleSelector::default()
+            };
+            let web_sel = |dom: &str| RuleSelector {
+                match_app: vec!["@browser".to_string()],
+                match_domain: vec![dom.to_string()],
+                ..RuleSelector::default()
+            };
+            let mut fg_rules = snap_light.rules.clone();
+            fg_rules.focus_groups = vec![
+                FocusGroup {
+                    id: "fg-a104c81e".into(),
+                    name: if is_en {
+                        "Design & Engineering".into()
+                    } else {
+                        "全栈设计与实现".into()
+                    },
+                    enabled: true,
+                    members: vec![
+                        app_sel("Figma.exe"),
+                        app_sel("Obsidian.exe"),
+                        app_sel("Code.exe"),
+                        web_sel("figma.com"),
+                        web_sel("learn.microsoft.com"),
+                        RuleSelector {
+                            match_path: vec!["D:\\Work\\daydial-tools".into()],
+                            ..RuleSelector::default()
+                        },
+                    ],
+                },
+                FocusGroup {
+                    id: "fg-72be9104".into(),
+                    name: if is_en {
+                        "Writing & Research".into()
+                    } else {
+                        "写作调研".into()
+                    },
+                    enabled: true,
+                    members: vec![
+                        app_sel("Obsidian.exe"),
+                        app_sel("Zotero.exe"),
+                        web_sel("scholar.google.com"),
+                        web_sel("arxiv.org"),
+                        web_sel("cnki.net"),
+                        web_sel("chatgpt.com"),
+                    ],
+                },
+            ];
+            fg_rules.rules.insert(
+                0,
+                MatchRule {
+                    id: "user-rule-9c41ef02".into(),
+                    priority: 1000,
+                    enabled: true,
+                    builtin: false,
+                    match_app: vec![],
+                    match_domain: vec![],
+                    match_title_contains: vec![],
+                    match_path: vec!["D:\\SteamLibrary\\steamapps\\common".into()],
+                    exclude_app: vec![],
+                    exclude_domain: vec![],
+                    exclude_title_contains: vec![],
+                    exclude_path: vec![],
+                    assign_category: Category::MediaMeeting,
+                    category_id: Some("media_meeting".into()),
+                    assign_project: None,
+                    mark_distraction: Some(true),
+                },
+            );
+            fg_rules.rules.insert(
+                0,
+                MatchRule {
+                    id: "user-rule-3f801a5b".into(),
+                    priority: 1200,
+                    enabled: true,
+                    builtin: false,
+                    match_app: vec!["python.exe".into()],
+                    match_domain: vec![],
+                    match_title_contains: vec![],
+                    match_path: vec!["D:\\Work\\daydial-rs".into()],
+                    exclude_app: vec![],
+                    exclude_domain: vec![],
+                    exclude_title_contains: vec![],
+                    exclude_path: vec![],
+                    assign_category: Category::Engineering,
+                    category_id: Some("engineering".into()),
+                    assign_project: Some("daydial-rs".into()),
+                    mark_distraction: Some(false),
+                },
+            );
+
+            let mut snap_fg_light =
+                build_demo_snapshot_with_rules(anchor, ThemeMode::Paper, false, fg_rules.clone());
+            snap_fg_light.config.language = cap_lang;
+            snap_fg_light.app_paths.insert(
+                "obsidian.exe".into(),
+                "C:\\Users\\demo\\scoop\\apps\\obsidian\\current\\Obsidian.exe".into(),
+            );
+            snap_fg_light.app_paths.insert(
+                "code.exe".into(),
+                "D:\\Tools\\Microsoft VS Code\\Code.exe".into(),
+            );
+
+            let mut snap_fg_dark =
+                build_demo_snapshot_with_rules(anchor, ThemeMode::Obsidian, false, fg_rules);
+            snap_fg_dark.config.language = cap_lang;
+            snap_fg_dark.app_paths = snap_fg_light.app_paths.clone();
+
+            // 27: FocusGroups Studio (Paper Light)
+            let mut v_fg_l = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+            v_fg_l.ui.settings_subpage = SettingsSubpage::FocusGroups;
+            let p27 = out_dir.join("27-focus-groups-light.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &p27, |rt| {
+                v_fg_l.render_to_target(
+                    &factories,
+                    rt,
+                    &fonts,
+                    w_dip_main,
+                    h_dip_main,
+                    &snap_fg_light,
+                );
+            })?;
+            println!("  [OK] {}", p27.display());
+
+            // 28: FocusGroups Studio (Obsidian Dark)
+            let mut v_fg_d = PanelView::new(DashboardTab::Projects, ThemeMode::Obsidian, false);
+            v_fg_d.ui.settings_subpage = SettingsSubpage::FocusGroups;
+            v_fg_d.ui.selected_focus_group_id = Some("fg-72be9104".into());
+            let p28 = out_dir.join("28-focus-groups-dark.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &p28, |rt| {
+                v_fg_d.render_to_target(
+                    &factories,
+                    rt,
+                    &fonts,
+                    w_dip_main,
+                    h_dip_main,
+                    &snap_fg_dark,
+                );
+            })?;
+            println!("  [OK] {}", p28.display());
+
+            // 29: Rules Studio with 84px Folder Drawer Open + Folder Icons (Paper Light)
+            let mut v_rl_l = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+            v_rl_l.ui.settings_subpage = SettingsSubpage::RulesStudio;
+            v_rl_l.ui.projects_right_mode = ProjectsRightMode::Rules;
+            v_rl_l.ui.rule_editor_open = true;
+            v_rl_l.ui.rule_editor_pattern = "dir:\"D:\\Work\\daydial-rs\" python.exe".into();
+            v_rl_l.ui.rule_editor_project = "daydial-rs".into();
+            let p29 = out_dir.join("29-rules-folder-drawer-light.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &p29, |rt| {
+                v_rl_l.render_to_target(
+                    &factories,
+                    rt,
+                    &fonts,
+                    w_dip_main,
+                    h_dip_main,
+                    &snap_fg_light,
+                );
+            })?;
+            println!("  [OK] {}", p29.display());
+
+            // 30: Rules Studio with 84px Folder Drawer Open + Folder Icons (Obsidian Dark)
+            let mut v_rl_d = PanelView::new(DashboardTab::Projects, ThemeMode::Obsidian, false);
+            v_rl_d.ui.settings_subpage = SettingsSubpage::RulesStudio;
+            v_rl_d.ui.projects_right_mode = ProjectsRightMode::Rules;
+            v_rl_d.ui.rule_editor_open = true;
+            v_rl_d.ui.rule_editor_pattern =
+                "dir:C:\\Program Files\\WindowsApps\\Claude_*_pzs8sxrjxfjjc".into();
+            let p30 = out_dir.join("30-rules-folder-drawer-dark.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &p30, |rt| {
+                v_rl_d.render_to_target(
+                    &factories,
+                    rt,
+                    &fonts,
+                    w_dip_main,
+                    h_dip_main,
+                    &snap_fg_dark,
+                );
+            })?;
+            println!("  [OK] {}", p30.display());
+
+            // 31: Minimum 840×540 FocusGroups Studio responsive check
+            let mut v_fg_min = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+            v_fg_min.ui.settings_subpage = SettingsSubpage::FocusGroups;
+            let p31 = out_dir.join("31-min-840-focus-groups.png");
+            render_offscreen_png(&factories, 840, 540, 96.0, &p31, |rt| {
+                v_fg_min.render_to_target(&factories, rt, &fonts, 840.0, 540.0, &snap_fg_light);
+            })?;
+            println!("  [OK] {}", p31.display());
+
+            // 32: Privacy Mode (`P`) redaction check on RulesStudio with folder rules
+            let mut v_rl_priv = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, true);
+            v_rl_priv.ui.settings_subpage = SettingsSubpage::RulesStudio;
+            v_rl_priv.ui.projects_right_mode = ProjectsRightMode::Rules;
+            let p32 = out_dir.join("32-rules-folder-privacy.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &p32, |rt| {
+                v_rl_priv.render_to_target(
+                    &factories,
+                    rt,
+                    &fonts,
+                    w_dip_main,
+                    h_dip_main,
+                    &snap_fg_light,
+                );
+            })?;
+            println!("  [OK] {}", p32.display());
+
+            // Wave 4 (Zero-Code Batch Folder Classification UX) visual QA captures (33..37):
+            // 1-click detected libraries (`Steam 游戏库` -> `游戏与娱乐`, `D:\Games`, `Scoop 软件库`, `D:\Tools`),
+            // active folder rules with matched app counts & level chips, 840x540 min-width, P-mode,
+            // and in-place Today Category Picker Scope Bar (`[仅 VS Code]` vs `[上级 D:\Tools]`).
+            let mut folder_ux_rules = snap_light.rules.clone();
+            folder_ux_rules.rules.push(MatchRule {
+                id: "user-rule-7c210e44".into(),
+                priority: 1000,
+                enabled: true,
+                builtin: false,
+                match_path: vec!["D:\\Epic Games".into()],
+                assign_category: Category::Uncategorized,
+                category_id: Some("games_play".into()),
+                mark_distraction: Some(true),
+                ..MatchRule::default()
+            });
+            folder_ux_rules.rules.push(MatchRule {
+                id: "user-rule-3f801a5b".into(),
+                priority: 1200,
+                enabled: true,
+                builtin: false,
+                match_app: vec!["python.exe".into()],
+                match_path: vec!["D:\\Work\\daydial-rs".into()],
+                assign_category: Category::Engineering,
+                category_id: Some("engineering".into()),
+                assign_project: Some("daydial-rs".into()),
+                mark_distraction: Some(false),
+                ..MatchRule::default()
+            });
+
+            let mut snap_fux_light = build_demo_snapshot_with_rules(
+                anchor,
+                ThemeMode::Paper,
+                false,
+                folder_ux_rules.clone(),
+            );
+            snap_fux_light.config.language = cap_lang;
+            let mut snap_fux_dark = build_demo_snapshot_with_rules(
+                anchor,
+                ThemeMode::Obsidian,
+                false,
+                folder_ux_rules.clone(),
+            );
+            snap_fux_dark.config.language = cap_lang;
+            let mut snap_fux_priv =
+                build_demo_snapshot_with_rules(anchor, ThemeMode::Paper, true, folder_ux_rules);
+            snap_fux_priv.config.language = cap_lang;
+
+            // 33: Zero-Code Folders Studio (Paper Light — unconfigured Steam Library 1-click CTA + active folder rules)
+            let mut v_fux_l = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+            v_fux_l.ui.settings_subpage = SettingsSubpage::RulesStudio;
+            v_fux_l.ui.projects_right_mode = ProjectsRightMode::Folders;
+            let p33 = out_dir.join("33-folders-studio-light.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &p33, |rt| {
+                v_fux_l.render_to_target(
+                    &factories,
+                    rt,
+                    &fonts,
+                    w_dip_main,
+                    h_dip_main,
+                    &snap_fux_light,
+                );
+            })?;
+            println!("  [OK] {}", p33.display());
+
+            // 34: Zero-Code Folders Studio (Obsidian Dark)
+            let mut v_fux_d = PanelView::new(DashboardTab::Projects, ThemeMode::Obsidian, false);
+            v_fux_d.ui.settings_subpage = SettingsSubpage::RulesStudio;
+            v_fux_d.ui.projects_right_mode = ProjectsRightMode::Folders;
+            let p34 = out_dir.join("34-folders-studio-dark.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &p34, |rt| {
+                v_fux_d.render_to_target(
+                    &factories,
+                    rt,
+                    &fonts,
+                    w_dip_main,
+                    h_dip_main,
+                    &snap_fux_dark,
+                );
+            })?;
+            println!("  [OK] {}", p34.display());
+
+            // 35: Minimum 840×540 Zero-Code Folders Studio responsive layout check
+            let mut v_fux_min = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+            v_fux_min.ui.settings_subpage = SettingsSubpage::RulesStudio;
+            v_fux_min.ui.projects_right_mode = ProjectsRightMode::Folders;
+            let p35 = out_dir.join("35-min-840-folders-studio.png");
+            render_offscreen_png(&factories, 840, 540, 96.0, &p35, |rt| {
+                v_fux_min.render_to_target(
+                    &factories,
+                    rt,
+                    &fonts,
+                    840.0,
+                    540.0,
+                    &snap_fux_light,
+                );
+            })?;
+            println!("  [OK] {}", p35.display());
+
+            // 36: Privacy Mode (`P`) Zero-Leak Folders Studio check (`目录 [路径已隐藏]`, discoveries hidden)
+            let mut v_fux_priv = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, true);
+            v_fux_priv.ui.settings_subpage = SettingsSubpage::RulesStudio;
+            v_fux_priv.ui.projects_right_mode = ProjectsRightMode::Folders;
+            let p36 = out_dir.join("36-folders-studio-privacy.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &p36, |rt| {
+                v_fux_priv.render_to_target(
+                    &factories,
+                    rt,
+                    &fonts,
+                    w_dip_main,
+                    h_dip_main,
+                    &snap_fux_priv,
+                );
+            })?;
+            println!("  [OK] {}", p36.display());
+
+            // 37: Today In-Place Category Picker Scope Bar (`[仅 VS Code]` vs `[📁 上级 D:\Tools]` & Steam scope)
+            let mut v_today_scope = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+            v_today_scope.ui.cat_picker_scope_idx = 1;
+            v_today_scope.ui.cat_picker = Some(CategoryPickerState {
+                target: CategoryPickerTarget::TodayApp {
+                    app_exe: "Blender.exe".into(),
+                    domain: None,
+                    display_name: "Blender".into(),
+                },
+                anchor: rect_f(720.0, 290.0, 68.0, 22.0),
+                current_cat_id: "design_writing".into(),
+            });
+            let p37 = out_dir.join("37-today-picker-folder-scope.png");
+            render_offscreen_png(&factories, w_px, h_px, dpi, &p37, |rt| {
+                v_today_scope.render_to_target(
+                    &factories,
+                    rt,
+                    &fonts,
+                    w_dip_main,
+                    h_dip_main,
+                    &snap_fux_light,
+                );
+            })?;
+            println!("  [OK] {}", p37.display());
         }
 
         Ok(())

@@ -188,7 +188,7 @@ fn verify_core_storage_privacy_demo() -> Result<(), String> {
         .save_rules(&rules)
         .map_err(|e| format!("save_rules failed: {e}"))?;
     let loaded_rules = store.load_rules();
-    let engine = RuleEngine::from_config(loaded_rules.clone());
+    let engine: RuleEngine = store.build_rule_engine(loaded_rules.clone());
 
     let d = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
     let d0 = local_day_start_unix(d);
@@ -207,6 +207,7 @@ fn verify_core_storage_privacy_demo() -> Result<(), String> {
         note: None,
         manual: false,
         state: SegmentState::Active,
+        path_id: None,
     };
     let public_seg = ActivitySegment {
         v: ActivitySegment::SCHEMA_VERSION,
@@ -223,6 +224,7 @@ fn verify_core_storage_privacy_demo() -> Result<(), String> {
         note: None,
         manual: false,
         state: SegmentState::Active,
+        path_id: None,
     };
     store
         .append_segments(&[seg.clone(), public_seg.clone()])

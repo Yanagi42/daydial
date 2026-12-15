@@ -2,8 +2,9 @@
 //! optional `daydial-uia`, UWP unwrapping, 3-signal AFK, zero-plugin title parsing,
 //! 1.5s debounce / 5s anti-starvation / midnight split, and `daydial-core::storage` together.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -11,16 +12,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
-use daydial_core::analytics::{is_neutral_companion_tool, LiveMetricsTracker};
+use daydial_core::analytics::LiveMetricsTracker;
+use daydial_core::continuity::ContinuitySignature;
 use daydial_core::merger::local_day_start_unix;
 use daydial_core::model::{
-    ActivitySegment, AfkState, AppConfig, CapsuleStatus, Category, DomainSource, FocusRole,
-    LiveCapsuleState, LiveState, RulesConfig, SegmentState,
+    ActivitySegment, AfkState, AppConfig, AppPathDict, AppPathDictEntry, CapsuleStatus, Category,
+    DomainSource, LiveCapsuleState, LiveState, PathId, RulesConfig, SegmentState,
 };
-use daydial_core::rules::{RuleEngine, SegmentClassification};
+use daydial_core::rules::{normalize_win_path_key, PathIndex, RuleEngine, SegmentClassification};
 use daydial_core::storage::{
-    clip_segment_against_purge_records, is_uwp_host_exe_path, DataDir, DataStore, PurgeRecord,
-    PurgeTarget,
+    canonicalize_local_exe_path, clip_segment_against_purge_records, is_uwp_host_exe_path,
+    resolve_rule_path_aliases, DataDir, DataStore, PurgeRecord, PurgeTarget,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -85,6 +87,7 @@ struct PendingCandidate {
     key: ActivityKey,
     hwnd: RawHwnd,
     title_hash: u64,
+    path_id: Option<PathId>,
     info: WindowInfo,
     ctx: ParsedContext,
     cleaned_title: String,
@@ -118,8 +121,7 @@ pub struct CollectorEngine {
     today_committed: Vec<ActivitySegment>,
     metrics_tracker: LiveMetricsTracker,
     focus_streak_start_unix: Option<i64>,
-    focus_streak_anchor_project: Option<String>,
-    focus_streak_break_start_unix: Option<i64>,
+    focus_streak_group_mask: u32,
     distraction_streak_start_unix: Option<i64>,
     continuous_screen_start_unix: Option<i64>,
     last_live_push_mono: Option<Duration>,
@@ -142,6 +144,10 @@ pub struct CollectorEngine {
     /// while performing zero disk I/O when the path is unchanged).
     recorded_app_paths: HashMap<String, String>,
     app_path_recorder: Option<Box<dyn FnMut(&str, &str) + Send>>,
+    path_dict: AppPathDict,
+    known_path_ids: HashMap<(String, String), PathId>,
+    path_dict_persister:
+        Option<Box<dyn FnMut(&str, &str) -> io::Result<Option<(PathId, AppPathDictEntry)>> + Send>>,
     uia_trigger: Option<Box<dyn FnMut(RawHwnd, u64, String) + Send>>,
 }
 
@@ -149,9 +155,11 @@ impl CollectorEngine {
     pub fn new(config: AppConfig, rules: RulesConfig, today: NaiveDate) -> Self {
         let afk = AfkMachine::new(config.collector.clone());
         let today_date_str = format!("{:04}-{:02}-{:02}", today.year(), today.month(), today.day());
+        let aliases = resolve_rule_path_aliases(&rules);
+        let rule_engine = RuleEngine::from_config_with_paths(rules, PathIndex::default(), aliases);
         Self {
             config,
-            rules: RuleEngine::from_config(rules),
+            rules: rule_engine,
             afk,
             paused: false,
             paused_until_mono: None,
@@ -163,8 +171,7 @@ impl CollectorEngine {
             today_committed: Vec::new(),
             metrics_tracker: LiveMetricsTracker::new(),
             focus_streak_start_unix: None,
-            focus_streak_anchor_project: None,
-            focus_streak_break_start_unix: None,
+            focus_streak_group_mask: 0,
             distraction_streak_start_unix: None,
             continuous_screen_start_unix: None,
             last_live_push_mono: None,
@@ -175,8 +182,107 @@ impl CollectorEngine {
             pending_ignored_close_unix: None,
             recorded_app_paths: HashMap::new(),
             app_path_recorder: None,
+            path_dict: AppPathDict::default(),
+            known_path_ids: HashMap::new(),
+            path_dict_persister: None,
             uia_trigger: None,
         }
+    }
+
+    /// Pre-seeds the salted executable path dictionary (`cache/app_path_dict.json`) plus legacy
+    /// `cache/app_paths.json` entries so steady-state classification resolves `PathId` and
+    /// unambiguous 1:1 legacy fallbacks in O(1) memory with zero syscalls and zero disk I/O.
+    pub fn seed_app_path_dict(
+        &mut self,
+        dict: AppPathDict,
+        legacy_app_paths: &BTreeMap<String, String>,
+    ) {
+        self.path_dict = dict;
+        self.known_path_ids.clear();
+        for (&pid, entry) in &self.path_dict.entries {
+            let exe_key = entry.exe.trim().to_ascii_lowercase();
+            let norm_key = normalize_win_path_key(&entry.path);
+            if !exe_key.is_empty() && !norm_key.is_empty() {
+                self.known_path_ids.insert((exe_key, norm_key), pid);
+            }
+        }
+        let idx = PathIndex::from_dict_and_legacy(&self.path_dict, legacy_app_paths);
+        self.rules.set_path_index(idx);
+        if !self.today_committed.is_empty() {
+            self.metrics_tracker
+                .rebuild(&self.today_committed, &self.rules);
+        }
+    }
+
+    /// Attaches a write-before-publish persistence callback invoked ONLY when a brand-new
+    /// `(exe_basename, full_path)` pair is observed. If the callback returns `Err` or `Ok(None)`,
+    /// the collector refuses to publish a dangling `PathId` onto segments or `PathIndex`.
+    pub fn set_path_dict_persister<F>(&mut self, f: Option<F>)
+    where
+        F: FnMut(&str, &str) -> io::Result<Option<(PathId, AppPathDictEntry)>> + Send + 'static,
+    {
+        self.path_dict_persister = f.map(|cb| {
+            Box::new(cb)
+                as Box<
+                    dyn FnMut(&str, &str) -> io::Result<Option<(PathId, AppPathDictEntry)>> + Send,
+                >
+        });
+    }
+
+    fn resolve_or_record_window_path_id(&mut self, info: &WindowInfo) -> Option<PathId> {
+        if info.uwp_unresolved || info.exe_basename.is_empty() {
+            return None;
+        }
+        let ProcessResolution::FullPath(ref full_path) = info.resolution else {
+            return None;
+        };
+        let exe_key = info.exe_basename.trim().to_ascii_lowercase();
+        let path_str = full_path.to_string_lossy();
+        let path_trimmed = path_str.trim();
+        if exe_key.is_empty()
+            || path_trimmed.is_empty()
+            || (exe_key != "applicationframehost.exe" && is_uwp_host_exe_path(path_trimmed))
+        {
+            return None;
+        }
+        let norm_path_key = normalize_win_path_key(path_trimmed);
+        if norm_path_key.is_empty() {
+            return None;
+        }
+        let cache_key = (exe_key, norm_path_key);
+        if let Some(&pid) = self.known_path_ids.get(&cache_key) {
+            return Some(pid);
+        }
+
+        if let Some(persister) = self.path_dict_persister.as_mut() {
+            // Write-before-publish invariant: persist `cache/app_path_dict.json` FIRST; on I/O
+            // failure, fall back to `None` rather than emitting an unresolvable `PathId`.
+            let Ok(Some((pid, entry))) = persister(&info.exe_basename, path_trimmed) else {
+                return None;
+            };
+            self.path_dict.epoch = self.path_dict.epoch.saturating_add(1);
+            self.path_dict.entries.insert(pid, entry.clone());
+            self.rules
+                .path_index_mut()
+                .upsert_entry(pid, &entry, self.path_dict.epoch);
+            self.known_path_ids.insert(cache_key, pid);
+            Some(pid)
+        } else {
+            let real = canonicalize_local_exe_path(path_trimmed);
+            let (pid, _) =
+                self.path_dict
+                    .upsert_entry(&info.exe_basename, path_trimmed, real)?;
+            let entry = self.path_dict.entries.get(&pid)?.clone();
+            self.rules
+                .path_index_mut()
+                .upsert_entry(pid, &entry, self.path_dict.epoch);
+            self.known_path_ids.insert(cache_key, pid);
+            Some(pid)
+        }
+    }
+
+    pub fn focus_streak_group_mask(&self) -> u32 {
+        self.focus_streak_group_mask
     }
 
     /// Pre-seeds known `(exe_basename, full_path)` entries (e.g. from `cache/app_paths.json`
@@ -268,24 +374,14 @@ impl CollectorEngine {
 
     fn clear_all_streaks(&mut self) {
         self.focus_streak_start_unix = None;
-        self.focus_streak_anchor_project = None;
-        self.focus_streak_break_start_unix = None;
+        self.focus_streak_group_mask = 0;
         self.distraction_streak_start_unix = None;
         self.continuous_screen_start_unix = None;
-    }
-
-    fn clear_focus_streak(&mut self) {
-        self.focus_streak_start_unix = None;
-        self.focus_streak_anchor_project = None;
-        self.focus_streak_break_start_unix = None;
     }
 
     fn clamp_streak_starts(&mut self, floor_unix: i64) {
         if let Some(s) = &mut self.focus_streak_start_unix {
             *s = (*s).max(floor_unix);
-        }
-        if let Some(b) = &mut self.focus_streak_break_start_unix {
-            *b = (*b).max(floor_unix);
         }
         if let Some(s) = &mut self.distraction_streak_start_unix {
             *s = (*s).max(floor_unix);
@@ -302,6 +398,21 @@ impl CollectorEngine {
         for rec in records {
             match &rec.target {
                 PurgeTarget::App { app, fence_unix } => {
+                    let needle = app.trim().to_ascii_lowercase();
+                    if !needle.is_empty() {
+                        self.recorded_app_paths.remove(&needle);
+                        self.known_path_ids.retain(|(exe, _), _| exe != &needle);
+                        let before_len = self.path_dict.entries.len();
+                        self.path_dict
+                            .entries
+                            .retain(|_, e| !e.exe.trim().eq_ignore_ascii_case(&needle));
+                        if self.path_dict.entries.len() != before_len {
+                            self.path_dict.epoch = self.path_dict.epoch.saturating_add(1);
+                        }
+                        self.rules
+                            .path_index_mut()
+                            .purge_exe(&needle, self.path_dict.epoch);
+                    }
                     if self.active.as_ref().is_some_and(|a| {
                         a.segment.app.trim().eq_ignore_ascii_case(app)
                             && a.start_unix <= *fence_unix
@@ -380,6 +491,7 @@ impl CollectorEngine {
                                 note: None,
                                 manual: false,
                                 state: away_st,
+                                path_id: None,
                             };
                             let rem = clip_segment_against_purge_records(&probe_away, single);
                             self.away_span = rem.last().map(|l| (l.s, away_st));
@@ -436,6 +548,20 @@ impl CollectorEngine {
                 }
             }
         }
+        if !records.is_empty() && !self.today_committed.is_empty() {
+            let min_secs = self.config.collector.min_segment_secs;
+            let mut clipped = Vec::with_capacity(self.today_committed.len());
+            for seg in self.today_committed.drain(..) {
+                clipped.extend(
+                    clip_segment_against_purge_records(&seg, records)
+                        .into_iter()
+                        .filter(|p| p.duration_secs() >= min_secs),
+                );
+            }
+            self.today_committed = clipped;
+            self.metrics_tracker
+                .rebuild(&self.today_committed, &self.rules);
+        }
     }
 
     pub fn refresh_live_after_purge<S: SegmentSink>(
@@ -448,31 +574,18 @@ impl CollectorEngine {
         self.push_live(now_unix, now_mono, sink);
     }
 
-    /// Synchronize live focus, distraction, and continuous-screen streaks with the current
-    /// `ActiveTrack`'s resolved `FocusRole` & companion status using the exact same grace
-    /// (`deep_focus_grace_secs`) and cross-project continuity policy as `daydial_core::analytics`.
+    /// Synchronize distraction and continuous-screen timers with the current `ActiveTrack`
+    /// (focus streak & active `FocusGroup` bitmask are projected through `continuity.rs` via
+    /// `LiveMetricsTracker` so `<60s` lock screens and `FocusGroup` transitions match `analyze_day`).
     fn sync_active_streaks(&mut self, at_unix: i64) {
         if self.paused || matches!(self.afk.state(), AfkState::Idle | AfkState::Locked) {
             self.clear_all_streaks();
             return;
         }
-        let Some((
-            act_start_unix,
-            is_distraction,
-            is_active_state,
-            focus_role,
-            act_project,
-            is_neutral_companion,
-        )) = self.active.as_ref().map(|act| {
-            (
-                act.start_unix,
-                act.classified.is_distraction,
-                act.segment.state == SegmentState::Active,
-                act.classified.focus_role,
-                act.classified.project.clone(),
-                is_neutral_companion_tool(&act.segment),
-            )
-        })
+        let Some((act_start_unix, is_distraction)) = self
+            .active
+            .as_ref()
+            .map(|act| (act.start_unix, act.classified.is_distraction))
         else {
             self.distraction_streak_start_unix = None;
             return;
@@ -486,62 +599,6 @@ impl CollectorEngine {
         }
         self.continuous_screen_start_unix
             .get_or_insert(act_start_unix.min(at_unix));
-
-        let grace_secs = self.config.collector.deep_focus_grace_secs as i64;
-        let break_expired = self
-            .focus_streak_break_start_unix
-            .is_some_and(|b| at_unix.saturating_sub(b) > grace_secs);
-        if break_expired {
-            self.clear_focus_streak();
-        }
-
-        let is_core_deep =
-            is_active_state && focus_role == FocusRole::Deep && !is_distraction;
-
-        if is_core_deep {
-            if self.focus_streak_start_unix.is_none() {
-                self.focus_streak_start_unix = Some(act_start_unix.min(at_unix));
-                self.focus_streak_anchor_project = act_project;
-            } else if act_project.is_some() {
-                // Cross-project deep work stays continuous while updating companion anchor.
-                self.focus_streak_anchor_project = act_project;
-            }
-            self.focus_streak_break_start_unix = None;
-            return;
-        }
-
-        if self.focus_streak_start_unix.is_some() {
-            let same_proj = matches!(
-                (
-                    self.focus_streak_anchor_project.as_deref(),
-                    act_project.as_deref()
-                ),
-                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
-            );
-            let conflict_proj = matches!(
-                (
-                    self.focus_streak_anchor_project.as_deref(),
-                    act_project.as_deref()
-                ),
-                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)
-            );
-            let is_companion = is_active_state
-                && !is_distraction
-                && focus_role == FocusRole::Neutral
-                && (same_proj || (!conflict_proj && is_neutral_companion));
-
-            if is_companion {
-                if self.focus_streak_anchor_project.is_none() && act_project.is_some() {
-                    self.focus_streak_anchor_project = act_project;
-                }
-                self.focus_streak_break_start_unix = None;
-            } else {
-                let break_since = *self.focus_streak_break_start_unix.get_or_insert(at_unix);
-                if at_unix.saturating_sub(break_since) > grace_secs {
-                    self.clear_focus_streak();
-                }
-            }
-        }
     }
 
     /// Attaches a callback invoked ONLY when `enable_browser_uia == true` and a browser
@@ -649,7 +706,9 @@ impl CollectorEngine {
     }
 
     pub fn update_rules(&mut self, rules: RulesConfig) {
-        self.rules = RuleEngine::from_config(rules);
+        let prev_path_index = self.rules.path_index().clone();
+        let aliases = resolve_rule_path_aliases(&rules);
+        self.rules = RuleEngine::from_config_with_paths(rules, prev_path_index, aliases);
         self.metrics_tracker
             .rebuild(&self.today_committed, &self.rules);
         if let Some(switch_ts) = self.pending.as_ref().and_then(|pend| {
@@ -687,6 +746,28 @@ impl CollectorEngine {
         };
         if let Some(ts) = at_unix {
             self.sync_active_streaks(ts);
+            let cur_seg = self.active.as_ref().map(|a| {
+                let mut s = a.segment.clone();
+                s.e = ts.max(a.start_unix);
+                s
+            });
+            let metrics = self.metrics_tracker.evaluate(
+                cur_seg.as_ref(),
+                self.active.as_ref().map(|a| &a.classified),
+                &self.rules,
+                &self.config.collector,
+            );
+            if !self.paused && self.afk.state() == AfkState::Active {
+                let floor_unix = local_day_start_unix(self.today_date);
+                self.focus_streak_start_unix = metrics
+                    .focus_projection
+                    .run_start_unix
+                    .map(|s| s.max(floor_unix));
+                self.focus_streak_group_mask = metrics.focus_projection.group_mask;
+            } else {
+                self.focus_streak_start_unix = None;
+                self.focus_streak_group_mask = 0;
+            }
         }
     }
 
@@ -1126,18 +1207,18 @@ impl CollectorEngine {
         )
     }
 
-    fn classify_probe_with_rules(
-        rules: &RuleEngine,
+    fn build_probe_segment(
         exe_basename: &str,
         ctx: &ParsedContext,
         cleaned_title: &str,
-    ) -> SegmentClassification {
+        path_id: Option<PathId>,
+    ) -> ActivitySegment {
         let app_exe = if exe_basename.is_empty() {
             "unknown.exe".to_string()
         } else {
             exe_basename.to_string()
         };
-        let probe_seg = ActivitySegment {
+        ActivitySegment {
             v: ActivitySegment::SCHEMA_VERSION,
             s: 0,
             e: 0,
@@ -1152,8 +1233,20 @@ impl CollectorEngine {
             note: None,
             manual: false,
             state: SegmentState::Active,
-        };
-        rules.classify_meta(&probe_seg)
+            path_id,
+        }
+    }
+
+    fn classify_probe_with_rules(
+        rules: &RuleEngine,
+        exe_basename: &str,
+        ctx: &ParsedContext,
+        cleaned_title: &str,
+        path_id: Option<PathId>,
+    ) -> (ActivitySegment, SegmentClassification) {
+        let probe_seg = Self::build_probe_segment(exe_basename, ctx, cleaned_title, path_id);
+        let cls = rules.classify_meta(&probe_seg);
+        (probe_seg, cls)
     }
 
     fn build_effective_activity_key_with_rules(
@@ -1161,8 +1254,10 @@ impl CollectorEngine {
         exe_basename: &str,
         ctx: &ParsedContext,
         cleaned_title: &str,
-    ) -> (ActivityKey, SegmentClassification) {
-        let classified = Self::classify_probe_with_rules(rules, exe_basename, ctx, cleaned_title);
+        path_id: Option<PathId>,
+    ) -> (ActivityKey, ActivitySegment, SegmentClassification) {
+        let (probe_seg, classified) =
+            Self::classify_probe_with_rules(rules, exe_basename, ctx, cleaned_title, path_id);
         let mut key = build_activity_key(exe_basename, ctx);
         if let Some(proj) = classified.project.as_deref() {
             key.project = Some(proj.to_string());
@@ -1171,7 +1266,7 @@ impl CollectorEngine {
             key.project = None;
             key.context_bucket = terminal_context_bucket(cleaned_title);
         }
-        (key, classified)
+        (key, probe_seg, classified)
     }
 
     fn classify_probe(
@@ -1179,8 +1274,9 @@ impl CollectorEngine {
         exe_basename: &str,
         ctx: &ParsedContext,
         cleaned_title: &str,
-    ) -> SegmentClassification {
-        Self::classify_probe_with_rules(&self.rules, exe_basename, ctx, cleaned_title)
+        path_id: Option<PathId>,
+    ) -> (ActivitySegment, SegmentClassification) {
+        Self::classify_probe_with_rules(&self.rules, exe_basename, ctx, cleaned_title, path_id)
     }
 
     fn build_effective_activity_key(
@@ -1188,8 +1284,15 @@ impl CollectorEngine {
         exe_basename: &str,
         ctx: &ParsedContext,
         cleaned_title: &str,
-    ) -> (ActivityKey, SegmentClassification) {
-        Self::build_effective_activity_key_with_rules(&self.rules, exe_basename, ctx, cleaned_title)
+        path_id: Option<PathId>,
+    ) -> (ActivityKey, ActivitySegment, SegmentClassification) {
+        Self::build_effective_activity_key_with_rules(
+            &self.rules,
+            exe_basename,
+            ctx,
+            cleaned_title,
+            path_id,
+        )
     }
 
     fn prepare_segment_for_commit(
@@ -1269,9 +1372,6 @@ impl CollectorEngine {
             if let Some(s) = &mut self.focus_streak_start_unix {
                 *s = (*s).max(midnight_unix);
             }
-            if let Some(b) = &mut self.focus_streak_break_start_unix {
-                *b = (*b).max(midnight_unix);
-            }
             if let Some(s) = &mut self.distraction_streak_start_unix {
                 *s = (*s).max(midnight_unix);
             }
@@ -1328,32 +1428,34 @@ impl CollectorEngine {
 
         // 1. Upgrade pending unresolved UWP candidate once `CoreWindow` attaches
         let mut ignored_pending_switch: Option<i64> = None;
-        if let Some(pend) = &mut self.pending {
-            if pend.info.uwp_unresolved || pend.info.class_name == "ApplicationFrameWindow" {
-                if let Some(fresh) = inspector.inspect(pend.hwnd) {
-                    if !fresh.is_shell_chrome && !fresh.exe_basename.is_empty() {
-                        if self.rules.is_ignored_app(&fresh.exe_basename) {
-                            ignored_pending_switch = Some(pend.candidate_start_unix);
-                        } else {
-                            Self::record_app_path_if_changed(
-                                &mut self.recorded_app_paths,
-                                &mut self.app_path_recorder,
-                                &fresh,
-                            );
-                            let cleaned = clean_title(&fresh.title);
-                            let ctx = parse_window_context_cleaned(
-                                &fresh.exe_basename,
-                                &fresh.app_display_name,
-                                &cleaned,
-                            );
-                            let (key, _) = Self::build_effective_activity_key_with_rules(
-                                &self.rules,
-                                &fresh.exe_basename,
-                                &ctx,
-                                &cleaned,
-                            );
+        let pending_uwp_hwnd = self.pending.as_ref().and_then(|pend| {
+            (pend.info.uwp_unresolved || pend.info.class_name == "ApplicationFrameWindow")
+                .then_some((pend.hwnd, pend.candidate_start_unix))
+        });
+        if let Some((pend_hwnd, pend_start_unix)) = pending_uwp_hwnd {
+            if let Some(fresh) = inspector.inspect(pend_hwnd) {
+                if !fresh.is_shell_chrome && !fresh.exe_basename.is_empty() {
+                    if self.rules.is_ignored_app(&fresh.exe_basename) {
+                        ignored_pending_switch = Some(pend_start_unix);
+                    } else {
+                        self.maybe_record_app_path(&fresh);
+                        let fresh_pid = self.resolve_or_record_window_path_id(&fresh);
+                        let cleaned = clean_title(&fresh.title);
+                        let ctx = parse_window_context_cleaned(
+                            &fresh.exe_basename,
+                            &fresh.app_display_name,
+                            &cleaned,
+                        );
+                        let (key, _, _) = self.build_effective_activity_key(
+                            &fresh.exe_basename,
+                            &ctx,
+                            &cleaned,
+                            fresh_pid,
+                        );
+                        if let Some(pend) = &mut self.pending {
                             pend.key = key;
                             pend.title_hash = fnv1a_64(&cleaned);
+                            pend.path_id = fresh_pid;
                             pend.cleaned_title = cleaned;
                             pend.ctx = ctx;
                             pend.info = fresh;
@@ -1374,31 +1476,32 @@ impl CollectorEngine {
         // 2. Upgrade active unresolved UWP track in-place and immediately refresh Focus Capsule
         let mut active_upgraded = false;
         let mut drop_ignored_active = false;
-        if let Some(act) = &mut self.active {
-            if act.uwp_unresolved {
-                if let Some(fresh) = inspector.inspect(act.hwnd) {
-                    if !fresh.exe_basename.is_empty()
-                        && self.rules.is_ignored_app(&fresh.exe_basename)
-                    {
-                        drop_ignored_active = true;
-                    } else if !fresh.uwp_unresolved && !fresh.exe_basename.is_empty() {
-                        Self::record_app_path_if_changed(
-                            &mut self.recorded_app_paths,
-                            &mut self.app_path_recorder,
-                            &fresh,
-                        );
-                        let cleaned = clean_title(&fresh.title);
-                        let ctx = parse_window_context_cleaned(
-                            &fresh.exe_basename,
-                            &fresh.app_display_name,
-                            &cleaned,
-                        );
-                        let (eff_key, _) = Self::build_effective_activity_key_with_rules(
-                            &self.rules,
-                            &fresh.exe_basename,
-                            &ctx,
-                            &cleaned,
-                        );
+        let active_uwp_hwnd = self
+            .active
+            .as_ref()
+            .and_then(|act| act.uwp_unresolved.then_some(act.hwnd));
+        if let Some(act_hwnd) = active_uwp_hwnd {
+            if let Some(fresh) = inspector.inspect(act_hwnd) {
+                if !fresh.exe_basename.is_empty()
+                    && self.rules.is_ignored_app(&fresh.exe_basename)
+                {
+                    drop_ignored_active = true;
+                } else if !fresh.uwp_unresolved && !fresh.exe_basename.is_empty() {
+                    self.maybe_record_app_path(&fresh);
+                    let fresh_pid = self.resolve_or_record_window_path_id(&fresh);
+                    let cleaned = clean_title(&fresh.title);
+                    let ctx = parse_window_context_cleaned(
+                        &fresh.exe_basename,
+                        &fresh.app_display_name,
+                        &cleaned,
+                    );
+                    let (eff_key, _, _) = self.build_effective_activity_key(
+                        &fresh.exe_basename,
+                        &ctx,
+                        &cleaned,
+                        fresh_pid,
+                    );
+                    if let Some(act) = &mut self.active {
                         act.key = eff_key;
                         act.title_hash = fnv1a_64(&cleaned);
                         act.segment.app = fresh.exe_basename;
@@ -1406,6 +1509,7 @@ impl CollectorEngine {
                         act.segment.title = cleaned;
                         act.segment.proj = ctx.project;
                         act.segment.cat = ctx.category_hint;
+                        act.segment.path_id = fresh_pid;
                         act.is_browser = ctx.is_browser;
                         act.is_media_or_meeting = ctx.is_media_or_meeting;
                         act.classified = self.rules.classify_meta(&act.segment);
@@ -1521,8 +1625,10 @@ impl CollectorEngine {
             self.schedule_uwp_followups(at_mono);
         }
 
-        // Lazy app exe path recording (0 steady-state I/O unless an app upgrades to a new path)
+        // Lazy app exe path recording & write-before-publish `PathId` resolution
+        // (0 steady-state syscalls / disk I/O unless a brand-new `(exe, full_path)` is observed)
         self.maybe_record_app_path(&info);
+        let probe_path_id = self.resolve_or_record_window_path_id(&info);
 
         let cleaned_title = clean_title(&info.title);
         let ctx = parse_window_context_cleaned(
@@ -1530,8 +1636,12 @@ impl CollectorEngine {
             &info.app_display_name,
             &cleaned_title,
         );
-        let (key, classified) =
-            self.build_effective_activity_key(&info.exe_basename, &ctx, &cleaned_title);
+        let (key, probe_seg, classified) = self.build_effective_activity_key(
+            &info.exe_basename,
+            &ctx,
+            &cleaned_title,
+            probe_path_id,
+        );
         let title_hash = fnv1a_64(&cleaned_title);
 
         // If no active segment exists yet:
@@ -1541,6 +1651,7 @@ impl CollectorEngine {
             if info.uwp_unresolved {
                 self.stage_pending(
                     key,
+                    probe_path_id,
                     info,
                     ctx,
                     cleaned_title,
@@ -1551,6 +1662,7 @@ impl CollectorEngine {
             } else {
                 self.open_active(
                     key,
+                    probe_path_id,
                     info,
                     ctx,
                     cleaned_title,
@@ -1564,13 +1676,19 @@ impl CollectorEngine {
             return;
         }
 
-        // Compare against current active segment's semantic ActivityKey AND effective RuleEngine project
-        // so switching tabs across different projects or terminal contexts commits the previous segment
-        // cleanly instead of overwriting `act.segment.title` in-place.
-        let same_as_active = self
-            .active
-            .as_ref()
-            .is_some_and(|a| a.key == key && a.classified.project == classified.project);
+        // Compare against current active segment's semantic ActivityKey, binary `path_id`,
+        // effective RuleEngine project/category, AND `ContinuitySignature` (including `FocusGroup`
+        // membership & distraction status) so `UIA=OFF` browser tab switches across group/rule
+        // boundaries or multi-venv `python.exe` switches commit cleanly without fragmenting
+        // ordinary untagged tabs.
+        let probe_sig = ContinuitySignature::of(&probe_seg, &classified);
+        let same_as_active = self.active.as_ref().is_some_and(|a| {
+            a.key == key
+                && a.segment.path_id == probe_path_id
+                && a.classified.project == classified.project
+                && a.classified.category_id == classified.category_id
+                && ContinuitySignature::of(&a.segment, &a.classified) == probe_sig
+        });
         if same_as_active {
             // Focus returned to A (or noisy title tick on A): cancel any transient pending B!
             self.pending = None;
@@ -1579,15 +1697,14 @@ impl CollectorEngine {
                 act.last_seen_mono = at_mono;
                 act.is_media_or_meeting = ctx.is_media_or_meeting;
                 if act.title_hash != title_hash {
-                    let prev_role = act.classified.focus_role;
-                    let prev_dist = act.classified.is_distraction;
+                    let prev_sig = ContinuitySignature::of(&act.segment, &act.classified);
                     act.title_hash = title_hash;
                     act.segment.title = cleaned_title;
                     act.classified = self.rules.classify_meta(&act.segment);
                     act.uia_stable_since_mono = at_mono;
                     act.uia_probed = false;
                     classification_changed =
-                        act.classified.focus_role != prev_role || act.classified.is_distraction != prev_dist;
+                        ContinuitySignature::of(&act.segment, &act.classified) != prev_sig;
                 }
             }
             if classification_changed {
@@ -1600,6 +1717,7 @@ impl CollectorEngine {
         // Different semantic activity: stage in 1.5s debounce with 5s anti-starvation cap
         self.stage_pending(
             key,
+            probe_path_id,
             info,
             ctx,
             cleaned_title,
@@ -1613,6 +1731,7 @@ impl CollectorEngine {
     fn stage_pending(
         &mut self,
         key: ActivityKey,
+        path_id: Option<PathId>,
         info: WindowInfo,
         ctx: ParsedContext,
         cleaned_title: String,
@@ -1634,6 +1753,7 @@ impl CollectorEngine {
             key,
             hwnd: info.hwnd,
             title_hash,
+            path_id,
             info,
             ctx,
             cleaned_title,
@@ -1667,6 +1787,7 @@ impl CollectorEngine {
                 if !fresh.is_shell_chrome && !fresh.exe_basename.is_empty() {
                     if !self.rules.is_ignored_app(&fresh.exe_basename) {
                         self.maybe_record_app_path(&fresh);
+                        cand.path_id = self.resolve_or_record_window_path_id(&fresh);
                     }
                     let cleaned = clean_title(&fresh.title);
                     let ctx = parse_window_context_cleaned(
@@ -1674,8 +1795,12 @@ impl CollectorEngine {
                         &fresh.app_display_name,
                         &cleaned,
                     );
-                    let (eff_key, _) =
-                        self.build_effective_activity_key(&fresh.exe_basename, &ctx, &cleaned);
+                    let (eff_key, _, _) = self.build_effective_activity_key(
+                        &fresh.exe_basename,
+                        &ctx,
+                        &cleaned,
+                        cand.path_id,
+                    );
                     cand.key = eff_key;
                     cand.title_hash = fnv1a_64(&cleaned);
                     cand.cleaned_title = cleaned;
@@ -1696,14 +1821,21 @@ impl CollectorEngine {
             return;
         }
 
-        // If re-inspection matched current active key & project, keep active unbroken
-        let cand_classified =
-            self.classify_probe(&cand.info.exe_basename, &cand.ctx, &cand.cleaned_title);
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|a| a.key == cand.key && a.classified.project == cand_classified.project)
-        {
+        // If re-inspection matched current active key, path_id, project & continuity signature, keep active unbroken
+        let (cand_probe_seg, cand_classified) = self.classify_probe(
+            &cand.info.exe_basename,
+            &cand.ctx,
+            &cand.cleaned_title,
+            cand.path_id,
+        );
+        let cand_sig = ContinuitySignature::of(&cand_probe_seg, &cand_classified);
+        if self.active.as_ref().is_some_and(|a| {
+            a.key == cand.key
+                && a.segment.path_id == cand.path_id
+                && a.classified.project == cand_classified.project
+                && a.classified.category_id == cand_classified.category_id
+                && ContinuitySignature::of(&a.segment, &a.classified) == cand_sig
+        }) {
             return;
         }
 
@@ -1714,6 +1846,7 @@ impl CollectorEngine {
         self.close_active_at(switch_ts, sink);
         self.open_active(
             cand.key,
+            cand.path_id,
             cand.info,
             cand.ctx,
             cand.cleaned_title,
@@ -1729,6 +1862,7 @@ impl CollectorEngine {
     fn open_active<S: SegmentSink>(
         &mut self,
         key: ActivityKey,
+        path_id: Option<PathId>,
         info: WindowInfo,
         ctx: ParsedContext,
         cleaned_title: String,
@@ -1760,6 +1894,7 @@ impl CollectorEngine {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id,
         };
 
         let mut classified = self.rules.classify_meta(&segment);
@@ -1862,6 +1997,7 @@ impl CollectorEngine {
             note: None,
             manual: false,
             state: away_state,
+            path_id: None,
         };
         let pieces = split_segment_at_local_midnight(seg);
         for piece in pieces {
@@ -2112,6 +2248,8 @@ impl CollectorEngine {
                 if updated_committed {
                     self.metrics_tracker
                         .rebuild(&self.today_committed, &self.rules);
+                    self.sync_active_streaks(now_unix);
+                    self.push_live(now_unix, now_mono, sink);
                 }
             }
         }
@@ -2134,26 +2272,11 @@ impl CollectorEngine {
     fn push_live<S: SegmentSink>(&mut self, now_unix: i64, now_mono: Duration, sink: &mut S) {
         self.last_live_push_mono = Some(now_mono);
 
-        // Auto-expire focus grace window if user lingered in a non-focus activity past grace_secs
-        let grace_secs = self.config.collector.deep_focus_grace_secs as i64;
-        if self
-            .focus_streak_break_start_unix
-            .is_some_and(|b| now_unix.saturating_sub(b) > grace_secs)
-        {
-            self.clear_focus_streak();
-        }
-
         // Auto-expire the optional AFK-return backfill suggestion 30m after returning
         if let Some((_, away_end)) = self.recent_away_span {
             if now_unix.saturating_sub(away_end) > 30 * 60 {
                 self.recent_away_span = None;
             }
-        }
-        if self
-            .focus_streak_break_start_unix
-            .is_some_and(|b| now_unix.saturating_sub(b) > self.config.collector.deep_focus_grace_secs as i64)
-        {
-            self.clear_focus_streak();
         }
 
         let current_seg = self.active.as_ref().map(|a| {
@@ -2177,10 +2300,22 @@ impl CollectorEngine {
                 .as_ref()
                 .is_some_and(|a| a.classified.is_distraction);
 
-        let currently_in_focus_streak = !self.paused
-            && self.afk.state() == AfkState::Active
-            && self.focus_streak_start_unix.is_some()
-            && self.focus_streak_break_start_unix.is_none();
+        let active_and_awake = !self.paused && self.afk.state() == AfkState::Active;
+        if active_and_awake {
+            let floor_unix = local_day_start_unix(self.today_date);
+            self.focus_streak_start_unix = metrics
+                .focus_projection
+                .run_start_unix
+                .map(|s| s.max(floor_unix));
+            self.focus_streak_group_mask = metrics.focus_projection.group_mask;
+        } else {
+            self.focus_streak_start_unix = None;
+            self.focus_streak_group_mask = 0;
+        }
+
+        let currently_in_focus_streak = active_and_awake
+            && metrics.focus_projection.currently_eligible
+            && self.focus_streak_start_unix.is_some();
 
         let streak_secs = if currently_in_focus_streak {
             self.focus_streak_start_unix
@@ -2239,7 +2374,12 @@ impl CollectorEngine {
                         streak_secs >= self.config.collector.deep_focus_min_secs
                             && metrics.longest_deep_secs >= self.config.collector.deep_focus_min_secs
                     };
-                    if category == Category::MediaMeeting && !is_distracting {
+                    if category == Category::MediaMeeting
+                        && !is_distracting
+                        && !(currently_in_focus_streak
+                            && in_deep_now
+                            && self.focus_streak_group_mask != 0)
+                    {
                         CapsuleStatus::MeetingMedia
                     } else if currently_in_focus_streak && in_deep_now {
                         CapsuleStatus::DeepFocus
@@ -2506,6 +2646,9 @@ impl PersistentSink {
             engine.apply_purge_records(&new_recs, now_unix);
             self.seen_purge_gen = journal.generation;
         }
+        let dict = self.store.load_app_path_dict();
+        let legacy_paths = self.store.load_app_paths();
+        engine.seed_app_path_dict(dict, &legacy_paths);
         if let Ok(effective) = self.store.read_day_segments_effective(engine.today_date()) {
             engine.seed_today_segments(effective);
         }
@@ -2939,17 +3082,25 @@ fn run_collector_worker(
     let today = clock.now_wall().date_naive();
 
     let mut engine = CollectorEngine::new(opts.config.clone(), opts.rules.clone(), today);
+    let initial_dict = store.load_app_path_dict();
+    let initial_app_paths = store.load_app_paths();
+    engine.seed_app_path_dict(initial_dict, &initial_app_paths);
     if let Ok(existing) = store.read_day_segments_effective(today) {
         engine.seed_today_segments(existing);
     }
+
+    // Write-before-publish salted executable `PathId` dictionary (`cache/app_path_dict.json`)
+    let dict_store = store.clone();
+    engine.set_path_dict_persister(Some(move |exe: &str, full_path: &str| {
+        dict_store.record_app_path_entry(exe, full_path)
+    }));
 
     // Lazy executable path cache (`cache/app_paths.json`) for crisp real Win32 app icons:
     // pre-seed valid `(exe, full_path)` entries so steady-state tracking performs zero disk I/O
     // while immediately refreshing paths when auto-updating apps change version directories.
     let path_store = store.clone();
     engine.seed_recorded_app_paths(
-        path_store
-            .load_app_paths()
+        initial_app_paths
             .into_iter()
             .filter(|(_, full_path)| {
                 !is_uwp_host_exe_path(full_path) && std::path::Path::new(full_path).exists()
@@ -4488,6 +4639,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         };
         let mut live1 = LiveState {
             v: 1,
@@ -6383,5 +6535,356 @@ mod tests {
         assert!(store.read_day_segments(tomorrow).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn write_before_publish_refuses_dangling_path_id_and_splits_multi_venv_python() {
+        use daydial_core::model::MatchRule;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "daydial_wbp_path_id_{}_{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let store = DataStore::open(DataDir::resolve(Some(tmp_dir.clone()), false));
+
+        let mut clock = TestClock::at_local(2026, 12, 15, 9, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(
+            1,
+            101,
+            r"D:\Work\venv\Scripts\python.exe",
+            "python train.py",
+            "ConsoleWindowClass",
+        );
+        raw.add_win(
+            2,
+            202,
+            r"D:\Side\venv\Scripts\python.exe",
+            "python train.py",
+            "ConsoleWindowClass",
+        );
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let mut cfg = AppConfig::default();
+        cfg.collector.debounce_ms = 0;
+
+        let mut rules = daydial_core::rules::default_rules_config();
+        rules.rules.push(MatchRule {
+            id: "r-work-py".into(),
+            priority: 1200,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["python.exe".into()],
+            match_path: vec![r"D:\Work".into()],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some("WorkProj".into()),
+            ..MatchRule::default()
+        });
+        rules.rules.push(MatchRule {
+            id: "r-side-py".into(),
+            priority: 1200,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["python.exe".into()],
+            match_path: vec![r"D:\Side".into()],
+            assign_category: Category::ResearchWeb,
+            category_id: Some("research_web".into()),
+            assign_project: Some("SideProj".into()),
+            ..MatchRule::default()
+        });
+
+        let mut engine = CollectorEngine::new(cfg, rules.clone(), clock.now_wall().date_naive());
+
+        // 1. Failing persister -> write-before-publish MUST refuse to publish any dangling `PathId`!
+        engine.set_path_dict_persister(Some(|_exe: &str, _path: &str| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk read-only"))
+        }));
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 1);
+        assert_eq!(
+            engine.active_segment().unwrap().path_id,
+            None,
+            "write-before-publish must keep path_id == None when app_path_dict write fails"
+        );
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 30);
+
+        // 2. Attach real DataStore persister, switch to `D:\Side\...\python.exe` then back to `D:\Work\...\python.exe`
+        let dict_store = store.clone();
+        engine.set_path_dict_persister(Some(move |exe: &str, full_path: &str| {
+            dict_store.record_app_path_entry(exe, full_path)
+        }));
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 2);
+        let pid_side = engine
+            .active_segment()
+            .unwrap()
+            .path_id
+            .expect("Side python must receive persisted PathId");
+        assert!(store.load_app_path_dict().entries.contains_key(&pid_side));
+        assert_eq!(
+            sink.last_capsule.as_ref().unwrap().label,
+            "SideProj",
+            "pre-injected probe_path_id must classify directory rule at second 0"
+        );
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 60);
+
+        // Live `update_rules` MUST preserve live `PathIndex` in memory!
+        engine.update_rules(rules);
+
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 1);
+        let pid_work = engine
+            .active_segment()
+            .unwrap()
+            .path_id
+            .expect("Work python must receive persisted PathId");
+        assert_ne!(pid_work, pid_side);
+        assert_eq!(sink.last_capsule.as_ref().unwrap().label, "WorkProj");
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 60);
+
+        engine.handle_event(
+            CollectorEvent::Shutdown,
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        // 3 committed segments: [None (failed write), Some(pid_side), Some(pid_work)]
+        assert_eq!(sink.committed.len(), 3);
+        assert_eq!(sink.committed[0].path_id, None);
+        assert_eq!(sink.committed[1].path_id, Some(pid_side));
+        assert_eq!(sink.committed[2].path_id, Some(pid_work));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn uia_off_browser_tab_switch_splits_across_focus_group_without_fragmenting_untagged_tabs() {
+        use daydial_core::model::{FocusGroup, MatchRule, RuleSelector};
+
+        let mut clock = TestClock::at_local(2026, 12, 15, 10, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, r"C:\Apps\Zotero.exe", "Zotero", "MozillaWindowClass");
+        raw.add_win(
+            2,
+            20,
+            r"C:\Apps\msedge.exe",
+            "实验室内部文献库 - Microsoft Edge",
+            "Chrome_WidgetWin_1",
+        );
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, || Some(1));
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let mut cfg = AppConfig::default();
+        cfg.collector.enable_browser_uia = false;
+        cfg.collector.debounce_ms = 0;
+
+        let mut rules = daydial_core::rules::default_rules_config();
+        rules.rules.push(MatchRule {
+            id: "r-zotero-deep".into(),
+            priority: 1200,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["Zotero.exe".into()],
+            assign_category: Category::DesignWriting,
+            category_id: Some("design_writing".into()),
+            mark_distraction: Some(false),
+            ..MatchRule::default()
+        });
+        rules.focus_groups.push(FocusGroup {
+            id: "fg-lit".into(),
+            name: "内部文献组".into(),
+            enabled: true,
+            members: vec![
+                RuleSelector {
+                    match_app: vec!["Zotero.exe".into()],
+                    ..RuleSelector::default()
+                },
+                RuleSelector {
+                    match_app: vec!["@browser".into()],
+                    match_title_contains: vec!["内部文献库".into()],
+                    ..RuleSelector::default()
+                },
+            ],
+        });
+
+        let mut engine = CollectorEngine::new(cfg, rules, clock.now_wall().date_naive());
+
+        // 1. 20m Zotero (anchor)
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 1);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 1_200);
+
+        // 2. 10m Edge Tab 1 ("实验室内部文献库", ctx.site == None, in FocusGroup!) -> reaches 30m DeepFocus!
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 2);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 600);
+        assert_eq!(sink.last_capsule.as_ref().unwrap().status, CapsuleStatus::DeepFocus);
+        assert_eq!(sink.last_capsule.as_ref().unwrap().today_deep_secs, 1_800);
+
+        // 3. Switch tab inside SAME Edge HWND 2 to untagged Tab 2 ("今日娱乐八卦", NOT in FocusGroup)
+        //    -> ContinuitySignature differs, so Tab 1 MUST commit cleanly at `t_switch` instead of being overwritten!
+        inspector
+            .inner_mut()
+            .titles
+            .insert(2, "今日娱乐八卦 - Microsoft Edge".into());
+        engine.handle_event(
+            CollectorEvent::TitleChanged {
+                hwnd: 2,
+                at_mono: clock.now_mono(),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(
+            sink.committed.len(),
+            2,
+            "Tab 1 in FocusGroup must commit cleanly when switching to non-group Tab 2 with UIA=OFF"
+        );
+        assert!(sink.committed[1].title.contains("内部文献库"));
+        assert_eq!(sink.committed[1].duration_secs(), 600);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 300);
+
+        // 4. Switch to another ordinary untagged Tab 3 ("本地天气查询", also NOT in FocusGroup)
+        //    -> Same ContinuitySignature -> coalesces in-place without fragmenting untagged tabs!
+        inspector
+            .inner_mut()
+            .titles
+            .insert(2, "本地天气查询 - Microsoft Edge".into());
+        engine.handle_event(
+            CollectorEvent::TitleChanged {
+                hwnd: 2,
+                at_mono: clock.now_mono(),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        engine.tick(&clock, &mut inspector, &mut probe, &mut sink);
+        assert_eq!(
+            sink.committed.len(),
+            2,
+            "ordinary untagged non-group tabs must coalesce without fragmentation"
+        );
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 300);
+
+        engine.handle_event(
+            CollectorEvent::Shutdown,
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        assert_eq!(sink.committed.len(), 3);
+        assert_eq!(sink.committed[2].duration_secs(), 600);
+    }
+
+    #[test]
+    fn brief_under_60s_lock_screen_restores_focus_group_mask_and_deep_capsule() {
+        use daydial_core::model::{FocusGroup, MatchRule, RuleSelector};
+
+        let active_fg = Arc::new(std::sync::atomic::AtomicIsize::new(1));
+        let fg_clone = Arc::clone(&active_fg);
+
+        let mut clock = TestClock::at_local(2026, 12, 15, 14, 0, 0);
+        let mut raw = TestProcessInspector::default();
+        raw.add_win(1, 10, r"C:\Apps\Zotero.exe", "Zotero", "MozillaWindowClass");
+        raw.add_win(
+            2,
+            20,
+            r"C:\Apps\msedge.exe",
+            "ChatGPT - Microsoft Edge",
+            "Chrome_WidgetWin_1",
+        );
+        let mut inspector = Win32WindowInspector::with_foreground_provider(raw, move || {
+            Some(fg_clone.load(Ordering::SeqCst))
+        });
+        let mut probe = TestIdleProbe::active_at(clock.tick_u32);
+        let mut sink = MemorySink::default();
+
+        let mut cfg = AppConfig::default();
+        cfg.collector.debounce_ms = 0;
+
+        let mut rules = daydial_core::rules::default_rules_config();
+        rules.rules.push(MatchRule {
+            id: "r-zotero-deep".into(),
+            priority: 1200,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["Zotero.exe".into()],
+            assign_category: Category::DesignWriting,
+            category_id: Some("design_writing".into()),
+            mark_distraction: Some(false),
+            ..MatchRule::default()
+        });
+        rules.focus_groups.push(FocusGroup {
+            id: "fg-paper".into(),
+            name: "论文组".into(),
+            enabled: true,
+            members: vec![
+                RuleSelector {
+                    match_app: vec!["Zotero.exe".into()],
+                    ..RuleSelector::default()
+                },
+                RuleSelector {
+                    match_domain: vec!["chatgpt.com".into()],
+                    ..RuleSelector::default()
+                },
+            ],
+        });
+
+        let mut engine = CollectorEngine::new(cfg, rules, clock.now_wall().date_naive());
+
+        // 1. 20m (1200s) in Zotero (anchor of group bit 0)
+        switch_window_now(&mut engine, &clock, &mut inspector, &mut probe, &mut sink, 1);
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 1_200);
+        assert_eq!(engine.focus_streak_group_mask(), 1);
+
+        // 2. Lock screen for 30s (<= 60s away grace)
+        engine.handle_event(
+            CollectorEvent::SessionLocked {
+                at_mono: clock.now_mono(),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        assert_eq!(engine.focus_streak_group_mask(), 0);
+        assert_eq!(sink.last_capsule.as_ref().unwrap().status, CapsuleStatus::Idle);
+
+        clock.advance_secs(30);
+        probe.last_input_tick = clock.tick_u32;
+
+        // 3. Unlock directly onto Edge ChatGPT (companion of group bit 0) and work 10m (600s)
+        active_fg.store(2, Ordering::SeqCst);
+        engine.handle_event(
+            CollectorEvent::SessionUnlocked {
+                at_mono: clock.now_mono(),
+            },
+            &clock,
+            &mut inspector,
+            &mut probe,
+            &mut sink,
+        );
+        assert_eq!(
+            engine.focus_streak_group_mask(),
+            1,
+            "<60s lock screen must restore active FocusGroup bitmask upon unlock onto group companion"
+        );
+        advance_active_ticks(&mut engine, &mut clock, &mut inspector, &mut probe, &mut sink, 600);
+
+        let cap = sink.last_capsule.as_ref().unwrap();
+        assert_eq!(
+            cap.status,
+            CapsuleStatus::DeepFocus,
+            "20m Zotero -> 30s Lock -> 10m ChatGPT companion must qualify as DeepFocus"
+        );
+        assert_eq!(cap.today_deep_secs, 1_800);
     }
 }

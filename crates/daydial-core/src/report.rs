@@ -1427,6 +1427,7 @@ mod tests {
                 note: Some("secret-board-note".into()),
                 manual: false,
                 state: SegmentState::Active,
+                path_id: None,
             }],
             &mut r_csv,
         );
@@ -1859,9 +1860,11 @@ mod tests {
             match_app: vec!["msedge.exe".into()],
             match_domain: vec!["internal.atlas.dev".into()],
             match_title_contains: vec![],
+            match_path: vec![],
             exclude_app: vec![],
             exclude_domain: vec![],
             exclude_title_contains: vec![],
+            exclude_path: vec![],
             assign_category: Category::Engineering,
             category_id: Some("engineering".into()),
             assign_project: Some("atlas-core".into()),
@@ -1925,6 +1928,7 @@ mod tests {
                 note: Some("Board confidential".into()),
                 manual: false,
                 state: SegmentState::Active,
+                path_id: None,
             },
             ActivitySegment {
                 v: 1,
@@ -1941,6 +1945,7 @@ mod tests {
                 note: None,
                 manual: false,
                 state: SegmentState::Active,
+                path_id: None,
             },
             // Explicit clear sentinel `Some("")` must export empty project column
             ActivitySegment {
@@ -1958,6 +1963,7 @@ mod tests {
                 note: None,
                 manual: false,
                 state: SegmentState::Active,
+                path_id: None,
             },
         ];
         let mut r_csv = Redactor::for_export(false, LanguageMode::En, &rules);

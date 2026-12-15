@@ -4,15 +4,21 @@
 //!
 //! Strictly ZERO Direct2D / DirectWrite / WIC / WARP imports so the 4–5 MB resident daemon stays lean.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
+use std::io::Read as _;
 use std::mem::{size_of, transmute, zeroed};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 
 use daydial_core::model::DockAnchor;
+use daydial_core::rules::{
+    is_local_drive_win_path, normalize_win_path_display, normalize_win_path_key,
+};
 use windows::core::{s, w, HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, FreeLibrary, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS,
     ERROR_FILE_NOT_FOUND, ERROR_HOTKEY_ALREADY_REGISTERED, ERROR_MORE_DATA, HANDLE, HWND, LPARAM,
@@ -25,6 +31,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -56,10 +66,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW,
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN,
+    FileOpenDialog, IFileOpenDialog, IShellItem, SHQueryUserNotificationState, ShellExecuteW,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM,
+    FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+    NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    NOTIFYICONIDENTIFIER, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, RegisterWindowMessageW, HICON, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -1436,6 +1448,129 @@ pub fn open_folder_in_explorer(path: &Path) {
     }
 }
 
+struct ComStaGuard {
+    must_uninit: bool,
+}
+
+impl ComStaGuard {
+    fn enter() -> Option<Self> {
+        // SAFETY:
+        // Operation: `CoInitializeEx(None, COINIT_APARTMENTTHREADED)`.
+        // Contract (Win32 `CoInitializeEx`): `pvReserved` must be `None` (NULL); every successful
+        // `S_OK` (`0`) or `S_FALSE` (`1`) return increments the calling thread's COM init count
+        // and must be paired with exactly one `CoUninitialize()` on the same thread, whereas error
+        // codes (including `RPC_E_CHANGED_MODE`) must NOT call `CoUninitialize()`.
+        // Premises: `IFileOpenDialog` requires an STA thread; `panel_host` initializes STA at
+        // thread startup (`S_FALSE` here), and any uninitialized caller gets a balanced `S_OK`.
+        // Still holds: `ComStaGuard` is stack-local and dropped before returning on the same thread.
+        // Postcondition: returns `Some(guard)` iff the current thread is in a valid STA apartment.
+        let hr: HRESULT = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Some(Self { must_uninit: true })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.must_uninit {
+            // SAFETY:
+            // Operation: `CoUninitialize()` balancing a successful `CoInitializeEx` in `ComStaGuard::enter`.
+            // Contract: must run on the exact OS thread where `CoInitializeEx` returned `S_OK`/`S_FALSE`,
+            // after all COM interface pointers created inside this scope have been dropped.
+            // Premises: `self.must_uninit` is `true` only when `CoInitializeEx` succeeded, and callers
+            // bind `ComStaGuard` before `IFileOpenDialog`/`IShellItem` locals (reverse drop order).
+            // Still holds: stack locals drop in reverse declaration order on the same thread.
+            // Postcondition: thread COM initialization reference count is restored without leak.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct CoTaskMemPwstrGuard(PWSTR);
+
+impl Drop for CoTaskMemPwstrGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY:
+            // Operation: `CoTaskMemFree(Some(self.0.0.cast()))`.
+            // Contract (Win32 `CoTaskMemFree` / `IShellItem::GetDisplayName`): buffer returned by
+            // `GetDisplayName` is allocated with the COM task allocator (`CoTaskMemAlloc`) and
+            // transfers ownership to the caller, who must free it once via `CoTaskMemFree`.
+            // Premises: `CoTaskMemPwstrGuard` wraps exclusively the `PWSTR` returned on `Ok` from
+            // `IShellItem::GetDisplayName`, and `Drop` runs at most once.
+            // Still holds: no code aliases or frees `self.0` elsewhere before `Drop`.
+            // Postcondition: COM task heap allocation is freed on every return/early-exit path.
+            unsafe {
+                CoTaskMemFree(Some(self.0 .0.cast::<c_void>()));
+            }
+        }
+    }
+}
+
+/// Opens the native Windows folder picker (`IFileOpenDialog` with `FOS_PICKFOLDERS`) via `ole32.dll`
+/// COM activation (adding zero `comdlg32.dll` / `propsys.dll` static IAT imports and zero MRU noise).
+///
+/// Callers MUST invoke this outside any `RefCell` UI state borrow because `IFileOpenDialog::Show`
+/// runs a nested modal Win32 message loop on `owner`.
+pub fn prompt_pick_folder(owner: HWND) -> Option<PathBuf> {
+    let _sta = ComStaGuard::enter()?;
+
+    // SAFETY:
+    // Operation: `CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)` + COM vtable calls
+    // `GetOptions`, `SetOptions`, `Show(owner)`, `GetResult()`, and `GetDisplayName(SIGDN_FILESYSPATH)`.
+    // Contract (Win32 Shell `IFileOpenDialog` / `IShellItem`):
+    // 1. Current thread must be initialized as STA (`_sta` active above and dropped last).
+    // 2. Caller must not hold re-entrant `wndproc` `RefCell` borrows while `Show(owner)` pumps messages.
+    // 3. `PWSTR` returned by `GetDisplayName(SIGDN_FILESYSPATH)` is a valid NUL-terminated UTF-16
+    //    allocation from `CoTaskMemAlloc` that must be copied before `CoTaskMemFree`.
+    // Premises: `_sta` guarantees STA lifetime outlives `dialog` and `item`; `raw_pwstr` is wrapped
+    // immediately in `CoTaskMemPwstrGuard` before any slice construction or validation.
+    // Still holds: `raw_guard` remains alive across the bounded NUL scan and `from_raw_parts` copy,
+    // then frees the COM buffer on scope exit before `item`, `dialog`, and `_sta` drop.
+    // Postcondition: returns `Some(PathBuf)` for a user-confirmed filesystem directory, or `None` on cancel/error.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let base_opts = dialog.GetOptions().unwrap_or_default();
+        dialog
+            .SetOptions(
+                base_opts
+                    | FOS_PICKFOLDERS
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_PATHMUSTEXIST
+                    | FOS_NOCHANGEDIR
+                    | FOS_DONTADDTORECENT,
+            )
+            .ok()?;
+        if dialog.Show(owner).is_err() {
+            return None;
+        }
+        let item: IShellItem = dialog.GetResult().ok()?;
+        let raw_pwstr: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let raw_guard = CoTaskMemPwstrGuard(raw_pwstr);
+        if raw_guard.0.is_null() {
+            return None;
+        }
+        let ptr = raw_guard.0 .0 as *const u16;
+        let mut len = 0usize;
+        // Win32 extended-length paths cap below 32,768 UTF-16 code units; bound scan defensively.
+        while len < 32_768 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let os = OsString::from_wide(slice);
+        Some(PathBuf::from(os))
+    }
+}
+
 pub fn is_other_app_fullscreen() -> bool {
     unsafe {
         match SHQueryUserNotificationState() {
@@ -1839,6 +1974,243 @@ impl Drop for TrayIcon {
     }
 }
 
+// ============================================================================
+// Panel-Only `< 1 ms` Zero-New-DLL Local Software/Game Library Discovery
+// ============================================================================
+
+const STEAM_SUBKEY: PCWSTR = w!("Software\\Valve\\Steam");
+const STEAM_PATH_VALUE: PCWSTR = w!("SteamPath");
+/// Win32 `DRIVE_FIXED` (`3` in `WinBase.h`): local SSD/HDD volume (excludes `DRIVE_REMOTE` SMB shares).
+const WIN32_DRIVE_FIXED: u32 = 3;
+
+/// Pure parser extracting library root directories from Steam's `steamapps/libraryfolders.vdf`
+/// KeyValues text (`"path"   "D:\\SteamLibrary"`). Unescapes `\\` to `\`.
+pub fn parse_steam_libraryfolders_vdf(vdf_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in vdf_text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('"') {
+            continue;
+        }
+        // Parse `"key" ... "value"` tokens on a single KeyValues line
+        let rest_after_q1 = &trimmed[1..];
+        let Some(k_end) = rest_after_q1.find('"') else {
+            continue;
+        };
+        let key = &rest_after_q1[..k_end];
+        if !key.eq_ignore_ascii_case("path") {
+            continue;
+        }
+        let after_key = rest_after_q1[k_end + 1..].trim_start();
+        if !after_key.starts_with('"') {
+            continue;
+        }
+        let val_slice = &after_key[1..];
+        let mut unescaped = String::with_capacity(val_slice.len());
+        let mut chars = val_slice.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => unescaped.push('\\'),
+                    Some('"') => unescaped.push('"'),
+                    Some(other) => {
+                        unescaped.push('\\');
+                        unescaped.push(other);
+                    }
+                    None => break,
+                }
+            } else if ch == '"' {
+                closed = true;
+                break;
+            } else {
+                unescaped.push(ch);
+            }
+        }
+        if closed {
+            let norm = normalize_win_path_display(&unescaped);
+            if !norm.is_empty() && !out.iter().any(|p: &String| p.eq_ignore_ascii_case(&norm)) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+fn read_hkcu_steam_path() -> Option<String> {
+    let mut buf = [0u16; 520];
+    let mut byte_len = (buf.len() * size_of::<u16>()) as u32;
+    // SAFETY:
+    // Operation: `RegGetValueW` bounded `REG_SZ` read on `HKCU\Software\Valve\Steam\SteamPath`.
+    // Contract (Win32 `winreg.h` `RegGetValueW`): `lpSubKey` and `lpValue` must be valid
+    // NUL-terminated UTF-16 strings; when `pvData` is `Some(ptr)`, `*pcbData` specifies the
+    // writable byte capacity of `ptr`, and `RRF_RT_REG_SZ` guarantees NUL-terminated UTF-16 output
+    // within `*pcbData` bytes when returning `ERROR_SUCCESS`.
+    // Premises: `STEAM_SUBKEY` and `STEAM_PATH_VALUE` are `'static` NUL-terminated UTF-16 literals;
+    // `buf` is an exclusively owned zero-initialized `[u16; 520]` stack buffer (`1040` bytes ==
+    // initial `byte_len`), properly aligned for `u16` and `u8`.
+    // Still holds: `buf` and `byte_len` remain live and unaliased across the synchronous call.
+    // Postcondition: on `Ok(())`, reads at most `(byte_len as usize / 2).min(buf.len())` initialized
+    // `u16` elements up to the first NUL code unit.
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            STEAM_SUBKEY,
+            STEAM_PATH_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut byte_len),
+        )
+        .is_ok()
+    };
+    if !ok || byte_len < 2 {
+        return None;
+    }
+    let max_u16 = (byte_len as usize / size_of::<u16>()).min(buf.len());
+    let slice = &buf[..max_u16];
+    let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    let norm = normalize_win_path_display(&String::from_utf16_lossy(&slice[..nul_pos]));
+    (!norm.is_empty()).then_some(norm)
+}
+
+fn fixed_local_drive_mask() -> u32 {
+    // SAFETY:
+    // Operation: `GetLogicalDrives()` and `GetDriveTypeW(PCWSTR(root.as_ptr()))` (`kernel32.dll`).
+    // Contract (Win32 `fileapi.h`): `GetLogicalDrives` takes no arguments and returns a bitmask of
+    // logical drives (`bit 0 = A:` .. `bit 25 = Z:`); `GetDriveTypeW` requires a valid
+    // NUL-terminated UTF-16 root path (`"X:\\\0"`) remaining live across the synchronous call.
+    // Premises: for each `i` in `0..26`, `root` is a stack-local `[u16; 4]` initialized to
+    // `[b'A' + i, b':', b'\\', 0]`, strictly NUL-terminated at index `3`.
+    // Still holds: `root` is unaliased and outlives each `GetDriveTypeW` call.
+    // Postcondition: returns a 26-bit mask of strictly `DRIVE_FIXED` (`3`) local drives, excluding
+    // `DRIVE_REMOTE` network shares and removable/optical drives so directory probes never stall.
+    unsafe {
+        let logical = GetLogicalDrives();
+        let mut fixed = 0u32;
+        for i in 0..26u32 {
+            if (logical & (1u32 << i)) == 0 {
+                continue;
+            }
+            let root: [u16; 4] = [
+                (b'A' as u16) + (i as u16),
+                b':' as u16,
+                b'\\' as u16,
+                0,
+            ];
+            if GetDriveTypeW(PCWSTR(root.as_ptr())) == WIN32_DRIVE_FIXED {
+                fixed |= 1u32 << i;
+            }
+        }
+        fixed
+    }
+}
+
+#[inline]
+fn is_path_on_fixed_drive(norm_path: &str, fixed_mask: u32) -> bool {
+    if !is_local_drive_win_path(norm_path) {
+        return false;
+    }
+    let letter = norm_path.as_bytes()[0].to_ascii_uppercase();
+    if !letter.is_ascii_uppercase() {
+        return false;
+    }
+    let idx = (letter - b'A') as u32;
+    (fixed_mask & (1u32 << idx)) != 0
+}
+
+/// Panel-only (`--panel`, NEVER called in resident daemon, skipped in `--demo` and `privacy_mode`)
+/// `< 1 ms` read-only discovery of installed software & game library folders on fixed local drives.
+pub fn probe_local_library_folders() -> Vec<String> {
+    let fixed_mask = fixed_local_drive_mask();
+    if fixed_mask == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+
+    let mut push_if_fixed_dir = |candidate: &str| {
+        let norm = normalize_win_path_display(candidate);
+        if norm.is_empty() || !is_path_on_fixed_drive(&norm, fixed_mask) {
+            return;
+        }
+        let key = normalize_win_path_key(&norm);
+        if key.is_empty() || seen_keys.contains(&key) {
+            return;
+        }
+        if Path::new(&norm).is_dir() {
+            seen_keys.push(key);
+            out.push(norm);
+        }
+    };
+
+    // 1. Steam registry install root + `steamapps/libraryfolders.vdf` multi-drive libraries
+    if let Some(steam_root) = read_hkcu_steam_path() {
+        if is_path_on_fixed_drive(&steam_root, fixed_mask) {
+            push_if_fixed_dir(&format!("{steam_root}\\steamapps\\common"));
+            let vdf_path = format!("{steam_root}\\steamapps\\libraryfolders.vdf");
+            if let Ok(file) = std::fs::File::open(&vdf_path) {
+                let mut vdf_text = String::new();
+                if file.take(65_536).read_to_string(&mut vdf_text).is_ok() {
+                    for lib_root in parse_steam_libraryfolders_vdf(&vdf_text) {
+                        push_if_fixed_dir(&format!("{lib_root}\\steamapps\\common"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Per-user Scoop & JetBrains Toolbox roots
+    if let Some(scoop_env) = std::env::var_os("SCOOP") {
+        push_if_fixed_dir(&format!("{}\\apps", scoop_env.to_string_lossy()));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        push_if_fixed_dir(&format!("{}\\scoop\\apps", home.to_string_lossy()));
+    }
+    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+        push_if_fixed_dir(&format!(
+            "{}\\JetBrains\\Toolbox\\apps",
+            local_appdata.to_string_lossy()
+        ));
+    }
+
+    // 3. Fixed local drives `A:..Z:` well-known library roots
+    const DRIVE_CANDIDATES: &[&str] = &[
+        "SteamLibrary\\steamapps\\common",
+        "Steam\\steamapps\\common",
+        "Program Files (x86)\\Steam\\steamapps\\common",
+        "Program Files\\Epic Games",
+        "Epic Games",
+        "XboxGames",
+        "GOG Games",
+        "Program Files (x86)\\GOG Galaxy\\Games",
+        "WeGameApps",
+        "Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\games",
+        "Program Files\\EA Games",
+        "EA Games",
+        "Games",
+        "Game",
+        "游戏",
+        "Program Files\\JetBrains",
+        "Program Files\\Adobe",
+        "scoop\\apps",
+    ];
+    for i in 0..26u8 {
+        if (fixed_mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let drive_letter = (b'A' + i) as char;
+        for rel in DRIVE_CANDIDATES {
+            push_if_fixed_dir(&format!("{drive_letter}:\\{rel}"));
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2235,5 +2607,38 @@ mod tests {
         assert_eq!(parse_windows_text_scale_dword(115), 115);
         assert_eq!(parse_windows_text_scale_dword(225), 225);
         assert_eq!(parse_windows_text_scale_dword(500), 100);
+    }
+
+    #[test]
+    fn steam_libraryfolders_vdf_parser_extracts_and_unescapes_multi_drive_paths() {
+        let sample_vdf = r#"
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Program Files (x86)\\Steam"
+		"label"		""
+		"contentid"		"123456"
+	}
+	"1"
+	{
+		"path"		"D:\\SteamLibrary"
+		"totalsize"		"1000202039296"
+	}
+	"2"
+	{
+		"path"		"E:/Games/Steam"
+	}
+}
+"#;
+        let parsed = parse_steam_libraryfolders_vdf(sample_vdf);
+        assert_eq!(
+            parsed,
+            vec![
+                "C:\\Program Files (x86)\\Steam".to_string(),
+                "D:\\SteamLibrary".to_string(),
+                "E:\\Games\\Steam".to_string(),
+            ]
+        );
     }
 }

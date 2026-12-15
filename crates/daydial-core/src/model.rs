@@ -5,8 +5,100 @@
 //! `daydial-ui`, and `daydial-app`.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
+
+/// Opaque 53-bit salted local executable path identifier (`1..=(1<<53)-1`),
+/// persisted as `"p"` in `events/*.jsonl` so raw logs and backups contain zero plaintext paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PathId(pub NonZeroU64);
+
+impl PathId {
+    /// Maximum 53-bit exact IEEE-754 / `jq` / JS integer (`9_007_199_254_740_991`).
+    pub const MAX_RAW: u64 = (1u64 << 53) - 1;
+
+    #[inline]
+    pub const fn new(raw: u64) -> Option<Self> {
+        if raw == 0 || raw > Self::MAX_RAW {
+            None
+        } else {
+            match NonZeroU64::new(raw) {
+                Some(nz) => Some(Self(nz)),
+                None => None,
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn from_hash64(hash: u64) -> Self {
+        let masked = hash & Self::MAX_RAW;
+        let raw = if masked == 0 { 1 } else { masked };
+        // SAFETY / invariant: `raw` is in `1..=MAX_RAW`, strictly non-zero.
+        match NonZeroU64::new(raw) {
+            Some(nz) => Self(nz),
+            None => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Dual-view local dictionary entry in `<data_dir>/cache/app_path_dict.json` (excluded from backups).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppPathDictEntry {
+    pub exe: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real: Option<String>,
+}
+
+/// Local salted executable path dictionary (`<data_dir>/cache/app_path_dict.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppPathDict {
+    pub v: u8,
+    #[serde(default)]
+    pub epoch: u64,
+    pub salt: [u64; 2],
+    #[serde(default)]
+    pub entries: BTreeMap<PathId, AppPathDictEntry>,
+}
+
+impl Default for AppPathDict {
+    fn default() -> Self {
+        Self {
+            v: 1,
+            epoch: 0,
+            salt: [0, 0],
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+/// Compact 32-group membership bitmask (flat set of enabled `FocusGroup` slots `0..32`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct GroupMembership {
+    pub members: u32,
+}
+
+impl GroupMembership {
+    pub const NONE: Self = Self { members: 0 };
+
+    #[inline]
+    pub const fn new(members: u32) -> Self {
+        Self { members }
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.members == 0
+    }
+}
 
 /// Canonical 7 active semantic categories + `IdleAfk` gap (aligned with `docs/DESIGN.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
@@ -267,10 +359,10 @@ impl Category {
     }
 }
 
-/// Curated 8 Swiss dual-theme swatch keys for built-in and custom categories
+/// Curated 9 Swiss dual-theme swatch keys for built-in and custom categories
 /// (plus `"muted"` for `uncategorized`).
-pub const CATEGORY_COLOR_KEYS: [&str; 8] = [
-    "steel", "amber", "violet", "coral", "slate", "emerald", "teal", "indigo",
+pub const CATEGORY_COLOR_KEYS: [&str; 9] = [
+    "steel", "amber", "violet", "coral", "slate", "rose", "emerald", "teal", "indigo",
 ];
 
 /// Focus scoring role of a category (controls Deep Focus eligibility vs distraction).
@@ -367,14 +459,33 @@ pub struct CategoryDef {
     pub hidden: bool,
 }
 
+/// Canonical factory labels `(label_zh, short_zh, ui_label_en, short_en)` for any built-in
+/// `CategoryDef` ID (covering all [`Category`] enum IDs plus `"games_play"`).
+pub fn builtin_category_def_labels(
+    id: &str,
+) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    let t = id.trim();
+    if t.eq_ignore_ascii_case("games_play") {
+        return Some(("游戏与娱乐", "游戏", "Games & Play", "Games"));
+    }
+    Category::from_builtin_id(t).map(|cat| {
+        (
+            cat.label_zh(),
+            cat.short_zh(),
+            cat.ui_label_en(),
+            cat.short_en(),
+        )
+    })
+}
+
 impl CategoryDef {
     /// Localized display name: translates unmodified built-in categories into idiomatic English
     /// when `is_en` is `true`, while preserving any user-customized category names.
     pub fn display_name(&self, is_en: bool) -> &str {
         if is_en && self.builtin {
-            if let Some(cat) = Category::from_builtin_id(&self.id) {
-                if self.name.trim() == cat.label_zh() {
-                    return cat.ui_label_en();
+            if let Some((zh, _, en, _)) = builtin_category_def_labels(&self.id) {
+                if self.name.trim() == zh {
+                    return en;
                 }
             }
         }
@@ -385,11 +496,9 @@ impl CategoryDef {
     /// idiomatic short English tags when `is_en` is `true`, preserving user customizations.
     pub fn display_short_name(&self, is_en: bool) -> &str {
         if is_en && self.builtin {
-            if let Some(cat) = Category::from_builtin_id(&self.id) {
-                if self.name.trim() == cat.label_zh()
-                    && self.short_name.trim() == cat.short_zh()
-                {
-                    return cat.short_en();
+            if let Some((zh, short_zh, _, short_en)) = builtin_category_def_labels(&self.id) {
+                if self.name.trim() == zh && self.short_name.trim() == short_zh {
+                    return short_en;
                 }
             }
         }
@@ -701,6 +810,8 @@ pub struct ActivitySegment {
     #[serde(default, skip_serializing_if = "is_false")]
     pub manual: bool,
     pub state: SegmentState,
+    #[serde(default, rename = "p", skip_serializing_if = "Option::is_none")]
+    pub path_id: Option<PathId>,
 }
 
 /// Append-only manual annotation journal entry stored in `<data_dir>/annotations/YYYY-MM-DD.jsonl`.
@@ -813,6 +924,7 @@ pub struct ClassifiedSegment {
     pub focus_role: FocusRole,
     pub project: Option<String>,
     pub is_distraction: bool,
+    pub groups: GroupMembership,
 }
 
 /// Atomic live bridge written to `<data_dir>/live_state.json`.
@@ -1275,8 +1387,175 @@ impl AppConfig {
     }
 }
 
+/// Maximum number of concurrently enabled `FocusGroup` entries mapped into `u32` bitmasks.
+pub const MAX_ENABLED_FOCUS_GROUPS: usize = 32;
+
+/// Zero-copy borrowed view over the 8 selector axes shared by `MatchRule` and `RuleSelector`.
+#[derive(Debug, Clone, Copy)]
+pub struct SelectorRef<'a> {
+    pub match_app: &'a [String],
+    pub match_domain: &'a [String],
+    pub match_title_contains: &'a [String],
+    pub match_path: &'a [String],
+    pub exclude_app: &'a [String],
+    pub exclude_domain: &'a [String],
+    pub exclude_title_contains: &'a [String],
+    pub exclude_path: &'a [String],
+}
+
+impl<'a> SelectorRef<'a> {
+    #[inline]
+    pub fn has_positive_clause(self) -> bool {
+        !self.match_app.is_empty()
+            || !self.match_domain.is_empty()
+            || !self.match_title_contains.is_empty()
+            || !self.match_path.is_empty()
+    }
+
+    #[inline]
+    pub fn positive_axis_count(self) -> u8 {
+        u8::from(!self.match_app.is_empty())
+            + u8::from(!self.match_domain.is_empty())
+            + u8::from(!self.match_title_contains.is_empty())
+            + u8::from(!self.match_path.is_empty())
+    }
+
+    #[inline]
+    pub fn has_any_exclusion(self) -> bool {
+        !self.exclude_app.is_empty()
+            || !self.exclude_domain.is_empty()
+            || !self.exclude_title_contains.is_empty()
+            || !self.exclude_path.is_empty()
+    }
+
+    #[inline]
+    pub fn has_path_clause(self) -> bool {
+        !self.match_path.is_empty() || !self.exclude_path.is_empty()
+    }
+}
+
+/// Shared 8-axis selector primitive used by `FocusGroup` members and rule draft parsing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleSelector {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_app: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_domain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_title_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_app: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_domain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_title_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_path: Vec<String>,
+}
+
+impl RuleSelector {
+    #[inline]
+    pub fn as_selector_ref(&self) -> SelectorRef<'_> {
+        SelectorRef {
+            match_app: &self.match_app,
+            match_domain: &self.match_domain,
+            match_title_contains: &self.match_title_contains,
+            match_path: &self.match_path,
+            exclude_app: &self.exclude_app,
+            exclude_domain: &self.exclude_domain,
+            exclude_title_contains: &self.exclude_title_contains,
+            exclude_path: &self.exclude_path,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        !self.as_selector_ref().has_positive_clause() && !self.as_selector_ref().has_any_exclusion()
+    }
+
+    #[inline]
+    pub fn has_positive_clause(&self) -> bool {
+        self.as_selector_ref().has_positive_clause()
+    }
+
+    #[inline]
+    pub fn has_path_clause(&self) -> bool {
+        self.as_selector_ref().has_path_clause()
+    }
+}
+
+/// Flat cross-tool continuity group (`rules.json`): specifies which non-distracting tools
+/// form one uninterrupted workflow without mutating categories, distraction flags, or projects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FocusGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub members: Vec<RuleSelector>,
+}
+
+impl<'de> Deserialize<'de> for FocusGroup {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct FocusGroupWire {
+            id: String,
+            name: String,
+            #[serde(default = "default_true")]
+            enabled: bool,
+            #[serde(default)]
+            members: Vec<RuleSelector>,
+            #[serde(default)]
+            anchors: Vec<RuleSelector>,
+            #[serde(default)]
+            companions: Vec<RuleSelector>,
+        }
+
+        let wire = FocusGroupWire::deserialize(deserializer)?;
+        let mut members = Vec::with_capacity(
+            wire.members.len() + wire.anchors.len() + wire.companions.len(),
+        );
+        for sel in wire
+            .members
+            .into_iter()
+            .chain(wire.anchors)
+            .chain(wire.companions)
+        {
+            if !sel.is_empty() && !members.contains(&sel) {
+                members.push(sel);
+            }
+        }
+        Ok(Self {
+            id: wire.id,
+            name: wire.name,
+            enabled: wire.enabled,
+            members,
+        })
+    }
+}
+
+impl FocusGroup {
+    #[inline]
+    pub fn has_path_clause(&self) -> bool {
+        self.members.iter().any(RuleSelector::has_path_clause)
+    }
+
+    #[inline]
+    pub fn member_count(&self) -> usize {
+        self.members.len()
+    }
+}
+
 /// Priority rule definition (`<data_dir>/rules.json`) supporting exact/glob matching,
-/// linear-time `re:...` regular expressions, and optional `exclude_*` negation clauses.
+/// component-wise directory/path matching, linear-time `re:...` regular expressions,
+/// and optional `exclude_*` negation clauses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatchRule {
     pub id: String,
@@ -1292,11 +1571,15 @@ pub struct MatchRule {
     #[serde(default)]
     pub match_title_contains: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_app: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_domain: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_title_contains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_path: Vec<String>,
     pub assign_category: Category,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category_id: Option<String>,
@@ -1304,6 +1587,70 @@ pub struct MatchRule {
     pub assign_project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark_distraction: Option<bool>,
+}
+
+impl Default for MatchRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            priority: 1000,
+            enabled: true,
+            builtin: false,
+            match_app: Vec::new(),
+            match_domain: Vec::new(),
+            match_title_contains: Vec::new(),
+            match_path: Vec::new(),
+            exclude_app: Vec::new(),
+            exclude_domain: Vec::new(),
+            exclude_title_contains: Vec::new(),
+            exclude_path: Vec::new(),
+            assign_category: Category::Uncategorized,
+            category_id: None,
+            assign_project: None,
+            mark_distraction: None,
+        }
+    }
+}
+
+impl MatchRule {
+    #[inline]
+    pub fn as_selector_ref(&self) -> SelectorRef<'_> {
+        SelectorRef {
+            match_app: &self.match_app,
+            match_domain: &self.match_domain,
+            match_title_contains: &self.match_title_contains,
+            match_path: &self.match_path,
+            exclude_app: &self.exclude_app,
+            exclude_domain: &self.exclude_domain,
+            exclude_title_contains: &self.exclude_title_contains,
+            exclude_path: &self.exclude_path,
+        }
+    }
+
+    #[inline]
+    pub fn has_path_clause(&self) -> bool {
+        self.as_selector_ref().has_path_clause()
+    }
+
+    #[inline]
+    pub fn has_any_exclusion(&self) -> bool {
+        self.as_selector_ref().has_any_exclusion()
+    }
+}
+
+impl From<&MatchRule> for RuleSelector {
+    fn from(rule: &MatchRule) -> Self {
+        Self {
+            match_app: rule.match_app.clone(),
+            match_domain: rule.match_domain.clone(),
+            match_title_contains: rule.match_title_contains.clone(),
+            match_path: rule.match_path.clone(),
+            exclude_app: rule.exclude_app.clone(),
+            exclude_domain: rule.exclude_domain.clone(),
+            exclude_title_contains: rule.exclude_title_contains.clone(),
+            exclude_path: rule.exclude_path.clone(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -1331,6 +1678,8 @@ pub struct RulesConfig {
     #[serde(default)]
     pub categories: Vec<CategoryDef>,
     pub rules: Vec<MatchRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focus_groups: Vec<FocusGroup>,
     pub projects: Vec<ProjectMeta>,
     pub project_aliases: BTreeMap<String, Vec<String>>,
     pub ignore_apps: Vec<String>,
@@ -1342,6 +1691,7 @@ impl Default for RulesConfig {
             v: 1,
             categories: Vec::new(),
             rules: Vec::new(),
+            focus_groups: Vec::new(),
             projects: Vec::new(),
             project_aliases: BTreeMap::new(),
             ignore_apps: vec![
@@ -1354,6 +1704,23 @@ impl Default for RulesConfig {
                 "trace.exe".into(),
             ],
         }
+    }
+}
+
+impl RulesConfig {
+    /// True if any rule or enabled focus group references `match_path` or `exclude_path`.
+    pub fn has_path_selectors(&self) -> bool {
+        self.rules.iter().any(MatchRule::has_path_clause)
+            || self
+                .focus_groups
+                .iter()
+                .filter(|g| g.enabled)
+                .take(MAX_ENABLED_FOCUS_GROUPS)
+                .any(FocusGroup::has_path_clause)
+    }
+
+    pub fn enabled_focus_group_count(&self) -> usize {
+        self.focus_groups.iter().filter(|g| g.enabled).count()
     }
 }
 
@@ -1456,6 +1823,43 @@ impl AppBreakdown {
     }
 }
 
+/// Reason why a day's closest focus stretch fell short of qualifying as a `DeepFocusBlock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusFailure {
+    /// Stretch ended without reaching `deep_focus_min_secs` (`in_progress_at_tail` is true when it is the latest active activity).
+    BelowMinimum {
+        in_progress_at_tail: bool,
+    },
+    /// Stretch met `deep_focus_min_secs`, but overall focus density fell below `85%`.
+    LowDensity {
+        density_pct: u8,
+    },
+    /// Stretch met `deep_focus_min_secs`, but core/anchor focus share fell below `50%`.
+    InsufficientCore {
+        core_secs: u32,
+    },
+    /// Stretch was cut short because away/lock or an active non-focus detour exceeded grace.
+    GraceExpired {
+        is_away: bool,
+        at_sod: u32,
+        break_secs: u32,
+        breaker_app_name: Option<String>,
+        breaker_domain: Option<String>,
+    },
+}
+
+/// Derived diagnostic for View 1 (`Today`) when `deep_focus_secs == 0`, computed directly by
+/// `daydial_core::continuity` (eliminating UI-side process/domain substring heuristics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NearDeepStretch {
+    pub start_sod: u32,
+    pub end_sod: u32,
+    pub focus_secs: u32,
+    pub core_secs: u32,
+    pub span_secs: u32,
+    pub failure: FocusFailure,
+}
+
 /// Complete single-day diagnostic summary (`View 1: Today`, CLI `today`, daily report).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DaySummary {
@@ -1492,6 +1896,8 @@ pub struct DaySummary {
     pub focus_sessions: FocusSessionSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_day_deep_secs: Option<u32>,
+    #[serde(skip)]
+    pub near_deep_diagnostic: Option<NearDeepStretch>,
 }
 
 /// Cached per-day breakdown fields required by `compute_period_summary` (`Week`/`Month`)
@@ -1883,4 +2289,9 @@ pub struct DashboardSnapshot {
     pub daemon_runtime: Option<DaemonRuntimeState>,
     #[serde(default)]
     pub app_paths: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub app_path_dict: BTreeMap<PathId, AppPathDictEntry>,
+    /// Panel-only read-only local library directories discovered at `--panel` launch (empty in daemon & `P` mode).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_library_dirs: Vec<String>,
 }

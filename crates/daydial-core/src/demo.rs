@@ -16,14 +16,14 @@ use crate::analytics::{
 };
 use crate::merger::local_day_start_unix;
 use crate::model::{
-    ActivitySegment, AfkState, AppBreakdown, AppConfig, CapsuleStatus, Category, DailyCache,
-    DailyCacheEntry, DashboardSnapshot, DayAnnotation, DaySummary, DeepFocusBlock, DomainSource,
-    LanguageMode, LiveCapsuleState, LiveState, MatchRule, PeriodScope, PeriodSummary,
-    ProjectBreakdown, ProjectDossier, ProjectDossierApp, ProjectDossierDay, ProjectDossierNote,
-    ProjectMeta, RulesConfig, SearchHit, SegmentState, ThemeMode,
+    ActivitySegment, AfkState, AppBreakdown, AppConfig, AppPathDict, CapsuleStatus, Category,
+    DailyCache, DailyCacheEntry, DashboardSnapshot, DayAnnotation, DaySummary, DeepFocusBlock,
+    DomainSource, LanguageMode, LiveCapsuleState, LiveState, MatchRule, PeriodScope,
+    PeriodSummary, ProjectBreakdown, ProjectDossier, ProjectDossierApp, ProjectDossierDay,
+    ProjectDossierNote, ProjectMeta, RulesConfig, SearchHit, SegmentState, ThemeMode,
 };
 use crate::privacy::Redactor;
-use crate::rules::{contains_ascii_ci_prelowered, default_rules_config, RuleEngine};
+use crate::rules::{contains_ascii_ci_prelowered, default_rules_config, PathIndex, RuleEngine};
 use crate::storage::prev_period_window;
 
 pub const DEFAULT_DEMO_DATE: (i32, u32, u32) = (2026, 12, 1);
@@ -130,9 +130,11 @@ pub fn build_demo_rules_config() -> RulesConfig {
         match_app: vec!["msedge.exe".into(), "chrome.exe".into()],
         match_domain: vec!["github.com".into()],
         match_title_contains: vec!["daydial-rs".into()],
+        match_path: vec![],
         exclude_app: vec![],
         exclude_domain: vec![],
         exclude_title_contains: vec![],
+        exclude_path: vec![],
         assign_category: Category::Engineering,
         category_id: Some("engineering".into()),
         assign_project: Some("daydial-rs".into()),
@@ -146,9 +148,11 @@ pub fn build_demo_rules_config() -> RulesConfig {
         match_app: vec!["msedge.exe".into()],
         match_domain: vec!["bilibili.com".into()],
         match_title_contains: vec!["RustConf".into()],
+        match_path: vec![],
         exclude_app: vec![],
         exclude_domain: vec![],
         exclude_title_contains: vec![],
+        exclude_path: vec![],
         assign_category: Category::MediaMeeting,
         category_id: Some("media_meeting".into()),
         assign_project: Some("daydial-rs".into()),
@@ -162,9 +166,11 @@ pub fn build_demo_rules_config() -> RulesConfig {
         match_app: vec![],
         match_domain: vec!["zhihu.com".into()],
         match_title_contains: vec![],
+        match_path: vec![],
         exclude_app: vec![],
         exclude_domain: vec![],
         exclude_title_contains: vec![],
+        exclude_path: vec![],
         assign_category: Category::ResearchWeb,
         category_id: Some("research_web".into()),
         assign_project: None,
@@ -211,6 +217,7 @@ pub fn build_demo_today_segments(anchor: NaiveDate) -> Vec<ActivitySegment> {
             note: None,
             manual: false,
             state,
+            path_id: None,
         }
     };
 
@@ -1327,6 +1334,7 @@ fn synthesize_day_summary_from_cache(
             } else {
                 SegmentState::Active
             },
+            path_id: None,
         };
         let cls = rules.classify_borrowed(&probe);
         let switches = if cls.is_distraction { 4 } else { 2 };
@@ -1390,6 +1398,52 @@ pub fn build_demo_snapshot(
     build_demo_snapshot_with_rules(anchor, theme, privacy_mode, build_demo_rules_config())
 }
 
+/// Deterministic demo `AppPathDict` showcasing Steam (`steamapps\common`), Scoop (`scoop\apps`),
+/// Squirrel (`app-124.5.0`), and a multi-app shared parent (`D:\Tools`) without touching disk.
+pub fn build_demo_app_path_dict() -> AppPathDict {
+    let mut dict = AppPathDict {
+        v: 1,
+        epoch: 1,
+        salt: [0x4441_5944_4941_4c31, 0x4445_4d4f_5041_5448],
+        entries: BTreeMap::new(),
+    };
+    for (exe, path) in [
+        ("Code.exe", "D:\\Tools\\Microsoft VS Code\\Code.exe"),
+        (
+            "WindowsTerminal.exe",
+            "D:\\Tools\\WindowsTerminal\\WindowsTerminal.exe",
+        ),
+        (
+            "Obsidian.exe",
+            "C:\\Users\\demo\\scoop\\apps\\obsidian\\current\\Obsidian.exe",
+        ),
+        (
+            "Figma.exe",
+            "C:\\Users\\demo\\AppData\\Local\\Figma\\app-124.5.0\\Figma.exe",
+        ),
+        (
+            "Blender.exe",
+            "D:\\SteamLibrary\\steamapps\\common\\Blender\\blender.exe",
+        ),
+        (
+            "BlackMythWukong.exe",
+            "D:\\SteamLibrary\\steamapps\\common\\BlackMythWukong\\b1\\Binaries\\Win64\\BlackMythWukong.exe",
+        ),
+    ] {
+        let _ = dict.upsert_entry(exe, path, None);
+    }
+    dict
+}
+
+/// Deterministic demo detected local library directories for `--demo` (empty in `privacy_mode`).
+pub fn build_demo_detected_library_dirs() -> Vec<String> {
+    vec![
+        "D:\\SteamLibrary\\steamapps\\common".into(),
+        "D:\\Games".into(),
+        "D:\\Tools".into(),
+    ]
+}
+
 /// Build a `--demo` `DashboardSnapshot` evaluated against caller-supplied `RulesConfig`
 /// so live rule/category edits in View 3 immediately reclassify demo segments without resetting.
 pub fn build_demo_snapshot_with_rules(
@@ -1402,7 +1456,12 @@ pub fn build_demo_snapshot_with_rules(
     config.theme = theme;
     config.privacy_mode = privacy_mode;
 
-    let engine = RuleEngine::from_config(rules.clone());
+    let demo_dict = build_demo_app_path_dict();
+    let engine = RuleEngine::from_config_with_paths(
+        rules.clone(),
+        PathIndex::from_dict(&demo_dict),
+        BTreeMap::new(),
+    );
 
     let today_segments = build_demo_today_segments(anchor);
     let d0 = local_day_start_unix(anchor);
@@ -1479,6 +1538,7 @@ pub fn build_demo_snapshot_with_rules(
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         }),
         current_focus_streak_secs: 47 * 60,
         today_active_secs: day.active_secs,
@@ -1503,6 +1563,16 @@ pub fn build_demo_snapshot_with_rules(
         period_custom: None,
         daemon_runtime: None,
         app_paths: BTreeMap::new(),
+        app_path_dict: if privacy_mode {
+            BTreeMap::new()
+        } else {
+            demo_dict.entries
+        },
+        detected_library_dirs: if privacy_mode {
+            Vec::new()
+        } else {
+            build_demo_detected_library_dirs()
+        },
     }
 }
 
@@ -1517,7 +1587,11 @@ pub fn build_demo_range_summary(
     } else {
         (end_date, start_date)
     };
-    let engine = RuleEngine::from_config(rules.clone());
+    let engine = RuleEngine::from_config_with_paths(
+        rules.clone(),
+        PathIndex::from_dict(&build_demo_app_path_dict()),
+        BTreeMap::new(),
+    );
     let anchor = default_demo_date();
     let cfg = AppConfig::default().collector;
     let today_segs = build_demo_today_segments(anchor);
@@ -1557,7 +1631,11 @@ pub fn build_demo_project_dossier_with_rules(
 ) -> ProjectDossier {
     let span = window_days.max(1);
     let start_date = anchor - Duration::days(span as i64 - 1);
-    let engine = RuleEngine::from_config(rules.clone());
+    let engine = RuleEngine::from_config_with_paths(
+        rules.clone(),
+        PathIndex::from_dict(&build_demo_app_path_dict()),
+        BTreeMap::new(),
+    );
     let cfg = AppConfig::default().collector;
     let canon = {
         let r = engine.resolve_project_alias(project_name);
@@ -1745,7 +1823,11 @@ pub fn search_demo_history(
         }
     };
 
-    let engine = RuleEngine::from_config(rules.clone());
+    let engine = RuleEngine::from_config_with_paths(
+        rules.clone(),
+        PathIndex::from_dict(&build_demo_app_path_dict()),
+        BTreeMap::new(),
+    );
     let mut redactor = Redactor::new(privacy, LanguageMode::Auto);
     if privacy {
         let cfg_projects: Vec<&str> = rules.projects.iter().map(|p| p.name.as_str()).collect();

@@ -3,7 +3,7 @@
 //! crash-salvage recovery, and `(file_len, mtime_secs, rules_hash)` daily summary cache.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -23,15 +23,17 @@ use crate::analytics::{
 };
 use crate::merger::{local_date_of_unix, next_local_midnight_unix, split_at_local_midnight};
 use crate::model::{
-    ActivitySegment, AppConfig, Category, CollectorConfig, DaemonRuntimeState, DailyCache,
-    DashboardSnapshot, DayAnnotation, DaySummary, FocusSessionRecord, FocusSessionSummary,
-    LanguageMode, LiveState, PeriodScope, PeriodSummary, ProjectDossier, ProjectDossierApp,
-    ProjectDossierDay, ProjectDossierNote, PurgePreview, RulesConfig, SearchHit, SegmentState,
-    OFFLINE_APP_EXE,
+    ActivitySegment, AppConfig, AppPathDict, AppPathDictEntry, Category, CollectorConfig,
+    DaemonRuntimeState, DailyCache, DashboardSnapshot, DayAnnotation, DaySummary,
+    FocusSessionRecord, FocusSessionSummary, LanguageMode, LiveState, PathId, PeriodScope,
+    PeriodSummary, ProjectDossier, ProjectDossierApp, ProjectDossierDay, ProjectDossierNote,
+    PurgePreview, RulesConfig, SearchHit, SegmentState, MAX_ENABLED_FOCUS_GROUPS, OFFLINE_APP_EXE,
 };
 use crate::privacy::Redactor;
 use crate::rules::{
-    contains_ascii_ci_prelowered, default_rules_config, ensure_builtin_categories, RuleEngine,
+    contains_ascii_ci_prelowered, default_rules_config, ensure_builtin_categories,
+    is_local_drive_win_path, normalize_win_path_display, normalize_win_path_key,
+    strip_regex_prefix, PathIndex, RuleEngine,
 };
 
 const PERIOD_DETAIL_RETENTION_DAYS: i64 = 62;
@@ -47,18 +49,139 @@ pub fn is_uwp_host_exe_path(full_path: &str) -> bool {
     base.eq_ignore_ascii_case("applicationframehost.exe")
 }
 
-/// Effective cache key combining `rules.rules_hash()` with deep-focus threshold settings.
-/// Keeps the exact legacy `rules_hash()` string for default thresholds (1500s / 90s) so
-/// existing on-disk `daily_summaries.json` caches remain warm across upgrades.
+/// One-time local-drive (`A:\..Z:\`) junction/symlink physical path resolver (`std::fs::canonicalize`).
+/// Strictly skips UNC network paths (`\\server\share`) so SMB shares can never block the caller.
+/// Returns `Some(canonical_display_path)` ONLY when canonicalization succeeds and differs
+/// case-insensitively from `raw_path`.
+pub fn canonicalize_local_exe_path(raw_path: &str) -> Option<String> {
+    if !is_local_drive_win_path(raw_path) {
+        return None;
+    }
+    let norm = normalize_win_path_display(raw_path);
+    let canon = fs::canonicalize(&norm).ok()?;
+    let canon_disp = normalize_win_path_display(&canon.to_string_lossy());
+    if canon_disp.is_empty() || canon_disp.eq_ignore_ascii_case(&norm) {
+        None
+    } else {
+        Some(canon_disp)
+    }
+}
+
+/// Canonicalize a concrete local-drive directory or file pattern (`A:\..Z:\` with zero wildcards),
+/// walking up existing ancestor prefixes when leaf directories do not exist yet on disk so
+/// junction roots (such as `C:\Users\<user>\scoop -> C:\Env\Scoop`) still resolve cleanly without
+/// losing lexical fallback.
+fn canonicalize_local_rule_pattern(raw_pat: &str) -> Option<String> {
+    if strip_regex_prefix(raw_pat).is_some()
+        || raw_pat.contains('*')
+        || raw_pat.contains('?')
+        || !is_local_drive_win_path(raw_pat)
+    {
+        return None;
+    }
+    let norm = normalize_win_path_display(raw_pat);
+    if let Ok(canon) = fs::canonicalize(&norm) {
+        let disp = normalize_win_path_display(&canon.to_string_lossy());
+        if !disp.is_empty() && !disp.eq_ignore_ascii_case(&norm) {
+            return Some(disp);
+        }
+        return None;
+    }
+
+    // Walk up ancestor prefixes in case a leaf directory under a junction doesn't exist yet.
+    let mut cur = Path::new(&norm);
+    let mut missing_tail: Vec<&str> = Vec::new();
+    while let Some(parent) = cur.parent() {
+        let Some(leaf) = cur.file_name().and_then(|s| s.to_str()) else {
+            break;
+        };
+        missing_tail.push(leaf);
+        cur = parent;
+        if let Ok(canon_anc) = fs::canonicalize(cur) {
+            let mut joined = canon_anc;
+            for seg in missing_tail.iter().rev() {
+                joined.push(seg);
+            }
+            let disp = normalize_win_path_display(&joined.to_string_lossy());
+            if !disp.is_empty() && !disp.eq_ignore_ascii_case(&norm) {
+                return Some(disp);
+            }
+            break;
+        }
+    }
+    None
+}
+
+/// Resolve forward `fs::canonicalize` aliases once at rule load for all concrete local-drive
+/// `match_path` and `exclude_path` patterns in `MatchRule`s and enabled `FocusGroup`s.
+/// Steady-state classification performs zero syscalls.
+pub fn resolve_rule_path_aliases(rules: &RulesConfig) -> BTreeMap<String, String> {
+    if !rules.has_path_selectors() {
+        return BTreeMap::new();
+    }
+    let mut aliases = BTreeMap::new();
+    let mut inspect_one = |pat: &str| {
+        if strip_regex_prefix(pat).is_some()
+            || pat.contains('*')
+            || pat.contains('?')
+            || !is_local_drive_win_path(pat)
+        {
+            return;
+        }
+        let key = normalize_win_path_key(pat);
+        if key.is_empty() || aliases.contains_key(&key) {
+            return;
+        }
+        if let Some(canon) = canonicalize_local_rule_pattern(pat) {
+            aliases.insert(key, canon);
+        }
+    };
+
+    for rule in &rules.rules {
+        for p in &rule.match_path {
+            inspect_one(p);
+        }
+        for p in &rule.exclude_path {
+            inspect_one(p);
+        }
+    }
+    for group in rules
+        .focus_groups
+        .iter()
+        .filter(|g| g.enabled)
+        .take(MAX_ENABLED_FOCUS_GROUPS)
+    {
+        for sel in &group.members {
+            for p in &sel.match_path {
+                inspect_one(p);
+            }
+            for p in &sel.exclude_path {
+                inspect_one(p);
+            }
+        }
+    }
+    aliases
+}
+
+/// Effective cache key combining `rules.rules_hash()` with deep-focus threshold settings and
+/// (ONLY when `rules.has_path_selectors()` is true) `(canonical alias hash, PathIndex.epoch, unambiguous exe map hash)`.
+/// Keeps the exact legacy `rules_hash()` string for default thresholds (1500s / 90s) without path
+/// selectors so existing on-disk `daily_summaries.json` caches remain warm across upgrades.
 fn effective_cache_rules_key<'a>(rules: &'a RuleEngine, cfg: &CollectorConfig) -> Cow<'a, str> {
     let base = rules.rules_hash();
-    if cfg.deep_focus_min_secs == 1500 && cfg.deep_focus_grace_secs == 90 {
-        Cow::Borrowed(base)
-    } else {
-        Cow::Owned(format!(
+    let path_suffix = rules.path_cache_key_suffix();
+    let default_thresholds = cfg.deep_focus_min_secs == 1500 && cfg.deep_focus_grace_secs == 90;
+    match (default_thresholds, path_suffix) {
+        (true, None) => Cow::Borrowed(base),
+        (true, Some(ps)) => Cow::Owned(format!("{base}{ps}")),
+        (false, None) => Cow::Owned(format!(
             "{base}:df{}:gr{}",
             cfg.deep_focus_min_secs, cfg.deep_focus_grace_secs
-        ))
+        )),
+        (false, Some(ps)) => Cow::Owned(format!(
+            "{base}:df{}:gr{}{ps}",
+            cfg.deep_focus_min_secs, cfg.deep_focus_grace_secs
+        )),
     }
 }
 
@@ -153,6 +276,10 @@ impl DataDir {
         self.root.join("cache").join("app_paths.json")
     }
 
+    pub fn app_path_dict_path(&self) -> PathBuf {
+        self.root.join("cache").join("app_path_dict.json")
+    }
+
     pub fn purge_journal_path(&self) -> PathBuf {
         self.root.join("cache").join("purge_journal.json")
     }
@@ -242,6 +369,19 @@ impl DataStore {
         let bytes = serde_json::to_vec_pretty(rules)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_atomic(&self.dir.rules_path(), &bytes)
+    }
+
+    /// Construct a `RuleEngine` injected with this store's `PathIndex` (`app_path_dict.json` +
+    /// unambiguous `app_paths.json` fallback) and one-time forward junction aliases.
+    pub fn build_rule_engine(&self, rules: RulesConfig) -> RuleEngine {
+        let aliases = resolve_rule_path_aliases(&rules);
+        let path_index = self.load_path_index();
+        RuleEngine::from_config_with_paths(rules, path_index, aliases)
+    }
+
+    /// Single-entry-point `RuleEngine` loader over `<data_dir>/rules.json` + `cache/app_path_dict.json`.
+    pub fn load_rule_engine(&self) -> RuleEngine {
+        self.build_rule_engine(self.load_rules())
     }
 
     /// Atomically read `live_state.json`, returning `None` if absent or malformed.
@@ -1034,6 +1174,87 @@ impl DataStore {
         Ok(true)
     }
 
+    /// Load salted dual-view executable path dictionary (`cache/app_path_dict.json`).
+    /// Filters out legacy poisoned UWP `ApplicationFrameHost.exe` entries and returns
+    /// `AppPathDict::default()` if absent or malformed.
+    pub fn load_app_path_dict(&self) -> AppPathDict {
+        let Ok(bytes) = fs::read(self.dir.app_path_dict_path()) else {
+            return AppPathDict::default();
+        };
+        let mut dict: AppPathDict = serde_json::from_slice(&bytes).unwrap_or_default();
+        dict.entries.retain(|_, entry| {
+            let exe = entry.exe.trim();
+            let path = entry.path.trim();
+            !exe.is_empty()
+                && !path.is_empty()
+                && (exe.eq_ignore_ascii_case("applicationframehost.exe")
+                    || !is_uwp_host_exe_path(path))
+        });
+        dict
+    }
+
+    /// Atomically persist `cache/app_path_dict.json`.
+    pub fn save_app_path_dict(&self, dict: &AppPathDict) -> io::Result<()> {
+        let path = self.dir.app_path_dict_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(dict)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&path, &bytes)
+    }
+
+    /// Load in-memory `PathIndex` combining `cache/app_path_dict.json` and legacy `cache/app_paths.json`.
+    pub fn load_path_index(&self) -> PathIndex {
+        let dict = self.load_app_path_dict();
+        let legacy = self.load_app_paths();
+        PathIndex::from_dict_and_legacy(&dict, &legacy)
+    }
+
+    /// Write-before-publish path dictionary recorder:
+    /// - Returns `Ok(None)` on blank or poisoned UWP host paths.
+    /// - Performs zero `fs::canonicalize` syscalls and zero disk writes when `(exe, full_path)` is
+    ///   already recorded in `cache/app_path_dict.json`.
+    /// - On newly observed paths, performs a one-time `fs::canonicalize` on local `A:\..Z:\` drives
+    ///   (skipping UNC), atomically persists `cache/app_path_dict.json` FIRST, updates `cache/app_paths.json`,
+    ///   and returns `Ok(Some((path_id, entry)))`.
+    pub fn record_app_path_entry(
+        &self,
+        exe_basename: &str,
+        full_path: &str,
+    ) -> io::Result<Option<(PathId, AppPathDictEntry)>> {
+        let exe_key = exe_basename.trim().to_ascii_lowercase();
+        let norm_path = normalize_win_path_display(full_path);
+        if exe_key.is_empty()
+            || norm_path.is_empty()
+            || (exe_key != "applicationframehost.exe" && is_uwp_host_exe_path(&norm_path))
+        {
+            return Ok(None);
+        }
+        let norm_key = norm_path.to_lowercase();
+        let mut dict = self.load_app_path_dict();
+        if dict.salt != [0, 0] {
+            if let Some((&pid, existing)) = dict.entries.iter().find(|(_, e)| {
+                e.exe.eq_ignore_ascii_case(&exe_key)
+                    && normalize_win_path_key(&e.path) == norm_key
+            }) {
+                let entry_cloned = existing.clone();
+                let _ = self.record_app_path(&exe_key, &norm_path);
+                return Ok(Some((pid, entry_cloned)));
+            }
+        }
+
+        let real = canonicalize_local_exe_path(&norm_path);
+        let Some((pid, changed)) = dict.upsert_entry(&exe_key, &norm_path, real) else {
+            return Ok(None);
+        };
+        if changed {
+            self.save_app_path_dict(&dict)?;
+        }
+        let _ = self.record_app_path(&exe_key, &norm_path);
+        Ok(dict.entries.get(&pid).cloned().map(|e| (pid, e)))
+    }
+
     /// Aggregate a calendar `Week` (Mon–Sun) or `Month` summary capped at `cap_today`,
     /// reusing warm `DailyCache` period breakdowns when valid and falling back to daily JSONL
     /// reads only on cache miss (reusing `anchor_day_override` for `anchor` when supplied).
@@ -1322,8 +1543,7 @@ impl DataStore {
         } else {
             (end, start)
         };
-        let rules_cfg = self.load_rules();
-        let engine = RuleEngine::from_config(rules_cfg);
+        let engine = self.load_rule_engine();
         let live = self.load_live_state();
         let mut out = Vec::new();
         let mut cur = s;
@@ -1696,7 +1916,12 @@ impl DataStore {
     ) -> DashboardSnapshot {
         let config = self.load_config();
         let rules_cfg = self.load_rules();
-        let engine = RuleEngine::from_config(rules_cfg.clone());
+        let path_dict = self.load_app_path_dict();
+        let app_paths = self.load_app_paths();
+        let path_index = PathIndex::from_dict_and_legacy(&path_dict, &app_paths);
+        let path_aliases = resolve_rule_path_aliases(&rules_cfg);
+        let engine =
+            RuleEngine::from_config_with_paths(rules_cfg.clone(), path_index, path_aliases);
         let live = self.load_live_state();
 
         let date_str = format_ymd(date);
@@ -1897,7 +2122,6 @@ impl DataStore {
         };
 
         let daemon_runtime = self.load_daemon_runtime();
-        let app_paths = self.load_app_paths();
 
         DashboardSnapshot {
             date: date_str,
@@ -1913,6 +2137,8 @@ impl DataStore {
             period_custom: None,
             daemon_runtime,
             app_paths,
+            app_path_dict: path_dict.entries,
+            detected_library_dirs: Vec::new(),
         }
     }
 }
@@ -2152,6 +2378,8 @@ pub fn purge_date(store: &DataStore, date: NaiveDate) -> io::Result<usize> {
     if cache.days.remove(&date_str).is_some() {
         store.save_daily_cache(&cache)?;
     }
+
+    prune_orphan_path_caches(store)?;
 
     store.record_purge_target(PurgeTarget::Date {
         date: date_str,
@@ -2460,12 +2688,151 @@ pub fn purge_app(store: &DataStore, app_exe: &str) -> io::Result<(usize, usize)>
         store.save_daily_cache(&cache)?;
     }
 
+    purge_app_from_path_caches(store, needle)?;
+
     store.record_purge_target(PurgeTarget::App {
         app: needle.to_ascii_lowercase(),
         fence_unix,
     })?;
 
     Ok((files_modified, segments_removed))
+}
+
+fn purge_app_from_path_caches(store: &DataStore, app_exe: &str) -> io::Result<()> {
+    let needle = app_exe.trim();
+    if needle.is_empty() {
+        return Ok(());
+    }
+    let mut removed_legacy = false;
+    if store.dir().app_paths_cache_path().exists() {
+        let mut map = store.load_app_paths();
+        let before = map.len();
+        map.retain(|k, _| !k.trim().eq_ignore_ascii_case(needle));
+        if map.len() != before {
+            removed_legacy = true;
+            let bytes = serde_json::to_vec_pretty(&map)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            write_atomic(&store.dir().app_paths_cache_path(), &bytes)?;
+        }
+    }
+
+    let dict_exists = store.dir().app_path_dict_path().exists();
+    if dict_exists || removed_legacy {
+        let mut dict = store.load_app_path_dict();
+        let before = dict.entries.len();
+        dict.entries
+            .retain(|_, entry| !entry.exe.trim().eq_ignore_ascii_case(needle));
+        if dict.entries.len() != before || (dict_exists && removed_legacy) {
+            dict.epoch = dict.epoch.saturating_add(1);
+            store.save_app_path_dict(&dict)?;
+        }
+    }
+    Ok(())
+}
+
+/// Prune orphan `app_paths.json` and `app_path_dict.json` entries after date or retention purges
+/// whenever zero surviving event segments (or live segments) reference them, bumping `dict.epoch`.
+fn prune_orphan_path_caches(store: &DataStore) -> io::Result<()> {
+    let has_app_paths = store.dir().app_paths_cache_path().exists();
+    let has_dict = store.dir().app_path_dict_path().exists();
+    if !has_app_paths && !has_dict {
+        return Ok(());
+    }
+
+    let mut referenced_pids: HashSet<PathId> = HashSet::new();
+    let mut referenced_exes: HashSet<String> = HashSet::new();
+    let mut exes_with_none_pid: HashSet<String> = HashSet::new();
+
+    let mut note_seg = |s: &ActivitySegment| {
+        if s.state.is_away() {
+            return;
+        }
+        let exe = s.app.trim().to_ascii_lowercase();
+        if exe.is_empty() || exe == "__system__" || exe == OFFLINE_APP_EXE {
+            return;
+        }
+        referenced_exes.insert(exe.clone());
+        match s.path_id {
+            Some(pid) => {
+                referenced_pids.insert(pid);
+            }
+            None => {
+                exes_with_none_pid.insert(exe);
+            }
+        }
+    };
+
+    for d in store.list_event_dates() {
+        if let Ok(segs) = store.read_day_segments(d) {
+            for s in &segs {
+                note_seg(s);
+            }
+        }
+    }
+    if let Some(live) = store.load_live_state() {
+        if let Some(ref cur) = live.current_segment {
+            note_seg(cur);
+        }
+    }
+
+    let mut surviving_dict: Option<AppPathDict> = None;
+    let mut dict_pruned = false;
+    if has_dict {
+        let mut dict = store.load_app_path_dict();
+        let before = dict.entries.len();
+        dict.entries.retain(|pid, entry| {
+            let exe_lower = entry.exe.trim().to_ascii_lowercase();
+            referenced_pids.contains(pid) || exes_with_none_pid.contains(&exe_lower)
+        });
+        dict_pruned = dict.entries.len() != before;
+        surviving_dict = Some(dict);
+    }
+
+    let mut pruned_legacy = false;
+    if has_app_paths {
+        let map = store.load_app_paths();
+        let mut changed = false;
+        let mut next_map = BTreeMap::new();
+        for (k, val) in map {
+            let exe_lower = k.trim().to_ascii_lowercase();
+            if !referenced_exes.contains(&exe_lower) {
+                changed = true;
+                continue;
+            }
+            if let Some(ref dict) = surviving_dict {
+                let mut surviving_for_exe = dict
+                    .entries
+                    .values()
+                    .filter(|e| e.exe.trim().eq_ignore_ascii_case(&exe_lower));
+                if let Some(first_surviving) = surviving_for_exe.next() {
+                    let val_key = normalize_win_path_key(&val);
+                    let still_valid = normalize_win_path_key(&first_surviving.path) == val_key
+                        || surviving_for_exe.any(|e| normalize_win_path_key(&e.path) == val_key);
+                    if !still_valid {
+                        changed = true;
+                        next_map.insert(k, first_surviving.path.clone());
+                        continue;
+                    }
+                }
+            }
+            next_map.insert(k, val);
+        }
+        if changed {
+            pruned_legacy = true;
+            let bytes = serde_json::to_vec_pretty(&next_map)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            write_atomic(&store.dir().app_paths_cache_path(), &bytes)?;
+        }
+    }
+
+    if let Some(mut dict) = surviving_dict {
+        if dict_pruned || pruned_legacy {
+            dict.epoch = dict.epoch.saturating_add(1);
+            store.save_app_path_dict(&dict)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Permanently delete daily JSONL logs strictly older than `keep_days` calendar days
@@ -2555,6 +2922,8 @@ pub fn purge_before_date(store: &DataStore, cutoff_exclusive: NaiveDate) -> io::
     if cache_dirty {
         store.save_daily_cache(&cache)?;
     }
+
+    prune_orphan_path_caches(store)?;
 
     store.record_purge_target(PurgeTarget::Before {
         cutoff_unix: cutoff,
@@ -2923,7 +3292,7 @@ pub fn search_history_in_range(
         }
     };
 
-    let engine = RuleEngine::from_config(rules.clone());
+    let engine = store.build_rule_engine(rules.clone());
     let mut redactor = Redactor::new(privacy, LanguageMode::Auto);
     if privacy {
         let cfg_projects: Vec<&str> = rules.projects.iter().map(|p| p.name.as_str()).collect();
@@ -3134,6 +3503,7 @@ pub fn apply_day_annotations(
                         .map(str::to_string),
                     manual: true,
                     state: SegmentState::Active,
+                    path_id: None,
                 });
                 segs = carved;
             }
@@ -3444,6 +3814,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         }
     }
 
@@ -3780,6 +4151,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         };
         let gh_yest = ActivitySegment {
             s: y0 + 36_000,
@@ -3854,8 +4226,9 @@ mod tests {
         fs::write(store.dir().rules_path(), legacy_json).unwrap();
 
         let loaded = store.load_rules();
-        assert_eq!(loaded.categories.len(), 6);
+        assert_eq!(loaded.categories.len(), 7);
         assert!(loaded.categories.iter().any(|c| c.id == "engineering"));
+        assert!(loaded.categories.iter().any(|c| c.id == "games_play"));
         assert!(loaded.categories.iter().any(|c| c.id == "uncategorized"));
         assert_eq!(loaded.rules.len(), 1);
         assert_eq!(loaded.rules[0].id, "user-legacy-1");
@@ -3977,6 +4350,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         };
         let seg_d1 = ActivitySegment {
             v: 1,
@@ -3993,6 +4367,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         };
         let seg_d2 = ActivitySegment {
             v: 1,
@@ -4009,6 +4384,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         };
         let seg_ignored = ActivitySegment {
             v: 1,
@@ -4025,6 +4401,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         };
         store
             .append_segments(&[seg_old, seg_d1, seg_d2, seg_ignored])
@@ -4134,6 +4511,7 @@ mod tests {
                 note: None,
                 manual: false,
                 state,
+                path_id: None,
             }
         };
 
@@ -4248,6 +4626,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Idle,
+            path_id: None,
         };
         store
             .append_segments(&[
@@ -5102,5 +5481,164 @@ mod tests {
         // Effective range segments spans all 3 days
         let range_segs = store.load_effective_range_segments(d1, d3);
         assert_eq!(range_segs.len(), 5);
+    }
+
+    #[test]
+    fn path_dict_dual_view_cache_invalidation_and_purge_orphan_pruning() {
+        use crate::model::MatchRule;
+
+        let tmp = TempDirGuard::new("path-dict-lifecycle");
+        let store = DataStore::open(DataDir::resolve(Some(tmp.path()), false));
+        let cfg = CollectorConfig::default();
+
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let t1 = local_day_start_unix(d1);
+        let t2 = local_day_start_unix(d2);
+
+        // 1. `record_app_path_entry` creates `cache/app_path_dict.json` with non-zero salt & epoch 1;
+        //    repeated recording of same `(exe, path)` performs zero rewrite.
+        let (pid_work, entry_work) = store
+            .record_app_path_entry("python.exe", r"D:\Work\venv\Scripts\python.exe")
+            .unwrap()
+            .expect("recorded python work venv");
+        let dict1 = store.load_app_path_dict();
+        assert_ne!(dict1.salt, [0, 0]);
+        assert_eq!(dict1.epoch, 1);
+        assert_eq!(entry_work.exe, "python.exe");
+
+        let (pid_work_again, _) = store
+            .record_app_path_entry("PYTHON.EXE", "d:/work/venv/scripts/python.exe")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pid_work_again, pid_work);
+        assert_eq!(store.load_app_path_dict().epoch, 1, "idempotent repeat must not bump epoch");
+
+        // 2. Cache key stays unchanged when `!has_path_selectors()`, and invalidates automatically
+        //    when `has_path_selectors()` is true and a second `python.exe` path flips Choice 2A
+        //    unambiguous fallback to ambiguous!
+        let plain_rules = default_rules_config();
+        let plain_eng1 = store.build_rule_engine(plain_rules.clone());
+        let plain_key1 = effective_cache_rules_key(&plain_eng1, &cfg).into_owned();
+
+        let mut path_rules = default_rules_config();
+        path_rules.rules.push(MatchRule {
+            id: "r-py-work".into(),
+            priority: 1200,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["python.exe".into()],
+            match_path: vec![r"D:\Work".into()],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some("WorkML".into()),
+            ..MatchRule::default()
+        });
+        store.save_rules(&path_rules).unwrap();
+
+        // Seed legacy segment (`path_id: None`) on d1 and warm DailyCache while python.exe is unambiguous (1 path)
+        let legacy_py_seg = ActivitySegment {
+            path_id: None,
+            ..make_seg(t1 + 36_000, t1 + 37_800, "python.exe", None)
+        };
+        store.append_segments(&[legacy_py_seg]).unwrap();
+        let eng_before = store.load_rule_engine();
+        let key_before = effective_cache_rules_key(&eng_before, &cfg).into_owned();
+        let snap_unambiguous = store.load_dashboard_snapshot_anchored(d1, d2, false);
+        assert_eq!(
+            snap_unambiguous
+                .day
+                .projects
+                .first()
+                .map(|p| p.name.as_str()),
+            Some("WorkML"),
+            "Choice 2A: unambiguous 1-path python.exe must attribute legacy segment"
+        );
+
+        // Now record a SECOND python.exe path + a SecretTool.exe on d2!
+        let (pid_side, _) = store
+            .record_app_path_entry("python.exe", r"D:\Side\venv\Scripts\python.exe")
+            .unwrap()
+            .unwrap();
+        let (pid_secret, _) = store
+            .record_app_path_entry("SecretTool.exe", r"D:\Secret\SecretTool.exe")
+            .unwrap()
+            .unwrap();
+        assert_ne!(pid_side, pid_work);
+
+        let plain_eng2 = store.build_rule_engine(plain_rules);
+        assert_eq!(
+            effective_cache_rules_key(&plain_eng2, &cfg).as_ref(),
+            plain_key1,
+            "rules without path selectors must NOT churn DailyCache when app_path_dict grows"
+        );
+        let eng_after = store.load_rule_engine();
+        let key_after = effective_cache_rules_key(&eng_after, &cfg).into_owned();
+        assert_ne!(
+            key_before, key_after,
+            "path-selector rules must invalidate DailyCache when epoch / unambiguous map changes"
+        );
+        let snap_ambiguous = store.load_dashboard_snapshot_anchored(d1, d2, false);
+        assert!(
+            snap_ambiguous.day.projects.is_empty(),
+            "Choice 2A: second python.exe path must invalidate cached WorkML attribution on legacy segment"
+        );
+
+        // 3. Replace d1 with explicit `Some(pid_work)` and add d2 with `Some(pid_side)` + `Some(pid_secret)`,
+        //    then verify `purge_app`, `purge_date`, and `purge_before_date` prune orphan path entries!
+        purge_date(&store, d1).unwrap();
+        let mut s_d1 = make_seg(t1 + 38_000, t1 + 39_800, "python.exe", None);
+        s_d1.path_id = Some(pid_work);
+        let mut s_d2_py = make_seg(t2 + 36_000, t2 + 37_800, "python.exe", None);
+        s_d2_py.path_id = Some(pid_side);
+        let mut s_d2_sec = make_seg(t2 + 38_000, t2 + 39_000, "SecretTool.exe", None);
+        s_d2_sec.path_id = Some(pid_secret);
+
+        // Re-record paths (since d1 purge pruned unreferenced paths!) and append explicit-pid segments
+        let (pid_work, _) = store
+            .record_app_path_entry("python.exe", r"D:\Work\venv\Scripts\python.exe")
+            .unwrap()
+            .unwrap();
+        let (pid_side, _) = store
+            .record_app_path_entry("python.exe", r"D:\Side\venv\Scripts\python.exe")
+            .unwrap()
+            .unwrap();
+        let (pid_secret, _) = store
+            .record_app_path_entry("SecretTool.exe", r"D:\Secret\SecretTool.exe")
+            .unwrap()
+            .unwrap();
+        s_d1.path_id = Some(pid_work);
+        s_d2_py.path_id = Some(pid_side);
+        s_d2_sec.path_id = Some(pid_secret);
+        store.append_segments(&[s_d1, s_d2_py, s_d2_sec]).unwrap();
+
+        // 3a. `purge_app("SecretTool.exe")` removes `SecretTool.exe` from BOTH `app_paths.json` and `app_path_dict.json`!
+        let epoch_pre_app = store.load_app_path_dict().epoch;
+        purge_app(&store, "SecretTool.exe").unwrap();
+        let dict_after_app = store.load_app_path_dict();
+        assert!(!dict_after_app.entries.contains_key(&pid_secret));
+        assert!(dict_after_app.epoch > epoch_pre_app);
+        assert!(!store.load_app_paths().contains_key("secrettool.exe"));
+
+        // 3b. `purge_date(d2)` prunes `pid_side` (`D:\Side\...`) while retaining `pid_work` (`D:\Work\...`)
+        //     and refreshes `app_paths.json` so `D:\Side` never lingers!
+        let epoch_pre_d2 = dict_after_app.epoch;
+        purge_date(&store, d2).unwrap();
+        let dict_after_d2 = store.load_app_path_dict();
+        assert!(dict_after_d2.entries.contains_key(&pid_work));
+        assert!(
+            !dict_after_d2.entries.contains_key(&pid_side),
+            "purge_date must prune unreferenced PathId for multi-venv exe"
+        );
+        assert!(dict_after_d2.epoch > epoch_pre_d2);
+        assert_eq!(
+            store.load_app_paths().get("python.exe").map(String::as_str),
+            Some(r"D:\Work\venv\Scripts\python.exe")
+        );
+
+        // 3c. `purge_before_date(d2)` prunes `d1`, removing the last `python.exe` path too!
+        purge_before_date(&store, d2).unwrap();
+        assert!(store.load_app_path_dict().entries.is_empty());
+        assert!(store.load_app_paths().is_empty());
     }
 }

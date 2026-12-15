@@ -5,6 +5,7 @@
 //! top-layer Floating Category Picker Popover routing, keyboard shortcuts, hover/click routing,
 //! toast overlay, and 3× PNG Share Card export.
 
+pub mod focus_groups;
 pub mod popover;
 pub mod projects;
 pub mod rhythm;
@@ -18,13 +19,16 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Days, Local, NaiveDate};
 use daydial_core::analytics::period_calendar_frame;
 use daydial_core::model::{
-    AppConfig, Category, DashboardSnapshot, DashboardTab, LanguageMode, PeriodScope, ProjectMeta,
-    ReportScope, RulesConfig, ThemeMode,
+    AppConfig, Category, DashboardSnapshot, DashboardTab, FocusRole, LanguageMode, PeriodScope,
+    ProjectMeta, ReportScope, RuleSelector, RulesConfig, ThemeMode,
 };
 use daydial_core::privacy::Redactor;
 use daydial_core::report::generate_snapshot_report;
 use daydial_core::rules::{
-    add_ignored_app, ensure_builtin_categories, quick_assign_app_category, resolve_category,
+    add_ignored_app, ensure_builtin_categories, fold_install_folder_for_rule, is_browser_exe_ci,
+    normalize_win_path_display, normalize_win_path_key, quick_assign_app_category,
+    resolve_category, split_selector_tokens, suggest_picked_folder_options,
+    upsert_plain_folder_rule,
 };
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -44,8 +48,10 @@ use crate::widgets::{
     draw_project_picker_popover, draw_search_icon, draw_settings_icon, draw_share_focus_card,
     draw_theme_icon, draw_toast_banner, draw_tooltip_card_measured, fmt_custom_range,
     fmt_period_nav,
-    month_short_en, tr, CategoryPickerTarget, HitId, HitRegistry, PanelUiState,
-    ProjectPickerTarget, ProjectsRightMode, TooltipLine,
+    known_non_system_folders_for_exe, month_short_en, resolve_picker_app_context,
+    resolve_picker_scope_choices, tr, CategoryPickerState, CategoryPickerTarget, FolderPickTarget,
+    HitId, HitRegistry, PanelUiState, PickerScopeChoice, ProjectPickerTarget, ProjectsRightMode,
+    SettingsSubpage, TooltipLine,
 };
 
 // ============================================================================
@@ -170,6 +176,16 @@ pub enum PanelAction {
     ToggleAutostart,
     SetAutostart(bool),
     OpenDemo,
+    PickFolder(FolderPickTarget),
+    OpenFolderRuleDraft {
+        app_exe: String,
+        category_id: String,
+    },
+    OpenFocusGroupDraft {
+        app_exe: String,
+        domain: Option<String>,
+        display_name: String,
+    },
     ExpandToFull(DashboardTab),
     CollapseToPopover,
     ClosePanel,
@@ -281,6 +297,362 @@ impl PanelView {
         self.toast_text = Some(msg.into());
         self.ui.toast_is_privacy = is_privacy;
         self.ui.toast_until = None;
+    }
+
+    /// Switches to View 3 -> `RulesStudio` and opens the 84px Rule Editor drawer prefilled for
+    /// `app_exe`'s observed folder(s) (1 folder -> prefill folded `dir:...`; `>= 2` folders ->
+    /// prefill `app:<exe>` + offer clickable folder suggestion chips on row 2).
+    pub fn open_folder_rule_draft(
+        &mut self,
+        app_exe: &str,
+        category_id: &str,
+        snapshot: &DashboardSnapshot,
+    ) {
+        let is_en = snapshot.config.language.is_en();
+        if self.privacy_mode {
+            self.set_toast(tr(
+                is_en,
+                "隐私模式下不可创建目录规则，请先按 P 解锁",
+                "Unlock Privacy Mode (P) before creating folder rules",
+            ));
+            return;
+        }
+        let folders = known_non_system_folders_for_exe(snapshot, app_exe);
+        self.set_tab(DashboardTab::Projects);
+        self.ui.settings_subpage = SettingsSubpage::RulesStudio;
+        self.ui.projects_right_mode = ProjectsRightMode::Rules;
+        self.ui.cat_editor_open = false;
+        self.ui.cat_editor_id = None;
+        self.ui.rule_search_open = false;
+        self.ui.rule_search_edit_rect = None;
+        self.ui.rule_editor_open = true;
+        self.ui.rule_editor_edit_id = None;
+        self.ui.rule_editor_project.clear();
+        self.ui.bump_editor_generation();
+
+        let fallback_cat = Category::from_builtin_id(category_id).unwrap_or(Category::Engineering);
+        let def = resolve_category(&snapshot.rules, fallback_cat, Some(category_id));
+        self.ui.rule_editor_cat = Category::from_builtin_id(&def.id).unwrap_or(fallback_cat);
+        self.ui.rule_editor_cat_id = Some(def.id);
+        self.ui.rule_editor_distraction = def.focus_role == FocusRole::Distraction;
+
+        self.ui.rule_editor_folder_suggestions.clear();
+        if folders.len() == 1 {
+            let sel = RuleSelector {
+                match_path: vec![folders[0].clone()],
+                ..RuleSelector::default()
+            };
+            self.ui.rule_editor_pattern = sel.format_editor_text();
+        } else if folders.len() >= 2 {
+            let app_sel = RuleSelector {
+                match_app: vec![app_exe.trim().to_string()],
+                ..RuleSelector::default()
+            };
+            self.ui.rule_editor_pattern = app_sel.format_editor_text();
+            for f in folders.into_iter().take(4) {
+                let leaf = f
+                    .rsplit('\\')
+                    .find(|s| !s.is_empty())
+                    .unwrap_or(f.as_str())
+                    .to_string();
+                let tok = RuleSelector {
+                    match_path: vec![f],
+                    ..RuleSelector::default()
+                }
+                .format_editor_text();
+                self.ui.rule_editor_folder_suggestions.push((leaf, tok));
+            }
+            self.set_toast(tr(
+                is_en,
+                "检测到该进程有多个安装目录，请点击下方目录芯片选择",
+                "Multiple folders detected for this app — click a folder chip below",
+            ));
+        } else {
+            let app_sel = RuleSelector {
+                match_app: vec![app_exe.trim().to_string()],
+                ..RuleSelector::default()
+            };
+            self.ui.rule_editor_pattern = app_sel.format_editor_text();
+        }
+    }
+
+    /// Switches to View 3 -> `FocusGroups` and adds `(app_exe, domain, display_name)` to the
+    /// selected `FocusGroup` in 1 click when non-distracting. Distracting apps/sites are never
+    /// silently exempted; the user is guided to change their category in Rules & Categories first.
+    pub fn open_focus_group_draft(
+        &mut self,
+        app_exe: &str,
+        domain: Option<&str>,
+        display_name: &str,
+        snapshot: &DashboardSnapshot,
+    ) -> PanelAction {
+        let is_en = snapshot.config.language.is_en();
+        if self.privacy_mode {
+            self.set_toast(tr(
+                is_en,
+                "隐私模式下不可编辑专注组合，请先按 P 解锁",
+                "Unlock Privacy Mode (P) before editing Focus Groups",
+            ));
+            return PanelAction::Redraw;
+        }
+        self.set_tab(DashboardTab::Projects);
+        self.ui.settings_subpage = SettingsSubpage::FocusGroups;
+        self.ui.focus_group_name_open = false;
+        self.ui.focus_group_name_edit_rect = None;
+        self.ui.focus_group_detail_scroll = 0.0;
+        self.ui.bump_editor_generation();
+
+        if self.ui.selected_focus_group_id.is_none()
+            || !snapshot
+                .rules
+                .focus_groups
+                .iter()
+                .any(|g| Some(&g.id) == self.ui.selected_focus_group_id.as_ref())
+        {
+            self.ui.selected_focus_group_id =
+                snapshot.rules.focus_groups.first().map(|g| g.id.clone());
+        }
+
+        let clean_dom = domain.map(str::trim).filter(|s| !s.is_empty());
+        let sel_text = if let Some(dom) = clean_dom {
+            RuleSelector {
+                match_app: vec!["@browser".to_string()],
+                match_domain: vec![dom.to_string()],
+                ..RuleSelector::default()
+            }
+            .format_editor_text()
+        } else if is_browser_exe_ci(app_exe) || app_exe.trim().eq_ignore_ascii_case("@browser") {
+            RuleSelector {
+                match_app: vec!["@browser".to_string()],
+                ..RuleSelector::default()
+            }
+            .format_editor_text()
+        } else {
+            RuleSelector {
+                match_app: vec![app_exe.trim().to_string()],
+                ..RuleSelector::default()
+            }
+            .format_editor_text()
+        };
+
+        let disp_label = if !display_name.trim().is_empty() {
+            display_name.trim()
+        } else {
+            clean_dom.unwrap_or_else(|| app_exe.trim())
+        };
+
+        if self.ui.selected_focus_group_id.is_some() {
+            match projects::stage_candidate_for_selected_focus_group(
+                app_exe,
+                clean_dom,
+                display_name,
+                &sel_text,
+                snapshot,
+                &mut self.ui,
+            ) {
+                focus_groups::CandidateStageOutcome::Committed {
+                    next_rules,
+                    group_name,
+                } => {
+                    self.ui.focus_group_selector_input.clear();
+                    if is_en {
+                        self.set_toast(format!(
+                            "Added \"{disp_label}\" to Focus Group \"{group_name}\""
+                        ));
+                    } else {
+                        self.set_toast(format!(
+                            "已将「{disp_label}」加入专注组合「{group_name}」"
+                        ));
+                    }
+                    return PanelAction::SaveRules(next_rules);
+                }
+                focus_groups::CandidateStageOutcome::AlreadyMember { group_name } => {
+                    self.ui.focus_group_selector_input.clear();
+                    if is_en {
+                        self.set_toast(format!(
+                            "\"{disp_label}\" is already in Focus Group \"{group_name}\""
+                        ));
+                    } else {
+                        self.set_toast(format!(
+                            "「{disp_label}」已在专注组合「{group_name}」中"
+                        ));
+                    }
+                    return PanelAction::OpenFocusGroupDraft {
+                        app_exe: app_exe.to_string(),
+                        domain: domain.map(str::to_string),
+                        display_name: display_name.to_string(),
+                    };
+                }
+                focus_groups::CandidateStageOutcome::BlockedDistraction { label } => {
+                    self.ui.focus_group_selector_input.clear();
+                    self.set_toast(focus_groups::distraction_blocked_toast(&label, is_en));
+                    return PanelAction::OpenFocusGroupDraft {
+                        app_exe: app_exe.to_string(),
+                        domain: domain.map(str::to_string),
+                        display_name: display_name.to_string(),
+                    };
+                }
+                focus_groups::CandidateStageOutcome::NoSelectedGroup => {}
+            }
+        }
+
+        self.ui.focus_group_selector_open = true;
+        self.ui.focus_group_selector_input = sel_text;
+        self.set_toast(tr(
+            is_en,
+            "请点击「+ 新建组合」，即可创建组合并自动带入该工具",
+            "Click '+ New Group' to create a group with this tool",
+        ));
+        PanelAction::OpenFocusGroupDraft {
+            app_exe: app_exe.to_string(),
+            domain: domain.map(str::to_string),
+            display_name: display_name.to_string(),
+        }
+    }
+
+    /// Appends a deduplicated `dir:...` token returned from `prompt_pick_folder` to the target
+    /// inline editor buffer (`RuleEditor` or `FocusGroupSelector`). Returns `true` if modified.
+    pub fn append_picked_folder(
+        &mut self,
+        target: FolderPickTarget,
+        folder_path: &std::path::Path,
+    ) -> bool {
+        if self.privacy_mode {
+            return false;
+        }
+        let raw = folder_path.to_string_lossy();
+        let norm = fold_install_folder_for_rule(&raw)
+            .unwrap_or_else(|| normalize_win_path_display(&raw));
+        if norm.is_empty() {
+            return false;
+        }
+        let token = RuleSelector {
+            match_path: vec![norm.clone()],
+            ..RuleSelector::default()
+        }
+        .format_editor_text();
+        let norm_key = normalize_win_path_key(&norm);
+
+        let buf = match target {
+            FolderPickTarget::RuleEditor => {
+                self.ui.cat_editor_open = false;
+                self.ui.rule_search_open = false;
+                self.ui.rule_editor_open = true;
+                &mut self.ui.rule_editor_pattern
+            }
+            FolderPickTarget::FocusGroupSelector => {
+                self.ui.focus_group_name_open = false;
+                self.ui.focus_group_selector_open = true;
+                &mut self.ui.focus_group_selector_input
+            }
+            FolderPickTarget::DirectFolderRule => return false,
+        };
+
+        // Case-insensitive path deduplication against existing tokens
+        for existing_tok in split_selector_tokens(buf) {
+            if let Ok(parsed) = RuleSelector::parse_editor_text(&existing_tok, false) {
+                if parsed
+                    .match_path
+                    .iter()
+                    .any(|p| normalize_win_path_key(p) == norm_key)
+                {
+                    return false;
+                }
+            }
+        }
+
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            *buf = token;
+        } else {
+            *buf = format!("{trimmed} {token}");
+        }
+        true
+    }
+
+    /// Completes Step 1 of the zero-code 2-click `+ 选文件夹…` flow in `目录归类`:
+    /// resolves library-root / folder hierarchy for `folder_path`, creates/upserts the
+    /// `1000`-priority plain folder rule immediately, stages parent/child level-adjust chips,
+    /// and pops open the Floating Category Picker Popover so Step 2 finishes in one click.
+    pub fn apply_picked_direct_folder(
+        &mut self,
+        folder_path: &std::path::Path,
+        snapshot: &DashboardSnapshot,
+    ) -> Option<RulesConfig> {
+        let is_en = snapshot.config.language.is_en();
+        if self.privacy_mode {
+            self.set_toast(tr(
+                is_en,
+                "隐私模式下不可浏览本地目录，请先按 P 解锁",
+                "Unlock Privacy Mode (P) before browsing local folders",
+            ));
+            return None;
+        }
+        let raw = folder_path.to_string_lossy();
+        let (primary, hierarchy) = match suggest_picked_folder_options(&raw, is_en) {
+            Ok(res) => res,
+            Err(msg) => {
+                self.set_toast(msg);
+                return None;
+            }
+        };
+
+        let mut next_rules = snapshot.rules.clone();
+        ensure_builtin_categories(&mut next_rules);
+
+        let init_cat_id = primary
+            .recommended_category_id
+            .as_deref()
+            .unwrap_or("uncategorized");
+        let fallback_cat = Category::from_builtin_id(init_cat_id).unwrap_or(Category::Uncategorized);
+        let resolved_def = resolve_category(&next_rules, fallback_cat, Some(init_cat_id));
+        let rule_id = upsert_plain_folder_rule(
+            &mut next_rules,
+            &primary.pattern,
+            fallback_cat,
+            Some(&resolved_def.id),
+        )?;
+
+        let primary_key = normalize_win_path_key(&primary.pattern);
+        let mut level_chips: Vec<(String, String, String)> = Vec::new();
+        for opt in &hierarchy {
+            if normalize_win_path_key(&opt.pattern) != primary_key {
+                level_chips.push((opt.chip_zh.clone(), opt.chip_en.clone(), opt.pattern.clone()));
+            }
+        }
+        self.ui.folders_recent_picked = if level_chips.is_empty() {
+            None
+        } else {
+            Some((rule_id.clone(), level_chips))
+        };
+
+        self.active_tab = DashboardTab::Projects;
+        self.ui.settings_subpage = SettingsSubpage::RulesStudio;
+        self.ui.projects_right_mode = ProjectsRightMode::Folders;
+        self.ui.close_inline_editors();
+
+        let win_w = self.last_size_dip.0.max(MIN_W_DIP);
+        let anchor = rect_f((win_w - 236.0).max(480.0), 184.0, 90.0, 22.0);
+        self.ui.cat_picker_scroll = 0.0;
+        self.ui.cat_picker_scope_idx = 0;
+        self.ui.cat_picker = Some(CategoryPickerState {
+            target: CategoryPickerTarget::Rule(rule_id),
+            anchor,
+            current_cat_id: resolved_def.id,
+        });
+
+        self.set_toast(if is_en {
+            format!(
+                "Added \"{}\" — pick its category in the open menu",
+                primary.label_en
+            )
+        } else {
+            format!(
+                "已添加「{}」，请在展开的分类菜单中点选归类",
+                primary.label_zh
+            )
+        });
+        Some(next_rules)
     }
 
     /// True if the current cursor position hovers an interactive control (`IDC_HAND`).
@@ -1193,7 +1565,11 @@ impl PanelView {
         }
         if self.ui.cat_picker.is_some() {
             let picker_hit = match &next_hit {
-                Some(HitId::CatPickerSelect(_))
+                Some(HitId::CatPickerSetScope(_))
+                | Some(HitId::CatPickerSelect(_))
+                | Some(HitId::CatPickerFolderRule)
+                | Some(HitId::CatPickerManageFolders)
+                | Some(HitId::CatPickerAddToFocusGroup)
                 | Some(HitId::CatPickerManage)
                 | Some(HitId::CatPickerIgnoreApp) => next_hit,
                 _ => None,
@@ -1309,13 +1685,44 @@ impl PanelView {
 
         match target {
             CategoryPickerTarget::TodayApp {
-                app_exe,
-                domain,
-                display_name,
+                ref app_exe,
+                ref domain,
+                ref display_name,
             } => {
+                // Check if user selected an in-place Folder Scope Pill (`[📁 Steam 游戏库]` / `[📁 上级目录]`)
+                if !self.privacy_mode && self.ui.cat_picker_scope_idx > 0 {
+                    let scope_choices =
+                        resolve_picker_scope_choices(&target, snapshot, self.privacy_mode);
+                    if let Some(PickerScopeChoice::Folder {
+                        pattern,
+                        friendly_name,
+                        ..
+                    }) = scope_choices.get(self.ui.cat_picker_scope_idx)
+                    {
+                        upsert_plain_folder_rule(
+                            &mut rules,
+                            pattern,
+                            assign_cat,
+                            Some(&resolved.id),
+                        );
+                        let msg = if is_en {
+                            format!(
+                                "Assigned \"{friendly_name}\" to \"{cat_disp}\" (single-app rules override anytime)"
+                            )
+                        } else {
+                            format!(
+                                "已将「{friendly_name}」归为「{cat_disp}」（单应用可随时单独改类覆盖）"
+                            )
+                        };
+                        self.set_toast(msg);
+                        self.ui.close_cat_picker();
+                        return PanelAction::SaveRules(rules);
+                    }
+                }
+
                 quick_assign_app_category(
                     &mut rules,
-                    &app_exe,
+                    app_exe,
                     domain.as_deref(),
                     assign_cat,
                     Some(&resolved.id),
@@ -1367,12 +1774,37 @@ impl PanelView {
                 if let Some(r) = rules.rules.iter_mut().find(|r| r.id == rule_id) {
                     r.assign_category = assign_cat;
                     r.category_id = Some(resolved.id.clone());
+                    if !r.builtin {
+                        r.mark_distraction = Some(resolved.focus_role == FocusRole::Distraction);
+                    }
                 }
                 self.set_toast(if is_en {
                     format!("Updated rule category to \"{cat_disp}\"")
                 } else {
                     format!("已将规则分类更新为「{cat_disp}」")
                 });
+            }
+            CategoryPickerTarget::FolderPattern {
+                pattern,
+                friendly_name,
+            } => {
+                upsert_plain_folder_rule(&mut rules, &pattern, assign_cat, Some(&resolved.id));
+                let msg = if self.privacy_mode {
+                    if is_en {
+                        format!("Assigned folder to \"{cat_disp}\"")
+                    } else {
+                        format!("已将目录归为「{cat_disp}」")
+                    }
+                } else if is_en {
+                    format!(
+                        "Assigned \"{friendly_name}\" to \"{cat_disp}\" (single-app rules override anytime)"
+                    )
+                } else {
+                    format!(
+                        "已将「{friendly_name}」归为「{cat_disp}」（单应用可随时单独改类覆盖）"
+                    )
+                };
+                self.set_toast(msg);
             }
             CategoryPickerTarget::Segment {
                 date,
@@ -1516,15 +1948,58 @@ impl PanelView {
         // Modal intercept when the Floating Category Picker Popover is open:
         if let Some(picker) = self.ui.cat_picker.clone() {
             match hit_opt {
+                Some(HitId::CatPickerSetScope(scope_idx)) => {
+                    self.ui.cat_picker_scope_idx = scope_idx;
+                    return PanelAction::Redraw;
+                }
                 Some(HitId::CatPickerSelect(cat_id)) => {
                     return self.apply_cat_picker_selection(picker.target, &cat_id, snapshot);
+                }
+                Some(HitId::CatPickerManageFolders) => {
+                    self.ui.close_cat_picker();
+                    self.ui.close_inline_editors();
+                    self.active_tab = DashboardTab::Projects;
+                    self.ui.settings_subpage = SettingsSubpage::RulesStudio;
+                    self.ui.projects_right_mode = ProjectsRightMode::Folders;
+                    if self.mode == PanelMode::Popover {
+                        return PanelAction::ExpandToFull(DashboardTab::Projects);
+                    }
+                    return PanelAction::Redraw;
+                }
+                Some(HitId::CatPickerFolderRule) => {
+                    self.ui.close_cat_picker();
+                    if let Some((app_exe, _, _)) =
+                        resolve_picker_app_context(&picker.target, snapshot)
+                    {
+                        let cat_id = picker.current_cat_id.clone();
+                        self.open_folder_rule_draft(&app_exe, &cat_id, snapshot);
+                        return PanelAction::OpenFolderRuleDraft {
+                            app_exe,
+                            category_id: cat_id,
+                        };
+                    }
+                    return PanelAction::Redraw;
+                }
+                Some(HitId::CatPickerAddToFocusGroup) => {
+                    self.ui.close_cat_picker();
+                    if let Some((app_exe, domain, display_name)) =
+                        resolve_picker_app_context(&picker.target, snapshot)
+                    {
+                        return self.open_focus_group_draft(
+                            &app_exe,
+                            domain.as_deref(),
+                            &display_name,
+                            snapshot,
+                        );
+                    }
+                    return PanelAction::Redraw;
                 }
                 Some(HitId::CatPickerManage) => {
                     self.ui.close_cat_picker();
                     self.ui.rule_editor_open = false;
                     self.ui.rule_editor_edit_rect = None;
                     self.active_tab = DashboardTab::Projects;
-                    self.ui.settings_advanced_open = true;
+                    self.ui.settings_subpage = SettingsSubpage::RulesStudio;
                     self.ui.projects_right_mode = ProjectsRightMode::Categories;
                     if self.mode == PanelMode::Popover {
                         return PanelAction::ExpandToFull(DashboardTab::Projects);
@@ -1965,6 +2440,30 @@ impl PanelView {
             }
         };
 
+        if matches!(&action, PanelAction::SaveRules(_)) && !self.privacy_mode {
+            if let HitId::FolderCandidateQuickAssign {
+                ref friendly_name,
+                ref category_id,
+                ..
+            } = hit
+            {
+                let fallback_cat =
+                    Category::from_builtin_id(category_id).unwrap_or(Category::Uncategorized);
+                let resolved = resolve_category(&snapshot.rules, fallback_cat, Some(category_id));
+                let mut toast_red = Redactor::new(false, snapshot.config.language);
+                let cat_disp = toast_red.category_name(&resolved);
+                self.set_toast(if is_en {
+                    format!(
+                        "Assigned \"{friendly_name}\" to \"{cat_disp}\" (single-app rules override anytime)"
+                    )
+                } else {
+                    format!(
+                        "已将「{friendly_name}」归为「{cat_disp}」（单应用可随时单独改类覆盖）"
+                    )
+                });
+            }
+        }
+
         match action {
             PanelAction::TogglePrivacy => self.toggle_privacy_action(),
             PanelAction::CopyMarkdown(md) => {
@@ -2035,16 +2534,39 @@ impl PanelView {
                 true
             }
             DashboardTab::Projects => {
-                if !self.ui.settings_advanced_open {
-                    self.ui.preferences_scroll = (self.ui.preferences_scroll + step).max(0.0);
-                    return true;
-                }
-                if mx < self.ui.projects_split_x {
-                    self.ui.project_list_scroll = (self.ui.project_list_scroll + step).max(0.0);
-                } else if self.ui.projects_right_mode == ProjectsRightMode::Categories {
-                    self.ui.categories_scroll = (self.ui.categories_scroll + step).max(0.0);
-                } else {
-                    self.ui.rules_scroll = (self.ui.rules_scroll + step).max(0.0);
+                match self.ui.settings_subpage {
+                    SettingsSubpage::Main => {
+                        self.ui.preferences_scroll = (self.ui.preferences_scroll + step).max(0.0);
+                    }
+                    SettingsSubpage::FocusGroups => {
+                        if mx < self.ui.projects_split_x {
+                            self.ui.focus_group_list_scroll =
+                                (self.ui.focus_group_list_scroll + step).max(0.0);
+                        } else {
+                            self.ui.focus_group_detail_scroll =
+                                (self.ui.focus_group_detail_scroll + step).max(0.0);
+                        }
+                    }
+                    SettingsSubpage::RulesStudio => {
+                        if mx < self.ui.projects_split_x {
+                            self.ui.project_list_scroll =
+                                (self.ui.project_list_scroll + step).max(0.0);
+                        } else {
+                            match self.ui.projects_right_mode {
+                                ProjectsRightMode::Folders => {
+                                    self.ui.folders_scroll =
+                                        (self.ui.folders_scroll + step).max(0.0);
+                                }
+                                ProjectsRightMode::Categories => {
+                                    self.ui.categories_scroll =
+                                        (self.ui.categories_scroll + step).max(0.0);
+                                }
+                                ProjectsRightMode::Rules => {
+                                    self.ui.rules_scroll = (self.ui.rules_scroll + step).max(0.0);
+                                }
+                            }
+                        }
+                    }
                 }
                 true
             }
@@ -2081,8 +2603,11 @@ impl PanelView {
                 self.ui.pinned_timeline_idx = None;
                 return PanelAction::Redraw;
             }
-            if self.active_tab == DashboardTab::Projects && self.ui.settings_advanced_open {
-                self.ui.settings_advanced_open = false;
+            if self.active_tab == DashboardTab::Projects
+                && self.ui.settings_subpage != SettingsSubpage::Main
+            {
+                self.ui.close_inline_editors();
+                self.ui.settings_subpage = SettingsSubpage::Main;
                 return PanelAction::Redraw;
             }
             if self.mode == PanelMode::Expanded
@@ -2512,6 +3037,35 @@ impl PanelView {
             self.ui.rule_search_edit_rect = None;
             return PanelAction::Redraw;
         }
+        if self.ui.settings_subpage == SettingsSubpage::FocusGroups && self.ui.focus_group_name_open
+        {
+            let act = projects::handle_click_with_privacy(
+                &HitId::FocusGroupRenameSave,
+                snapshot,
+                self.privacy_mode,
+                &mut self.ui,
+            );
+            if let PanelAction::ShowToast(msg) = act {
+                self.set_toast(msg);
+                return PanelAction::Redraw;
+            }
+            return act;
+        }
+        if self.ui.settings_subpage == SettingsSubpage::FocusGroups
+            && self.ui.focus_group_selector_open
+        {
+            let act = projects::handle_click_with_privacy(
+                &HitId::FocusGroupSelectorAdd,
+                snapshot,
+                self.privacy_mode,
+                &mut self.ui,
+            );
+            if let PanelAction::ShowToast(msg) = act {
+                self.set_toast(msg);
+                return PanelAction::Redraw;
+            }
+            return act;
+        }
         PanelAction::None
     }
 
@@ -2862,13 +3416,17 @@ mod tests {
     #[test]
     fn wheel_routing_uses_dynamic_projects_split_and_scrolls_cat_picker() {
         let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
-        view.ui.settings_advanced_open = true;
+        view.ui.settings_subpage = SettingsSubpage::RulesStudio;
         view.ui.projects_split_x = 370.0; // as computed at 840x540
 
-        // Hovering at x=400 (left edge of rules table in 840px width!) must scroll rules, NOT projects!
+        // Hovering at x=400 (left edge of right studio card in 840px width!) scrolls active right mode, NOT projects!
         view.ui.mouse_dip = Some((400.0, 260.0));
         assert!(view.on_wheel(-120));
         assert_eq!(view.ui.project_list_scroll, 0.0);
+        assert!(view.ui.folders_scroll > 0.0);
+
+        view.ui.projects_right_mode = ProjectsRightMode::Rules;
+        assert!(view.on_wheel(-120));
         assert!(view.ui.rules_scroll > 0.0);
 
         // Hovering at x=200 scrolls projects list
@@ -2884,5 +3442,214 @@ mod tests {
         });
         assert!(view.on_wheel(-120));
         assert!(view.ui.cat_picker_scroll > 0.0);
+    }
+
+    #[test]
+    fn cat_picker_folder_rule_and_focus_group_rows_track_hover_and_hand_cursor() {
+        let snap = build_demo_snapshot(
+            daydial_core::demo::default_demo_date(),
+            ThemeMode::Paper,
+            false,
+        );
+        let mut view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+        view.ui.cat_picker = Some(CategoryPickerState {
+            target: CategoryPickerTarget::TodayApp {
+                app_exe: "Code.exe".into(),
+                domain: None,
+                display_name: "VS Code".into(),
+            },
+            anchor: rect_f(100.0, 100.0, 80.0, 24.0),
+            current_cat_id: "engineering".into(),
+        });
+        view.hits.clear();
+        view.hits
+            .push(rect_f(0.0, 0.0, 400.0, 300.0), HitId::Tab(DashboardTab::Rhythm));
+        view.hits
+            .push(rect_f(110.0, 180.0, 180.0, 26.0), HitId::CatPickerFolderRule);
+        view.hits.push(
+            rect_f(110.0, 210.0, 180.0, 26.0),
+            HitId::CatPickerAddToFocusGroup,
+        );
+
+        // Underlying non-picker hits remain suppressed while cat_picker is open
+        view.on_mouse_move(40.0, 40.0, &snap);
+        assert_eq!(view.ui.hover_hit, None);
+        assert!(!view.cursor_is_hand());
+
+        // Hovering CatPickerFolderRule highlights row and activates hand cursor
+        assert!(view.on_mouse_move(150.0, 190.0, &snap));
+        assert_eq!(view.ui.hover_hit, Some(HitId::CatPickerFolderRule));
+        assert!(view.cursor_is_hand());
+
+        // Hovering CatPickerAddToFocusGroup highlights row and activates hand cursor
+        assert!(view.on_mouse_move(150.0, 220.0, &snap));
+        assert_eq!(view.ui.hover_hit, Some(HitId::CatPickerAddToFocusGroup));
+        assert!(view.cursor_is_hand());
+    }
+
+    #[test]
+    fn batch_folder_ux_in_place_scope_bar_2click_pick_and_privacy_zero_leak() {
+        let factories = D2DFactories::new().expect("d2d init");
+        let fonts = Fonts::new(&factories).expect("fonts init");
+        let mut snap = build_demo_snapshot(
+            daydial_core::demo::default_demo_date(),
+            ThemeMode::Paper,
+            false,
+        );
+        let tmp_png = std::env::temp_dir().join(format!(
+            "daydial_folder_ux_test_{}.png",
+            std::process::id()
+        ));
+
+        // 1. Today Category Picker Scope Bar: batch-assign `Steam 游戏库` in place with ZERO page jump!
+        let mut today_view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, false);
+        today_view.ui.cat_picker = Some(CategoryPickerState {
+            target: CategoryPickerTarget::TodayApp {
+                app_exe: "Blender.exe".into(),
+                domain: None,
+                display_name: "Blender".into(),
+            },
+            anchor: rect_f(620.0, 240.0, 72.0, 22.0),
+            current_cat_id: "uncategorized".into(),
+        });
+        render_offscreen_png(&factories, 980, 640, 96.0, &tmp_png, |rt| {
+            today_view.render_to_target(&factories, rt, &fonts, 980.0, 640.0, &snap);
+        })
+        .expect("render Today with Category Picker Scope Bar");
+
+        let scope1_rect = today_view
+            .hits
+            .find_rect(|h| matches!(h, HitId::CatPickerSetScope(1)))
+            .expect("Scope Bar must offer [Steam 游戏库] as Pill 1");
+        let act_scope = today_view.on_click(
+            (scope1_rect.left + scope1_rect.right) * 0.5,
+            (scope1_rect.top + scope1_rect.bottom) * 0.5,
+            &snap,
+        );
+        assert_eq!(act_scope, PanelAction::Redraw);
+        assert_eq!(today_view.ui.cat_picker_scope_idx, 1);
+        assert!(today_view.ui.cat_picker.is_some(), "popover stays open after selecting folder scope");
+
+        let games_rect = today_view
+            .hits
+            .find_rect(|h| matches!(h, HitId::CatPickerSelect(cid) if cid == "games_play"))
+            .expect("Category Picker must list built-in games_play (`游戏与娱乐`)");
+        let act_save = today_view.on_click(
+            (games_rect.left + games_rect.right) * 0.5,
+            (games_rect.top + games_rect.bottom) * 0.5,
+            &snap,
+        );
+        // Verify ZERO page jump (still on Today!) + 1000-priority `steamapps\common` rule saved
+        assert_eq!(today_view.active_tab, DashboardTab::Today);
+        assert!(today_view.ui.cat_picker.is_none());
+        let saved_rules = match act_save {
+            PanelAction::SaveRules(r) => r,
+            other => panic!("expected SaveRules from in-place folder scope save, got {other:?}"),
+        };
+        assert!(saved_rules.rules.iter().any(|r| {
+            r.is_plain_folder_rule()
+                && r.priority == 1000
+                && r.match_path == vec!["steamapps\\common".to_string()]
+                && r.category_id.as_deref() == Some("games_play")
+                && r.mark_distraction == Some(true)
+        }));
+        assert!(
+            today_view
+                .toast_text
+                .as_deref()
+                .is_some_and(|t| t.contains("Steam 游戏库") && t.contains("游戏与娱乐")),
+            "toast={:?}",
+            today_view.toast_text
+        );
+
+        // 2. `+ 选文件夹…` 2-click direct folder rule creation + auto-opened Category Picker + 1-click level widen chip
+        let mut studio_view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+        studio_view.ui.settings_subpage = SettingsSubpage::RulesStudio;
+        let rules_after_pick = studio_view
+            .apply_picked_direct_folder(std::path::Path::new(r"D:\Tools\Media"), &snap)
+            .expect("direct folder pick creates rule");
+        snap.rules = rules_after_pick;
+        assert!(
+            studio_view.ui.cat_picker.is_some(),
+            "+ 选文件夹… must immediately pop open Category Picker for 2nd click"
+        );
+        assert!(snap.rules.rules.iter().any(|r| {
+            r.is_plain_folder_rule()
+                && r.priority == 1000
+                && r.match_path == vec![r"D:\Tools\Media".to_string()]
+        }));
+
+        // Close picker and click the staged `[上级 D:\Tools]` level-adjust chip on the newly added row
+        studio_view.ui.close_cat_picker();
+        render_offscreen_png(&factories, 980, 640, 96.0, &tmp_png, |rt| {
+            studio_view.render_to_target(&factories, rt, &fonts, 980.0, 640.0, &snap);
+        })
+        .expect("render Folders Studio with level chip");
+        let widen_rect = studio_view
+            .hits
+            .find_rect(|h| {
+                matches!(
+                    h,
+                    HitId::FolderRuleSetPattern { new_pattern, .. } if new_pattern == r"D:\Tools"
+                )
+            })
+            .expect("newly picked subfolder row must expose 1-click parent widen chip");
+        match studio_view.on_click(
+            (widen_rect.left + widen_rect.right) * 0.5,
+            (widen_rect.top + widen_rect.bottom) * 0.5,
+            &snap,
+        ) {
+            PanelAction::SaveRules(r2) => {
+                assert!(r2.rules.iter().any(|r| r.match_path == vec![r"D:\Tools".to_string()]));
+                snap.rules = r2;
+            }
+            other => panic!("expected SaveRules on FolderRuleSetPattern, got {other:?}"),
+        }
+
+        // 3. Privacy Mode (`P`) hides Scope Bar pills, hides unconfigured discoveries, and blocks `+ 选文件夹…`
+        let mut priv_view = PanelView::new(DashboardTab::Today, ThemeMode::Paper, true);
+        priv_view.ui.cat_picker = Some(CategoryPickerState {
+            target: CategoryPickerTarget::TodayApp {
+                app_exe: "Blender.exe".into(),
+                domain: None,
+                display_name: "Blender".into(),
+            },
+            anchor: rect_f(620.0, 240.0, 72.0, 22.0),
+            current_cat_id: "uncategorized".into(),
+        });
+        render_offscreen_png(&factories, 980, 640, 96.0, &tmp_png, |rt| {
+            priv_view.render_to_target(&factories, rt, &fonts, 980.0, 640.0, &snap);
+        })
+        .expect("render Today picker in P mode");
+        assert!(
+            !priv_view.hits.has_hit(|h| matches!(h, HitId::CatPickerSetScope(_))),
+            "P mode must hide folder scope pills in Category Picker"
+        );
+        assert!(
+            !priv_view.hits.has_hit(|h| matches!(h, HitId::CatPickerManageFolders)),
+            "P mode must hide manage-folders shortcut in Category Picker"
+        );
+
+        priv_view.ui.close_cat_picker();
+        priv_view.set_tab(DashboardTab::Projects);
+        priv_view.ui.settings_subpage = SettingsSubpage::RulesStudio;
+        priv_view.ui.projects_right_mode = ProjectsRightMode::Folders;
+        render_offscreen_png(&factories, 840, 540, 96.0, &tmp_png, |rt| {
+            priv_view.render_to_target(&factories, rt, &fonts, 840.0, 540.0, &snap);
+        })
+        .expect("render Folders Studio in P mode at 840x540");
+        assert!(
+            !priv_view.hits.has_hit(|h| matches!(h, HitId::FolderCandidateQuickAssign { .. })),
+            "P mode must hide unconfigured local library discoveries"
+        );
+        assert!(
+            !priv_view.hits.has_hit(|h| matches!(h, HitId::FolderRuleSetPattern { .. })),
+            "P mode must hide folder level-adjust chips"
+        );
+        assert!(priv_view
+            .apply_picked_direct_folder(std::path::Path::new(r"D:\Games"), &snap)
+            .is_none());
+
+        let _ = std::fs::remove_file(&tmp_png);
     }
 }

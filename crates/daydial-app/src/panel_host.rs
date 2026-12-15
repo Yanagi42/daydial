@@ -9,7 +9,7 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use chrono::{Days, Local, NaiveDate};
-use daydial_core::analytics::effective_segments;
+use daydial_core::analytics::{analyze_day_with_overrides, effective_segments};
 use daydial_core::backup::create_backup_zip;
 use daydial_core::card_svg::render_focus_card_svg;
 use daydial_core::demo::{
@@ -43,12 +43,15 @@ use daydial_ui::platform::{
     enable_dpi_awareness, get_cursor_pos, get_work_area, is_autostart_enabled, is_os_ui_english,
     is_packaged_msix, monitor_and_work_for_point, monitor_work_center, open_external_url,
     open_folder_in_explorer, outer_window_size_for_client_px, popover_rect_near_tray,
-    prompt_save_file, read_self_private_mb, refresh_windows_text_scale_pct, set_autostart_enabled,
-    to_wide_null, window_dpi_scale, windows_text_scale_pct, FocusTimerIpcCmd, GITHUB_ISSUES_URL,
-    GITHUB_REPO_URL, WINDOWS_STARTUP_APPS_URI,
+    probe_local_library_folders, prompt_pick_folder, prompt_save_file, read_self_private_mb,
+    refresh_windows_text_scale_pct, set_autostart_enabled, to_wide_null, window_dpi_scale,
+    windows_text_scale_pct, FocusTimerIpcCmd, GITHUB_ISSUES_URL, GITHUB_REPO_URL,
+    WINDOWS_STARTUP_APPS_URI,
 };
 use daydial_ui::theme::theme_for;
-use daydial_ui::widgets::{tr, InlineEditKind, PanelUiState};
+use daydial_ui::widgets::{
+    tr, FolderPickTarget, InlineEditKind, PanelUiState, SettingsSubpage,
+};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -240,7 +243,10 @@ impl RuleEditControl {
             }
             return;
         };
-        let is_mono = active_kind == InlineEditKind::Rule;
+        let is_mono = matches!(
+            active_kind,
+            InlineEditKind::Rule | InlineEditKind::FocusGroupSelector
+        );
         self.ensure_style(dpi, light, is_mono, is_en);
         if self.hwnd.0.is_null() {
             unsafe {
@@ -297,8 +303,8 @@ impl RuleEditControl {
                 )),
                 InlineEditKind::Rule => to_wide_null(tr(
                     is_en,
-                    "进程 / 域名 / 标题 / re:正则 / !排除",
-                    "Process / domain / title / re:regex / !exclude",
+                    "进程 / 域名 / dir:目录 / 标题 / re:正则 / !排除",
+                    "App.exe / domain / dir:folder / title / re: / !excl",
                 )),
                 InlineEditKind::RuleSearch => to_wide_null(tr(
                     is_en,
@@ -334,6 +340,16 @@ impl RuleEditControl {
                     is_en,
                     "输入新项目名称后按 Enter 确定…",
                     "Type new project name and press Enter…",
+                )),
+                InlineEditKind::FocusGroupName => to_wide_null(tr(
+                    is_en,
+                    "输入专注组合名称，如：论文写作 / 开发联调",
+                    "Group name, e.g. Writing & Research / Dev & Debug",
+                )),
+                InlineEditKind::FocusGroupSelector => to_wide_null(tr(
+                    is_en,
+                    "如 app:@browser dom:arxiv.org 或 dir:\"D:\\Work\"",
+                    "e.g. app:@browser dom:arxiv.org or dir:\"D:\\Work\"",
                 )),
             };
             unsafe {
@@ -429,6 +445,11 @@ enum PendingSaveDialog {
         owner: HWND,
         default_name: String,
     },
+    PickFolder {
+        target: FolderPickTarget,
+        owner: HWND,
+        editor_generation: u64,
+    },
 }
 
 /// Builds a scope-aware default export filename stem (e.g. `daydial-report-week-2026-11-23_2026-11-29`
@@ -509,6 +530,7 @@ fn build_demo_csv_segments(
                     note: None,
                     manual: false,
                     state: SegmentState::Active,
+                    path_id: None,
                 });
             }
         } else {
@@ -596,6 +618,7 @@ struct PanelHostState {
     last_calendar_date: NaiveDate,
     is_demo: bool,
     demo_rules_edited: bool,
+    probed_library_dirs: Option<Vec<String>>,
     applied_ui_scale: f32,
     pending_window_pos: Option<(i32, i32, i32, i32)>,
     self_test: bool,
@@ -853,6 +876,43 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                 }
             });
         }
+        PendingSaveDialog::PickFolder {
+            target,
+            owner,
+            editor_generation,
+        } => {
+            let Some(folder_path) = prompt_pick_folder(owner) else {
+                return;
+            };
+            let sync_req = with_panel(|p| {
+                // Race & privacy guard: discard stale folder selection if Privacy Mode (`P`) turned
+                // on or the user switched/closed the target inline editor while the modal was open.
+                if p.view.privacy_mode || p.view.ui.editor_generation != editor_generation {
+                    return None;
+                }
+                if target == FolderPickTarget::DirectFolderRule {
+                    if let Some(next_rules) =
+                        p.view.apply_picked_direct_folder(&folder_path, &p.snapshot)
+                    {
+                        let _ = p.handle_action(PanelAction::SaveRules(next_rules), true);
+                    } else if p.view.toast_text.is_some() {
+                        p.arm_toast_timer();
+                        p.invalidate();
+                    }
+                    return p.build_rule_edit_sync_request(p.dpi());
+                }
+                if p.view.append_picked_folder(target, &folder_path) {
+                    p.invalidate();
+                    p.build_rule_edit_sync_request(p.dpi())
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some(req) = sync_req {
+                sync_native_edit_control(req);
+            }
+        }
     }
 }
 
@@ -988,12 +1048,18 @@ impl PanelHostState {
 
     fn transition_mode(&mut self, next_mode: PanelMode, target_tab: Option<DashboardTab>) {
         let preserve_search = next_mode == PanelMode::Expanded && self.view.ui.search_open;
+        let preserved_subpage = self.view.ui.settings_subpage;
+        let preserved_right_mode = self.view.ui.projects_right_mode;
         if let Some(tab) = target_tab {
             self.view.set_tab(tab);
         }
         if self.view.mode == next_mode {
             if preserve_search {
                 self.view.ui.search_open = true;
+            }
+            if target_tab == Some(DashboardTab::Projects) {
+                self.view.ui.settings_subpage = preserved_subpage;
+                self.view.ui.projects_right_mode = preserved_right_mode;
             }
             self.invalidate();
             return;
@@ -1003,6 +1069,10 @@ impl PanelHostState {
         if preserve_search {
             self.view.ui.search_open = true;
             self.view.ui.search_scroll = 0.0;
+        }
+        if target_tab == Some(DashboardTab::Projects) {
+            self.view.ui.settings_subpage = preserved_subpage;
+            self.view.ui.projects_right_mode = preserved_right_mode;
         }
 
         let cursor = get_cursor_pos();
@@ -1059,7 +1129,22 @@ impl PanelHostState {
     }
 
     fn reclassify_live_segment_in_memory(snap: &mut DashboardSnapshot) {
-        let engine = RuleEngine::from_config(snap.rules.clone());
+        let engine = if snap.is_demo
+            || (snap.app_path_dict.is_empty() && snap.app_paths.is_empty())
+        {
+            RuleEngine::from_config(snap.rules.clone())
+        } else {
+            let dict = daydial_core::model::AppPathDict {
+                v: 1,
+                epoch: 0,
+                salt: [0, 0],
+                entries: snap.app_path_dict.clone(),
+            };
+            let path_index =
+                daydial_core::rules::PathIndex::from_dict_and_legacy(&dict, &snap.app_paths);
+            let aliases = daydial_core::storage::resolve_rule_path_aliases(&snap.rules);
+            RuleEngine::from_config_with_paths(snap.rules.clone(), path_index, aliases)
+        };
         if let Some(live) = &mut snap.live {
             if let Some(seg) = &mut live.current_segment {
                 let res = engine.classify(seg);
@@ -1174,7 +1259,7 @@ impl PanelHostState {
         let summary = if self.is_demo {
             build_demo_range_summary(s, e, &self.snapshot.rules)
         } else {
-            let engine = RuleEngine::from_config(self.snapshot.rules.clone());
+            let engine = self.store.build_rule_engine(self.snapshot.rules.clone());
             self.store
                 .load_range_summary(s, e, &engine, &self.snapshot.config.collector)
         };
@@ -1195,7 +1280,7 @@ impl PanelHostState {
                 &self.snapshot.rules,
             )
         } else {
-            let engine = RuleEngine::from_config(self.snapshot.rules.clone());
+            let engine = self.store.build_rule_engine(self.snapshot.rules.clone());
             self.store.load_project_dossier(
                 &project,
                 self.current_date,
@@ -1279,9 +1364,12 @@ impl PanelHostState {
             let edited_lang = self.snapshot.config.language;
             let edited_ui_scale_pct = self.snapshot.config.ui_scale_pct;
             let edited_rt = self.snapshot.daemon_runtime.clone();
+            let edited_app_paths = self.snapshot.app_paths.clone();
+            let edited_app_path_dict = self.snapshot.app_path_dict.clone();
             let mut snap = if self.demo_rules_edited
                 || !edited_rules.rules.is_empty()
                 || !edited_rules.projects.is_empty()
+                || !edited_rules.focus_groups.is_empty()
             {
                 build_demo_snapshot_with_rules(clamped, theme, privacy, edited_rules)
             } else {
@@ -1294,8 +1382,17 @@ impl PanelHostState {
             snap.config.language = edited_lang;
             snap.config.ui_scale_pct = edited_ui_scale_pct;
             snap.daemon_runtime = edited_rt;
+            if !privacy {
+                if !edited_app_paths.is_empty() {
+                    snap.app_paths = edited_app_paths;
+                }
+                if !edited_app_path_dict.is_empty() {
+                    snap.app_path_dict = edited_app_path_dict;
+                }
+            }
             Self::reclassify_live_segment_in_memory(&mut snap);
             self.snapshot = snap;
+            self.view.ui.focus_group_today_baseline = None;
         } else {
             // All four views must describe the same date and live segment, including
             // refreshes triggered by timers, foreground activation and IPC.
@@ -1311,10 +1408,53 @@ impl PanelHostState {
             snap.config.theme = theme;
             snap.config.privacy_mode = privacy;
             snap.config.autostart = is_autostart_enabled();
+            if privacy {
+                snap.app_paths.clear();
+                snap.app_path_dict.clear();
+                snap.detected_library_dirs.clear();
+            } else {
+                let probed = self
+                    .probed_library_dirs
+                    .get_or_insert_with(probe_local_library_folders)
+                    .clone();
+                snap.detected_library_dirs = probed;
+            }
             if !self.self_test {
                 snap.config.language = snap.config.language.resolve(is_os_ui_english());
             }
             Self::reclassify_live_segment_in_memory(&mut snap);
+            if !snap.rules.focus_groups.is_empty() {
+                let mut base_rules = snap.rules.clone();
+                base_rules.focus_groups.clear();
+                let base_engine = self.store.build_rule_engine(base_rules);
+                let mut raw_segs = self.store.read_day_segments(clamped).unwrap_or_default();
+                if let Some(ref live) = snap.live {
+                    if let Some(ref cur) = live.current_segment {
+                        if cur.e > cur.s {
+                            raw_segs.push(cur.clone());
+                        }
+                    }
+                }
+                let anns = self.store.read_day_annotations(clamped).unwrap_or_default();
+                let base_day = analyze_day_with_overrides(
+                    clamped,
+                    &raw_segs,
+                    &anns,
+                    &base_engine,
+                    &snap.config.collector,
+                );
+                self.view.ui.focus_group_today_baseline = Some((
+                    snap.date.clone(),
+                    base_day.deep_focus_secs,
+                    base_day.context_switches,
+                ));
+            } else {
+                self.view.ui.focus_group_today_baseline = Some((
+                    snap.date.clone(),
+                    snap.day.deep_focus_secs,
+                    snap.day.context_switches,
+                ));
+            }
             self.snapshot = snap;
         }
         self.view.is_en = self.snapshot.config.language.is_en();
@@ -1602,7 +1742,11 @@ impl PanelHostState {
                     self.snapshot.config.language,
                     &self.snapshot.rules,
                 );
-                let engine = RuleEngine::from_config(self.snapshot.rules.clone());
+                let engine = if self.is_demo {
+                    RuleEngine::from_config(self.snapshot.rules.clone())
+                } else {
+                    self.store.build_rule_engine(self.snapshot.rules.clone())
+                };
                 let (start_d, end_d) = match scope {
                     ReportScope::Weekly => self
                         .snapshot
@@ -2492,12 +2636,20 @@ impl PanelHostState {
                     } else if rules.categories != prev_cats {
                         tr(is_en, "已更新分类配置并实时重算", "Updated categories & recalculated")
                             .to_string()
+                    } else if rules.focus_groups != self.snapshot.rules.focus_groups {
+                        tr(is_en, "已更新专注组合并实时重算", "Updated Focus Groups & recalculated")
+                            .to_string()
                     } else {
                         tr(is_en, "已保存规则并实时重算", "Saved rules & recalculated").to_string()
                     }
                 } else {
                     String::new()
                 };
+                if self.view.mode == PanelMode::Popover
+                    && self.view.active_tab == DashboardTab::Projects
+                {
+                    self.transition_mode(PanelMode::Expanded, Some(DashboardTab::Projects));
+                }
                 if self.is_demo {
                     self.demo_rules_edited = true;
                 }
@@ -2576,6 +2728,55 @@ impl PanelHostState {
                     "已载入 20 周演示数据（零写入）",
                     "Loaded 20-week demo dataset (read-only)",
                 ));
+            }
+            PanelAction::PickFolder(target) => {
+                if self.view.privacy_mode {
+                    let is_en = self.snapshot.config.language.is_en();
+                    self.show_toast(tr(
+                        is_en,
+                        "隐私模式下不可浏览本地目录，请先按 P 解锁",
+                        "Unlock Privacy Mode (P) before browsing local folders",
+                    ));
+                    return None;
+                }
+                return Some(PendingSaveDialog::PickFolder {
+                    target,
+                    owner: self.hwnd,
+                    editor_generation: self.view.ui.editor_generation,
+                });
+            }
+            PanelAction::OpenFolderRuleDraft {
+                app_exe,
+                category_id,
+            } => {
+                if self.view.mode == PanelMode::Popover {
+                    self.transition_mode(PanelMode::Expanded, Some(DashboardTab::Projects));
+                    self.view
+                        .open_folder_rule_draft(&app_exe, &category_id, &self.snapshot);
+                }
+                if ui_set_toast || self.view.toast_text.is_some() {
+                    self.arm_toast_timer();
+                }
+                self.invalidate();
+            }
+            PanelAction::OpenFocusGroupDraft {
+                app_exe,
+                domain,
+                display_name,
+            } => {
+                if self.view.mode == PanelMode::Popover {
+                    self.transition_mode(PanelMode::Expanded, Some(DashboardTab::Projects));
+                    let _ = self.view.open_focus_group_draft(
+                        &app_exe,
+                        domain.as_deref(),
+                        &display_name,
+                        &self.snapshot,
+                    );
+                }
+                if ui_set_toast || self.view.toast_text.is_some() {
+                    self.arm_toast_timer();
+                }
+                self.invalidate();
             }
             PanelAction::ExpandToFull(tab) => {
                 self.transition_mode(PanelMode::Expanded, Some(tab));
@@ -2763,6 +2964,11 @@ unsafe extern "system" fn panel_wndproc(
                             p.invalidate();
                         } else if p.view.ui.rule_search_open {
                             p.view.ui.rules_scroll = 0.0;
+                            p.invalidate();
+                        } else if p.view.ui.settings_subpage == SettingsSubpage::FocusGroups
+                            && (p.view.ui.focus_group_selector_open
+                                || p.view.ui.focus_group_name_open)
+                        {
                             p.invalidate();
                         }
                     });
@@ -3242,6 +3448,13 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             s.config.privacy_mode = privacy;
             s.config.language = resolved_lang;
             s.config.autostart = autostart_now;
+            if privacy {
+                s.app_paths.clear();
+                s.app_path_dict.clear();
+                s.detected_library_dirs.clear();
+            } else if !self_test {
+                s.detected_library_dirs = probe_local_library_folders();
+            }
             s
         };
         let dwrite_init = init_dwrite_and_fonts_bg_for_lang(resolved_lang.is_en());
@@ -3458,6 +3671,12 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             panel_today::open_offline_log_sheet(&snapshot, &mut init_view.ui, opts.offline_span);
         }
 
+        let init_probed_libs = if demo || init_privacy || self_test {
+            None
+        } else {
+            Some(snapshot.detected_library_dirs.clone())
+        };
+
         let mut state = PanelHostState {
             hwnd,
             factories,
@@ -3470,6 +3689,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             last_calendar_date: Local::now().date_naive(),
             is_demo: demo,
             demo_rules_edited: false,
+            probed_library_dirs: init_probed_libs,
             applied_ui_scale: init_ui_scale,
             pending_window_pos: None,
             self_test,

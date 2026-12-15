@@ -66,7 +66,7 @@ const PALETTE_OBSIDIAN: CardPalette = CardPalette {
     is_dark: true,
 };
 
-/// Map any of the 8 curated Swiss dual-theme swatch keys (plus `"muted"`)
+/// Map any of the 9 curated Swiss dual-theme swatch keys (plus `"muted"`)
 /// to its calibrated Light (`Paper`) or Dark (`Obsidian`) hex color.
 pub fn color_key_hex(color_key: &str, is_dark: bool) -> &'static str {
     match (color_key.trim().to_ascii_lowercase().as_str(), is_dark) {
@@ -80,6 +80,8 @@ pub fn color_key_hex(color_key: &str, is_dark: bool) -> &'static str {
         ("coral", true) => "#DF7A66",
         ("slate", false) => "#8A6A4E",
         ("slate", true) => "#B39274",
+        ("rose", false) => "#B83B66",
+        ("rose", true) => "#E06C93",
         ("emerald", false) => "#1B7A5E",
         ("emerald", true) => "#3FB58E",
         ("teal", false) => "#1C7C7D",

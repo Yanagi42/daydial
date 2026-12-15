@@ -784,7 +784,7 @@ fn load_cli_range_summary(
         return (period, privacy, lang, rules);
     }
     let rules = store.load_rules();
-    let engine = RuleEngine::from_config(rules.clone());
+    let engine = store.build_rule_engine(rules.clone());
     let period = store.load_range_summary(since, until, &engine, &cfg.collector);
     (period, privacy, lang, rules)
 }
@@ -1260,7 +1260,11 @@ fn run_today(opts: &AppOptions) -> i32 {
             Local::now().date_naive()
         }
     });
-    let engine = RuleEngine::from_config(snap.rules.clone());
+    let engine = if opts.demo {
+        RuleEngine::from_config(snap.rules.clone())
+    } else {
+        store.build_rule_engine(snap.rules.clone())
+    };
     let (segs, eff_live) = if opts.demo {
         (build_demo_today_segments(date), snap.live.clone())
     } else {
@@ -1397,7 +1401,11 @@ fn run_status(opts: &AppOptions) -> i32 {
             Local::now().date_naive()
         }
     });
-    let engine = RuleEngine::from_config(snap.rules.clone());
+    let engine = if opts.demo {
+        RuleEngine::from_config(snap.rules.clone())
+    } else {
+        store.build_rule_engine(snap.rules.clone())
+    };
     let (today_segs, live) = if opts.demo {
         (build_demo_today_segments(date), live)
     } else {
@@ -1555,7 +1563,11 @@ fn run_export(
             write_or_print(out, content.as_bytes(), privacy)
         }
         ExportFormat::Csv => {
-            let engine = RuleEngine::from_config(snap.rules.clone());
+            let engine = if opts.demo {
+                RuleEngine::from_config(snap.rules.clone())
+            } else {
+                store.build_rule_engine(snap.rules.clone())
+            };
             let live = if opts.demo { None } else { store.load_live_state() };
             let anchor = cli_anchor(opts);
             let mut rows = Vec::new();
@@ -1579,6 +1591,7 @@ fn run_export(
                                 title: String::new(), proj: None, dom: None, src: None,
                                 cat: None, cat_id: None, note: None, manual: false,
                                 state: daydial_core::model::SegmentState::Active,
+                                path_id: None,
                             });
                         }
                         continue;
@@ -2528,6 +2541,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         };
 
         let segs = vec![
@@ -2648,6 +2662,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         };
         store.append_segments(&[seg]).expect("seed segment");
 
@@ -2908,6 +2923,7 @@ mod tests {
                 note: None,
                 manual: false,
                 state: daydial_core::model::SegmentState::Active,
+                path_id: None,
             }])
             .expect("seed segment");
 
@@ -2987,6 +3003,7 @@ mod tests {
                     note: None,
                     manual: false,
                     state: daydial_core::model::SegmentState::Active,
+                    path_id: None,
                 }),
                 today_active_secs: 300,
                 ..LiveState::default()
@@ -3051,6 +3068,7 @@ mod tests {
                 note: None,
                 manual: false,
                 state: SegmentState::Active,
+                path_id: None,
             }])
             .unwrap();
 
@@ -3110,6 +3128,7 @@ mod tests {
                     note: None,
                     manual: false,
                     state: SegmentState::Active,
+                    path_id: None,
                 },
                 ActivitySegment {
                     v: 1,
@@ -3126,6 +3145,7 @@ mod tests {
                     note: None,
                     manual: false,
                     state: SegmentState::Active,
+                    path_id: None,
                 },
             ])
             .unwrap();
@@ -3223,9 +3243,11 @@ mod tests {
             match_app: vec!["Code.exe".into()],
             match_domain: vec![],
             match_title_contains: vec![],
+            match_path: vec![],
             exclude_app: vec![],
             exclude_domain: vec![],
             exclude_title_contains: vec![],
+            exclude_path: vec![],
             assign_category: Category::Engineering,
             category_id: None,
             assign_project: Some("PublicRepo".into()),
@@ -3252,6 +3274,7 @@ mod tests {
                     note: None,
                     manual: false,
                     state: SegmentState::Active,
+                    path_id: None,
                 },
                 ActivitySegment {
                     v: 1,
@@ -3268,6 +3291,7 @@ mod tests {
                     note: None,
                     manual: false,
                     state: SegmentState::Active,
+                    path_id: None,
                 },
             ])
             .unwrap();

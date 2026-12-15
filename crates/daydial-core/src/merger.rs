@@ -462,6 +462,7 @@ impl SessionMerger {
             note: None,
             manual: false,
             state: kind,
+            path_id: None,
         };
         for part in self.split_midnight(seg) {
             if part.e > part.s {
@@ -532,6 +533,7 @@ fn segment_from_sample(sample: &RawWindowSample, start_unix: i64) -> ActivitySeg
         note: None,
         manual: false,
         state: sample.state,
+        path_id: None,
     }
 }
 
@@ -841,6 +843,7 @@ mod tests {
             note: None,
             manual: false,
             state: SegmentState::Active,
+            path_id: None,
         };
         let parts_local = split_at_local_midnight(near_max.clone());
         assert_eq!(parts_local.len(), 1);

@@ -8,8 +8,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::model::{
-    ActivitySegment, CapsuleStatus, Category, DashboardSnapshot, DaySummary, FocusCardData,
-    LanguageMode, LiveCapsuleState, PeriodSummary, ProjectDossier, RhythmSummary, RulesConfig,
+    builtin_category_def_labels, ActivitySegment, CapsuleStatus, Category, DashboardSnapshot,
+    DaySummary, FocusCardData, FocusFailure, LanguageMode, LiveCapsuleState, PeriodSummary,
+    ProjectDossier, RhythmSummary, RuleSelector, RulesConfig,
 };
 
 /// Convenience alias for `Redactor`.
@@ -65,6 +66,8 @@ pub struct Redactor {
     project_map: HashMap<String, String>,
     domain_map: HashMap<String, String>,
     category_index_map: HashMap<String, usize>,
+    focus_group_index_map: HashMap<String, usize>,
+    rule_index_map: HashMap<String, usize>,
     /// Lowercased canonical names and aliases of projects marked `sensitive == true`.
     sensitive_projects: HashSet<String>,
     /// Lowercased alias/name -> lowercased canonical sensitive key so aliases map identically.
@@ -81,9 +84,109 @@ impl Redactor {
             project_map: HashMap::new(),
             domain_map: HashMap::new(),
             category_index_map: HashMap::new(),
+            focus_group_index_map: HashMap::new(),
+            rule_index_map: HashMap::new(),
             sensitive_projects: HashSet::new(),
             sensitive_alias_to_canon: HashMap::new(),
             sensitive_canonicals: HashSet::new(),
+        }
+    }
+
+    fn focus_group_slot_index(&mut self, id: &str, name: &str) -> usize {
+        let trimmed_id = id.trim();
+        let key = if !trimmed_id.is_empty() {
+            trimmed_id.to_lowercase()
+        } else {
+            format!("name:{}", name.trim().to_lowercase())
+        };
+        if let Some(&idx) = self.focus_group_index_map.get(&key) {
+            return idx;
+        }
+        let idx = self.focus_group_index_map.len() + 1;
+        self.focus_group_index_map.insert(key, idx);
+        idx
+    }
+
+    /// Deterministically anonymize a `FocusGroup` display name (`组合 1` / `Group 1`) in Privacy Mode (`P`).
+    pub fn focus_group_name(&mut self, id: &str, name: &str) -> String {
+        if !self.enabled {
+            return name.to_string();
+        }
+        let idx = self.focus_group_slot_index(id, name);
+        if self.lang.is_en() {
+            format!("Group {idx}")
+        } else {
+            format!("组合 {idx}")
+        }
+    }
+
+    /// Deterministically anonymize a `FocusGroup` ID (`fg-1`, `fg-2`, ...) in Privacy Mode (`P`).
+    pub fn focus_group_id(&mut self, id: &str) -> String {
+        if !self.enabled {
+            return id.to_string();
+        }
+        let idx = self.focus_group_slot_index(id, "");
+        format!("fg-{idx}")
+    }
+
+    /// Deterministically anonymize any custom or unknown-factory `MatchRule.id` (`rule-1`, `rule-2`, ...)
+    /// in Privacy Mode (`P`) so legacy path/username/title rule slugs never leak.
+    pub fn rule_id(&mut self, raw_id: &str, builtin: bool) -> String {
+        let trimmed = raw_id.trim();
+        if !self.enabled {
+            return raw_id.to_string();
+        }
+        if builtin && crate::rules::factory_builtin_rule_by_id(trimmed).is_some() {
+            return raw_id.to_string();
+        }
+        let key = trimmed.to_lowercase();
+        let idx = if let Some(&existing) = self.rule_index_map.get(&key) {
+            existing
+        } else {
+            let next = self.rule_index_map.len() + 1;
+            self.rule_index_map.insert(key, next);
+            next
+        };
+        format!("rule-{idx}")
+    }
+
+    /// Scrub all 8 axes of a `RuleSelector` in place when Privacy Mode (`P`) is active.
+    pub fn redact_selector_in_place(&mut self, sel: &mut RuleSelector) {
+        if !self.enabled {
+            return;
+        }
+        let redacted_token = match self.lang {
+            LanguageMode::En => "<redacted>",
+            LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>",
+        };
+        let redacted_path = self.path("");
+        if !sel.match_app.is_empty() {
+            sel.match_app = vec![redacted_token.into()];
+        }
+        sel.match_domain = sel
+            .match_domain
+            .iter()
+            .map(|d| self.force_domain(d))
+            .collect();
+        if !sel.match_title_contains.is_empty() {
+            sel.match_title_contains = vec![redacted_token.into()];
+        }
+        if !sel.match_path.is_empty() {
+            sel.match_path = vec![redacted_path.clone()];
+        }
+        if !sel.exclude_app.is_empty() {
+            sel.exclude_app = vec![redacted_token.into()];
+        }
+        sel.exclude_domain = sel
+            .exclude_domain
+            .iter()
+            .map(|d| self.force_domain(d))
+            .collect();
+        if !sel.exclude_title_contains.is_empty() {
+            sel.exclude_title_contains = vec![redacted_token.into()];
+        }
+        if !sel.exclude_path.is_empty() {
+            sel.exclude_path = vec![redacted_path];
         }
     }
 
@@ -101,7 +204,7 @@ impl Redactor {
     /// -> `cat-1`) when Privacy Mode (`P`) is active, leaving built-in category IDs untouched.
     pub fn category_id(&mut self, raw_id: &str) -> String {
         let trimmed = raw_id.trim();
-        if !self.enabled || trimmed.is_empty() || Category::from_builtin_id(trimmed).is_some() {
+        if !self.enabled || trimmed.is_empty() || builtin_category_def_labels(trimmed).is_some() {
             return raw_id.to_string();
         }
         let idx = self.category_slot_index(trimmed);
@@ -116,8 +219,8 @@ impl Redactor {
             return cat.display_name(is_en).to_string();
         }
         if cat.builtin {
-            if let Some(builtin_cat) = Category::from_builtin_id(&cat.id) {
-                if cat.name.trim() == builtin_cat.label_zh() {
+            if let Some((zh, ..)) = builtin_category_def_labels(&cat.id) {
+                if cat.name.trim() == zh {
                     return cat.display_name(is_en).to_string();
                 }
             }
@@ -138,8 +241,8 @@ impl Redactor {
             return cat.display_short_name(is_en).to_string();
         }
         if cat.builtin {
-            if let Some(builtin_cat) = Category::from_builtin_id(&cat.id) {
-                if cat.name.trim() == builtin_cat.label_zh() {
+            if let Some((zh, ..)) = builtin_category_def_labels(&cat.id) {
+                if cat.name.trim() == zh {
                     return cat.display_short_name(is_en).to_string();
                 }
             }
@@ -450,6 +553,8 @@ impl Redactor {
         if !should_mask {
             return out;
         }
+        // Zero-leak path ID scrub on BOTH global `P` mode AND locked sensitive project exports!
+        out.path_id = None;
         let orig_dom = seg.dom.clone();
         out.name = self.force_app_display_name(&seg.name, orig_dom.as_deref());
         out.title = self.force_title(category);
@@ -615,6 +720,24 @@ impl Redactor {
 
         for app in &mut out.apps {
             self.redact_app_breakdown_in_place(app);
+        }
+
+        if self.enabled {
+            if let Some(ref mut diag) = out.near_deep_diagnostic {
+                if let FocusFailure::GraceExpired {
+                    ref mut breaker_app_name,
+                    ref mut breaker_domain,
+                    ..
+                } = diag.failure
+                {
+                    let orig_dom = breaker_domain.clone();
+                    if let Some(ref app_lbl) = breaker_app_name {
+                        *breaker_app_name =
+                            Some(self.force_app_display_name(app_lbl, orig_dom.as_deref()));
+                    }
+                    *breaker_domain = orig_dom.as_deref().map(|d| self.force_domain(d));
+                }
+            }
         }
 
         out
@@ -912,6 +1035,7 @@ impl Redactor {
             v: snap.rules.v,
             categories: snap.rules.categories.clone(),
             rules: snap.rules.rules.clone(),
+            focus_groups: snap.rules.focus_groups.clone(),
             projects: snap.rules.projects.clone(),
             project_aliases: BTreeMap::new(),
             ignore_apps: snap.rules.ignore_apps.clone(),
@@ -920,8 +1044,8 @@ impl Redactor {
         if self.enabled {
             for cat in &mut rules.categories {
                 let is_unmodified_builtin = cat.builtin
-                    && Category::from_builtin_id(&cat.id)
-                        .is_some_and(|b| cat.name.trim() == b.label_zh());
+                    && builtin_category_def_labels(&cat.id)
+                        .is_some_and(|(zh, ..)| cat.name.trim() == zh);
                 if !is_unmodified_builtin {
                     let masked = self.category_name(cat);
                     cat.name = masked.clone();
@@ -953,8 +1077,10 @@ impl Redactor {
 
         for rule in &mut rules.rules {
             let redact_rule_patterns = !rule.builtin
+                || rule.has_path_clause()
                 || crate::rules::is_builtin_rule_modified_from_factory(rule);
             if self.enabled {
+                rule.id = self.rule_id(&rule.id, rule.builtin && !rule.has_path_clause());
                 rule.category_id = rule.category_id.as_deref().map(|id| self.category_id(id));
             }
             if let Some(p) = rule.assign_project.clone() {
@@ -967,6 +1093,7 @@ impl Redactor {
                     LanguageMode::En => "<redacted>",
                     LanguageMode::Auto | LanguageMode::Zh => "<已脱敏规则>",
                 };
+                let redacted_path = self.path("");
                 if !rule.match_app.is_empty() {
                     rule.match_app = vec![redacted_token.into()];
                 }
@@ -978,6 +1105,9 @@ impl Redactor {
                 if !rule.match_title_contains.is_empty() {
                     rule.match_title_contains = vec![redacted_token.into()];
                 }
+                if !rule.match_path.is_empty() {
+                    rule.match_path = vec![redacted_path.clone()];
+                }
                 if !rule.exclude_app.is_empty() {
                     rule.exclude_app = vec![redacted_token.into()];
                 }
@@ -988,6 +1118,20 @@ impl Redactor {
                     .collect();
                 if !rule.exclude_title_contains.is_empty() {
                     rule.exclude_title_contains = vec![redacted_token.into()];
+                }
+                if !rule.exclude_path.is_empty() {
+                    rule.exclude_path = vec![redacted_path];
+                }
+            }
+        }
+
+        if self.enabled {
+            for fg in &mut rules.focus_groups {
+                let orig_id = fg.id.clone();
+                fg.name = self.focus_group_name(&orig_id, &fg.name);
+                fg.id = self.focus_group_id(&orig_id);
+                for sel in &mut fg.members {
+                    self.redact_selector_in_place(sel);
                 }
             }
         }
@@ -1009,6 +1153,16 @@ impl Redactor {
                 BTreeMap::new()
             } else {
                 snap.app_paths.clone()
+            },
+            app_path_dict: if self.enabled {
+                BTreeMap::new()
+            } else {
+                snap.app_path_dict.clone()
+            },
+            detected_library_dirs: if self.enabled {
+                Vec::new()
+            } else {
+                snap.detected_library_dirs.clone()
             },
         }
     }
@@ -1213,9 +1367,11 @@ mod tests {
             match_app: vec!["msedge.exe".into()],
             match_domain: vec![secrets[4].into()],
             match_title_contains: vec![secrets[2].into()],
+            match_path: vec![],
             exclude_app: vec![],
             exclude_domain: vec![format!("excl.{}", secrets[4])],
             exclude_title_contains: vec![secrets[3].into()],
+            exclude_path: vec![],
             assign_category: Category::Engineering,
             category_id: Some("engineering".into()),
             assign_project: Some(secrets[0].into()),
@@ -1295,9 +1451,11 @@ mod tests {
             match_app: vec!["re:^SecretInternalCorp.*\\.exe$".into()],
             match_domain: vec![],
             match_title_contains: vec![],
+            match_path: vec![],
             exclude_app: vec!["ConfidentialHelper.exe".into(), "re:PrivateTool.*".into()],
             exclude_domain: vec![],
             exclude_title_contains: vec![],
+            exclude_path: vec![],
             assign_category: Category::Engineering,
             category_id: Some("engineering".into()),
             assign_project: Some("secret-atlas".into()),
@@ -1316,8 +1474,9 @@ mod tests {
             .rules
             .rules
             .iter()
-            .find(|r| r.id == "usr-app-re-priv")
+            .find(|r| !r.builtin)
             .expect("custom rule retained");
+        assert_eq!(r_en.id, "rule-1");
         assert_eq!(r_en.match_app, vec!["<redacted>"]);
         assert_eq!(r_en.exclude_app, vec!["<redacted>"]);
 
@@ -1332,8 +1491,9 @@ mod tests {
             .rules
             .rules
             .iter()
-            .find(|r| r.id == "usr-app-re-priv")
+            .find(|r| !r.builtin)
             .expect("custom rule retained");
+        assert_eq!(r_zh.id, "rule-1");
         assert_eq!(r_zh.match_app, vec!["<已脱敏规则>"]);
         assert_eq!(r_zh.exclude_app, vec!["<已脱敏规则>"]);
         // Builtin rule app patterns remain untouched
@@ -1821,6 +1981,7 @@ mod tests {
             note: None,
             manual: false,
             src: None,
+            path_id: None,
         };
         let mut r_csv = Redactor::new(true, LanguageMode::En);
         let csv_out = crate::report::export_segments_csv(&[seg], &mut r_csv);
@@ -1852,5 +2013,173 @@ mod tests {
         assert_eq!(r_en.category_name(unchanged), "Coding");
         let masked_en = r_en.category_name(&custom_cat);
         assert!(masked_en.starts_with("Category "));
+    }
+
+    #[test]
+    fn redactor_clears_path_id_and_scrubs_path_rules_focus_groups_and_diagnostics() {
+        use crate::model::{
+            AppPathDictEntry, FocusGroup, MatchRule, NearDeepStretch, PathId, ProjectMeta,
+            RuleSelector,
+        };
+
+        let pid_secret = PathId::new(424_242).unwrap();
+        let pid_public = PathId::new(999_111).unwrap();
+
+        let mut rules_cfg = crate::rules::default_rules_config();
+        rules_cfg.projects.push(ProjectMeta {
+            name: "AcmeSecretDeal".into(),
+            category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            sensitive: true,
+            aliases: vec!["acme-nda".into()],
+        });
+        rules_cfg.rules.push(MatchRule {
+            id: "user-dir-acmesecretdeal-custom".into(),
+            priority: 1200,
+            enabled: true,
+            builtin: false,
+            match_app: vec!["python.exe".into()],
+            match_path: vec![r"D:\Clients\AcmeSecretDeal\venv".into()],
+            exclude_path: vec![r"D:\Clients\AcmeSecretDeal\tmp".into()],
+            assign_category: Category::Engineering,
+            category_id: Some("engineering".into()),
+            assign_project: Some("AcmeSecretDeal".into()),
+            mark_distraction: Some(false),
+            ..MatchRule::default()
+        });
+        rules_cfg.focus_groups.push(FocusGroup {
+            id: "fg-acmesecret-group".into(),
+            name: "Acme 机密投研组".into(),
+            enabled: true,
+            members: vec![
+                RuleSelector {
+                    match_app: vec!["SecretTerminal.exe".into()],
+                    match_path: vec![r"D:\Clients\AcmeSecretDeal\tools".into()],
+                    ..RuleSelector::default()
+                },
+                RuleSelector {
+                    match_domain: vec!["portal.acmesecret.internal".into()],
+                    match_title_contains: vec!["AcmeConfidential".into()],
+                    exclude_path: vec![r"D:\Clients\AcmeSecretDeal\public".into()],
+                    ..RuleSelector::default()
+                },
+            ],
+        });
+
+        let secret_seg = ActivitySegment {
+            v: 1,
+            s: 1000,
+            e: 2800,
+            app: "python.exe".into(),
+            name: "Python".into(),
+            title: "valuation.py - AcmeSecretDeal".into(),
+            proj: Some("AcmeSecretDeal".into()),
+            dom: None,
+            src: None,
+            cat: Some(Category::Engineering),
+            cat_id: None,
+            note: None,
+            manual: false,
+            state: SegmentState::Active,
+            path_id: Some(pid_secret),
+        };
+        let public_seg = ActivitySegment {
+            proj: Some("OpenSourceDayDial".into()),
+            title: "main.rs".into(),
+            path_id: Some(pid_public),
+            ..secret_seg.clone()
+        };
+
+        // 1. Selective Sensitive Project Lock (`P = false`): clears `path_id` on sensitive segment, keeps public `path_id`!
+        let mut r_selective = Redactor::for_export(false, LanguageMode::Zh, &rules_cfg);
+        assert_eq!(
+            r_selective.redact_segment(&secret_seg, Category::Engineering).path_id,
+            None,
+            "sensitive project lock must strip path_id to prevent correlation"
+        );
+        assert_eq!(
+            r_selective.redact_segment(&public_seg, Category::Engineering).path_id,
+            Some(pid_public),
+            "non-sensitive segment with global P=false keeps path_id"
+        );
+
+        // 2. Global Privacy Mode (`P = true`): strips `path_id` on ALL segments, scrubs `near_deep_diagnostic`,
+        //    anonymizes `match_path`/`exclude_path`, `focus_groups`, custom `rule.id`s, `app_paths`, and `app_path_dict`!
+        let mut day = DaySummary {
+            date: "2026-12-15".into(),
+            active_secs: 1800,
+            near_deep_diagnostic: Some(NearDeepStretch {
+                start_sod: 36_000,
+                end_sod: 37_500,
+                focus_secs: 1380,
+                core_secs: 1380,
+                span_secs: 1500,
+                failure: FocusFailure::GraceExpired {
+                    at_sod: 37_080,
+                    break_secs: 120,
+                    is_away: false,
+                    breaker_app_name: Some("Chrome · portal.acmesecret.internal".into()),
+                    breaker_domain: Some("portal.acmesecret.internal".into()),
+                },
+            }),
+            ..DaySummary::default()
+        };
+        let snap = DashboardSnapshot {
+            date: "2026-12-15".into(),
+            day: day.clone(),
+            rules: rules_cfg,
+            live: Some( crate::model::LiveState {
+                current_segment: Some(public_seg),
+                ..Default::default()
+            }),
+            app_paths: BTreeMap::from([(
+                "python.exe".into(),
+                r"D:\Clients\AcmeSecretDeal\venv\Scripts\python.exe".into(),
+            )]),
+            app_path_dict: BTreeMap::from([(
+                pid_secret,
+                AppPathDictEntry {
+                    exe: "python.exe".into(),
+                    path: r"D:\Clients\AcmeSecretDeal\venv\Scripts\python.exe".into(),
+                    real: Some(r"E:\PhysicalVault\AcmeSecretDeal\python.exe".into()),
+                },
+            )]),
+            ..DashboardSnapshot::default()
+        };
+
+        let mut r_priv = Redactor::new(true, LanguageMode::Zh);
+        let red_snap = r_priv.redact_snapshot(&snap);
+        assert!(red_snap.app_paths.is_empty());
+        assert!(red_snap.app_path_dict.is_empty());
+        assert_eq!(
+            red_snap.live.as_ref().unwrap().current_segment.as_ref().unwrap().path_id,
+            None
+        );
+        assert_eq!(red_snap.rules.focus_groups[0].name, "组合 1");
+        assert_eq!(red_snap.rules.focus_groups[0].id, "fg-1");
+
+        let diag_str = format!("{:?}", red_snap.day.near_deep_diagnostic).to_lowercase();
+        assert!(!diag_str.contains("acmesecret"));
+
+        day.near_deep_diagnostic = None;
+        let dumped = format!(
+            "{}\n{}\n{}",
+            serde_json::to_string(&red_snap.rules).unwrap(),
+            serde_json::to_string(&red_snap.app_path_dict).unwrap(),
+            serde_json::to_string(&red_snap.live).unwrap()
+        )
+        .to_lowercase();
+        for secret in [
+            "acmesecret",
+            "acmeconfidential",
+            "secretterminal",
+            "physicalvault",
+            "机密投研组",
+        ] {
+            assert!(
+                !dumped.contains(secret),
+                "PRIVACY LEAK in redact_snapshot: `{secret}` survived in:\n{dumped}"
+            );
+        }
     }
 }

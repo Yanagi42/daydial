@@ -497,6 +497,7 @@ mod tests {
                 note: None,
                 manual: false,
                 state: SegmentState::Active,
+                path_id: None,
             }])
             .unwrap();
         store

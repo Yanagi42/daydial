@@ -5,6 +5,7 @@
 pub mod analytics;
 pub mod backup;
 pub mod card_svg;
+pub mod continuity;
 pub mod demo;
 pub mod merger;
 pub mod mini_regex;
