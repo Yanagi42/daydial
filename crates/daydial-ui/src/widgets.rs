@@ -634,6 +634,10 @@ pub enum HitId {
     RuleDeleteOrReset(usize),
     ProjectsRightMode(ProjectsRightMode),
     FoldersPickNew,
+    /// Non-clickable row hover target so `on_mouse_move` immediately invalidates & tracks tooltips.
+    FolderCandidateRow(usize),
+    /// Non-clickable row hover target for active folder rules in `ProjectsRightMode::Folders`.
+    FolderRuleRow(usize),
     FolderCandidateQuickAssign {
         pattern: String,
         friendly_name: String,
@@ -668,6 +672,8 @@ pub enum HitId {
     FocusGroupStartRename,
     FocusGroupRenameSave,
     FocusGroupRenameCancel,
+    /// Non-clickable member chip hover target so `on_mouse_move` tracks tooltips smoothly.
+    FocusGroupMemberChip(usize),
     FocusGroupRemoveMember(usize),
     FocusGroupQuickAddApp {
         app_exe: String,
@@ -3401,22 +3407,12 @@ impl TooltipLine {
     }
 }
 
-/// Floating T4 editorial popover card with exact DirectWrite width measurement and automatic
-/// line wrapping so long explanatory tooltips (e.g. Deep Focus Rule breakdown) never truncate.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_tooltip_card_measured(
+fn measure_tooltip_layout(
     factories: &D2DFactories,
-    rt: &ID2D1RenderTarget,
     fonts: &DashFonts,
-    theme: &Theme,
-    anchor_x: f32,
-    anchor_y: f32,
     bounds: D2D_RECT_F,
     lines: &[TooltipLine],
-) {
-    if lines.is_empty() {
-        return;
-    }
+) -> (f32, f32, f32, Vec<(f32, bool)>) {
     let avail_max_w = (bounds.right - bounds.left - 16.0).clamp(210.0, 384.0);
     let max_text_w: f32 = lines
         .iter()
@@ -3446,7 +3442,8 @@ pub fn draw_tooltip_card_measured(
             line_heights.push((h, false));
             total_text_h += h;
         } else {
-            let measured = factories.measure_text_height_wrapped(&line.text, &fonts.ui_small_wrap, inner_w);
+            let measured =
+                factories.measure_text_height_wrapped(&line.text, &fonts.ui_small_wrap, inner_w);
             let wraps = measured > 20.0;
             let h = if wraps { measured + 3.0 } else { 17.5 };
             line_heights.push((h, wraps));
@@ -3454,16 +3451,22 @@ pub fn draw_tooltip_card_measured(
         }
     }
     let box_h = total_text_h + 16.0;
+    (box_w, box_h, inner_w, line_heights)
+}
 
-    let tx = if anchor_x + 12.0 + box_w <= bounds.right - 6.0 {
-        anchor_x + 12.0
-    } else {
-        (anchor_x - box_w - 12.0).max(bounds.left + 6.0)
-    };
-    let ty = anchor_y.clamp(
-        bounds.top + 4.0,
-        (bounds.bottom - box_h - 6.0).max(bounds.top + 4.0),
-    );
+#[allow(clippy::too_many_arguments)]
+fn draw_tooltip_box_at(
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    tx: f32,
+    ty: f32,
+    box_w: f32,
+    box_h: f32,
+    inner_w: f32,
+    lines: &[TooltipLine],
+    line_heights: &[(f32, bool)],
+) {
     let tr = rect_f(tx, ty, box_w, box_h);
 
     fill_round_rect(
@@ -3497,6 +3500,91 @@ pub fn draw_tooltip_card_measured(
         draw_text(rt, &line.text, fmt, rect_f(tx + 12.0, y, inner_w, lh), col);
         y += lh;
     }
+}
+
+/// Floating T4 editorial popover card with exact DirectWrite width measurement and automatic
+/// line wrapping so long explanatory tooltips (e.g. Deep Focus Rule breakdown) never truncate.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tooltip_card_measured(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    anchor_x: f32,
+    anchor_y: f32,
+    bounds: D2D_RECT_F,
+    lines: &[TooltipLine],
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let (box_w, box_h, inner_w, line_heights) =
+        measure_tooltip_layout(factories, fonts, bounds, lines);
+    let tx = if anchor_x + 12.0 + box_w <= bounds.right - 6.0 {
+        anchor_x + 12.0
+    } else {
+        (anchor_x - box_w - 12.0).max(bounds.left + 6.0)
+    };
+    let ty = anchor_y.clamp(
+        bounds.top + 4.0,
+        (bounds.bottom - box_h - 6.0).max(bounds.top + 4.0),
+    );
+    draw_tooltip_box_at(
+        rt,
+        fonts,
+        theme,
+        tx,
+        ty,
+        box_w,
+        box_h,
+        inner_w,
+        lines,
+        &line_heights,
+    );
+}
+
+/// Floating T4 tooltip placed cleanly below `anchor_rect` (or above it when near the bottom edge)
+/// so row/chip details never obscure the hovered row or its right-hand action buttons.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tooltip_card_near_rect(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    anchor_rect: D2D_RECT_F,
+    bounds: D2D_RECT_F,
+    lines: &[TooltipLine],
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let (box_w, box_h, inner_w, line_heights) =
+        measure_tooltip_layout(factories, fonts, bounds, lines);
+    let min_x = bounds.left + 6.0;
+    let max_x = (bounds.right - box_w - 6.0).max(min_x);
+    let tx = (anchor_rect.left + 12.0).clamp(min_x, max_x);
+    let below_y = anchor_rect.bottom + 4.0;
+    let ty = if below_y + box_h <= bounds.bottom - 6.0 {
+        below_y
+    } else {
+        let above_y = anchor_rect.top - box_h - 4.0;
+        above_y.clamp(
+            bounds.top + 4.0,
+            (bounds.bottom - box_h - 6.0).max(bounds.top + 4.0),
+        )
+    };
+    draw_tooltip_box_at(
+        rt,
+        fonts,
+        theme,
+        tx,
+        ty,
+        box_w,
+        box_h,
+        inner_w,
+        lines,
+        &line_heights,
+    );
 }
 
 /// Floating T4 editorial popover card with ambient drop shadow, clamped cleanly within `bounds`.

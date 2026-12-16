@@ -3,7 +3,7 @@
 //! and deterministic FNV-1a `rules_hash`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -4340,6 +4340,7 @@ fn collect_unique_observed_exe_paths(
     legacy_app_paths: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     let mut seen_pairs: Vec<(String, String)> = Vec::new();
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
     let mut push_one = |exe: &str, path: &str| {
         let e = exe.trim();
         let p = normalize_win_path_display(path);
@@ -4357,10 +4358,7 @@ fn collect_unique_observed_exe_paths(
         }
         let e_low = e.to_ascii_lowercase();
         let p_key = p.to_lowercase();
-        if !seen_pairs
-            .iter()
-            .any(|(se, sp)| se == &e_low && sp.to_lowercase() == p_key)
-        {
+        if seen_keys.insert((e_low.clone(), p_key)) {
             seen_pairs.push((e_low, p));
         }
     };
@@ -4394,19 +4392,17 @@ fn pretty_exe_stem(exe_lower: &str) -> String {
     }
 }
 
-fn count_matching_observed_exes(
+fn count_matching_parsed_observed_exes(
     compiled: &[InnerPathPattern],
-    observed: &[(String, String)],
+    parsed_observed: &[(&str, NormalizedWinPath)],
 ) -> (usize, Vec<String>) {
     let mut matched_exes: Vec<&str> = Vec::new();
-    for (exe_low, full_path) in observed {
-        if matched_exes.contains(&exe_low.as_str()) {
+    for (exe_low, np) in parsed_observed {
+        if matched_exes.contains(exe_low) {
             continue;
         }
-        if let Some(np) = NormalizedWinPath::parse(full_path) {
-            if compiled.iter().any(|pat| pat.matches_single(&np)) {
-                matched_exes.push(exe_low.as_str());
-            }
+        if compiled.iter().any(|pat| pat.matches_single(np)) {
+            matched_exes.push(*exe_low);
         }
     }
     let samples = matched_exes
@@ -4417,6 +4413,19 @@ fn count_matching_observed_exes(
     (matched_exes.len(), samples)
 }
 
+fn count_matching_observed_exes(
+    compiled: &[InnerPathPattern],
+    observed: &[(String, String)],
+) -> (usize, Vec<String>) {
+    let parsed: Vec<(&str, NormalizedWinPath)> = observed
+        .iter()
+        .filter_map(|(exe_low, full_path)| {
+            NormalizedWinPath::parse(full_path).map(|np| (exe_low.as_str(), np))
+        })
+        .collect();
+    count_matching_parsed_observed_exes(compiled, &parsed)
+}
+
 /// Count how many distinct recorded applications in `app_path_dict` / `legacy_app_paths` match
 /// `rule`'s `match_path` patterns (plus up to 3 friendly sample app names).
 pub fn count_matched_recorded_apps_for_rule(
@@ -4425,19 +4434,47 @@ pub fn count_matched_recorded_apps_for_rule(
     app_path_dict: &BTreeMap<PathId, AppPathDictEntry>,
     legacy_app_paths: &BTreeMap<String, String>,
 ) -> (usize, Vec<String>) {
-    if rule.match_path.is_empty() {
-        return (0, Vec::new());
-    }
-    let compiled: Vec<InnerPathPattern> = rule
-        .match_path
-        .iter()
-        .filter_map(|p| InnerPathPattern::compile(p))
-        .collect();
-    if compiled.is_empty() {
-        return (0, Vec::new());
+    count_matched_recorded_apps_for_rules(&[rule], rules, app_path_dict, legacy_app_paths)
+        .into_iter()
+        .next()
+        .unwrap_or((0, Vec::new()))
+}
+
+/// Batch version of [`count_matched_recorded_apps_for_rule`] that deduplicates and parses
+/// observed executable paths once across all folder rules.
+pub fn count_matched_recorded_apps_for_rules(
+    target_rules: &[&MatchRule],
+    rules: &RulesConfig,
+    app_path_dict: &BTreeMap<PathId, AppPathDictEntry>,
+    legacy_app_paths: &BTreeMap<String, String>,
+) -> Vec<(usize, Vec<String>)> {
+    if target_rules.is_empty() {
+        return Vec::new();
     }
     let observed = collect_unique_observed_exe_paths(rules, app_path_dict, legacy_app_paths);
-    count_matching_observed_exes(&compiled, &observed)
+    let parsed: Vec<(&str, NormalizedWinPath)> = observed
+        .iter()
+        .filter_map(|(exe_low, full_path)| {
+            NormalizedWinPath::parse(full_path).map(|np| (exe_low.as_str(), np))
+        })
+        .collect();
+    target_rules
+        .iter()
+        .map(|rule| {
+            if rule.match_path.is_empty() {
+                return (0, Vec::new());
+            }
+            let compiled: Vec<InnerPathPattern> = rule
+                .match_path
+                .iter()
+                .filter_map(|p| InnerPathPattern::compile(p))
+                .collect();
+            if compiled.is_empty() {
+                return (0, Vec::new());
+            }
+            count_matching_parsed_observed_exes(&compiled, &parsed)
+        })
+        .collect()
 }
 
 pub fn count_plain_folder_rules(rules: &RulesConfig) -> usize {

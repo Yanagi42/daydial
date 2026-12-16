@@ -42,7 +42,7 @@ use crate::widgets::{
     build_app_or_site_selector_text, draw_back_to_settings_button, draw_card, draw_folder_icon,
     draw_folder_picker_button, draw_h_divider, draw_inset_well, draw_pill_badge,
     draw_primary_button, draw_scrollbar, draw_secondary_button, draw_toggle_switch,
-    draw_tooltip_card_measured, fmt_duration, is_sentinel_app_exe,
+    draw_tooltip_card_near_rect, fmt_duration, is_sentinel_app_exe,
     known_non_system_folders_for_exe, tr, FolderPickTarget, HitId, HitRegistry, PanelUiState,
     SettingsSubpage, TooltipLine,
 };
@@ -1043,7 +1043,7 @@ pub(crate) fn draw_focus_groups_subpage(
     let is_en = snapshot.config.language.is_en();
     let bw = (body.right - body.left).max(320.0);
     let bh = (body.bottom - body.top).max(260.0);
-    let mut hover_tip: Option<(f32, f32, Vec<TooltipLine>)> = None;
+    let mut hover_tip: Option<(D2D_RECT_F, Vec<TooltipLine>)> = None;
 
     // Auto-select first group when selection is empty or stale
     if !snapshot.rules.focus_groups.is_empty() {
@@ -1851,13 +1851,21 @@ pub(crate) fn draw_focus_groups_subpage(
                 ),
             };
             hover_tip = Some((
-                (chip_r.left + chip_r.right) * 0.5,
-                chip_r.top - 4.0,
+                chip_r,
                 vec![
                     TooltipLine::title(role_note),
                     TooltipLine::mono(tip_sel, Some(theme.text)),
                 ],
             ));
+        }
+        let chip_hit = D2D_RECT_F {
+            left: chip_r.left.max(detail_vp.left),
+            top: chip_r.top.max(detail_vp.top),
+            right: chip_r.right.min(detail_vp.right),
+            bottom: chip_r.bottom.min(detail_vp.bottom),
+        };
+        if chip_hit.right > chip_hit.left && chip_hit.bottom > chip_hit.top {
+            hits.push(chip_hit, HitId::FocusGroupMemberChip(idx));
         }
         if cur_y + 2.0 >= detail_vp.top && cur_y + chip_h - 2.0 <= detail_vp.bottom {
             hits.push(del_hit, HitId::FocusGroupRemoveMember(idx));
@@ -2046,7 +2054,7 @@ pub(crate) fn draw_focus_groups_subpage(
                     } else {
                         vec![TooltipLine::mono(tip, Some(theme.text))]
                     };
-                    hover_tip = Some(((qr.left + qr.right) * 0.5, qr.top - 4.0, tip_lines));
+                    hover_tip = Some((qr, tip_lines));
                 }
                 if cur_y + 2.0 >= detail_vp.top && cur_y + qh - 2.0 <= detail_vp.bottom {
                     match qc {
@@ -2095,8 +2103,8 @@ pub(crate) fn draw_focus_groups_subpage(
     }
 
     if ui.cat_picker.is_none() && ui.proj_picker.is_none() && !ui.has_blocking_modal() {
-        if let Some((ax, ay, lines)) = hover_tip {
-            draw_tooltip_card_measured(factories, rt, fonts, theme, ax, ay, body, &lines);
+        if let Some((anchor_r, lines)) = hover_tip {
+            draw_tooltip_card_near_rect(factories, rt, fonts, theme, anchor_r, body, &lines);
         }
     }
 }

@@ -557,10 +557,15 @@ impl PanelView {
 
     /// True if the current cursor position hovers an interactive control (`IDC_HAND`).
     pub fn cursor_is_hand(&self) -> bool {
-        self.ui
-            .hover_hit
-            .as_ref()
-            .is_some_and(|h| !matches!(h, HitId::ScrubberShield))
+        self.ui.hover_hit.as_ref().is_some_and(|h| {
+            !matches!(
+                h,
+                HitId::ScrubberShield
+                    | HitId::FolderCandidateRow(_)
+                    | HitId::FolderRuleRow(_)
+                    | HitId::FocusGroupMemberChip(_)
+            )
+        })
     }
 
     fn sync_hover_in(&mut self) {
@@ -3550,6 +3555,177 @@ mod tests {
         assert_eq!(view.on_click(20.0, 20.0, &snap), PanelAction::Redraw);
         assert!(view.ui.cat_picker.is_none());
         assert!(view.ui.cat_picker_bounds.is_none());
+    }
+
+    #[test]
+    fn folders_mode_hover_tracks_rows_and_keeps_arrow_cursor_while_buttons_use_hand() {
+        let factories = D2DFactories::new().expect("d2d factories");
+        let fonts = Fonts::new(&factories).expect("fonts");
+        let mut snap = build_demo_snapshot(
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            ThemeMode::Paper,
+            false,
+        );
+        snap.app_path_dict.insert(
+            daydial_core::model::PathId::new(101).unwrap(),
+            daydial_core::model::AppPathDictEntry {
+                exe: "Hades.exe".into(),
+                path: r"D:\SteamLibrary\steamapps\common\Hades\Hades.exe".into(),
+                real: None,
+            },
+        );
+        snap.app_path_dict.insert(
+            daydial_core::model::PathId::new(102).unwrap(),
+            daydial_core::model::AppPathDictEntry {
+                exe: "ToolA.exe".into(),
+                path: r"D:\SharedTools\ToolA\ToolA.exe".into(),
+                real: None,
+            },
+        );
+        snap.app_path_dict.insert(
+            daydial_core::model::PathId::new(103).unwrap(),
+            daydial_core::model::AppPathDictEntry {
+                exe: "ToolB.exe".into(),
+                path: r"D:\SharedTools\ToolB\ToolB.exe".into(),
+                real: None,
+            },
+        );
+        snap.app_path_dict.insert(
+            daydial_core::model::PathId::new(104).unwrap(),
+            daydial_core::model::AppPathDictEntry {
+                exe: "Blender.exe".into(),
+                path: r"D:\Creative\Blender\Blender.exe".into(),
+                real: None,
+            },
+        );
+        daydial_core::rules::upsert_plain_folder_rule(
+            &mut snap.rules,
+            r"D:\Creative",
+            daydial_core::model::Category::Engineering,
+            Some("engineering"),
+        );
+
+        let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+        view.ui.settings_subpage = SettingsSubpage::RulesStudio;
+        view.ui.projects_right_mode = ProjectsRightMode::Folders;
+        test_support::render_panel_shot(
+            &factories,
+            &fonts,
+            &mut view,
+            &snap,
+            1040.0,
+            680.0,
+            96.0,
+            "folders-hover-regression.png",
+        );
+
+        let cand0 = view
+            .hits
+            .find_rect(|h| matches!(h, HitId::FolderCandidateRow(0)))
+            .expect("candidate row 0 must register hover hit rect");
+        let cand1 = view
+            .hits
+            .find_rect(|h| matches!(h, HitId::FolderCandidateRow(1)))
+            .expect("candidate row 1 must register hover hit rect");
+        let quick_btn = view
+            .hits
+            .find_rect(|h| matches!(h, HitId::FolderCandidateQuickAssign { .. }))
+            .expect("game library candidate must register quick assign button");
+        let active_row = view
+            .hits
+            .find_rect(|h| matches!(h, HitId::FolderRuleRow(_)))
+            .expect("active folder rule row must register hover hit rect");
+
+        // Enter candidate row 0 text area -> immediate redraw, arrow cursor (not hand)
+        assert!(view.on_mouse_move(cand0.left + 20.0, (cand0.top + cand0.bottom) * 0.5, &snap));
+        assert!(matches!(view.ui.hover_hit, Some(HitId::FolderCandidateRow(0))));
+        assert!(!view.cursor_is_hand());
+
+        // Small horizontal move within the same text area -> no redundant redraw
+        assert!(!view.on_mouse_move(cand0.left + 32.0, (cand0.top + cand0.bottom) * 0.5, &snap));
+
+        // Move straight to candidate row 1 text area -> immediate redraw to switch tooltip
+        assert!(view.on_mouse_move(cand1.left + 20.0, (cand1.top + cand1.bottom) * 0.5, &snap));
+        assert!(matches!(view.ui.hover_hit, Some(HitId::FolderCandidateRow(1))));
+        assert!(!view.cursor_is_hand());
+
+        // Move onto candidate row 0 quick-assign button -> immediate redraw, hand cursor
+        assert!(view.on_mouse_move(
+            (quick_btn.left + quick_btn.right) * 0.5,
+            (quick_btn.top + quick_btn.bottom) * 0.5,
+            &snap,
+        ));
+        assert!(matches!(
+            view.ui.hover_hit,
+            Some(HitId::FolderCandidateQuickAssign { .. })
+        ));
+        assert!(view.cursor_is_hand());
+
+        // Move onto active folder rule row text area -> immediate redraw, arrow cursor, non-clickable
+        let act_x = active_row.left + 20.0;
+        let act_y = (active_row.top + active_row.bottom) * 0.5;
+        assert!(view.on_mouse_move(act_x, act_y, &snap));
+        assert!(matches!(view.ui.hover_hit, Some(HitId::FolderRuleRow(_))));
+        assert!(!view.cursor_is_hand());
+        assert_eq!(view.on_click(act_x, act_y, &snap), PanelAction::None);
+
+        // Move to empty corner -> immediate redraw so tooltip clears cleanly
+        assert!(view.on_mouse_move(4.0, 4.0, &snap));
+        assert!(view.ui.hover_hit.is_none());
+
+        // Re-render with hover active to exercise draw_tooltip_card_near_rect end-to-end
+        assert!(view.on_mouse_move(cand0.left + 20.0, (cand0.top + cand0.bottom) * 0.5, &snap));
+        test_support::render_panel_shot(
+            &factories,
+            &fonts,
+            &mut view,
+            &snap,
+            1040.0,
+            680.0,
+            96.0,
+            "folders-hover-tooltip.png",
+        );
+
+        // Focus Groups member chip body also registers non-hand hover hit while `×` keeps hand
+        snap.rules.focus_groups.push(daydial_core::model::FocusGroup {
+            id: "fg_hover_test".into(),
+            name: "Coding Flow".into(),
+            enabled: true,
+            members: vec![daydial_core::model::RuleSelector {
+                match_app: vec!["Code.exe".into()],
+                ..Default::default()
+            }],
+        });
+        view.ui.settings_subpage = SettingsSubpage::FocusGroups;
+        view.ui.selected_focus_group_id = Some("fg_hover_test".into());
+        test_support::render_panel_shot(
+            &factories,
+            &fonts,
+            &mut view,
+            &snap,
+            1040.0,
+            680.0,
+            96.0,
+            "focus-group-chip-hover.png",
+        );
+        let chip_r = view
+            .hits
+            .find_rect(|h| matches!(h, HitId::FocusGroupMemberChip(0)))
+            .expect("focus group member chip body must register hover hit");
+        let chip_del = view
+            .hits
+            .find_rect(|h| matches!(h, HitId::FocusGroupRemoveMember(0)))
+            .expect("focus group member chip remove button must register hit");
+        assert!(view.on_mouse_move(chip_r.left + 12.0, (chip_r.top + chip_r.bottom) * 0.5, &snap));
+        assert!(matches!(view.ui.hover_hit, Some(HitId::FocusGroupMemberChip(0))));
+        assert!(!view.cursor_is_hand());
+        assert!(view.on_mouse_move(
+            (chip_del.left + chip_del.right) * 0.5,
+            (chip_del.top + chip_del.bottom) * 0.5,
+            &snap,
+        ));
+        assert!(matches!(view.ui.hover_hit, Some(HitId::FocusGroupRemoveMember(0))));
+        assert!(view.cursor_is_hand());
     }
 }
 

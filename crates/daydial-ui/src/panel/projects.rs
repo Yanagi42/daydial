@@ -1,7 +1,11 @@
 //! View 3: Projects & Rules — Auto-detected Projects Gallery, Interactive Category & Distraction
 //! Rules Table with inline Rule Editor Drawer, and Privacy / Opt-in Browser UIA Settings.
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use daydial_core::model::{
@@ -12,7 +16,7 @@ use daydial_core::model::{
 use daydial_core::privacy::Redactor;
 use daydial_core::rules::{
     build_opaque_rule_id, clear_all_builtin_rules, count_compound_path_rules,
-    count_matched_recorded_apps_for_rule, count_plain_folder_rules, create_custom_category,
+    count_matched_recorded_apps_for_rules, count_plain_folder_rules, create_custom_category,
     default_categories, delete_custom_category, describe_folder_rule_pattern,
     discover_folder_candidates, ensure_builtin_categories, factory_builtin_rule_by_id,
     has_deleted_or_modified_builtin_rules, is_builtin_rule_modified_from_factory,
@@ -20,7 +24,7 @@ use daydial_core::rules::{
     reset_builtin_category, resolve_category, restore_default_builtin_rules,
     rule_effective_distraction, set_all_builtin_rules_enabled, set_builtin_category_hidden,
     split_selector_tokens, strip_regex_prefix, suggested_user_rule_priority, update_category,
-    upsert_plain_folder_rule,
+    upsert_plain_folder_rule, DetectedFolderCandidate, FolderRulePresentation,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
@@ -40,7 +44,8 @@ use crate::widgets::{
     draw_folder_picker_button, draw_ghost_button, draw_h_divider, draw_inset_well,
     draw_lock_icon, draw_modal_close_button, draw_modal_frame, draw_pill_badge,
     draw_primary_button, draw_scrollbar, draw_search_icon, draw_secondary_button,
-    draw_segmented_control, draw_toggle_switch, draw_tooltip_card_measured, fmt_duration,
+    draw_segmented_control, draw_toggle_switch, draw_tooltip_card_measured,
+    draw_tooltip_card_near_rect, fmt_duration,
     make_seeded_redactor, tr, CategoryPickerState, CategoryPickerTarget, FolderPickTarget, HitId,
     HitRegistry, PanelUiState, ProjectPickerState, ProjectPickerTarget, ProjectsRightMode,
     SettingsSubpage, TooltipLine,
@@ -2658,6 +2663,151 @@ fn draw_rules_studio_card(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FoldersCacheKey {
+    privacy_mode: bool,
+    rules_fingerprint: u64,
+    paths_fingerprint: u64,
+}
+
+#[derive(Clone)]
+struct CachedActiveFolderRow {
+    orig_idx: usize,
+    pres: FolderRulePresentation,
+    matched_cnt: usize,
+    sample_apps: Vec<String>,
+}
+
+struct FoldersCacheValue {
+    candidates: Vec<DetectedFolderCandidate>,
+    active_rows: Vec<CachedActiveFolderRow>,
+    compound_cnt: usize,
+}
+
+thread_local! {
+    /// Caches folder-candidate discovery and matched-app counts for `ProjectsRightMode::Folders`
+    /// so mouse-hover and scroll redraws stay zero-scan (`Rc::clone`) without stale data.
+    static FOLDERS_RENDER_CACHE: RefCell<Option<(FoldersCacheKey, Rc<FoldersCacheValue>)>> =
+        const { RefCell::new(None) };
+}
+
+fn build_folders_cache_key(snapshot: &DashboardSnapshot, privacy_mode: bool) -> FoldersCacheKey {
+    let mut rh = DefaultHasher::new();
+    snapshot.rules.ignore_apps.len().hash(&mut rh);
+    for ig in &snapshot.rules.ignore_apps {
+        ig.hash(&mut rh);
+    }
+    snapshot.rules.rules.len().hash(&mut rh);
+    for r in &snapshot.rules.rules {
+        r.id.hash(&mut rh);
+        r.enabled.hash(&mut rh);
+        r.builtin.hash(&mut rh);
+        r.match_path.hash(&mut rh);
+        r.exclude_path.hash(&mut rh);
+        r.match_app.hash(&mut rh);
+        r.exclude_app.hash(&mut rh);
+        r.match_domain.hash(&mut rh);
+        r.exclude_domain.hash(&mut rh);
+        r.match_title_contains.hash(&mut rh);
+        r.exclude_title_contains.hash(&mut rh);
+    }
+
+    let paths_fingerprint = if privacy_mode {
+        0
+    } else {
+        let mut ph = DefaultHasher::new();
+        snapshot.app_path_dict.len().hash(&mut ph);
+        for (pid, entry) in &snapshot.app_path_dict {
+            pid.hash(&mut ph);
+            entry.exe.hash(&mut ph);
+            entry.path.hash(&mut ph);
+        }
+        snapshot.app_paths.len().hash(&mut ph);
+        for (exe, path) in &snapshot.app_paths {
+            exe.hash(&mut ph);
+            path.hash(&mut ph);
+        }
+        snapshot.detected_library_dirs.hash(&mut ph);
+        ph.finish()
+    };
+
+    FoldersCacheKey {
+        privacy_mode,
+        rules_fingerprint: rh.finish(),
+        paths_fingerprint,
+    }
+}
+
+fn resolve_folders_render_cache(
+    snapshot: &DashboardSnapshot,
+    privacy_mode: bool,
+) -> Rc<FoldersCacheValue> {
+    let key = build_folders_cache_key(snapshot, privacy_mode);
+    FOLDERS_RENDER_CACHE.with(|cell| {
+        if let Some((cached_key, cached_val)) = cell.borrow().as_ref() {
+            if *cached_key == key {
+                return Rc::clone(cached_val);
+            }
+        }
+
+        let candidates = if privacy_mode {
+            Vec::new()
+        } else {
+            discover_folder_candidates(
+                &snapshot.rules,
+                &snapshot.app_path_dict,
+                &snapshot.app_paths,
+                &snapshot.detected_library_dirs,
+            )
+        };
+
+        // Collect plain folder rules with their original index in `snapshot.rules.rules`,
+        // newest first so `+ 选文件夹…` lands right at the top.
+        let mut folder_rules: Vec<(usize, &MatchRule)> = snapshot
+            .rules
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.is_plain_folder_rule())
+            .collect();
+        folder_rules.reverse();
+
+        let match_counts = if privacy_mode || folder_rules.is_empty() {
+            vec![(0, Vec::new()); folder_rules.len()]
+        } else {
+            let rule_refs: Vec<&MatchRule> = folder_rules.iter().map(|(_, r)| *r).collect();
+            count_matched_recorded_apps_for_rules(
+                &rule_refs,
+                &snapshot.rules,
+                &snapshot.app_path_dict,
+                &snapshot.app_paths,
+            )
+        };
+
+        let active_rows: Vec<CachedActiveFolderRow> = folder_rules
+            .into_iter()
+            .zip(match_counts)
+            .map(|((orig_idx, rule), (matched_cnt, sample_apps))| {
+                let first_pat = rule.match_path.first().map(String::as_str).unwrap_or("");
+                CachedActiveFolderRow {
+                    orig_idx,
+                    pres: describe_folder_rule_pattern(first_pat),
+                    matched_cnt,
+                    sample_apps,
+                }
+            })
+            .collect();
+
+        let val = Rc::new(FoldersCacheValue {
+            candidates,
+            active_rows,
+            compound_cnt: count_compound_path_rules(&snapshot.rules),
+        });
+        *cell.borrow_mut() = Some((key, Rc::clone(&val)));
+        val
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_folders_mode_body(
     factories: &D2DFactories,
@@ -2717,29 +2867,9 @@ fn draw_folders_mode_body(
     );
     let view_h = vp.bottom - vp.top;
 
-    let candidates = if privacy_mode {
-        Vec::new()
-    } else {
-        discover_folder_candidates(
-            &snapshot.rules,
-            &snapshot.app_path_dict,
-            &snapshot.app_paths,
-            &snapshot.detected_library_dirs,
-        )
-    };
-
-    // Collect plain folder rules with their original index in `snapshot.rules.rules`
-    let mut folder_rules: Vec<(usize, &MatchRule)> = snapshot
-        .rules
-        .rules
-        .iter()
-        .enumerate()
-        .filter(|(_, rule)| rule.is_plain_folder_rule())
-        .collect();
-    // Show newest / recently picked rules first so `+ 选文件夹…` lands right at the top
-    folder_rules.reverse();
-
-    let compound_cnt = count_compound_path_rules(&snapshot.rules);
+    let cached = resolve_folders_render_cache(snapshot, privacy_mode);
+    let candidates = &cached.candidates;
+    let compound_cnt = cached.compound_cnt;
     let games_def = resolve_category(&snapshot.rules, Category::Uncategorized, Some("games_play"));
     let games_short = redactor.category_short_name(&games_def);
     let games_full = redactor.category_name(&games_def);
@@ -2753,20 +2883,14 @@ fn draw_folders_mode_body(
     }
     total_h += sec_hdr_h;
 
-    // Precompute active folder rule presentations & level chips
-    let mut active_rows_meta: Vec<(
-        usize,
-        &MatchRule,
-        daydial_core::rules::FolderRulePresentation,
-        Vec<(String, String, String)>,
-        usize,
-        Vec<String>,
-        f32,
-    )> = Vec::with_capacity(folder_rules.len());
+    // Overlay lightweight recent-picked level chips onto cached active rows
+    let mut active_rows_meta: Vec<(&CachedActiveFolderRow, &MatchRule, Vec<(String, String, String)>, f32)> =
+        Vec::with_capacity(cached.active_rows.len());
 
-    for (orig_idx, rule) in folder_rules {
-        let first_pat = rule.match_path.first().map(String::as_str).unwrap_or("");
-        let pres = describe_folder_rule_pattern(first_pat);
+    for row in &cached.active_rows {
+        let Some(rule) = snapshot.rules.rules.get(row.orig_idx) else {
+            continue;
+        };
         let mut chips: Vec<(String, String, String)> = Vec::new();
         if !privacy_mode {
             if let Some((ref rec_id, ref staged)) = ui.folders_recent_picked {
@@ -2774,7 +2898,7 @@ fn draw_folders_mode_body(
                     chips.extend(staged.iter().cloned());
                 }
             }
-            for alt in &pres.level_alternatives {
+            for alt in &row.pres.level_alternatives {
                 let key = normalize_win_path_key(&alt.2);
                 if !chips
                     .iter()
@@ -2784,19 +2908,9 @@ fn draw_folders_mode_body(
                 }
             }
         }
-        let (matched_cnt, sample_apps) = if privacy_mode {
-            (0, Vec::new())
-        } else {
-            count_matched_recorded_apps_for_rule(
-                rule,
-                &snapshot.rules,
-                &snapshot.app_path_dict,
-                &snapshot.app_paths,
-            )
-        };
         let rh = if chips.is_empty() { 50.0 } else { 72.0 };
         total_h += rh;
-        active_rows_meta.push((orig_idx, rule, pres, chips, matched_cnt, sample_apps, rh));
+        active_rows_meta.push((row, rule, chips, rh));
     }
     if active_rows_meta.is_empty() {
         total_h += 54.0;
@@ -2821,7 +2935,17 @@ fn draw_folders_mode_body(
             .map(|(mx, my)| hit_rect(&vp, mx, my))
             .unwrap_or(false);
 
-    let mut hover_tip: Option<(f32, f32, Vec<TooltipLine>)> = None;
+    let clip_to_vp = |rect: D2D_RECT_F| -> Option<D2D_RECT_F> {
+        let c = D2D_RECT_F {
+            left: rect.left.max(vp.left),
+            top: rect.top.max(vp.top),
+            right: rect.right.min(vp.right),
+            bottom: rect.bottom.min(vp.bottom),
+        };
+        (c.right > c.left && c.bottom > c.top).then_some(c)
+    };
+
+    let mut hover_tip: Option<(D2D_RECT_F, Vec<TooltipLine>)> = None;
 
     push_clip(rt, vp);
     let mut cy = vp.top + 2.0 - ui.folders_scroll;
@@ -2864,6 +2988,10 @@ fn draw_folders_mode_body(
                     theme.surface_subtle.with_alpha(if theme.is_dark { 0.65 } else { 0.55 })
                 },
             );
+            // Register row-level hover hit FIRST so buttons pushed later take priority in reverse hit-test.
+            if let Some(hr) = clip_to_vp(rr) {
+                hits.push(hr, HitId::FolderCandidateRow(c_idx));
+            }
             let row_vis_for_hit = ry + 4.0 >= vp.top && ry + cand_row_h - 4.0 <= vp.bottom;
 
             // Right 1-click CTA buttons
@@ -3027,7 +3155,7 @@ fn draw_folders_mode_body(
                     };
                     lines.push(TooltipLine::muted(apps_line));
                 }
-                hover_tip = Some(((rr.left + left_limit) * 0.5, rr.top - 4.0, lines));
+                hover_tip = Some((rr, lines));
             }
         }
         cy += 8.0;
@@ -3077,7 +3205,11 @@ fn draw_folders_mode_body(
         }
         cy += 54.0;
     } else {
-        for (orig_idx, rule, pres, chips, matched_cnt, sample_apps, rh) in &active_rows_meta {
+        for (row, rule, chips, rh) in &active_rows_meta {
+            let orig_idx = row.orig_idx;
+            let pres = &row.pres;
+            let matched_cnt = row.matched_cnt;
+            let sample_apps = &row.sample_apps;
             let ry = cy;
             cy += *rh;
             if ry + *rh <= vp.top + 0.5 || ry >= vp.bottom - 0.5 {
@@ -3090,6 +3222,10 @@ fn draw_folders_mode_body(
             }
             if ry + *rh < vp.bottom - 1.0 {
                 draw_h_divider(rt, rr.left + 4.0, rr.right - 4.0, ry + *rh - 1.0, theme.grid);
+            }
+            // Register row-level hover hit FIRST so right-hand buttons & level chips take priority.
+            if let Some(hr) = clip_to_vp(rr) {
+                hits.push(hr, HitId::FolderRuleRow(orig_idx));
             }
             let row_vis_for_hit = ry + 4.0 >= vp.top && ry + *rh - 4.0 <= vp.bottom;
 
@@ -3180,9 +3316,9 @@ fn draw_folders_mode_body(
             );
 
             if row_vis_for_hit {
-                hits.push(cat_r, HitId::FolderRuleCycleCat(*orig_idx));
-                hits.push(dist_r, HitId::RuleToggleDistraction(*orig_idx));
-                hits.push(del_r, HitId::RuleDelete(*orig_idx));
+                hits.push(cat_r, HitId::FolderRuleCycleCat(orig_idx));
+                hits.push(dist_r, HitId::RuleToggleDistraction(orig_idx));
+                hits.push(del_r, HitId::RuleDelete(orig_idx));
             }
 
             // Left: Folder icon + Friendly Name + Path / Matched App Count (masked in `P` mode!)
@@ -3212,7 +3348,7 @@ fn draw_folders_mode_body(
                 .to_string()
             } else {
                 let path_abbr = abbreviate_win_path_for_row(pres.subtitle(is_en));
-                if *matched_cnt > 0 {
+                if matched_cnt > 0 {
                     if is_en {
                         format!("{path_abbr} · {matched_cnt} apps matched")
                     } else {
@@ -3287,7 +3423,7 @@ fn draw_folders_mode_body(
                     };
                     lines.push(TooltipLine::muted(apps_line));
                 }
-                hover_tip = Some(((rr.left + cat_r.left) * 0.5, rr.top - 4.0, lines));
+                hover_tip = Some((rr, lines));
             }
         }
     }
@@ -3332,8 +3468,8 @@ fn draw_folders_mode_body(
     }
 
     if ui.cat_picker.is_none() && ui.proj_picker.is_none() && !ui.has_blocking_modal() {
-        if let Some((ax, ay, lines)) = hover_tip {
-            draw_tooltip_card_measured(factories, rt, fonts, theme, ax, ay, r, &lines);
+        if let Some((anchor_r, lines)) = hover_tip {
+            draw_tooltip_card_near_rect(factories, rt, fonts, theme, anchor_r, r, &lines);
         }
     }
 }
@@ -8350,5 +8486,73 @@ mod tests {
             "issue12-cats.png",
         );
         assert!(v.hits.find_rect(|h| matches!(h, HitId::CategoryToggleHidden(_))).is_some());
+    }
+
+    #[test]
+    fn folders_render_cache_reuses_entry_and_invalidates_on_rule_path_or_privacy_change() {
+        let mut snap = daydial_core::demo::build_demo_snapshot(
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            daydial_core::model::ThemeMode::Paper,
+            false,
+        );
+        snap.app_path_dict.insert(
+            daydial_core::model::PathId::new(901).unwrap(),
+            daydial_core::model::AppPathDictEntry {
+                exe: "Hades.exe".into(),
+                path: r"D:\SteamLibrary\steamapps\common\Hades\Hades.exe".into(),
+                real: None,
+            },
+        );
+        snap.app_path_dict.insert(
+            daydial_core::model::PathId::new(902).unwrap(),
+            daydial_core::model::AppPathDictEntry {
+                exe: "Blender.exe".into(),
+                path: r"D:\Studio\Blender\Blender.exe".into(),
+                real: None,
+            },
+        );
+
+        let c1 = resolve_folders_render_cache(&snap, false);
+        let c2 = resolve_folders_render_cache(&snap, false);
+        assert!(
+            Rc::ptr_eq(&c1, &c2),
+            "unchanged snapshot must reuse Rc<FoldersCacheValue> with zero rescan"
+        );
+        assert!(c1.candidates.iter().any(|c| c.pattern.eq_ignore_ascii_case(r"steamapps\common")));
+
+        // Adding a folder rule must invalidate cache and promote it from candidate -> active row
+        upsert_plain_folder_rule(
+            &mut snap.rules,
+            r"steamapps\common",
+            Category::Uncategorized,
+            Some("games_play"),
+        );
+        let c3 = resolve_folders_render_cache(&snap, false);
+        assert!(!Rc::ptr_eq(&c2, &c3));
+        assert!(!c3.candidates.iter().any(|c| c.pattern.eq_ignore_ascii_case(r"steamapps\common")));
+        assert_eq!(c3.active_rows.len(), 1);
+        let base_cnt = c3.active_rows[0].matched_cnt;
+        assert!(base_cnt >= 1);
+
+        // Recording a new game in app_path_dict must invalidate cache and increment matched_cnt
+        snap.app_path_dict.insert(
+            daydial_core::model::PathId::new(903).unwrap(),
+            daydial_core::model::AppPathDictEntry {
+                exe: "HollowKnightSilksong.exe".into(),
+                path: r"D:\SteamLibrary\steamapps\common\Hollow Knight Silksong\HollowKnightSilksong.exe".into(),
+                real: None,
+            },
+        );
+        let c4 = resolve_folders_render_cache(&snap, false);
+        assert!(!Rc::ptr_eq(&c3, &c4));
+        assert_eq!(c4.active_rows[0].matched_cnt, base_cnt + 1);
+
+        // Privacy Mode ON must invalidate cache and scrub candidates & matched app details
+        let c5 = resolve_folders_render_cache(&snap, true);
+        assert!(!Rc::ptr_eq(&c4, &c5));
+        assert!(c5.candidates.is_empty());
+        assert_eq!(c5.active_rows.len(), 1);
+        assert_eq!(c5.active_rows[0].matched_cnt, 0);
+        assert!(c5.active_rows[0].sample_apps.is_empty());
     }
 }
