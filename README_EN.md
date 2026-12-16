@@ -6,7 +6,7 @@
 
 <p>
   <strong>A native Windows screen-time tracker and focus chronometer in Rust and Direct2D.</strong><br />
-  One <strong>2.41 MiB</strong> executable that sits in the system tray at <strong>2.3 MB</strong> RAM instead of running a 200 MB Electron app or local web server. Strictly offline, with plugin-free cross-app project grouping.
+  One <strong>2.41 MiB</strong> executable that sits in the system tray at <strong>2.3 MB</strong> RAM, strictly offline. Switching across your editor, terminal, and browser inside the same project never breaks Deep Focus — plus custom Focus Groups and 1-click folder rules.
 </p>
 
 <p>
@@ -38,15 +38,12 @@
 > [!NOTE]
 > **Bilingual UI**: DayDial ships with full **English and Simplified Chinese** support across the native Direct2D dashboard, tray/capsule menus, CLI, Markdown standup/range reports (`--lang en|zh|auto`), installer wizard, and documentation — switch live anytime from the top bar (`EN` / `中文`) or Preferences.
 
+> **Recommended**: install from [**Microsoft Store**](https://apps.microsoft.com/detail/9P5R35GLT0PZ?cid=github_readme) (Microsoft-signed, zero SmartScreen warning, automatic updates), or download the standalone installer **`DayDial-Setup-0.5.0-x64.exe`** (about `2.9 MiB`, per-user) or portable **`daydial-v0.5.0-windows-x64.zip`** (about `1.2 MiB`, extract & run) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest).
+
 ```powershell
-# Install or upgrade in one line (zero admin required, verifies SHA-256)
+# Or install/upgrade in one line via PowerShell (verifies SHA-256, zero admin)
 irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
-
-# Preview 20 weeks of built-in demo data in a standalone window (zero disk writes)
-daydial --panel --demo --allow-multiple
 ```
-
-> Recommended: install from [**Microsoft Store**](https://apps.microsoft.com/detail/9P5R35GLT0PZ?cid=github_readme) (Microsoft-signed, zero SmartScreen warning, automatic silent updates). Prefer a standalone installer? Download **`DayDial-Setup-0.5.0-x64.exe`** (about `2.8 MiB`, English and Simplified Chinese wizard, per-user install) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest).
 
 <div align="center">
 
@@ -87,15 +84,36 @@ Checking how your day is going should not mean keeping a browser tab or full das
   </tr>
 </table>
 
-### Cross-App Project Grouping, Project Dossiers & History Corrections
+### Unbroken Same-Project Focus, Focus Groups & Folder Rules
 
-A flat list of app durations rarely tells you what actually moved forward. DayDial reads workspace and site cues from VS Code, Cursor, Zed, JetBrains, Visual Studio, Obsidian, Windows Terminal paths, and common browser titles to merge your editor, terminal, and docs into one project stream. Jumping from code to a terminal or reference page inside the same project keeps your deep-focus block intact.
+A flat list of app durations rarely tells you what actually moved forward. DayDial reads workspace and site cues from VS Code, Cursor, Zed, JetBrains, Visual Studio, Obsidian, Windows Terminal paths, and common browser titles to merge your editor, terminal, and docs into one project stream. **Switching between apps inside the same project keeps your Deep Focus block running continuously instead of fragmenting it.**
 
-In the Activity view (`记录`) a one-line daily review insight compares your deep focus against yesterday or the prior week, and you can switch `Day | Week | Month | Custom` (`区间`, with `7 / 14 / 30`-day presets and start/end date steppers) or drag across the timeline to measure any span. Clicking a project's `档案` (Dossier) opens a `14 / 30 / 90`-day cross-day dossier showing daily active/deep bars, per-app breakdown, and historical notes. Press `Ctrl+F` (even from the compact tray popover) to search historical titles, projects, domains, and notes across days and jump straight to the matching date.
+For cross-tool workflows without a shared project name (such as a document editor + reference manager + docs tabs + AI assistant), **Focus Groups** in Preferences let you bind related desktop apps, web domains/titles, and tool directories into one workflow group. Switching among members sustains an active Deep Focus block, with 1-click quick-pick from recent activity and a live preview of how today's Deep Focus duration and switch count change. Categories & Rules remain the sole source of truth, so distracting items are never silently exempted.
 
-To correct attribution or record offline work like whiteboard reviews and meetings, click any timeline segment to pin its inspector and override category, reassign or clear its project (`改项目 ▾`, picking an existing project or creating one inline), or attach a note. Use `+ 补录` (Log Offline), the optional AFK-return prompt, or `daydial log` / `daydial annotate` to add manual entries; existing manual blocks can be edited (`编辑`) or undone (`撤销补录`) after confirmation. Overlapping spans ask for confirmation, and all overrides and manual entries are appended to `annotations/` so raw `events/` logs stay untouched.
+Categorizing large app collections takes one click: the **Folders** tab automatically surfaces recognized game/app libraries (such as Steam) and multi-app shared folders for batch assignment, and the Today category picker lets you toggle in place between classifying a single app or its parent folder (with individual apps always able to override). Built-in categories can be hidden, built-in rules can be collapsed, searched, toggled, or cleared, and custom rules support folder paths (`dir:`), wildcards, linear-time Thompson NFA regex (`re:`, immune to ReDoS), and `!` exclusions—all recalculating history live.
 
-In Preferences (`3`) you can manage login autostart, Deep Focus qualifying thresholds (`15 / 20 / 25m`) and switch grace windows (`90s / 3m / 5m`, recalculating history live), optional global hotkeys (OFF by default, registered via Win32 `RegisterHotKey` with conflict notices), ignored executables, automatic data retention (`Never / 90 / 180 / 365 days`), per-app preview & purge, and one-click local ZIP backups. Opening the categories and rules drawer lets you create/edit projects with aliases, merge duplicate projects into one target, and write wildcard, linear-time Thompson NFA regex (`re:...`, immune to ReDoS), and `!` exclusion rules (`!keyword` / `!re:...`) with 8 dual-theme custom category swatches. Updating rules recalculates history immediately. The Rhythm tab (`2`) adds a 20-week focus heatmap, a 24-hour chronotype curve, and an 8-week trend.
+In Activity and Rhythm views, switch `Day | Week | Month | Custom` rollups, drag across the timeline to measure any span, open `14 / 30 / 90`-day project dossiers, press `Ctrl+F` to search historical titles and notes across days, and review a 20-week heatmap with a 24-hour chronotype curve. Click any timeline segment to override its category, reassign its project, or attach a note, or log offline work—all stored append-only under `annotations/` so raw `events/` stay untouched. ClearType typography automatically follows Windows Text Size and can be fine-tuned with `Ctrl +` / `Ctrl -`.
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/focus-groups-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/focus-groups-light.png" />
+        <img src="docs/screenshots/focus-groups-light.png" alt="Focus Groups Studio: group related apps, sites, and folders for continuous Deep Focus" width="100%" />
+      </picture>
+      <br /><sub><b>Focus Groups</b> · One-click pick from recent tools with live today preview</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/folders-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/folders-light.png" />
+        <img src="docs/screenshots/folders-light.png" alt="Folders &amp; Projects: automatic software library detection and 1-click batch rules" width="100%" />
+      </picture>
+      <br /><sub><b>Folders &amp; Projects</b> · Auto-detected app libraries &amp; 1-click folder rules</sub>
+    </td>
+  </tr>
+</table>
 
 <p align="center">
   <picture>
@@ -115,16 +133,14 @@ In Preferences (`3`) you can manage login autostart, Deep Focus qualifying thres
     </td>
     <td width="50%" align="center" valign="top">
       <img src="docs/screenshots/projects-light.png" alt="Preferences and Rules Sheet" width="100%" />
-      <br /><sub><b>Preferences &amp; Rules (<code>3</code>)</b> · Autostart, hotkeys, retention, per-app purge, ZIP backup &amp; project merge/regex rules</sub>
+      <br /><sub><b>Preferences &amp; Rules (<code>3</code>)</b> · Autostart, focus thresholds, hotkeys, retention, ZIP backup, Folders &amp; Focus Groups</sub>
     </td>
   </tr>
 </table>
 
 ### Global Privacy Mode (`P`), Sensitive Project Lock & 3:2 Share Cards
 
-When sharing your pace in a standup, blog post, or screen recording, press `P` to anonymize project names, window titles, domains, notes, and local file paths into stable labels (`Project Alpha` / `项目 A`, `site-01`). Redaction applies simultaneously to the dashboard, floating pill, share cards, and CLI output, and automatically closes sensitive text editors so plaintext never lingers on screen. If only specific client or private repositories need protection, mark those projects with **Sensitive Project Lock**: even when global `P` is off, exported share cards, Markdown reports, CSV, JSON, and CLI `today` summaries automatically anonymize locked projects (along with their titles, domains, and notes) while keeping public projects readable.
-
-Weekly reports and cards cover the selected Monday through Sunday, capped at today; custom ranges cover your selected start and end dates. CSV applies the dashboard's ignore rules, classifications, overlap handling, live segment, manual edits, and sensitive project locks. Away rows have separate state labels, and historical demo dates with aggregate-only data are identified as `Demo daily total` in CSV.
+When sharing your pace in a standup, blog post, or screen recording, press `P` to anonymize project names, window titles, domains, notes, and local folder paths into stable labels (`Project Alpha`, `site-01`). Redaction applies simultaneously to the dashboard, floating pill, share cards, and CLI output, and automatically closes sensitive text editors. If only specific client or private repositories need protection, mark them with **Sensitive Project Lock**: even when global `P` is off, exported share cards, Markdown reports, CSV, JSON, and CLI `today` summaries automatically anonymize locked projects while keeping public projects readable.
 
 From the Share tab (`4`), copy compact or detailed Markdown standups for a single day, week, or custom range (the CLI also supports arbitrary `--since` / `--until` date ranges and `--lang zh|en`), or export `720×480` vector SVG, `1440×960` (3×) PNG focus cards, JSON summaries, and CSV segment tables.
 
@@ -166,9 +182,9 @@ By default the floating pill stays hidden in the tray so your desktop stays clea
 
 ## Scope & Privacy
 
-DayDial is built for Windows developers, writers, and solo builders who want quiet background tracking, quick daily or weekly review, and plain local files without handing hundreds of megabytes of RAM to a tracker. To stay small and predictable, several things are explicitly out of scope: no cloud sync or accounts, no background screenshots, no forced app blocking or team monitoring, and Windows-only focus for now.
+DayDial is built for Windows developers, writers, and solo builders who want quiet local-first tracking, quick daily or weekly review, and plain local files without cloud accounts, background screenshots, forced app blocking, or team surveillance.
 
-The offline boundary is enforced in code and CI: `Cargo.lock` contains no HTTP, socket, TLS, or telemetry crates, `daydial.exe` has zero static imports of `ws2_32.dll`, `winhttp.dll`, or `wininet.dll`, and optional global hotkeys rely strictly on Win32 `RegisterHotKey` rather than low-level keyboard hooks. Data is stored under `%LOCALAPPDATA%\DayDial` (or `./data` in portable mode) as daily append-only `events/YYYY-MM-DD.jsonl`, non-destructive `annotations/YYYY-MM-DD.jsonl` (offline logs, overrides, and focus sprints), local IPC coordination files (`live_state.json`, `daemon_runtime.json`), and rolling local crash diagnostics (`crash.log`, capped at `64 KiB`). Turning off window-title recording keeps title parsing in memory only and writes empty titles to disk, and you can export a local-only Store ZIP backup at any time from Preferences or via `daydial backup`.
+The offline boundary is enforced in code and CI: `Cargo.lock` contains no HTTP, socket, TLS, or telemetry crates, `daydial.exe` has zero static imports of `ws2_32.dll`, `winhttp.dll`, or `wininet.dll`, the footer `Check Updates ›` link simply opens the Store or GitHub Releases page in your browser, and optional global hotkeys rely strictly on Win32 `RegisterHotKey` rather than low-level keyboard hooks. Data is stored under `%LOCALAPPDATA%\DayDial` (or `./data` in portable mode) as daily append-only `events/YYYY-MM-DD.jsonl`, non-destructive `annotations/YYYY-MM-DD.jsonl`, and rolling local crash diagnostics (`crash.log`, capped at `64 KiB`). Turning off window-title recording keeps title parsing in memory only and writes empty titles to disk, and you can export a local-only ZIP backup anytime from Preferences or via `daydial backup`.
 
 Official releases ship with `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify`). See [PRIVACY.md](PRIVACY.md) for the privacy policy and [SECURITY.md](SECURITY.md) for verification commands and vulnerability reporting.
 
@@ -205,11 +221,11 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 | :--- | ---: | :--- |
 | Portable binary (`daydial.exe`) | **`2.41 MiB`** | `2,528,768 B`, zero extra runtime DLLs |
 | Resident daemon Private Bytes | **`2.3 MB`** | Live silent tray about `2.0–2.3 MB`; zero D2D / DWrite / WARP / WIC loaded |
-| Panel peak Private Bytes | **`25.1–33.0 MB`** | Peak across all 4 views × 2 themes × Privacy Mode (17 renders) |
+| Panel peak Private Bytes | **`25.1–33.0 MB`** | Peak across all views × 2 languages × 2 themes × Privacy Mode (33 renders) |
 | Daemon RAM after panel closes | **`2.3 MB`** | Child process exits; Windows reclaims 100% of graphics stack memory |
-| Panel open latency (cold / warm) | **about `90–115 ms`** | Interactive desktop reference (`236–268 ms` under automated hidden-desktop self-test load) |
+| Panel open latency (cold / warm) | **about `90–115 ms`** | Measured on interactive Windows 11 desktop |
 | Static PE imports (`objdump -p`) | **15 core Win32 DLLs · 0 forbidden** | Background daemon loads 0 Direct2D / DirectWrite / WIC / WARP graphics stack, dialog, UIA, or network DLLs |
-| Workspace test suite | **`275 / 275` passing** | `core` 105 · `collector` 64 · `ui` 57 · `app` 49, 0 warnings |
+| Workspace test suite | **`316 / 316` passing** | `core` 117 · `collector` 70 · `ui` 76 · `app` 53, 0 warnings |
 
 <br />
 
@@ -219,11 +235,11 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 
 Install directly from [**Microsoft Store (DayDial)**](https://apps.microsoft.com/detail/9P5R35GLT0PZ?cid=github_readme) (or search `DayDial` in the Store app). The Store edition is signed by Microsoft (zero SmartScreen prompts), updates silently in the background (flushing active spans and resuming to tray cleanly), registers the `daydial` CLI alias, and integrates with Windows Startup Apps.
 
-> **Store Data Directory & Uninstall Note**: Windows MSIX virtualizes `%LOCALAPPDATA%\DayDial` into the package sandbox under `LocalCache\Local\DayDial`. Store updates preserve this data automatically, while **uninstalling a Store app removes its entire `LocalCache` directory**. Before uninstalling the Store edition, back up or export your history via Preferences → Local Data Directory (the GitHub installer, PowerShell script, and portable ZIP preserve or prompt before deleting data).
+> **Store Data Note**: Store updates preserve your history automatically; uninstalling a Store app clears its MSIX `LocalCache` sandbox, so export a one-click local ZIP backup from Preferences before uninstalling (standalone installer, PowerShell, and portable ZIP preserve or prompt first).
 
 ### 2. Windows Installer (GitHub Releases)
 
-Download **`DayDial-Setup-0.5.0-x64.exe`** (about `2.8 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest). The installer supports English and Simplified Chinese, installs per-user to `%LOCALAPPDATA%\Programs\DayDial` (no admin required) while keeping history in `%LOCALAPPDATA%\DayDial`, and offers optional silent login autostart (`--silent`) and User `PATH` setup. Upgrades preserve history automatically, and interactive uninstall from Windows Settings asks before removing `%LOCALAPPDATA%\DayDial`.
+Download **`DayDial-Setup-0.5.0-x64.exe`** (about `2.9 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest). The installer supports English and Simplified Chinese, installs per-user to `%LOCALAPPDATA%\Programs\DayDial` (no admin required) while keeping history in `%LOCALAPPDATA%\DayDial`, and offers optional silent login autostart (`--silent`) and User `PATH` setup. Upgrades preserve history automatically, and interactive uninstall from Windows Settings asks before removing `%LOCALAPPDATA%\DayDial`.
 
 > **SmartScreen note**: Direct GitHub builds are not signed with a commercial Authenticode certificate. On first run, choose **More info → Run anyway** if prompted (or use the Microsoft Store edition above), and verify the release with `SHA256SUMS.txt` or `gh attestation verify` (see [SECURITY.md](SECURITY.md)).
 
@@ -247,9 +263,9 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 
 ### 4. Portable ZIP
 
-Download **`daydial-v0.5.0-windows-x64.zip`** (about `1.1 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. Place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`) to store everything alongside the binary; otherwise data defaults to `%LOCALAPPDATA%\DayDial\`.
+Download **`daydial-v0.5.0-windows-x64.zip`** (about `1.2 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. Place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`) to store everything alongside the binary; otherwise data defaults to `%LOCALAPPDATA%\DayDial\`.
 
-Launching `daydial` starts background tracking and opens the interface; closing the window leaves it running silently in the system tray (login autostart passes `--silent`). Left-click the tray icon to open or close the popover, and right-click for focus/break timers, copying today's standup, toggling Privacy Mode or themes, timed pause, or opening the data folder.
+Launching `daydial` starts background tracking and opens the interface; closing the window leaves it running silently in the system tray (login autostart passes `--silent`). To preview 20 weeks of demo data without touching disk, run `daydial --panel --demo --allow-multiple`.
 
 <details>
 <summary><b>Build, verify &amp; package locally from source</b></summary>
@@ -313,7 +329,8 @@ daydial doctor --privacy
 | `1` – `4` | Switch Activity / Rhythm / Preferences / Share | `P` | Toggle global Privacy Mode (syncs pill & exports, closes editors) |
 | `Ctrl+F` | Cross-day history search (expands from popover) | `D` | Toggle Warm Paper (Light) / Obsidian (Dark) theme |
 | `←` / `→` | Previous / next day, week, month, or custom range | `Ctrl+C` | Copy current Markdown report to clipboard |
-| `T` / `R` | Jump to today / refresh local data | `Esc` | Dismiss modal or selection layer by layer; press again to close panel |
+| `T` / `R` | Jump to today / refresh local data | `Ctrl +` / `-` / `0` | Step or reset UI scale (`80%–200%`) |
+| `Esc` | Dismiss modal or selection layer by layer; press again to close panel | | |
 
 > Optional system-wide hotkeys (OFF by default, e.g. `Ctrl+Alt+P` for Privacy Mode and `Ctrl+Alt+F` to start/pause a focus sprint) can be enabled in Preferences.
 
