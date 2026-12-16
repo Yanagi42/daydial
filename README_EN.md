@@ -6,14 +6,14 @@
 
 <p>
   <strong>A native Windows screen-time tracker and focus chronometer in Rust and Direct2D.</strong><br />
-  One <strong>2.20 MiB</strong> executable that sits in the system tray at <strong>2.3 MB</strong> RAM instead of running a 200 MB Electron app or local web server. Strictly offline, with plugin-free cross-app project grouping.
+  One <strong>2.41 MiB</strong> executable that sits in the system tray at <strong>2.3 MB</strong> RAM instead of running a 200 MB Electron app or local web server. Strictly offline, with plugin-free cross-app project grouping.
 </p>
 
 <p>
   <a href="https://apps.microsoft.com/detail/9P5R35GLT0PZ?cid=github_readme"><img src="https://img.shields.io/badge/Microsoft_Store-Get_it_on_Windows-0078D4?style=flat-square" alt="Get DayDial on Microsoft Store" /></a>
-  <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download_v0.4.1-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial v0.4.1 for Windows 10/11 x64" /></a>
+  <a href="https://github.com/Yanagi42/daydial/releases/latest"><img src="https://img.shields.io/badge/Download_v0.5.0-Windows%2010%20%2F%2011%20x64-1B7A5E?style=flat-square" alt="Download DayDial v0.5.0 for Windows 10/11 x64" /></a>
   <img src="https://img.shields.io/badge/Rust-Direct2D-18191C?style=flat-square&logo=rust&logoColor=ECEFF4" alt="Rust + Direct2D" />
-  <img src="https://img.shields.io/badge/Single%20Exe-2.20%20MiB-2F343D?style=flat-square" alt="2.20 MiB Single Exe" />
+  <img src="https://img.shields.io/badge/Single%20Exe-2.41%20MiB-2F343D?style=flat-square" alt="2.41 MiB Single Exe" />
   <img src="https://img.shields.io/badge/Daemon%20RAM-2.3%20MB-2F343D?style=flat-square" alt="2.3 MB Daemon RAM" />
   <img src="https://img.shields.io/badge/Local%20Only-Zero%20Network-B87314?style=flat-square" alt="Local Only Zero Network" />
   <img src="https://img.shields.io/badge/License-MIT-5E6068?style=flat-square" alt="MIT License" />
@@ -46,7 +46,7 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 daydial --panel --demo --allow-multiple
 ```
 
-> Recommended: install from [**Microsoft Store**](https://apps.microsoft.com/detail/9P5R35GLT0PZ?cid=github_readme) (Microsoft-signed, zero SmartScreen warning, automatic silent updates). Prefer a standalone installer? Download **`DayDial-Setup-0.4.1-x64.exe`** (about `2.8 MiB`, English and Simplified Chinese wizard, per-user install) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest).
+> Recommended: install from [**Microsoft Store**](https://apps.microsoft.com/detail/9P5R35GLT0PZ?cid=github_readme) (Microsoft-signed, zero SmartScreen warning, automatic silent updates). Prefer a standalone installer? Download **`DayDial-Setup-0.5.0-x64.exe`** (about `2.8 MiB`, English and Simplified Chinese wizard, per-user install) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest).
 
 <div align="center">
 
@@ -64,7 +64,7 @@ daydial --panel --demo --allow-multiple
 
 | Single Binary | Resident Daemon RAM | Panel Close Reclaim | Static PE Imports |
 | :---: | :---: | :---: | :---: |
-| **`2.20 MiB`** | **`2.3 MB`** | **100% graphics RAM freed** | **0 D2D Stack / 0 Network DLLs** |
+| **`2.41 MiB`** | **`2.3 MB`** | **100% graphics RAM freed** | **0 D2D Stack / 0 Network DLLs** |
 
 <br />
 
@@ -203,7 +203,7 @@ Measured on Windows 11 x64 (`rustc 1.100.0` `x86_64-pc-windows-gnu`, LTO + strip
 
 | Metric | Measured | Notes |
 | :--- | ---: | :--- |
-| Portable binary (`daydial.exe`) | **`2.20 MiB`** | `2,304,000 B`, zero extra runtime DLLs |
+| Portable binary (`daydial.exe`) | **`2.41 MiB`** | `2,528,768 B`, zero extra runtime DLLs |
 | Resident daemon Private Bytes | **`2.3 MB`** | Live silent tray about `2.0–2.3 MB`; zero D2D / DWrite / WARP / WIC loaded |
 | Panel peak Private Bytes | **`25.1–33.0 MB`** | Peak across all 4 views × 2 themes × Privacy Mode (17 renders) |
 | Daemon RAM after panel closes | **`2.3 MB`** | Child process exits; Windows reclaims 100% of graphics stack memory |
@@ -223,7 +223,7 @@ Install directly from [**Microsoft Store (DayDial)**](https://apps.microsoft.com
 
 ### 2. Windows Installer (GitHub Releases)
 
-Download **`DayDial-Setup-0.4.1-x64.exe`** (about `2.8 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest). The installer supports English and Simplified Chinese, installs per-user to `%LOCALAPPDATA%\Programs\DayDial` (no admin required) while keeping history in `%LOCALAPPDATA%\DayDial`, and offers optional silent login autostart (`--silent`) and User `PATH` setup. Upgrades preserve history automatically, and interactive uninstall from Windows Settings asks before removing `%LOCALAPPDATA%\DayDial`.
+Download **`DayDial-Setup-0.5.0-x64.exe`** (about `2.8 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest). The installer supports English and Simplified Chinese, installs per-user to `%LOCALAPPDATA%\Programs\DayDial` (no admin required) while keeping history in `%LOCALAPPDATA%\DayDial`, and offers optional silent login autostart (`--silent`) and User `PATH` setup. Upgrades preserve history automatically, and interactive uninstall from Windows Settings asks before removing `%LOCALAPPDATA%\DayDial`.
 
 > **SmartScreen note**: Direct GitHub builds are not signed with a commercial Authenticode certificate. On first run, choose **More info → Run anyway** if prompted (or use the Microsoft Store edition above), and verify the release with `SHA256SUMS.txt` or `gh attestation verify` (see [SECURITY.md](SECURITY.md)).
 
@@ -247,7 +247,7 @@ irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex
 
 ### 4. Portable ZIP
 
-Download **`daydial-v0.4.1-windows-x64.zip`** (about `1.1 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. Place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`) to store everything alongside the binary; otherwise data defaults to `%LOCALAPPDATA%\DayDial\`.
+Download **`daydial-v0.5.0-windows-x64.zip`** (about `1.1 MiB`) from [GitHub Releases](https://github.com/Yanagi42/daydial/releases/latest), extract, and run `daydial.exe`. Place an empty `daydial.portable` file or a `data\` folder next to `daydial.exe` (or pass `--portable`) to store everything alongside the binary; otherwise data defaults to `%LOCALAPPDATA%\DayDial\`.
 
 Launching `daydial` starts background tracking and opens the interface; closing the window leaves it running silently in the system tray (login autostart passes `--silent`). Left-click the tray icon to open or close the popover, and right-click for focus/break timers, copying today's standup, toggling Privacy Mode or themes, timed pause, or opening the data folder.
 

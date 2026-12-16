@@ -345,7 +345,7 @@ Start-Process -FilePath 'cmd.exe' -ArgumentList "/c ping 127.0.0.1 -n 2 >nul & r
         if ($peVer -match '(\d+\.\d+(?:\.\d+)?)') {
             $displayVer = $Matches[1]
         } else {
-            $displayVer = '0.4.1'
+            $displayVer = '0.5.0'
         }
     }
     $sizeKb = [int][Math]::Ceiling(((Get-Item $exePath).Length) / 1024.0)

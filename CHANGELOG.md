@@ -2,6 +2,67 @@
 
 记录 DayDial 每个公开版本的主要更新（中文在前，英文版折叠在各版本末尾）。
 
+## [0.5.0] - 2026-12-16
+
+新增按程序所在目录/软件库一键批量归类（#3）、跨软件与网页的「专注组合」连续深度专注（#4），以及零联网「检查新版」入口与一批交互、性能及统计稳定性修复。
+
+### 主要更新
+
+- **按程序所在目录与软件库批量归类（#3）**
+  - **目录归类视图与一键归类**：在「分类与规则」新增「目录归类」标签页，自动识别 Steam 等常见游戏/软件库及包含多款已记录软件的公共目录，支持一键归入内置「游戏与娱乐」或其他分类，也可点「+ 选文件夹…」任选目录，并通过行内层级标签一键放宽到上级目录。
+  - **就地生效范围切换**：在「今日」点应用分类下拉时，可直接在弹层顶部切换「仅此软件」或「整个目录/软件库」，无需跳页即可完成目录级批量归类；单个软件随时可再单独改类覆盖目录规则。
+  - **路径匹配规则与隐私保护**：规则支持按路径匹配与排除（`dir:` / `path:`），旧版配置文件自动无损补齐「游戏与娱乐」分类；开启隐私模式（`P`）后隐藏本机软件库探测、真实目录路径与匹配软件清单。
+- **专注组合：跨工具工作流连续专注（#4）**
+  - **扁平工作流组合**：在设置中新增「专注组合」管理页，可将同一工作流中的多个桌面应用、网页域名/标题或安装目录编为一组（如 编辑器 + 终端 + 文档站点 + AI 助手），组内成员互相切换时自动延续当前深度专注，不再被切碎。
+  - **清晰的单一真相源边界**：是否可开启深度专注、是否为分心仍完全由「分类与规则」决定——分心项不会被专注组合悄悄豁免，显式属于不同项目的窗口也不会被跨项目混淆。
+  - **实时预览与一键勾选**：支持从最近使用的软件、网站与目录一键勾选入组，并实时对比启用组合前后今日深度专注时长与切屏次数的变化。
+- **零联网「检查新版」入口与界面优化**
+  - 偏好设置页脚新增「检查新版 ›」跳转入口：Microsoft Store 版直达商店应用页，独立版直达 GitHub Releases 最新页，继续保持纯本地零后台联网。
+  - 整合设置页中的桌面浮条展示模式选项，精简卡片层级。
+  - 优化「目录归类」与「专注组合」的悬停命中与缓存机制：悬停行文字与成员标签即时响应、卡片贴紧当前行下方且不遮挡右侧操作按钮，悬停与滚动时零重复路径扫描。
+- **统计准确度与运行时稳定性修复**
+  - 统一历史数据重算时的状态归一化与中英文详细日报输出。
+  - 修复浏览器域名缓存淘汰不同步、采集钩子超时线程残留、面板冷启动初始化差异及多实例唤起守卫等边界问题。
+
+### 下载
+
+- **`DayDial-Setup-0.5.0-x64.exe`**（推荐，约 `2.9 MiB`）：用户级 Windows 安装程序（装入 `%LOCALAPPDATA%\Programs\DayDial`，免管理员权限，支持简体中文与英文向导）。
+- **PowerShell 一键安装/升级**：`irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex`
+- **`daydial-v0.5.0-windows-x64.zip`**（约 `1.2 MiB`）：绿色便携包，内含单文件 `daydial.exe`（`2.41 MiB`，托盘常驻 `2.2 MB`）与文档。
+- **`SHA256SUMS.txt`**：安装程序与便携包的 SHA-256 校验文件。
+
+<details>
+<summary>English Release Notes</summary>
+
+Folder/library batch categorization (#3), flat cross-app & web Focus Groups (#4), a zero-network Check Updates link, plus hover/render caching and runtime stability fixes.
+
+### Highlights
+
+- **Batch Categorization by Folder & Software Library (#3)**
+  - **Folders view & 1-click library mapping**: Added a dedicated `Folders` tab in Rules & Categories that surfaces recognized game/app libraries (such as `steamapps\common`) and multi-app shared folders for 1-click assignment, alongside `+ Pick Folder…` and inline parent-level widening chips.
+  - **In-place scope switching**: The Today category picker popover now lets you toggle between classifying a single app or its parent folder/library without leaving the page; per-app overrides continue to take precedence whenever needed.
+  - **Path clauses & Privacy Mode protection**: Rules support folder/path include and exclude clauses (`dir:` / `path:`), legacy configs auto-upgrade with the built-in Games & Play category, and Privacy Mode (`P`) hides local library probing, real folder paths, and matched app lists end-to-end.
+- **Focus Groups for Cross-Tool Workflows (#4)**
+  - **Flat workflow groups**: Added a `Focus Groups` settings subpage where related apps, web domains/titles, and tool directories can be grouped so switching among them sustains an active Deep Focus block instead of fragmenting it.
+  - **Single source of truth**: Categories & Rules remain the sole authority for Deep vs. Neutral vs. Distraction roles—distracting items are never silently exempted by a group, and explicitly distinct projects remain separate.
+  - **Quick-pick & live today preview**: Add items in one click from recent activity with a live preview of how the group affects today's Deep Focus duration and context-switch count.
+- **Zero-Network Check Updates Link & UI Polish**
+  - Added a `Check Updates ›` external link in the Preferences footer (opening the Microsoft Store page for Store builds or GitHub Releases for standalone installs) while preserving strict zero-network isolation.
+  - Consolidated floating capsule display-mode settings into a single Preferences card.
+  - Fixed sluggish hover tracking and added render caching in `Folders` and `Focus Groups` so hovering row text or member chips responds immediately without obscuring right-hand action buttons or rescanning paths on every frame.
+- **Analytics & Runtime Reliability Fixes**
+  - Aligned legacy segment state normalization during historical recalculation and brought English detailed Markdown reports into parity with Chinese output.
+  - Fixed browser domain cache eviction desync, collector hook timeout thread leaks, panel cold-start parity, and multi-instance tray toggle guards.
+
+### Downloads
+
+- **`DayDial-Setup-0.5.0-x64.exe`** (Recommended, about `2.9 MiB`): Per-user Windows installer (`%LOCALAPPDATA%\Programs\DayDial`, zero admin required, Simplified Chinese & English wizard).
+- **PowerShell One-Liner**: `irm https://raw.githubusercontent.com/Yanagi42/daydial/main/install.ps1 | iex`
+- **`daydial-v0.5.0-windows-x64.zip`** (about `1.2 MiB`): Portable archive with `daydial.exe` (`2.41 MiB`, `2.2 MB` resident tray RAM) and docs.
+- **`SHA256SUMS.txt`**: SHA-256 checksums for the installer and portable archive.
+
+</details>
+
 ## [0.4.1] - 2026-12-14
 
 新增中英文界面实时切换、自动对齐系统阅读体量的字体与缩放方案（#1），以及完整的内置分类与内置规则自定义管理（#2）。
