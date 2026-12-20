@@ -771,7 +771,7 @@ fn draw_historical_empty_card(
         rt,
         tr(
             is_en,
-            "该日未运行后台记录，或主要为线下会议、纸质阅读等脱离屏幕的工作。",
+            "当日未运行后台记录，或主要为线下会议、纸质阅读等脱离屏幕的工作。",
             "Background tracking wasn't active on this date, or your work was offline (meetings, reading, whiteboard).",
         ),
         &fonts.ui_small,
@@ -844,7 +844,7 @@ fn draw_afk_return_banner(
         )
     } else {
         format!(
-            "刚才离开 {}（{}）· 要补录为离线活动吗？",
+            "刚才离开 {}({}) · 要补录为离线活动吗?",
             fmt_duration(dur_secs),
             fmt_sod_range(start_sod, end_sod)
         )
@@ -1158,7 +1158,7 @@ fn draw_period_kpi_strip(
     }
     draw_text(
         rt,
-        tr(is_en, "深度专注  ⓘ", "Deep Focus  ⓘ"),
+        tr(is_en, "深度专注 ⓘ", "Deep Focus ⓘ"),
         &fonts.ui_small,
         rect_f(x1, lbl_y, col_step - 14.0, 16.0),
         if m2_hov { theme.accent } else { theme.muted },
@@ -1597,7 +1597,7 @@ fn draw_ready_empty_card(
         } else if is_paused {
             tr(is_en, "已暂停记录", "Tracking paused")
         } else {
-            tr(is_en, "仪器就绪 · 无感记录中", "Ready · Quietly Tracking")
+            tr(is_en, "已就绪 · 无感记录中", "Ready · Quietly Tracking")
         },
         &fonts.ui_section,
         rect_f(r.left + pad + 16.0, r.top + 11.0, 240.0, 22.0),
@@ -1650,7 +1650,7 @@ fn draw_ready_empty_card(
             if is_en {
                 format!("Observing: {shown}")
             } else {
-                format!("正在观察：{shown}")
+                format!("正在观察: {shown}")
             }
         }
         _ => tr(
@@ -1744,7 +1744,7 @@ fn draw_ready_empty_card(
         ]
     } else {
         [
-            ("P", "一键脱敏"),
+            ("P", "隐私模式"),
             ("点托盘", "快速开关面板"),
             ("1–4", "切换视图"),
         ]
@@ -1822,7 +1822,7 @@ fn format_near_deep_diagnostic(
                     )
                 } else {
                     format!(
-                        "今日最接近：{win} 已攒 {}（正在进行，再坚持 {rem_mins}m 达标）",
+                        "今日最接近: {win} 已攒 {}(正在进行，再坚持 {rem_mins}m 达标)",
                         fmt_duration(focus_secs)
                     )
                 }
@@ -1833,7 +1833,7 @@ fn format_near_deep_diagnostic(
                 )
             } else {
                 format!(
-                    "今日最接近：{}（{win}），差 {rem_mins}m 满 {min_mins}m 门槛",
+                    "今日最接近: {}({win})，差 {rem_mins}m 满 {min_mins}m 门槛",
                     fmt_duration(focus_secs)
                 )
             }
@@ -1846,7 +1846,7 @@ fn format_near_deep_diagnostic(
                 )
             } else {
                 format!(
-                    "今日最接近：{}（{win}），区间专注占比 {density_pct}% 未满 85%",
+                    "今日最接近: {}({win})，区间专注占比 {density_pct}% 未满 85%",
                     fmt_duration(focus_secs)
                 )
             }
@@ -1860,7 +1860,7 @@ fn format_near_deep_diagnostic(
                 )
             } else {
                 format!(
-                    "今日最接近：{}（{win}），核心专注 {} 未满 50%",
+                    "今日最接近: {}({win})，核心专注 {} 未满 50%",
                     fmt_duration(focus_secs),
                     fmt_duration(*core_secs)
                 )
@@ -1883,7 +1883,7 @@ fn format_near_deep_diagnostic(
                     )
                 } else {
                     format!(
-                        "今日最接近：{}（{win}），{} 锁屏/离开 {} 超出宽限",
+                        "今日最接近: {}({win})，{} 锁屏/离开 {} 超出宽限",
                         fmt_duration(focus_secs),
                         fmt_hhmm_sod(*at_sod),
                         fmt_duration((*break_secs).max(60))
@@ -1905,7 +1905,7 @@ fn format_near_deep_diagnostic(
                     )
                 } else {
                     format!(
-                        "今日最接近：{}（{win}），{} 切去 {} {} 超出宽限",
+                        "今日最接近: {}({win})，{} 切去 {} {} 超出宽限",
                         fmt_duration(focus_secs),
                         fmt_hhmm_sod(*at_sod),
                         app_lbl,
@@ -1968,21 +1968,21 @@ fn build_deep_focus_rule_tooltip_lines(
 
     let title = if deep_focus_secs > 0 {
         match blocks_count {
-            Some(cnt) => format!("深度专注已触发 · 共 {}（{cnt} 段）", fmt_duration(deep_focus_secs)),
+            Some(cnt) => format!("深度专注已触发 · 共 {}({cnt} 段)", fmt_duration(deep_focus_secs)),
             None => format!("本周期深度专注 · 共 {}", fmt_duration(deep_focus_secs)),
         }
     } else {
-        "深度专注怎么触发？（后台自动算，无需开倒计时）".to_string()
+        "深度专注怎么触发? (后台自动算，无需开倒计时)".to_string()
     };
 
     let mut lines = vec![
         TooltipLine::title(title),
-        TooltipLine::text("1. 干深度类的活：代码/写作应用（同项目查网页或问 AI 不断连，核心 ≥50%）"),
+        TooltipLine::text("1. 干深度类的活: 代码/写作应用(同项目查网页或问 AI 不断连，核心 ≥50%)"),
         TooltipLine::text(format!(
-            "2. 攒够连续时长：单段有效专注满 {deep_min_mins} 分钟（区间专注占比 ≥85%）"
+            "2. 攒够连续时长: 单段有效专注满 {deep_min_mins} 分钟(区间专注占比 ≥85%)"
         )),
         TooltipLine::text(format!(
-            "3. 允许短暂走神：中途切去其他窗口 ≤{grace_txt}、锁屏/离开 ≤{away_txt} 不断连"
+            "3. 允许短暂走神: 中途切去其他窗口 ≤{grace_txt}、锁屏/离开 ≤{away_txt} 不断连"
         )),
     ];
     if let Some(near) = near_miss_line {
@@ -1991,7 +1991,7 @@ fn build_deep_focus_rule_tooltip_lines(
         lines.push(TooltipLine::muted("已达标时段在时间轴顶部会亮起翠绿色细冠条"));
     }
     lines.push(TooltipLine::muted(
-        "提示：按 3 进入「偏好设置」可随时调整达标分钟数（15/20/25m）与切屏宽限（90s/3m/5m）",
+        "提示: 按 3 进入「偏好设置」可随时调整达标分钟数(15/20/25m)与切屏宽限(90s/3m/5m)",
     ));
     lines
 }
@@ -2079,7 +2079,7 @@ fn draw_kpi_strip(
     }
     draw_text(
         rt,
-        tr(is_en, "深度专注  ⓘ", "Deep Focus  ⓘ"),
+        tr(is_en, "深度专注 ⓘ", "Deep Focus ⓘ"),
         &fonts.ui_small,
         rect_f(x1, lbl_y, col_step - 14.0, 16.0),
         if m2_hov { theme.accent } else { theme.muted },
@@ -2423,7 +2423,7 @@ fn draw_timeline_ribbon(
                 "Waiting for your first activity segment — switch windows normally to populate your timeline",
             )
         } else {
-            tr(is_en, "该日暂无活动记录", "No activity recorded on this day")
+            tr(is_en, "当日暂无活动记录", "No activity recorded on this day")
         };
         draw_text(
             rt,
@@ -3038,7 +3038,7 @@ fn draw_scrubber_overlay(
         let note_line = if is_en {
             format!("Note: {note_txt}")
         } else {
-            format!("备注：{note_txt}")
+            format!("备注: {note_txt}")
         };
         draw_text(
             rt,
@@ -3263,7 +3263,7 @@ pub fn render_offline_log_modal(
             rt,
             tr(
                 is_en,
-                "输入活动标题，如：客户方案讨论 / 纸质书阅读…",
+                "输入活动标题，如: 客户方案讨论 / 纸质书阅读…",
                 "Activity title, e.g. Architecture review / Paper reading…",
             ),
             &fonts.ui_small,
@@ -3480,7 +3480,7 @@ pub fn render_segment_note_modal(
         theme.text,
     );
     let label_disp = if privacy_mode {
-        tr(is_en, "隐私脱敏已开启", "Redaction Active")
+        tr(is_en, "隐私模式已开启", "Redaction Active")
     } else {
         ui.seg_note_label.as_str()
     };
@@ -3527,7 +3527,7 @@ pub fn render_segment_note_modal(
             rt,
             tr(
                 is_en,
-                "隐私模式下已隐藏备注内容（请先按 P 关闭脱敏）",
+                "隐私模式下已隐藏备注内容(请先按 P 退出隐私模式)",
                 "Note hidden while Redact Mode is active (press P to disable)",
             ),
             &fonts.ui_small,
@@ -3541,7 +3541,7 @@ pub fn render_segment_note_modal(
                 rt,
                 tr(
                     is_en,
-                    "记录本段工作要点或说明（留空保存可清除）…",
+                    "记录本段工作要点或说明(留空保存可清除)…",
                     "Add a note for this segment (leave blank and save to clear)…",
                 ),
                 &fonts.ui_small,
@@ -3761,7 +3761,7 @@ pub fn render_focus_launcher_popover(
         fonts,
         theme,
         brk_r,
-        tr(is_en, "发起 5 分钟短暂休息", "Start 5-minute break"),
+        tr(is_en, "休息 5 分钟", "Break 5 min"),
         ui.is_hovered(&brk_r),
     );
     hits.push(brk_r, HitId::FocusTimerCmd(FocusTimerIpcCmd::StartBreak(5)));
@@ -3949,7 +3949,7 @@ pub fn render_project_dossier_modal(
 
     draw_text(
         rt,
-        tr(is_en, "主要使用软件", "Top Apps"),
+        tr(is_en, "主要使用应用", "Top Apps"),
         &fonts.ui_reg_semi,
         rect_f(apps_r.left, apps_r.top, left_w, 18.0),
         theme.text,
@@ -3958,7 +3958,7 @@ pub fn render_project_dossier_modal(
     if dossier.apps.is_empty() {
         draw_text(
             rt,
-            tr(is_en, "暂无软件分布", "No app breakdown"),
+            tr(is_en, "暂无应用分布", "No app breakdown"),
             &fonts.ui_small,
             rect_f(apps_r.left, ay, left_w, 20.0),
             theme.muted,
@@ -4306,7 +4306,7 @@ fn draw_projects_card(
                 lines.push(TooltipLine::muted(if is_en {
                     format!("Sources: {}", scrubbed.join(" · "))
                 } else {
-                    format!("来源：{}", scrubbed.join(" · "))
+                    format!("来源: {}", scrubbed.join(" · "))
                 }));
             }
             let (mx, my) = ui.mouse_dip.unwrap_or((rr.left + 120.0, rr.top + 20.0));
@@ -4483,7 +4483,7 @@ fn draw_apps_card(
             6.0,
             tr(
                 is_en,
-                "检测到浏览器未拆分站点 · 开启仅读主机名",
+                "检测到浏览器未拆分站点 · 可开启仅读主机名",
                 "Unsplit browser detected · Enable hostname-only split",
             ),
             is_en,
@@ -5111,7 +5111,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "隐私模式下不可修改归属项目，请先按 P 关闭脱敏",
+                        "隐私模式下不可修改归属项目，请先按 P 退出隐私模式",
                         "Disable Redact Mode (P) before changing segment project",
                     )
                     .into(),
@@ -5146,7 +5146,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "请先关闭脱敏再编辑离线活动",
+                        "请先退出隐私模式再编辑离线活动",
                         "Disable Redact Mode (P) before editing offline entries",
                     )
                     .into(),
@@ -5173,7 +5173,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "隐私模式下不可编辑时段备注，请先按 P 关闭脱敏",
+                        "隐私模式下不可编辑时段备注，请先按 P 退出隐私模式",
                         "Disable Redact Mode (P) before editing segment notes",
                     )
                     .into(),
@@ -5223,7 +5223,7 @@ pub(crate) fn handle_click_with_anchor(
             PanelAction::ShowToast(
                 tr(
                     is_en,
-                    "请先关闭脱敏再补录",
+                    "请先退出隐私模式再补录",
                     "Disable Redact Mode (P) before logging offline activity",
                 )
                 .into(),
@@ -5297,7 +5297,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "请先关闭脱敏再关联项目",
+                        "请先退出隐私模式再关联项目",
                         "Disable Redact Mode (P) before linking a project",
                     )
                     .into(),
@@ -5560,7 +5560,7 @@ mod tests {
         // 3. Today Privacy Mode Light + toast
         let mut v1p = PanelView::new(DashboardTab::Today, ThemeMode::Paper, true);
         v1p.hovered_timeline_idx = hero_idx;
-        v1p.set_capture_toast("脱敏保护已开启 · 同步覆盖面板、分享卡、剪贴板与导出文件", true);
+        v1p.set_capture_toast("隐私模式已开启 · 同步覆盖面板、分享卡、剪贴板与导出文件", true);
         render_shot(&factories, &fonts, &mut v1p, &snap_priv, 1040.0, 680.0, 144.0, "v1-today-privacy.png");
 
         // 4. Rhythm Dark + Personal Best spotlight hovered

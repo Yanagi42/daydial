@@ -2873,7 +2873,7 @@ pub fn build_today_insight(
             }
             parts.join(" · ")
         } else {
-            let mut parts = vec![format!("今日深度专注 {deep_s}（占 {deep_pct}%）")];
+            let mut parts = vec![format!("今日深度专注 {deep_s}(占 {deep_pct}%)")];
             if let Some(ref p) = top_proj {
                 parts.push(format!("主投入 {p}"));
             }
@@ -2894,7 +2894,7 @@ pub fn build_today_insight(
             )
         } else {
             format!(
-                "今日活跃 {act_s} 暂未形成 ≥25m 深度块（分心打断 {} 次），可尝试开启专注冲刺。",
+                "今日活跃 {act_s} 暂未形成 ≥25m 深度块(分心打断 {} 次)，可尝试开启专注冲刺。",
                 day.focus_interruptions
             )
         }

@@ -1194,7 +1194,7 @@ pub(crate) fn draw_focus_groups_subpage(
         )
     } else {
         format!(
-            "今日预览：深度专注 {} → {} · 切换 {} → {} · 分心时长不变",
+            "今日预览: 深度专注 {} → {} · 切换 {} → {} · 分心时长不变",
             fmt_duration(base_deep),
             fmt_duration(after_deep),
             base_sw,
@@ -1235,7 +1235,7 @@ pub(crate) fn draw_focus_groups_subpage(
             rt,
             tr(
                 is_en,
-                "仅影响连续专注与切换，不改项目或敏感锁",
+                "仅影响连续专注与切换，不改项目或敏感项目锁定",
                 "Continuity only · project & lock rules untouched",
             ),
             &fonts.ui_micro_right,
@@ -1657,13 +1657,13 @@ pub(crate) fn draw_focus_groups_subpage(
     let sel_placeholder = if privacy_mode {
         tr(
             is_en,
-            "隐私模式下已锁定选择器输入（按 P 解锁）",
+            "隐私模式下已锁定选择器输入(按 P 解锁)",
             "Selector input locked in Privacy Mode (press P)",
         )
     } else if ui.focus_group_selector_input.trim().is_empty() {
         tr(
             is_en,
-            "高级选择器：app:@browser dom:arxiv.org 或 dir:\"D:\\Work\"",
+            "高级选择器: app:@browser dom:arxiv.org 或 dir:\"D:\\Work\"",
             "Selector: app:@browser dom:arxiv.org or dir:\"D:\\Work\"",
         )
     } else {
@@ -1704,7 +1704,7 @@ pub(crate) fn draw_focus_groups_subpage(
         rt,
         tr(
             is_en,
-            "已选成员 · 同组内非分心工具互相切换不断连（工具是否计入深度或分心，统一由「分类与规则」决定）",
+            "已选成员 · 同组内非分心工具互相切换不断连(工具是否计入深度或分心，统一由「分类与规则」决定)",
             "Members · Non-distracting hops stay continuous (Deep vs Distraction is governed by Rules & Categories)",
         ),
         &fonts.ui_micro,
@@ -1721,7 +1721,7 @@ pub(crate) fn draw_focus_groups_subpage(
             rt,
             tr(
                 is_en,
-                "尚未添加成员 — 点击下方最近使用的工具即可一键加入",
+                "尚未添加成员，点击下方最近使用的工具即可一键加入",
                 "No tools added yet — click any recent tool below to add in 1 click",
             ),
             &fonts.ui_small,
@@ -1831,12 +1831,12 @@ pub(crate) fn draw_focus_groups_subpage(
             let role_note = match m_role {
                 Some(FocusRole::Deep) => tr(
                     is_en,
-                    "深度分类 · 可开启并延续深度专注（点 × 移出组合）",
+                    "深度分类 · 可开启并延续深度专注(点 × 移出组合)",
                     "Deep category · Starts & sustains Deep Focus (click × to remove)",
                 ),
                 Some(FocusRole::Neutral) => tr(
                     is_en,
-                    "常规分类 · 组内切换可延续当前深度专注（点 × 移出组合）",
+                    "常规分类 · 组内切换可延续当前深度专注(点 × 移出组合)",
                     "Normal category · Sustains active Deep Focus (click × to remove)",
                 ),
                 Some(FocusRole::Distraction) => tr(
@@ -1846,7 +1846,7 @@ pub(crate) fn draw_focus_groups_subpage(
                 ),
                 None => tr(
                     is_en,
-                    "组合成员 · 按匹配到的实际分类决定深度或延续（点 × 移出）",
+                    "组合成员 · 按匹配到的实际分类决定深度或延续(点 × 移出)",
                     "Group member · Deep vs Normal follows matched category (click × to remove)",
                 ),
             };
@@ -1883,7 +1883,7 @@ pub(crate) fn draw_focus_groups_subpage(
             rt,
             tr(
                 is_en,
-                "提示：当前成员均非「深度」分类，可在已有深度专注时延续计时；需至少包含 1 个「深度」分类工具才会开启深度专注。",
+                "提示: 当前成员均非「深度」分类，可在已有深度专注时延续计时；需至少包含 1 个「深度」分类工具才会开启深度专注。",
                 "Note: No member is in a Deep category yet — they sustain focus, but at least 1 Deep tool is needed to start Deep Focus.",
             ),
             &fonts.ui_micro,
@@ -1902,7 +1902,7 @@ pub(crate) fn draw_focus_groups_subpage(
         rt,
         tr(
             is_en,
-            "从最近使用一键勾选（应用 · 网页域名/标题 · 已观测安装目录）",
+            "从最近使用一键勾选(应用 · 网页域名/标题 · 已观测安装目录)",
             "Quick Pick from Recent (Apps · Web domains/titles · Observed tool folders)",
         ),
         &fonts.ui_micro,
@@ -1916,7 +1916,7 @@ pub(crate) fn draw_focus_groups_subpage(
             rt,
             tr(
                 is_en,
-                "隐私模式已隐藏最近窗口标题与本地安装目录建议（按 P 解锁后可一键勾选）",
+                "隐私模式已隐藏最近窗口标题与本地安装目录建议(按 P 解锁后可一键勾选)",
                 "Recent window titles & local folders hidden in Privacy Mode (press P to unlock)",
             ),
             &fonts.ui_small,
@@ -1932,7 +1932,7 @@ pub(crate) fn draw_focus_groups_subpage(
                 rt,
                 tr(
                     is_en,
-                    "提示：当前已关闭窗口标题记录与浏览器域名提取，网页无法按站点区分",
+                    "提示: 当前已关闭窗口标题记录与浏览器域名提取，网页无法按站点区分",
                     "Tip: Window titles & Browser UIA are both OFF — web tabs cannot be distinguished by site",
                 ),
                 &fonts.ui_micro,
@@ -2383,7 +2383,7 @@ pub(crate) fn handle_focus_group_click(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "请输入选择器（如 app:@browser dom:arxiv.org 或 dir:\"D:\\Work\"）",
+                        "请输入选择器(如 app:@browser dom:arxiv.org 或 dir:\"D:\\Work\")",
                         "Enter a selector (e.g. app:@browser dom:arxiv.org or dir:\"D:\\Work\")",
                     )
                     .into(),

@@ -301,7 +301,7 @@ fn render_daily(
     } else {
         let _ = writeln!(
             out,
-            "- 活跃时长：{} · 深度专注 {}（{deep_pct}%{deep_delta}）",
+            "- 活跃时长: {} · 深度专注 {}({deep_pct}%{deep_delta})",
             format_duration(day.active_secs),
             format_duration(day.deep_focus_secs),
         );
@@ -321,7 +321,7 @@ fn render_daily(
         } else {
             let _ = writeln!(
                 out,
-                "- 专注冲刺：完成 {} 轮 · 计划 {} / 实际 {} · 分心 {} 次",
+                "- 专注冲刺: 完成 {} 轮 · 计划 {} / 实际 {} · 分心 {} 次",
                 fs.completed_rounds,
                 format_duration(fs.total_planned_secs),
                 format_duration(fs.total_actual_secs),
@@ -338,7 +338,7 @@ fn render_daily(
                 if is_en {
                     format!(" ({p})")
                 } else {
-                    format!("（{p}）")
+                    format!("({p})")
                 }
             }
             _ => String::new(),
@@ -346,12 +346,12 @@ fn render_daily(
         if is_en {
             let _ = writeln!(out, "- **Longest Deep Block**: {win} · {dur_badge}{proj_tail}");
         } else {
-            let _ = writeln!(out, "- 最长连续：{win} · {dur_badge}{proj_tail}");
+            let _ = writeln!(out, "- 最长连续: {win} · {dur_badge}{proj_tail}");
         }
     } else {
         out.push_str(tr(
             is_en,
-            "- 最长连续：暂无达标深度专注块\n",
+            "- 最长连续: 暂无达标深度专注块\n",
             "- **Longest Deep Block**: None\n",
         ));
     }
@@ -365,7 +365,7 @@ fn render_daily(
     } else {
         let _ = writeln!(
             out,
-            "- 切屏节奏：切换 {} 次（分心 {} 次）· 平均专注 {:.1}m",
+            "- 切屏节奏: 切换 {} 次(分心 {} 次) · 平均专注 {:.1}m",
             day.context_switches, day.focus_interruptions, avg_mins
         );
     }
@@ -390,7 +390,7 @@ fn render_daily(
             } else {
                 let _ = writeln!(
                     out,
-                    "- **{}**：{}（深度 {} · {}%）",
+                    "- **{}**: {}(深度 {} · {}%)",
                     p.name,
                     format_duration(p.total_secs),
                     format_duration(p.deep_secs),
@@ -415,7 +415,7 @@ fn render_daily(
             if is_en {
                 let _ = writeln!(out, "- `{win}` · **{dur_badge}** · {proj} ({cat_lbl})");
             } else {
-                let _ = writeln!(out, "- `{win}` · **{dur_badge}** · {proj}（{cat_lbl}）");
+                let _ = writeln!(out, "- `{win}` · **{dur_badge}** · {proj}({cat_lbl})");
             }
         }
     }
@@ -448,7 +448,7 @@ fn render_daily(
         } else {
             let _ = writeln!(
                 out,
-                "- 有效切换 {} 次（其中专注被打断 {} 次，分心消耗 {}）；同项目工具协作切换 {} 次已自动豁免。",
+                "- 有效切换 {} 次(其中专注被打断 {} 次，分心消耗 {})；同项目工具协作切换 {} 次已自动豁免。",
                 day.context_switches,
                 day.focus_interruptions,
                 format_duration(day.distraction_secs),
@@ -457,13 +457,13 @@ fn render_daily(
             if day.meeting_secs > 0 || day.passive_media_secs > 0 {
                 let _ = writeln!(
                     out,
-                    "- 会议与影音防护：会议 {} · 影音学习 {} · 离开/锁屏 {}。",
+                    "- 会议与影音防护: 会议 {} · 影音学习 {} · 离开/锁屏 {}。",
                     format_duration(day.meeting_secs),
                     format_duration(day.passive_media_secs),
                     format_duration(day.away_secs)
                 );
             }
-            let _ = writeln!(out, "- 节奏建议：{}", fragmentation_insight(day, false));
+            let _ = writeln!(out, "- 节奏建议: {}", fragmentation_insight(day, false));
         }
     }
 
@@ -481,14 +481,14 @@ fn render_daily(
                 if is_en {
                     let _ = writeln!(out, "- {label}: {dur} ({share}%)");
                 } else {
-                    let _ = writeln!(out, "- {label}：{dur}（{share}%）");
+                    let _ = writeln!(out, "- {label}: {dur}({share}%)");
                 }
             }
         }
         if !day.apps.is_empty() {
             out.push_str(tr(
                 is_en,
-                "\n### 高频应用（Top 5）\n",
+                "\n### 高频应用(Top 5)\n",
                 "\n### Top Applications\n",
             ));
             for (idx, app) in day.apps.iter().take(5).enumerate() {
@@ -522,7 +522,7 @@ fn render_daily(
                     } else {
                         String::new()
                     };
-                    let _ = writeln!(out, "- {}：{dur}{tag}", app.display_name);
+                    let _ = writeln!(out, "- {}: {dur}{tag}", app.display_name);
                 }
             }
         }
@@ -573,7 +573,7 @@ fn render_weekly(
     } else {
         let _ = writeln!(
             out,
-            "- 本周活跃：{} · 深度专注 {}（{deep_pct}% · 活跃 {} 天）",
+            "- 本周活跃: {} · 深度专注 {}({deep_pct}% · 活跃 {} 天)",
             format_duration(agg.active_secs),
             format_duration(agg.deep_secs),
             agg.active_days
@@ -585,7 +585,7 @@ fn render_weekly(
         if is_en {
             let _ = writeln!(out, "- **Longest Deep Block**: {d_str} {win} · {dur_badge}");
         } else {
-            let _ = writeln!(out, "- 最长单次专注：{d_str} {win} · {dur_badge}");
+            let _ = writeln!(out, "- 最长单次专注: {d_str} {win} · {dur_badge}");
         }
     }
     if is_en {
@@ -600,7 +600,7 @@ fn render_weekly(
     } else {
         let _ = writeln!(
             out,
-            "- 节奏统计：连续达标 {} 天 · 日均切换 {} 次 · 黄金时段 {:02}:00–{:02}:00",
+            "- 节奏统计: 连续达标 {} 天 · 日均切换 {} 次 · 黄金时段 {:02}:00–{:02}:00",
             rhythm.current_streak_days,
             agg.avg_daily_switches,
             rhythm.golden_window_start_hour,
@@ -616,7 +616,7 @@ fn render_weekly(
             if is_en {
                 let _ = writeln!(out, "- **{name}**: {dur} ({share}%)");
             } else {
-                let _ = writeln!(out, "- **{name}**：{dur}（{share}%）");
+                let _ = writeln!(out, "- **{name}**: {dur}({share}%)");
             }
         }
     }
@@ -628,7 +628,7 @@ fn render_weekly(
                 if is_en {
                     let _ = writeln!(out, "- `{}`: Rest day", d.date);
                 } else {
-                    let _ = writeln!(out, "- `{}`：休整日", d.date);
+                    let _ = writeln!(out, "- `{}`: 休整日", d.date);
                 }
             } else {
                 let act = format_duration(d.active_secs);
@@ -643,7 +643,7 @@ fn render_weekly(
                 } else {
                     let _ = writeln!(
                         out,
-                        "- `{}`：活跃 {act} · 深度 {deep}（{share}%）· 切换 {} 次",
+                        "- `{}`: 活跃 {act} · 深度 {deep}({share}%) · 切换 {} 次",
                         d.date, d.context_switches
                     );
                 }
@@ -734,7 +734,7 @@ fn fragmentation_insight(day: &DaySummary, is_en: bool) -> String {
                 )
             } else {
                 format!(
-                    "整体深度专注节奏稳健，仅 {:02}:00–{:02}:00 出现短暂集中切换（{cnt} 次），适合将消息集中处理。",
+                    "整体深度专注节奏稳健，仅 {:02}:00–{:02}:00 出现短暂集中切换({cnt} 次)，适合将消息集中处理。",
                     h,
                     (h + 1).min(24)
                 )
@@ -756,7 +756,7 @@ fn fragmentation_insight(day: &DaySummary, is_en: bool) -> String {
             )
         } else {
             format!(
-                "{:02}:00–{:02}:00 为碎片切换高峰（{cnt} 次），建议将该时段设为集中回复窗口以保护上午/下午深度块。",
+                "{:02}:00–{:02}:00 为碎片切换高峰({cnt} 次)，建议将该时段设为集中回复窗口以保护上午/下午深度块。",
                 h,
                 (h + 1).min(24)
             )
@@ -780,7 +780,7 @@ fn fragmentation_insight(day: &DaySummary, is_en: bool) -> String {
             )
         } else {
             format!(
-                "已完成 {} 段深度专注（最长 {longest}），减少即时聊天切入可进一步延长连续专注时长。",
+                "已完成 {} 段深度专注(最长 {longest})，减少即时聊天切入可进一步延长连续专注时长。",
                 day.deep_blocks.len()
             )
         }
@@ -981,7 +981,7 @@ pub fn generate_range_markdown_report(
     } else {
         let _ = writeln!(
             out,
-            "- **区间概览**：活跃 {} / {} 天 · **总活跃**：{}（日均 {}）· **深度专注**：{}（{deep_pct}%，日均 {}{deep_delta}）",
+            "- **区间概览**: 活跃 {} / {} 天 · **总活跃**: {}(日均 {}) · **深度专注**: {}({deep_pct}%，日均 {}{deep_delta})",
             eff.active_days,
             eff.days_count,
             format_duration(eff.active_secs),
@@ -998,7 +998,7 @@ pub fn generate_range_markdown_report(
         let proj_part = best
             .primary_project
             .as_deref()
-            .map(|p| if is_en { format!(" ({p})") } else { format!("（{p}）") })
+            .map(|p| if is_en { format!(" ({p})") } else { format!("({p})") })
             .unwrap_or_default();
         if is_en {
             let _ = writeln!(
@@ -1009,7 +1009,7 @@ pub fn generate_range_markdown_report(
         } else {
             let _ = writeln!(
                 out,
-                "- **最长连续深度块**：{dur_badge}（{date_lbl} {win}）{proj_part} · **上下文切换**：{} 次（分心打断 {} 次）",
+                "- **最长连续深度块**: {dur_badge}({date_lbl} {win}){proj_part} · **上下文切换**: {} 次(分心打断 {} 次)",
                 eff.context_switches, eff.focus_interruptions
             );
         }
@@ -1022,7 +1022,7 @@ pub fn generate_range_markdown_report(
     } else {
         let _ = writeln!(
             out,
-            "- **上下文切换**：{} 次（分心打断 {} 次）",
+            "- **上下文切换**: {} 次(分心打断 {} 次)",
             eff.context_switches, eff.focus_interruptions
         );
     }
@@ -1056,7 +1056,7 @@ pub fn generate_range_markdown_report(
             } else {
                 let _ = writeln!(
                     out,
-                    "- **{}** — {}（占 {}%，深度 {}）{srcs}",
+                    "- **{}** — {}(占 {}%，深度 {}){srcs}",
                     p.name,
                     format_duration(p.total_secs),
                     p.share_pct,
@@ -1112,7 +1112,7 @@ pub fn generate_range_markdown_report(
             } else {
                 let _ = writeln!(
                     out,
-                    "- **{}** — {}（{}，切换 {} 次）",
+                    "- **{}** — {}({}，切换 {} 次)",
                     a.display_name,
                     format_duration(a.total_secs),
                     a.category.label_zh(),
@@ -1381,7 +1381,7 @@ mod tests {
             "零联网",
             "Generated locally",
             "100% offline",
-            "专注诊断：质量",
+            "专注诊断: 质量",
             "专注质量均分",
             "质量分",
             "Focus Quality",
@@ -1623,9 +1623,9 @@ mod tests {
             &mut redactor,
             LanguageMode::Zh,
         );
-        assert!(daily_md.contains("- WeChat：10m · 分心\n"));
+        assert!(daily_md.contains("- WeChat: 10m · 分心\n"));
         assert!(!daily_md.contains("打断 ×1"));
-        assert!(daily_md.contains("- Edge · zhihu.com：5m · 分心切入 ×3\n"));
+        assert!(daily_md.contains("- Edge · zhihu.com: 5m · 分心切入 ×3\n"));
 
         let mut rhythm = RhythmSummary::default();
         rhythm.heatmap = vec![
@@ -1931,7 +1931,7 @@ mod tests {
             LanguageMode::Zh,
         );
         assert_eq!(
-            md_stale.matches("- 未分类：").count(),
+            md_stale.matches("- 未分类: ").count(),
             1,
             "multiple deleted custom categories must merge into one uncategorized row:\n{md_stale}"
         );

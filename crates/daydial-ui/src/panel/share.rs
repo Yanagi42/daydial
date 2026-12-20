@@ -88,7 +88,7 @@ fn is_wrap_break_after(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            '·' | '、' | '，' | '。' | '；' | '：' | '/' | '|' | ')' | '）' | ']' | '】' | ',' | '–'
+            '·' | '、' | '，' | '。' | '；' | ':' | '/' | '|' | ')' | ']' | '】' | ',' | '–'
         )
 }
 
@@ -513,7 +513,7 @@ fn draw_focus_card_studio(
             rt,
             tr(
                 is_en,
-                "已脱敏：项目与标题已匿名（按 P 切换）",
+                "已脱敏: 项目与标题已匿名(按 P 切换)",
                 "Redacted: projects & titles masked (press P)",
             ),
             &fonts.ui_micro,
@@ -522,7 +522,7 @@ fn draw_focus_card_studio(
         );
         draw_text(
             rt,
-            tr(is_en, "关闭脱敏", "Unredact"),
+            tr(is_en, "关闭隐私模式", "Unredact"),
             &fonts.ui_micro_center,
             toggle_r,
             if toggle_hov { theme.amber_text } else { theme.sub },
@@ -536,7 +536,7 @@ fn draw_focus_card_studio(
             )
         } else {
             format!(
-                "已自动匿名 {} 个敏感项目（按 P 切全局脱敏）",
+                "已自动匿名 {} 个敏感项目(按 P 切全局隐私模式)",
                 card_data.sensitive_redacted_count
             )
         };
@@ -549,7 +549,7 @@ fn draw_focus_card_studio(
         );
         draw_text(
             rt,
-            tr(is_en, "全局脱敏", "Redact All"),
+            tr(is_en, "全局隐私模式", "Redact All"),
             &fonts.ui_micro_center,
             toggle_r,
             if toggle_hov { theme.accent } else { theme.sub },
@@ -558,14 +558,14 @@ fn draw_focus_card_studio(
         stroke_circle(rt, dot_cx, dot_cy, 3.0, theme.muted, 1.1);
         draw_text(
             rt,
-            tr(is_en, "按 P 一键匿名脱敏后晒图", "Press P to anonymize projects & titles"),
+            tr(is_en, "按 P 开启隐私模式后晒图", "Press P to anonymize projects & titles"),
             &fonts.ui_micro,
             rect_f(caption_x, status_y + 1.0, caption_w, 18.0),
             theme.muted,
         );
         draw_text(
             rt,
-            tr(is_en, "开启脱敏", "Redact"),
+            tr(is_en, "开启隐私模式", "Redact"),
             &fonts.ui_micro_center,
             toggle_r,
             if toggle_hov { theme.accent } else { theme.sub },
@@ -961,7 +961,7 @@ mod tests {
             MdLineKind::Heading
         );
         assert_eq!(
-            classify_md_line("## 专注日报 · 2026-12-01（已脱敏）", true),
+            classify_md_line("## 专注日报 · 2026-12-01 (已脱敏)", true),
             MdLineKind::HeadingRedacted
         );
         assert_eq!(

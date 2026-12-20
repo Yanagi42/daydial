@@ -3079,7 +3079,7 @@ pub fn draw_project_picker_popover(
         let hdr_txt = if is_en {
             format!("Merge \"{}\" into:", redactor.project(src))
         } else {
-            format!("合并「{}」到：", redactor.project(src))
+            format!("合并「{}」到: ", redactor.project(src))
         };
         draw_text(
             rt,
@@ -3106,7 +3106,7 @@ pub fn draw_project_picker_popover(
             if is_merge {
                 tr(is_en, "暂无其他可合并的目标项目", "No other target projects")
             } else {
-                tr(is_en, "暂无已有项目，可下方新建", "No projects yet — create one below")
+                tr(is_en, "暂无已有项目，可在下方新建", "No projects yet — create one below")
             },
             &fonts.ui_micro_center,
             list_vp,
@@ -3234,10 +3234,10 @@ pub fn draw_project_picker_popover(
         }
         let clr_lbl = match picker.target {
             ProjectPickerTarget::Segment { .. } => {
-                tr(is_en, "清除此段项目归属", "Clear Segment Project")
+                tr(is_en, "清除该时段项目归属", "Clear Segment Project")
             }
             ProjectPickerTarget::RuleEditor => {
-                tr(is_en, "自动提取（不指定）", "Auto-detect (None)")
+                tr(is_en, "自动提取(不指定)", "Auto-detect (None)")
             }
             _ => tr(is_en, "不关联项目", "No Project"),
         };

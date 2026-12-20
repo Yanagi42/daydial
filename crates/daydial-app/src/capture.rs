@@ -193,7 +193,7 @@ pub fn run_capture(opts: &AppOptions) -> i32 {
         let priv_toast = if is_en {
             "Redaction ON · UI & exports anonymized"
         } else {
-            "已开启脱敏 · 面板与导出已匿名"
+            "已开启隐私模式 · 面板与导出已匿名"
         };
         ctx.panel("03-privacy-active-light.png", DashboardTab::Today, ThemeMode::Paper, true, &snap_priv_light, |v| {
             v.set_capture_toast(priv_toast, true);

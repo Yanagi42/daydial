@@ -1208,7 +1208,7 @@ fn capsule_timer_str_for(
                         format!("{}s收起", state.timer_remaining_secs)
                     }
                 } else {
-                    tr(is_en, "歇5m", "Break 5m").to_string()
+                    tr(is_en, "休息 5m", "Break 5m").to_string()
                 }
             }
             _ => fmt_countdown_mmss(state.timer_remaining_secs),
@@ -1706,7 +1706,7 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
                         )
                     } else {
                         format!(
-                            "{}s 后自动收回托盘 · 右键可歇 5m",
+                            "{}s 后自动收回托盘 · 右键可开启 5 分钟休息",
                             state.timer_remaining_secs
                         )
                     }
@@ -1742,7 +1742,7 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
                 )
             } else {
                 format!(
-                    "当前连续分心: {}（右键可暂缓 20m）",
+                    "当前连续分心: {}(右键可暂缓 20m)",
                     fmt_duration(state.distraction_streak_secs)
                 )
             }
@@ -1755,7 +1755,7 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
                 )
             } else {
                 format!(
-                    "已连续用屏: {}（起身活动一下吧）",
+                    "已连续用屏: {}(起身活动一下吧)",
                     fmt_duration(state.continuous_screen_secs)
                 )
             }
@@ -1770,7 +1770,7 @@ fn hover_tooltip_lines(state: &LiveCapsuleState) -> [String; 3] {
                     )
                 } else {
                     format!(
-                        "当前状态: 已暂停（剩余 {} 自动恢复）",
+                        "当前状态: 已暂停(剩余 {} 自动恢复)",
                         fmt_duration(state.streak_secs)
                     )
                 }
@@ -2511,7 +2511,7 @@ impl CapsuleRenderer {
                         menu,
                         MF_STRING,
                         CMD_BREAK_5M as usize,
-                        tr(is_en, "立即休息 5 分钟", "Take 5-min Break Now"),
+                        tr(is_en, "休息 5 分钟", "Break 5 min"),
                     );
                     append_item(
                         menu,
@@ -2551,7 +2551,7 @@ impl CapsuleRenderer {
                         menu,
                         MF_STRING,
                         CMD_BREAK_5M as usize,
-                        tr(is_en, "开始 5 分钟休息", "Start 5-min Break"),
+                        tr(is_en, "休息 5 分钟", "Break 5 min"),
                     );
                     append_item(
                         menu,
@@ -2604,7 +2604,7 @@ impl CapsuleRenderer {
                 menu,
                 priv_flags,
                 CMD_TOGGLE_PRIVACY as usize,
-                tr(is_en, "一键脱敏模式 (P)", "Redact Screen & Exports (P)"),
+                tr(is_en, "隐私模式 (P)", "Redact Screen & Exports (P)"),
             );
 
             // Timed Pause submenu (when tracking) OR top-level Resume item (when paused)
@@ -2751,7 +2751,7 @@ impl CapsuleRenderer {
                 if cfg.visible {
                     tr(
                         is_en,
-                        "常驻桌面浮条（点击退回仅托盘）",
+                        "常驻桌面浮条(点击退回仅托盘)",
                         "Keep Floating Pill Visible",
                     )
                 } else {
@@ -2765,7 +2765,7 @@ impl CapsuleRenderer {
                     CMD_TOGGLE_AUTOSTART as usize,
                     tr(
                         is_en,
-                        "开机自启（Windows 启动设置）",
+                        "开机自启(Windows 启动设置)",
                         "Launch at Sign-in (Windows Settings)",
                     ),
                 );
@@ -3194,7 +3194,7 @@ mod tests {
         assert_eq!(capsule_timer_str(&paused_timed), "28m");
         assert_eq!(
             hover_tooltip_lines(&paused_timed)[1],
-            "当前状态: 已暂停（剩余 28m 自动恢复）"
+            "当前状态: 已暂停(剩余 28m 自动恢复)"
         );
         assert_eq!(
             hover_tooltip_lines(&paused_indef)[1],

@@ -428,7 +428,7 @@ impl Redactor {
     fn force_title(&self, category: Category) -> String {
         match self.lang {
             LanguageMode::En => format!("{} Session", category.label_en()),
-            LanguageMode::Auto | LanguageMode::Zh => format!("{}（已脱敏）", category.label_zh()),
+            LanguageMode::Auto | LanguageMode::Zh => format!("{}(已脱敏)", category.label_zh()),
         }
     }
 

@@ -286,7 +286,7 @@ fn format_tray_tip_into(
         }
         FocusTimerPhase::Idle => {
             if privacy_mode {
-                buf.push_str(tr(is_en, "隐私脱敏已开启", "Redaction active"));
+                buf.push_str(tr(is_en, "隐私模式已开启", "Redaction active"));
             } else if capsule.tracking_paused {
                 buf.push_str(tr(is_en, "已暂停记录", "Tracking paused"));
             } else if capsule.label.is_empty() {
@@ -2079,7 +2079,7 @@ impl DaemonState {
                         } else {
                             tr(
                                 is_en,
-                                "已复制今日 Markdown 日报到剪贴板（敏感项目已自动匿名）",
+                                "已复制今日 Markdown 日报到剪贴板(敏感项目已自动匿名)",
                                 "Copied today's Markdown report to clipboard (sensitive projects redacted)",
                             )
                         };
@@ -3928,7 +3928,7 @@ mod tests {
         assert_eq!(buf, "DayDial · daydial · 今日 1h 54m (深度 1h 01m)");
 
         format_tray_tip_into(&mut buf, &cap, &timer, true, now);
-        assert_eq!(buf, "DayDial · 隐私脱敏已开启 · 今日 1h 54m (深度 1h 01m)");
+        assert_eq!(buf, "DayDial · 隐私模式已开启 · 今日 1h 54m (深度 1h 01m)");
 
         timer.start_focus(25, now);
         format_tray_tip_into(&mut buf, &cap, &timer, false, now);

@@ -297,7 +297,7 @@ impl RuleEditControl {
             let cue = match active_kind {
                 InlineEditKind::Category => to_wide_null(tr(
                     is_en,
-                    "输入分类名称，如：学习、论文、摸鱼",
+                    "输入分类名称，如: 学习、论文、摸鱼",
                     "Category name, e.g. Study, Research, Side Project",
                 )),
                 InlineEditKind::Rule => to_wide_null(tr(
@@ -307,7 +307,7 @@ impl RuleEditControl {
                 )),
                 InlineEditKind::RuleSearch => to_wide_null(tr(
                     is_en,
-                    "筛选规则：进程名 / 域名 / 分类 / 项目…",
+                    "筛选规则: 进程名 / 域名 / 分类 / 项目…",
                     "Filter rules by app, domain, category, project…",
                 )),
                 InlineEditKind::Search => to_wide_null(tr(
@@ -317,22 +317,22 @@ impl RuleEditControl {
                 )),
                 InlineEditKind::OfflineLog => to_wide_null(tr(
                     is_en,
-                    "输入活动标题，如：客户评审会 / 读《DDIA》…",
+                    "输入活动标题，如: 客户评审会 / 读《DDIA》…",
                     "Activity title, e.g. Design Review / Read DDIA…",
                 )),
                 InlineEditKind::SegmentNote => to_wide_null(tr(
                     is_en,
-                    "记录本段工作要点或说明（留空保存可清除）…",
+                    "记录本段工作要点或说明(留空保存可清除)…",
                     "Add a note for this block (save empty to clear)…",
                 )),
                 InlineEditKind::ProjectEditorName => to_wide_null(tr(
                     is_en,
-                    "例如：daydial-rs / 毕业论文",
+                    "例如: daydial-rs / 毕业论文",
                     "e.g. daydial-rs / Thesis",
                 )),
                 InlineEditKind::ProjectEditorAliases => to_wide_null(tr(
                     is_en,
-                    "归并别名（逗号分隔），如：daydial, daydial-web",
+                    "归并别名(逗号分隔)，如: daydial, daydial-web",
                     "Comma-separated aliases, e.g. daydial, daydial-web",
                 )),
                 InlineEditKind::ProjectQuickNew => to_wide_null(tr(
@@ -342,7 +342,7 @@ impl RuleEditControl {
                 )),
                 InlineEditKind::FocusGroupName => to_wide_null(tr(
                     is_en,
-                    "输入专注组合名称，如：论文写作 / 开发联调",
+                    "输入专注组合名称，如: 论文写作 / 开发联调",
                     "Group name, e.g. Writing & Research / Dev & Debug",
                 )),
                 InlineEditKind::FocusGroupSelector => to_wide_null(tr(
@@ -761,7 +761,7 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                         p.show_toast(if en {
                             format!("Saved HD Focus Card: {disp}")
                         } else {
-                            format!("已保存高清卡片：{disp}")
+                            format!("已保存高清卡片: {disp}")
                         });
                     }
                     Err(_) => p.show_toast(tr(en, "导出 PNG 分享卡失败", "Failed to export PNG Focus Card")),
@@ -785,13 +785,13 @@ fn run_pending_save_dialog(dialog: PendingSaveDialog) {
                         p.show_toast(if en {
                             format!("✓ Local backup complete ({} files, {kb:.1} KB)", stats.file_count)
                         } else {
-                            format!("✓ 本地备份已完成（{} 个文件，{kb:.1} KB）", stats.file_count)
+                            format!("✓ 本地备份已完成({} 个文件，{kb:.1} KB)", stats.file_count)
                         });
                     }
                     Err(e) => p.show_toast(if en {
                         format!("ZIP backup failed: {e}")
                     } else {
-                        format!("备份 ZIP 失败：{e}")
+                        format!("备份 ZIP 失败: {e}")
                     }),
                 }
             });
@@ -1293,13 +1293,13 @@ impl PanelHostState {
             self.show_toast(if enable {
                 tr(
                     is_en,
-                    "演示模式：已切换自启预览（未写入注册表）",
+                    "演示模式: 已切换自启预览(未写入注册表)",
                     "Demo mode: previewed startup ON (registry unchanged)",
                 )
             } else {
                 tr(
                     is_en,
-                    "演示模式：已关闭自启预览（未写入注册表）",
+                    "演示模式: 已关闭自启预览(未写入注册表)",
                     "Demo mode: previewed startup OFF (registry unchanged)",
                 )
             });
@@ -1438,7 +1438,7 @@ impl PanelHostState {
                 self.show_toast(if is_en {
                     format!("Settings not saved. Check data folder permissions or disk space ({e})")
                 } else {
-                    format!("设置未保存，请检查数据目录权限或可用空间（{e}）")
+                    format!("设置未保存，请检查数据目录权限或可用空间({e})")
                 });
                 return false;
             }
@@ -1601,7 +1601,7 @@ impl PanelHostState {
                     if is_en {
                         format!("UI scale set to Auto ({os_pct}% OS text)")
                     } else {
-                        format!("界面缩放已恢复自动（系统文本 {os_pct}%）")
+                        format!("界面缩放已恢复自动(系统文本 {os_pct}%)")
                     }
                 } else {
                     tr(is_en, "界面缩放已恢复自动", "UI scale set to Auto").to_string()
@@ -1640,7 +1640,7 @@ impl PanelHostState {
             self.show_toast(if is_en {
                 format!("Deep focus threshold set to {mins}m (history recalculated)")
             } else {
-                format!("深度专注门槛已设为 {mins} 分钟（历史记录已实时重算）")
+                format!("深度专注门槛已设为 {mins} 分钟(历史记录已实时重算)")
             });
         } else if cur.collector.deep_focus_grace_secs != prev.collector.deep_focus_grace_secs {
             let g = cur.collector.deep_focus_grace_secs;
@@ -1655,7 +1655,7 @@ impl PanelHostState {
             self.show_toast(if is_en {
                 format!("Context-switch grace set to {lbl} (history recalculated)")
             } else {
-                format!("切屏宽限期已设为 {lbl}（历史记录已实时重算）")
+                format!("切屏宽限期已设为 {lbl}(历史记录已实时重算)")
             });
         } else if cur.collector.retention_days != prev.collector.retention_days {
             let d = cur.collector.retention_days;
@@ -1679,7 +1679,7 @@ impl PanelHostState {
                 self.show_toast(if is_en {
                     format!("Global shortcuts updated (Privacy {tp} · Focus {qf})")
                 } else {
-                    format!("已更新全局快捷键（脱敏 {tp} · 专注 {qf}）")
+                    format!("已更新全局快捷键(隐私模式 {tp} · 专注 {qf})")
                 });
             } else {
                 self.show_toast(tr(is_en, "已关闭全局快捷键", "Global shortcuts disabled"));
@@ -1690,7 +1690,7 @@ impl PanelHostState {
             } else {
                 tr(
                     is_en,
-                    "已切回仅托盘静默模式（计时与提醒时仍自动露头）",
+                    "已切回仅托盘静默模式(计时与提醒时仍自动露头)",
                     "Switched to tray-only mode (still surfaces on timers & nudges)",
                 )
             });
@@ -1729,13 +1729,13 @@ impl PanelHostState {
             self.show_toast(if cur.capsule.auto_surface_temp_states {
                 tr(
                     is_en,
-                    "已开启暂停与脱敏状态自动露头",
+                    "已开启暂停与隐私模式状态自动露头",
                     "Auto-surface on Pause & Redaction enabled",
                 )
             } else {
                 tr(
                     is_en,
-                    "已关闭暂停与脱敏状态自动露头",
+                    "已关闭暂停与隐私模式状态自动露头",
                     "Auto-surface on Pause & Redaction disabled",
                 )
             });
@@ -1743,7 +1743,7 @@ impl PanelHostState {
             self.show_toast(if cur.collector.enable_browser_uia {
                 tr(
                     is_en,
-                    "已开启浏览器地址栏域名读取（仅主机名，立即生效）",
+                    "已开启浏览器地址栏域名读取(仅主机名，立即生效)",
                     "Browser domain capture enabled (hostname only, active now)",
                 )
             } else {
@@ -1759,7 +1759,7 @@ impl PanelHostState {
             } else {
                 tr(
                     is_en,
-                    "已关闭原始窗口标题落盘（仍保留本地规则识别）",
+                    "已关闭原始窗口标题落盘(仍保留本地规则识别)",
                     "Raw window title logging off (local rule matching stays active)",
                 )
             });
@@ -1768,7 +1768,7 @@ impl PanelHostState {
             self.show_toast(if is_en {
                 format!("Idle timeout set to {mins}m")
             } else {
-                format!("已保存离开判定阈值（{mins} 分钟）")
+                format!("已保存离开判定阈值({mins} 分钟)")
             });
         } else if ui_set_toast {
             self.arm_toast_timer();
@@ -1796,7 +1796,7 @@ impl PanelHostState {
                     self.show_toast(if is_en {
                         format!("Demo preview: started {mins}m focus timer")
                     } else {
-                        format!("演示模式预览：已启动 {mins} 分钟专注倒计时")
+                        format!("演示模式预览: 已启动 {mins} 分钟专注倒计时")
                     });
                 }
                 FocusTimerIpcCmd::StartBreak(mins) => {
@@ -1812,7 +1812,7 @@ impl PanelHostState {
                     self.show_toast(if is_en {
                         format!("Demo preview: started {mins}m break timer")
                     } else {
-                        format!("演示模式预览：已启动 {mins} 分钟休息倒计时")
+                        format!("演示模式预览: 已启动 {mins} 分钟休息倒计时")
                     });
                 }
                 FocusTimerIpcCmd::TogglePause => {
@@ -1821,14 +1821,14 @@ impl PanelHostState {
                             rt.timer_phase = FocusTimerPhase::Paused;
                             self.show_toast(tr(
                                 is_en,
-                                "演示模式：已暂停专注倒计时",
+                                "演示模式: 已暂停专注倒计时",
                                 "Demo mode: focus timer paused",
                             ));
                         } else if rt.timer_phase == FocusTimerPhase::Paused {
                             rt.timer_phase = FocusTimerPhase::Focusing;
                             self.show_toast(tr(
                                 is_en,
-                                "演示模式：已继续专注倒计时",
+                                "演示模式: 已继续专注倒计时",
                                 "Demo mode: focus timer resumed",
                             ));
                         }
@@ -1844,12 +1844,12 @@ impl PanelHostState {
                     self.show_toast(if is_en {
                         format!("Demo mode: extended by {mins}m")
                     } else {
-                        format!("演示模式：已延长 {mins} 分钟")
+                        format!("演示模式: 已延长 {mins} 分钟")
                     });
                 }
                 FocusTimerIpcCmd::Stop => {
                     self.snapshot.daemon_runtime = None;
-                    self.show_toast(tr(is_en, "演示模式：已结束倒计时", "Demo mode: timer stopped"));
+                    self.show_toast(tr(is_en, "演示模式: 已结束倒计时", "Demo mode: timer stopped"));
                 }
             }
         } else if send_daemon_focus_timer_cmd(cmd) {
@@ -1903,14 +1903,14 @@ impl PanelHostState {
             if prev_builtin_total > 1 && next_builtin_total == 0 {
                 tr(
                     is_en,
-                    "已清空全部内置规则（保留自定义规则，底部可随时恢复）",
+                    "已清空全部内置规则(保留自定义规则，底部可随时还原)",
                     "Cleared all built-in rules (custom rules kept; restore anytime below)",
                 )
                 .to_string()
             } else if next_builtin_total > prev_builtin_total + 1 {
                 tr(
                     is_en,
-                    "已恢复内置默认规则并实时重算",
+                    "已还原内置默认规则并实时重算",
                     "Restored built-in default rules & recalculated",
                 )
                 .to_string()
@@ -1965,7 +1965,7 @@ impl PanelHostState {
                     if is_en {
                         format!("Hid category \"{disp}\" (history preserved)")
                     } else {
-                        format!("已隐藏内置分类「{disp}」（历史记录保留）")
+                        format!("已隐藏内置分类「{disp}」(历史记录保留)")
                     }
                 } else if is_en {
                     format!("Restored category \"{disp}\"")
@@ -2038,7 +2038,7 @@ impl PanelHostState {
             "CSV (*.csv)",
             "csv",
             csv,
-            "已导出 CSV：",
+            "已导出 CSV: ",
             "Exported CSV: ",
             "导出 CSV 失败",
             "Failed to export CSV",
@@ -2141,7 +2141,7 @@ impl PanelHostState {
                 } else {
                     self.show_toast(tr(
                         is_en,
-                        "复制失败：无法访问系统剪贴板",
+                        "复制失败: 无法访问系统剪贴板",
                         "Copy failed: could not access system clipboard",
                     ));
                 }
@@ -2153,7 +2153,7 @@ impl PanelHostState {
                     "Markdown (*.md)",
                     "md",
                     md,
-                    "已保存报告：",
+                    "已保存报告: ",
                     "Saved report: ",
                     "保存 Markdown 失败",
                     "Failed to save Markdown",
@@ -2181,7 +2181,7 @@ impl PanelHostState {
                     "SVG Image (*.svg)",
                     "svg",
                     svg,
-                    "已保存矢量 SVG：",
+                    "已保存矢量 SVG: ",
                     "Saved vector SVG: ",
                     "导出 SVG 失败",
                     "Failed to export SVG",
@@ -2214,7 +2214,7 @@ impl PanelHostState {
                     "JSON (*.json)",
                     "json",
                     json,
-                    "已导出 JSON：",
+                    "已导出 JSON: ",
                     "Exported JSON: ",
                     "导出 JSON 失败",
                     "Failed to export JSON",
@@ -2236,7 +2236,7 @@ impl PanelHostState {
                 } else if self.view.privacy_mode {
                     self.show_toast(tr(
                         is_en,
-                        "请先关闭脱敏再撤销补录",
+                        "请先退出隐私模式再撤销补录",
                         "Disable Redaction before undoing an offline entry",
                     ));
                 } else if self.store.undo_offline(self.current_date, start, end).is_ok() {
@@ -2269,7 +2269,7 @@ impl PanelHostState {
                 if self.is_demo || self.self_test {
                     self.show_toast(tr(
                         is_en,
-                        "演示模式：已预览离线活动补录（未写入磁盘）",
+                        "演示模式: 已预览离线活动补录(未写入磁盘)",
                         "Demo mode: previewed offline entry (disk unchanged)",
                     ));
                 } else if let Ok(d) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
@@ -2291,7 +2291,7 @@ impl PanelHostState {
                         self.reload_date(self.current_date);
                         self.show_toast(tr(
                             is_en,
-                            "已补录离线活动（原采集日志保持只读）",
+                            "已补录离线活动(原采集日志保持只读)",
                             "Logged offline activity (raw capture log untouched)",
                         ));
                     } else {
@@ -2318,13 +2318,13 @@ impl PanelHostState {
                 if self.is_demo || self.self_test {
                     self.show_toast(tr(
                         is_en,
-                        "演示模式：已预览编辑离线活动（未写入磁盘）",
+                        "演示模式: 已预览编辑离线活动(未写入磁盘)",
                         "Demo mode: previewed offline edit (disk unchanged)",
                     ));
                 } else if self.view.privacy_mode {
                     self.show_toast(tr(
                         is_en,
-                        "请先关闭脱敏再编辑离线活动",
+                        "请先退出隐私模式再编辑离线活动",
                         "Disable Redaction before editing an offline entry",
                     ));
                 } else if let Ok(d) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
@@ -2378,7 +2378,7 @@ impl PanelHostState {
                 if self.is_demo || self.self_test {
                     self.show_toast(tr(
                         is_en,
-                        "演示模式：已预览单段覆写/备注（未写入磁盘）",
+                        "演示模式: 已预览单段覆写/备注(未写入磁盘)",
                         "Demo mode: previewed block override/note (disk unchanged)",
                     ));
                 } else if let Ok(d) = NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
@@ -2496,7 +2496,7 @@ impl PanelHostState {
                 if self.is_demo || self.self_test {
                     self.show_toast(tr(
                         is_en,
-                        "演示模式预览：正式运行时将打包本地数据为 .zip",
+                        "演示模式预览: 正式运行时将打包本地数据为 .zip",
                         "Demo preview: exports local data folder as a .zip archive in live mode",
                     ));
                 } else {
@@ -2531,7 +2531,7 @@ impl PanelHostState {
                 if self.is_demo || self.self_test {
                     self.show_toast(tr(is_en, "演示模式不会清理本地事件文件", "Demo mode does not purge local event files"));
                 } else if self.view.privacy_mode {
-                    self.show_toast(tr(is_en, "请先关闭脱敏再清理数据", "Disable Redaction before purging data"));
+                    self.show_toast(tr(is_en, "请先退出隐私模式再清理数据", "Disable Redaction before purging data"));
                 } else {
                     match self.store.purge_app(&exe) {
                         Ok((files, segs)) => {
@@ -2546,7 +2546,7 @@ impl PanelHostState {
                         Err(e) => self.show_toast(if is_en {
                             format!("App purge failed: {e}")
                         } else {
-                            format!("按应用清理失败：{e}")
+                            format!("按应用清理失败: {e}")
                         }),
                     }
                 }
@@ -2564,7 +2564,7 @@ impl PanelHostState {
                 if self.is_demo || self.self_test {
                     self.show_toast(tr(is_en, "演示模式不会清理本地事件文件", "Demo mode does not purge local event files"));
                 } else if self.view.privacy_mode {
-                    self.show_toast(tr(is_en, "请先关闭脱敏再清理数据", "Disable Redaction before purging data"));
+                    self.show_toast(tr(is_en, "请先退出隐私模式再清理数据", "Disable Redaction before purging data"));
                 } else {
                     match self.store.purge_before_days(days) {
                         Ok(removed) => {
@@ -2579,7 +2579,7 @@ impl PanelHostState {
                         Err(e) => self.show_toast(if is_en {
                             format!("Retention purge failed: {e}")
                         } else {
-                            format!("按保留期清理失败：{e}")
+                            format!("按保留期清理失败: {e}")
                         }),
                     }
                 }
@@ -2663,7 +2663,7 @@ impl PanelHostState {
                 self.reload_date(default_demo_date());
                 self.show_toast(tr(
                     is_en,
-                    "已载入 20 周演示数据（零写入）",
+                    "已载入 20 周演示数据(零写入)",
                     "Loaded 20-week demo dataset (read-only)",
                 ));
             }
@@ -3229,7 +3229,7 @@ unsafe extern "system" fn panel_wndproc(
                     let is_en = p.snapshot.config.language.is_en();
                     p.show_toast(tr(
                         is_en,
-                        "请先关闭脱敏再补录",
+                        "请先退出隐私模式再补录",
                         "Disable Redaction before logging offline activity",
                     ));
                     return;

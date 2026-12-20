@@ -305,9 +305,9 @@ pub fn render(
             priv_r.left + priv_w * 0.5,
             nav_y + btn_sz + 6.0,
             if privacy_mode {
-                tr(is_en, "关闭脱敏 (P)", "Disable Redaction (P)")
+                tr(is_en, "关闭隐私模式 (P)", "Disable Redaction (P)")
             } else {
-                tr(is_en, "一键脱敏 (P)", "Redact Screen (P)")
+                tr(is_en, "开启隐私模式 (P)", "Redact Screen (P)")
             },
         ));
     }
@@ -316,7 +316,7 @@ pub fn render(
         stroke_round_rect(rt, priv_r, 6.0, theme.amber, 1.1);
         draw_text(
             rt,
-            tr(is_en, "P 脱敏", "P Redact"),
+            tr(is_en, "P 隐私模式", "P Redact"),
             &fonts.ui_micro_center,
             priv_r,
             theme.amber_text,
@@ -494,7 +494,7 @@ pub fn render(
     if day.active_secs == 0 && day.timeline.is_empty() {
         draw_text(
             rt,
-            tr(is_en, "该日暂无活动时间轴", "No timeline activity yet"),
+            tr(is_en, "当日暂无活动时间轴", "No timeline activity yet"),
             &fonts.ui_small_center,
             track_r,
             theme.muted,
@@ -871,7 +871,7 @@ pub fn render(
                 if is_en {
                     format!("Brk {}", fmt_countdown_mmss(rem_secs))
                 } else {
-                    format!("歇 {}", fmt_countdown_mmss(rem_secs))
+                    format!("休息 {}", fmt_countdown_mmss(rem_secs))
                 }
             }
             FocusTimerPhase::FocusDone => tr(is_en, "✓ 完成", "✓ Done").to_string(),
@@ -926,7 +926,7 @@ pub fn render(
             }
             draw_text(
                 rt,
-                tr(is_en, "歇 5m", "Break 5m"),
+                tr(is_en, "休息 5m", "Break 5m"),
                 &fonts.ui_micro_center,
                 brk_r,
                 theme.accent,
@@ -1381,7 +1381,7 @@ fn render_popover_projects(
     if items.is_empty() {
         draw_text(
             rt,
-            tr(is_en, "该日尚未识别到项目", "No projects detected on this day"),
+            tr(is_en, "当日尚未识别到项目", "No projects detected on this day"),
             &fonts.ui_small_center,
             vp,
             theme.muted,

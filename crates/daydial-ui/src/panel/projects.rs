@@ -228,7 +228,7 @@ fn build_rule_pattern_tooltip(
     } else if is_builtin_rule_modified_from_factory(rule) {
         tr(
             is_en,
-            "内置默认规则（已修改）· 点击编辑",
+            "内置默认规则(已修改) · 点击编辑",
             "Built-in Rule (Modified) · Click to edit",
         )
     } else {
@@ -240,24 +240,24 @@ fn build_rule_pattern_tooltip(
         if !rule.match_path.is_empty() {
             red_parts.push(format!(
                 "{}{}",
-                tr(is_en, "目录：", "Folders: "),
+                tr(is_en, "目录: ", "Folders: "),
                 redactor.path("")
             ));
         }
         if !rule.match_domain.is_empty() {
             let doms: Vec<String> = rule.match_domain.iter().map(|d| redactor.domain(d)).collect();
-            red_parts.push(format!("{}{}", tr(is_en, "域名：", "Domains: "), doms.join(", ")));
+            red_parts.push(format!("{}{}", tr(is_en, "域名: ", "Domains: "), doms.join(", ")));
         }
         if !rule.match_app.is_empty() {
-            red_parts.push(tr(is_en, "应用：<已脱敏规则>", "Apps: <redacted>").into());
+            red_parts.push(tr(is_en, "应用: <已脱敏规则>", "Apps: <redacted>").into());
         }
         if !rule.match_title_contains.is_empty() {
-            red_parts.push(tr(is_en, "标题：<已脱敏规则>", "Titles: <redacted>").into());
+            red_parts.push(tr(is_en, "标题: <已脱敏规则>", "Titles: <redacted>").into());
         }
         if !rule.exclude_path.is_empty() {
             red_parts.push(format!(
                 "{}{}",
-                tr(is_en, "排除目录：", "Excluded folders: "),
+                tr(is_en, "排除目录: ", "Excluded folders: "),
                 redactor.path("")
             ));
         }
@@ -265,7 +265,7 @@ fn build_rule_pattern_tooltip(
             || !rule.exclude_domain.is_empty()
             || !rule.exclude_title_contains.is_empty()
         {
-            red_parts.push(tr(is_en, "排除：<已脱敏规则>", "Excludes: <redacted>").into());
+            red_parts.push(tr(is_en, "排除: <已脱敏规则>", "Excludes: <redacted>").into());
         }
         for p in red_parts {
             lines.push(TooltipLine::muted(p));
@@ -276,7 +276,7 @@ fn build_rule_pattern_tooltip(
         lines.push(TooltipLine::mono(
             format!(
                 "{}{}",
-                tr(is_en, "目录/路径：", "Folders/Paths: "),
+                tr(is_en, "目录/路径: ", "Folders/Paths: "),
                 rule.match_path.join(", ")
             ),
             Some(theme.text),
@@ -286,7 +286,7 @@ fn build_rule_pattern_tooltip(
         lines.push(TooltipLine::mono(
             format!(
                 "{}{}",
-                tr(is_en, "应用：", "Apps: "),
+                tr(is_en, "应用: ", "Apps: "),
                 rule.match_app.join(", ")
             ),
             Some(theme.text),
@@ -296,7 +296,7 @@ fn build_rule_pattern_tooltip(
         lines.push(TooltipLine::mono(
             format!(
                 "{}{}",
-                tr(is_en, "域名：", "Domains: "),
+                tr(is_en, "域名: ", "Domains: "),
                 rule.match_domain.join(", ")
             ),
             Some(theme.text),
@@ -306,7 +306,7 @@ fn build_rule_pattern_tooltip(
         lines.push(TooltipLine::mono(
             format!(
                 "{}{}",
-                tr(is_en, "标题：", "Titles: "),
+                tr(is_en, "标题: ", "Titles: "),
                 rule.match_title_contains.join(", ")
             ),
             Some(theme.text),
@@ -328,7 +328,7 @@ fn build_rule_pattern_tooltip(
     if !ex_items.is_empty() {
         lines.push(TooltipLine::muted(format!(
             "{}{}",
-            tr(is_en, "排除：", "Excludes: "),
+            tr(is_en, "排除: ", "Excludes: "),
             ex_items.join(", ")
         )));
     }
@@ -628,7 +628,7 @@ fn uia_status_caption(
             if is_en {
                 format!("Latest detected host: {shown} (hostname only)")
             } else {
-                format!("最近地址栏识别: {shown}（仅主机名）")
+                format!("最近地址栏识别: {shown}(仅主机名)")
             },
             true,
         );
@@ -636,7 +636,7 @@ fn uia_status_caption(
     (
         tr(
             is_en,
-            "切回浏览器停留 ≥2s 后显示识别到的主机名",
+            "切回浏览器停留 ≥ 2s 后显示识别到的主机名",
             "Focus a browser window for ≥2s to verify hostname detection",
         )
         .to_string(),
@@ -973,12 +973,12 @@ fn draw_calm_preferences(
             if is_en {
                 format!("Auto-aligned to OS DPI & {os_text_pct}% text size · Ctrl +/-")
             } else {
-                format!("自动对齐系统标准（含系统文本 {os_text_pct}%）· Ctrl +/- 调节")
+                format!("自动对齐系统标准(含系统文本 {os_text_pct}%) · Ctrl +/- 调节")
             }
         } else {
             tr(
                 is_en,
-                "自动对齐系统标准（跟随 DPI 与文本大小）· Ctrl +/- 调节",
+                "自动对齐系统标准(跟随 DPI 与文本大小) · Ctrl +/- 调节",
                 "Auto-aligned to OS DPI & text size · Ctrl +/- to zoom",
             )
             .to_string()
@@ -1195,7 +1195,7 @@ fn draw_calm_preferences(
         rt,
         tr(
             is_en,
-            "关闭后仅在内存识别项目，落盘自动置空",
+            "关闭后仅在内存识别项目，写入磁盘时自动留空",
             "When off, titles stay in RAM only and are blank on disk",
         ),
         &fonts.ui_micro,
@@ -1367,7 +1367,7 @@ fn draw_calm_preferences(
         rt,
         tr(
             is_en,
-            "关闭时保持桌面清净，仅专注计时与软提醒时自动露头",
+            "关闭时保持桌面清净，仅专注计时与温和提醒时自动露头",
             "When off, stays hidden except during focus sprints & gentle nudges",
         ),
         &fonts.ui_micro,
@@ -1504,7 +1504,7 @@ fn draw_calm_preferences(
         rt,
         tr(
             is_en,
-            "暂停或脱敏时自动露头提示",
+            "暂停或隐私模式时自动露头提示",
             "Auto-show pill while paused or redacted",
         ),
         &fonts.ui_reg,
@@ -1531,7 +1531,7 @@ fn draw_calm_preferences(
         rt,
         tr(
             is_en,
-            "任意应用前台一键开关脱敏或启停专注（不钩取普通按键）",
+            "任意应用前台一键开关隐私模式或启停专注(不监听普通按键)",
             "Toggle redaction or focus sprint from any app (zero keystroke hooks)",
         ),
         &fonts.ui_micro,
@@ -1552,7 +1552,7 @@ fn draw_calm_preferences(
         let p_lbl = if is_en {
             format!("Redact: {} ▾", hk.toggle_privacy)
         } else {
-            format!("脱敏: {} ▾", hk.toggle_privacy)
+            format!("隐私模式: {} ▾", hk.toggle_privacy)
         };
         let p_w = (factories.measure_text_width(&p_lbl, &fonts.mono_small) + 16.0).clamp(112.0, 178.0);
         let p_r = rect_f(x0 + pad, hk_y, p_w, 22.0);
@@ -1614,7 +1614,7 @@ fn draw_calm_preferences(
         let warn_txt = if is_en {
             format!("Hotkey conflict: {warn}")
         } else {
-            format!("快捷键冲突：{warn}")
+            format!("快捷键冲突: {warn}")
         };
         draw_text(
             rt,
@@ -1640,7 +1640,7 @@ fn draw_calm_preferences(
         rt,
         tr(
             is_en,
-            "专注组合（跨工具切换保持连续专注）",
+            "专注组合(跨工具切换保持连续专注)",
             "Focus Groups (Cross-tool focus continuity)",
         ),
         &fonts.ui_reg_semi,
@@ -1683,7 +1683,7 @@ fn draw_calm_preferences(
         rt,
         tr(
             is_en,
-            "目录归类、分类与匹配规则（一键归类游戏库/目录）",
+            "目录归类、分类与匹配规则(一键归类游戏库/目录)",
             "Folder Mapping, Categories & Match Rules",
         ),
         &fonts.ui_reg_semi,
@@ -1760,7 +1760,7 @@ fn draw_calm_preferences(
             rt,
             tr(
                 is_en,
-                "暂无（可在「今日」应用分类下拉菜单中一键忽略）",
+                "暂无(可在「今日」应用分类下拉菜单中一键忽略)",
                 "None (ignore any app from its category menu in Activity)",
             ),
             &fonts.ui_micro,
@@ -1888,7 +1888,7 @@ fn draw_calm_preferences(
         rt,
         tr(
             is_en,
-            "预览受影响天数与时长后再二次确认删除",
+            "预览受影响天数与时长后再二次确认清理",
             "Preview affected days & hours before permanent deletion",
         ),
         &fonts.ui_micro,
@@ -1920,7 +1920,7 @@ fn draw_calm_preferences(
         rt,
         tr(
             is_en,
-            "打包配置、规则、历史事件与离线补录为本地 .zip（不联网）",
+            "打包配置、规则、历史事件与离线补录为本地 .zip (不联网)",
             "Bundle config, rules, events & offline logs into a local .zip",
         ),
         &fonts.ui_micro,
@@ -2227,13 +2227,13 @@ fn draw_projects_gallery(
                 let tip_txt = if row.sensitive {
                     tr(
                         is_en,
-                        "敏感项目 · 即使未开全局脱敏，导出分享卡/日报/数据时也会自动匿名（点击取消）",
+                        "敏感项目 · 即使未开全局隐私模式，导出分享卡/日报/数据时也会自动匿名(点击取消)",
                         "Sensitive project · Auto-masked on card/report/data exports even when global Redact is off (click to unlock)",
                     )
                 } else {
                     tr(
                         is_en,
-                        "点击锁定为敏感项目（即使未开全局脱敏，导出分享卡/日报/数据时也会自动匿名）",
+                        "点击锁定为敏感项目(即使未开全局隐私模式，导出分享卡/日报/数据时也会自动匿名)",
                         "Lock as sensitive project (auto-masked on all card/report/data exports)",
                     )
                 };
@@ -2351,7 +2351,7 @@ fn draw_projects_gallery(
         }
         let meta_line = if privacy_mode {
             if scrubbed_sources.is_empty() {
-                tr(is_en, "隐私脱敏已生效", "Redaction active").to_string()
+                tr(is_en, "隐私模式已生效", "Redaction active").to_string()
             } else {
                 scrubbed_sources.join(" · ")
             }
@@ -2834,7 +2834,7 @@ fn draw_folders_mode_body(
     let intro_txt = if privacy_mode {
         tr(
             is_en,
-            "隐私模式已开启：本机软件库探测与真实路径已隐藏（按 P 解锁管理）",
+            "隐私模式已开启: 本机软件库探测与真实路径已隐藏(按 P 解锁管理)",
             "Privacy Mode ON: local library discovery & folder paths hidden (press P to unlock)",
         )
     } else {
@@ -2958,7 +2958,7 @@ fn draw_folders_mode_body(
             let hdr_txt = if is_en {
                 format!("Detected Libraries & Shared Folders ({})", candidates.len())
             } else {
-                format!("智能识别的软件库与公共目录（{}）", candidates.len())
+                format!("智能识别的软件库与公共目录({})", candidates.len())
             };
             draw_text(
                 rt,
@@ -3151,7 +3151,7 @@ fn draw_folders_mode_body(
                     let apps_line = if is_en {
                         format!("Recorded apps: {}", cand.sample_apps.join(", "))
                     } else {
-                        format!("已记录软件：{}", cand.sample_apps.join("、"))
+                        format!("已记录软件: {}", cand.sample_apps.join("、"))
                     };
                     lines.push(TooltipLine::muted(apps_line));
                 }
@@ -3168,7 +3168,7 @@ fn draw_folders_mode_body(
         let hdr_txt = if is_en {
             format!("Active Folder Rules ({})", active_rows_meta.len())
         } else {
-            format!("已生效的目录归类（{}）", active_rows_meta.len())
+            format!("已生效的目录归类({})", active_rows_meta.len())
         };
         draw_text(
             rt,
@@ -3185,7 +3185,7 @@ fn draw_folders_mode_body(
             let empty_msg = if privacy_mode {
                 tr(
                     is_en,
-                    "当前暂无已生效的目录归类（按 P 解锁后可浏览或一键归类软件库）",
+                    "当前暂无已生效的目录归类(按 P 解锁后可浏览或一键归类软件库)",
                     "No active folder rules yet (press P to unlock & map folders)",
                 )
             } else {
@@ -3342,7 +3342,7 @@ fn draw_folders_mode_body(
             let sub_disp = if privacy_mode {
                 tr(
                     is_en,
-                    "已开启隐私保护 · 路径与匹配软件已隐藏",
+                    "隐私模式已开启 · 路径与匹配软件已隐藏",
                     "Privacy ON · path & matched apps hidden",
                 )
                 .to_string()
@@ -3419,7 +3419,7 @@ fn draw_folders_mode_body(
                     let apps_line = if is_en {
                         format!("Matched apps: {}", sample_apps.join(", "))
                     } else {
-                        format!("已匹配记录软件：{}", sample_apps.join("、"))
+                        format!("已匹配记录软件: {}", sample_apps.join("、"))
                     };
                     lines.push(TooltipLine::muted(apps_line));
                 }
@@ -3439,7 +3439,7 @@ fn draw_folders_mode_body(
             let link_txt = if is_en {
                 format!("+{compound_cnt} compound path+app rules in Rules tab ›")
             } else {
-                format!("另有 {compound_cnt} 条复合路径条件（限定特定进程）位于「规则列表」 ›")
+                format!("另有 {compound_cnt} 条复合路径条件(限定特定进程)位于「规则列表」 ›")
             };
             draw_text(
                 rt,
@@ -3669,7 +3669,7 @@ fn draw_rules_mode_body(
         let s_disp = if ui.rule_search_query.trim().is_empty() {
             tr(
                 is_en,
-                "筛选规则：进程名 / 域名 / 分类 / 项目…",
+                "筛选规则: 进程名 / 域名 / 分类 / 项目…",
                 "Filter rules by app, domain, category, project…",
             )
         } else {
@@ -3786,7 +3786,7 @@ fn draw_rules_mode_body(
                 vec![TooltipLine::title(if privacy_mode {
                     tr(
                         is_en,
-                        "隐私模式下已禁用目录浏览（按 P 解锁）",
+                        "隐私模式下已禁用目录浏览(按 P 解锁)",
                         "Folder picker locked in Privacy Mode (press P)",
                     )
                 } else {
@@ -4223,7 +4223,7 @@ fn draw_rules_mode_body(
                     let bar = rect_f(rr.left + 2.0, ry + 5.0, (rr.right - rr.left - 4.0).max(80.0), row_h - 10.0);
                     let bar_h = bar.bottom - bar.top;
                     let clr_lbl = if ui.clear_builtin_rules_armed {
-                        tr(is_en, "确认清空？", "Confirm Clear?")
+                        tr(is_en, "确认清空?", "Confirm Clear?")
                     } else {
                         tr(is_en, "清空内置", "Clear All")
                     };
@@ -4269,7 +4269,7 @@ fn draw_rules_mode_body(
                     let title = if is_en {
                         format!("{arrow} Built-in Defaults ({count_str})")
                     } else {
-                        format!("{arrow} 内置默认规则（{count_str}）")
+                        format!("{arrow} 内置默认规则({count_str})")
                     };
                     draw_text(
                         rt,
@@ -4657,9 +4657,9 @@ fn draw_rules_mode_body(
     let can_restore = has_deleted_or_modified_builtin_rules(&snapshot.rules);
     let restore_reserve = if can_restore {
         let lbl = if ui.restore_builtin_rules_armed {
-            tr(is_en, "确认恢复默认规则？", "Confirm Restore?")
+            tr(is_en, "确认还原默认规则?", "Confirm Restore?")
         } else {
-            tr(is_en, "恢复默认规则", "Restore Built-ins")
+            tr(is_en, "还原默认规则", "Restore Built-ins")
         };
         let rw = (factories.measure_text_width(lbl, &fonts.ui_micro) + 18.0).clamp(88.0, 142.0);
         let rr = rect_f(r.right - pad - rw, status_y + 4.0, rw, 20.0);
@@ -4859,7 +4859,7 @@ fn draw_categories_mode_body(
         let name_disp = if ui.rule_editor_pattern.trim().is_empty() {
             tr(
                 is_en,
-                "输入分类名称，如：学习、论文、摸鱼",
+                "输入分类名称，如: 学习、论文、摸鱼",
                 "Category name, e.g. Study, Paper, Break",
             )
         } else {
@@ -4964,17 +4964,17 @@ fn draw_categories_mode_body(
         let role_hint = match ui.cat_editor_role {
             FocusRole::Deep => tr(
                 is_en,
-                "深度专注：计入深度专注时长、占比与连续专注段",
+                "深度专注: 计入深度专注时长、占比与连续专注段",
                 "Deep Focus: counts toward deep focus hours, share & streaks",
             ),
             FocusRole::Neutral => tr(
                 is_en,
-                "常规活跃：计入活跃时长，不触发分心打断计数",
+                "常规活跃: 计入活跃时长，不触发分心打断计数",
                 "Neutral: counts toward active time without triggering distraction counts",
             ),
             FocusRole::Distraction => tr(
                 is_en,
-                "分心打断：计入分心打断统计并标红提示",
+                "分心打断: 计入分心打断统计并标红提示",
                 "Distraction: counts as context-switch distraction with coral highlight",
             ),
         };
@@ -5436,7 +5436,7 @@ pub fn render_project_editor_modal(
             rt,
             tr(
                 is_en,
-                "隐私模式下不可创建或编辑项目元数据，请先按 P 关闭脱敏。",
+                "隐私模式下不可创建或编辑项目元数据，请先按 P 退出隐私模式。",
                 "Disable Redact Mode (P) before creating or editing project metadata.",
             ),
             &fonts.ui_small_center,
@@ -5483,7 +5483,7 @@ pub fn render_project_editor_modal(
     if ui.proj_editor_name.trim().is_empty() {
         draw_text(
             rt,
-            tr(is_en, "例如：daydial-rs / 毕业论文", "e.g. daydial-rs / Thesis"),
+            tr(is_en, "例如: daydial-rs / 毕业论文", "e.g. daydial-rs / Thesis"),
             &fonts.ui_small,
             name_edit_r,
             theme.muted,
@@ -5499,7 +5499,7 @@ pub fn render_project_editor_modal(
         rt,
         tr(
             is_en,
-            "归并别名（逗号分隔，自动归入此项目）",
+            "归并别名(逗号分隔，自动归入此项目)",
             "Aliases (comma-separated, auto-merged into this project)",
         ),
         &fonts.ui_micro,
@@ -5524,7 +5524,7 @@ pub fn render_project_editor_modal(
     if ui.proj_editor_aliases.trim().is_empty() {
         draw_text(
             rt,
-            tr(is_en, "可选，例如：daydial, daydial-web", "Optional, e.g. daydial, daydial-web"),
+            tr(is_en, "可选，例如: daydial, daydial-web", "Optional, e.g. daydial, daydial-web"),
             &fonts.ui_small,
             alias_edit_r,
             theme.muted,
@@ -5561,7 +5561,7 @@ pub fn render_project_editor_modal(
     let sens_sw_r = rect_f(card.right - pad - 36.0, y3 + 3.0, 36.0, 18.0);
     draw_text(
         rt,
-        tr(is_en, "敏感项目（导出自动匿名）", "Sensitive (auto-mask exports)"),
+        tr(is_en, "敏感项目(导出自动匿名)", "Sensitive (auto-mask exports)"),
         &fonts.ui_micro_right,
         rect_f(cat_r.right + 8.0, y3 + 3.0, (sens_sw_r.left - 8.0 - (cat_r.right + 8.0)).max(80.0), 18.0),
         if ui.proj_editor_sensitive { theme.amber_text } else { theme.sub },
@@ -5636,7 +5636,7 @@ pub fn render_purge_modal(
             rt,
             tr(
                 is_en,
-                "隐私模式下已隐藏历史应用与清理入口，请先按 P 关闭脱敏。",
+                "隐私模式下已隐藏历史应用与清理入口，请先按 P 退出隐私模式。",
                 "Recorded apps & purge tools are hidden while Redact Mode is active (press P).",
             ),
             &fonts.ui_small_center,
@@ -5662,7 +5662,7 @@ pub fn render_purge_modal(
             rt,
             tr(
                 is_en,
-                "选择要彻底清理历史记录的应用（展示近 30 天已记录进程）：",
+                "选择要彻底清理历史记录的应用(展示近 30 天已记录进程):",
                 "Select an app to permanently remove from local history (last 30 days):",
             ),
             &fonts.ui_micro,
@@ -5770,7 +5770,7 @@ pub fn render_purge_modal(
             (
                 tr(is_en, "未发现匹配的待清理记录", "No matching records found to purge")
                     .to_string(),
-                tr(is_en, "无需执行删除操作", "No files will be modified").to_string(),
+                tr(is_en, "无需执行清理操作", "No files will be modified").to_string(),
             )
         } else if is_retention {
             if is_en {
@@ -5787,7 +5787,7 @@ pub fn render_purge_modal(
             } else {
                 (
                     format!(
-                        "将删除超过 {} 天的 {} 个历史文件（{} 条记录）",
+                        "将删除超过 {} 天的 {} 个历史文件({} 条记录)",
                         snapshot.config.collector.retention_days, pv.files, pv.segments
                     ),
                     format!(
@@ -5993,7 +5993,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "隐私模式下不可新建项目，请先按 P 关闭脱敏",
+                        "隐私模式下不可新建项目，请先按 P 退出隐私模式",
                         "Disable Redact Mode (P) before creating a project",
                     )
                     .into(),
@@ -6024,7 +6024,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "隐私模式下不可编辑项目，请先按 P 关闭脱敏",
+                        "隐私模式下不可编辑项目，请先按 P 退出隐私模式",
                         "Disable Redact Mode (P) before editing a project",
                     )
                     .into(),
@@ -6070,7 +6070,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "隐私模式下不可合并项目，请先按 P 关闭脱敏",
+                        "隐私模式下不可合并项目，请先按 P 退出隐私模式",
                         "Disable Redact Mode (P) before merging projects",
                     )
                     .into(),
@@ -6308,7 +6308,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "隐私模式下不可执行历史数据清理，请先按 P 关闭脱敏",
+                        "隐私模式下不可执行历史数据清理，请先按 P 退出隐私模式",
                         "Disable Redact Mode (P) before purging historical logs",
                     )
                     .into(),
@@ -6338,7 +6338,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "隐私模式下不可查看或清理历史应用数据，请先按 P 关闭脱敏",
+                        "隐私模式下不可查看或清理历史应用数据，请先按 P 退出隐私模式",
                         "Disable Redact Mode (P) before viewing or purging app history",
                     )
                     .into(),
@@ -6443,7 +6443,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "再次点击「确认清空？」将清空全部内置规则（自定义规则保留，随时可恢复）",
+                        "再次点击「确认清空?」将清空全部内置规则(自定义规则保留，随时可还原)",
                         "Click \"Confirm Clear?\" again to remove all built-in rules (custom rules kept; restorable anytime)",
                     )
                     .into(),
@@ -6473,7 +6473,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "隐私模式下暂不支持按规则文本筛选，请先按 P 关闭脱敏",
+                        "隐私模式下暂不支持按规则文本筛选，请先按 P 退出隐私模式",
                         "Disable Redact Mode (P) to filter rules by text",
                     )
                     .into(),
@@ -6506,7 +6506,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "再次点击确认恢复内置默认规则（保留你的自定义规则）",
+                        "再次点击确认还原内置默认规则(保留你的自定义规则)",
                         "Click again to restore built-in rules (your custom rules stay intact)",
                     )
                     .into(),
@@ -6563,7 +6563,7 @@ pub(crate) fn handle_click_with_anchor(
                     return PanelAction::ShowToast(
                         tr(
                             is_en,
-                            "隐私模式下不可编辑自定义或已修改规则，请先按 P 关闭脱敏",
+                            "隐私模式下不可编辑自定义或已修改规则，请先按 P 退出隐私模式",
                             "Disable Redact Mode (P) before editing custom or modified rules",
                         )
                         .into(),
@@ -6612,7 +6612,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "隐私模式下不可关联项目，请先按 P 关闭脱敏",
+                        "隐私模式下不可关联项目，请先按 P 退出隐私模式",
                         "Disable Redact Mode (P) before linking a project",
                     )
                     .into(),
@@ -6678,7 +6678,7 @@ pub(crate) fn handle_click_with_anchor(
                 return PanelAction::ShowToast(
                     tr(
                         is_en,
-                        "请输入匹配条件（进程名 / 域名 / dir:目录 / 关键词）",
+                        "请输入匹配条件(进程名 / 域名 / dir:目录 / 关键词)",
                         "Enter a match pattern (App.exe / domain.com / dir:folder / keyword)",
                     )
                     .into(),
@@ -6965,7 +6965,7 @@ pub(crate) fn handle_click_with_anchor(
                     return PanelAction::ShowToast(
                         tr(
                             is_en,
-                            "隐私模式下不可编辑自定义或已重命名的分类，请先按 P 关闭脱敏",
+                            "隐私模式下不可编辑自定义或已重命名的分类，请先按 P 退出隐私模式",
                             "Disable Redact Mode (P) before editing custom or renamed categories",
                         )
                         .into(),

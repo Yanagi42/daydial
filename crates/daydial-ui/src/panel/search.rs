@@ -156,7 +156,7 @@ pub fn render(
         .fold(0u32, |acc, h| acc.saturating_add(h.duration_secs));
     let status_txt = if ui.search_query.trim().is_empty() {
         if privacy_mode {
-            tr(is_en, "脱敏模式 · 结果已匿名", "Redacted · aliases only").to_string()
+            tr(is_en, "隐私模式 · 结果已匿名", "Redacted · aliases only").to_string()
         } else {
             tr(
                 is_en,
@@ -209,7 +209,7 @@ pub fn render(
             rt,
             tr(
                 is_en,
-                "Esc 关闭 · 点击任意条目立即跳转至该日时间轴",
+                "Esc 关闭 · 点击任意条目立即跳转至当日时间轴",
                 "Esc to close · Click any result to jump straight to that day's timeline",
             ),
             &fonts.ui_micro_center,

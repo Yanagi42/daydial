@@ -474,7 +474,7 @@ pub fn register_global_hotkey(hwnd: HWND, id: i32, spec: &str) -> Result<(), Str
         return Err("invalid hotkey window handle".into());
     }
     let Some((mods, vk)) = parse_hotkey_spec(trimmed) else {
-        return Err(format!("无效快捷键格式：{trimmed}"));
+        return Err(format!("无效快捷键格式: {trimmed}"));
     };
     // SAFETY:
     // Operation: Win32 `RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk)` from statically

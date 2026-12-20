@@ -4199,11 +4199,11 @@ pub fn describe_folder_rule_pattern(pattern: &str) -> FolderRulePresentation {
         let (title_zh, title_en) = if is_drive_steam {
             let drv = clean.get(..2).unwrap_or("本地");
             (
-                format!("Steam 游戏库（仅 {drv} 盘）"),
+                format!("Steam 游戏库(仅 {drv} 盘)"),
                 format!("Steam Library ({drv} only)"),
             )
         } else {
-            (format!("{leaf}（Steam 单款）"), format!("{leaf} (Steam title)"))
+            (format!("{leaf}(Steam 单款)"), format!("{leaf} (Steam title)"))
         };
         return FolderRulePresentation {
             title_zh,
@@ -4928,14 +4928,14 @@ impl RuleSelector {
                 return Err(if is_en {
                     format!("Empty rule clause: {tok}")
                 } else {
-                    format!("规则条件为空：{tok}")
+                    format!("规则条件为空: {tok}")
                 });
             }
             validate_rule_pattern(&val).map_err(|e| {
                 if is_en {
                     format!("Invalid regex syntax: {e}")
                 } else {
-                    format!("正则语法无效：{e}")
+                    format!("正则语法无效: {e}")
                 }
             })?;
             if bucket == 3 && strip_regex_prefix(&val).is_none() {
@@ -4943,7 +4943,7 @@ impl RuleSelector {
                     return Err(if is_en {
                         format!("Invalid folder/path pattern: {val}")
                     } else {
-                        format!("目录或路径格式无效：{val}")
+                        format!("目录或路径格式无效: {val}")
                     });
                 }
             }

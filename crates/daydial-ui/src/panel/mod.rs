@@ -993,7 +993,7 @@ impl PanelView {
             tip = Some((
                 col_r.left + icon_sz * 0.5,
                 h + 4.0,
-                tr(is_en, "收起为托盘轻浮窗", "Collapse to Tray Popover"),
+                tr(is_en, "收起为托盘浮窗", "Collapse to Tray Popover"),
             ));
         }
         draw_collapse_icon(
@@ -1152,11 +1152,11 @@ impl PanelView {
                 priv_r.left + priv_w * 0.5,
                 h + 4.0,
                 if self.privacy_mode {
-                    tr(is_en, "关闭脱敏 (P)", "Disable Redaction (P)")
+                    tr(is_en, "关闭隐私模式 (P)", "Disable Redaction (P)")
                 } else {
                     tr(
                         is_en,
-                        "开启脱敏 (P) · 不改变采集内容",
+                        "开启隐私模式 (P) · 不改变采集内容",
                         "Redact Screen & Exports (P)",
                     )
                 },
@@ -1186,7 +1186,7 @@ impl PanelView {
             }
             draw_text(
                 rt,
-                tr(is_en, "脱敏", "Redact"),
+                tr(is_en, "隐私模式", "Redact"),
                 &fonts.ui_micro_center,
                 priv_r,
                 if priv_hov { theme.text } else { theme.sub },
@@ -1615,7 +1615,7 @@ impl PanelView {
                             )
                         } else {
                             format!(
-                                "已将「{friendly_name}」归为「{cat_disp}」（单应用可随时单独改类覆盖）"
+                                "已将「{friendly_name}」归为「{cat_disp}」(单应用可随时单独改类覆盖)"
                             )
                         };
                         self.set_toast(msg);
@@ -1705,7 +1705,7 @@ impl PanelView {
                     )
                 } else {
                     format!(
-                        "已将「{friendly_name}」归为「{cat_disp}」（单应用可随时单独改类覆盖）"
+                        "已将「{friendly_name}」归为「{cat_disp}」(单应用可随时单独改类覆盖)"
                     )
                 };
                 self.set_toast(msg);
@@ -1721,7 +1721,7 @@ impl PanelView {
                 self.set_toast(if is_en {
                     format!("Reclassified this segment to \"{cat_disp}\"")
                 } else {
-                    format!("已仅将此段改类为「{cat_disp}」")
+                    format!("已仅将该时段改类为「{cat_disp}」")
                 });
                 return PanelAction::SaveSegmentOverride {
                     date,
@@ -1758,16 +1758,16 @@ impl PanelView {
                     Some(p) if !p.trim().is_empty() => {
                         let clean = p.trim().to_string();
                         if self.privacy_mode {
-                            self.set_toast(tr(is_en, "已更新此段归属项目", "Updated segment project"));
+                            self.set_toast(tr(is_en, "已更新该时段归属项目", "Updated segment project"));
                         } else if is_en {
                             self.set_toast(format!("Assigned this segment to \"{clean}\""));
                         } else {
-                            self.set_toast(format!("已仅将此段归属到「{clean}」"));
+                            self.set_toast(format!("已仅将该时段归属到「{clean}」"));
                         }
                         clean
                     }
                     _ => {
-                        self.set_toast(tr(is_en, "已清除此段项目归属", "Cleared segment project"));
+                        self.set_toast(tr(is_en, "已清除该时段项目归属", "Cleared segment project"));
                         String::new()
                     }
                 };
@@ -1846,7 +1846,7 @@ impl PanelView {
                     if self.privacy_mode {
                         self.set_toast(tr(
                             is_en,
-                            "隐私模式下不可新建项目名，请先按 P 关闭脱敏",
+                            "隐私模式下不可新建项目名，请先按 P 退出隐私模式",
                             "Disable Redaction (P) before creating a new project",
                         ));
                         return PanelAction::Redraw;
@@ -2194,7 +2194,7 @@ impl PanelView {
                 self.ui.browser_uia_tip_dismissed = true;
                 self.set_toast(tr(
                     is_en,
-                    "已开启浏览器站点域名识别（仅记录主机名）",
+                    "已开启浏览器站点域名识别(仅记录主机名)",
                     "Browser site detection enabled (hostname only)",
                 ));
                 return PanelAction::SaveConfig(cfg);
@@ -2352,7 +2352,7 @@ impl PanelView {
                     )
                 } else {
                     format!(
-                        "已将「{friendly_name}」归为「{cat_disp}」（单应用可随时单独改类覆盖）"
+                        "已将「{friendly_name}」归为「{cat_disp}」(单应用可随时单独改类覆盖)"
                     )
                 });
             }
@@ -2365,7 +2365,7 @@ impl PanelView {
                 let msg = if self.privacy_mode {
                     tr(
                         is_en,
-                        "已复制 Markdown 报告（已脱敏）",
+                        "已复制 Markdown 报告(已脱敏)",
                         "Copied Markdown report (redacted)",
                     )
                 } else {
@@ -2755,13 +2755,13 @@ impl PanelView {
             self.set_toast_styled(
                 tr(
                     is_en,
-                    "已开启脱敏 · 面板与导出已匿名",
+                    "已开启隐私模式 · 面板与导出已匿名",
                     "Redaction ON · screen & exports anonymized",
                 ),
                 true,
             );
         } else {
-            self.set_toast_styled(tr(is_en, "已关闭脱敏", "Redaction OFF"), false);
+            self.set_toast_styled(tr(is_en, "已关闭隐私模式", "Redaction OFF"), false);
         }
         PanelAction::TogglePrivacy
     }
@@ -2798,13 +2798,13 @@ impl PanelView {
         let msg = if self.privacy_mode {
             tr(
                 is_en,
-                "已复制 Markdown 报告（已脱敏）",
+                "已复制 Markdown 报告(已脱敏)",
                 "Copied Markdown report (redacted)",
             )
         } else if redactor.sensitive_count() > 0 {
             tr(
                 is_en,
-                "已复制 Markdown 报告（敏感项目已自动匿名）",
+                "已复制 Markdown 报告(敏感项目已自动匿名)",
                 "Copied Markdown report (sensitive projects masked)",
             )
         } else {

@@ -975,12 +975,12 @@ fn draw_chronotype_card(
                     vec![
                         TooltipLine::title(format!("{:02}:00–{:02}:00 分时均值", h, (h + 1) % 24)),
                         TooltipLine::mono(
-                            format!("平均深度专注：{}m", item.avg_deep_mins),
+                            format!("平均深度专注: {}m", item.avg_deep_mins),
                             Some(theme.accent),
                         ),
                         TooltipLine::mono(
                             format!(
-                                "平均总活跃：{}m · 平均切换 {:.1} 次",
+                                "平均总活跃: {}m · 平均切换 {:.1} 次",
                                 item.avg_active_mins, sw_avg
                             ),
                             Some(theme.sub),

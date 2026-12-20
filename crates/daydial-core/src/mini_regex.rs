@@ -32,13 +32,13 @@ impl fmt::Display for RegexError {
         match self {
             Self::EmptyPattern => write!(f, "正则表达式不能为空"),
             Self::PatternTooLong { len, max } => {
-                write!(f, "正则表达式过长（{len} 字节，上限 {max} 字节）")
+                write!(f, "正则表达式过长({len} 字节，上限 {max} 字节)")
             }
             Self::TooComplex { max_states } => {
-                write!(f, "正则表达式过于复杂（超过 {max_states} 状态上限）")
+                write!(f, "正则表达式过于复杂(超过 {max_states} 状态上限)")
             }
             Self::NestingTooDeep { max_depth } => {
-                write!(f, "正则表达式括号嵌套过深（上限 {max_depth} 层）")
+                write!(f, "正则表达式括号嵌套过深(上限 {max_depth} 层)")
             }
             Self::InvalidSyntax(msg) => write!(f, "正则语法错误: {msg}"),
         }

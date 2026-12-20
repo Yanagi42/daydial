@@ -779,35 +779,35 @@ fn print_help() {
         "DayDial v{} — Windows 原生 Rust 极轻自动时间与专注计时器\n\
 \n\
 用法:\n\
-  daydial.exe [选项]                   启动无感托盘后台记录并打开仪表盘（--silent 静默启动）\n\
-  daydial.exe --panel [选项]           打开 Direct2D 四视图仪表盘（关闭即释放 100% 内存）\n\
-  daydial.exe --demo                   直接打开带 20 周演示数据的仪表盘（零写入）\n\
-  daydial.exe <子命令> [选项]          纯本地快速终端查询与导出（零界面，<40 ms）\n\
+  daydial.exe [选项]                   启动无感托盘后台记录并打开仪表盘(--silent 静默启动)\n\
+  daydial.exe --panel [选项]           打开 Direct2D 四视图仪表盘(关闭即释放 100% 内存)\n\
+  daydial.exe --demo                   直接打开带 20 周演示数据的仪表盘(零写入)\n\
+  daydial.exe <子命令> [选项]          纯本地快速终端查询与导出(零界面，<40 ms)\n\
 \n\
 子命令:\n\
   today       查看今日活跃时长、深度专注占比、最长连续与项目/应用排行\n\
-  summary     查看近 N 天或任意日期区间汇总（--days N | --since YYYY-MM-DD --until YYYY-MM-DD）\n\
-  report      生成 Markdown 日报/周报/区间复盘（--weekly | --since/--until --lang zh|en --copy）\n\
+  summary     查看近 N 天或任意日期区间汇总(--days N | --since YYYY-MM-DD --until YYYY-MM-DD)\n\
+  report      生成 Markdown 日报/周报/区间复盘(--weekly | --since/--until --lang zh|en --copy)\n\
   status      检查后台守护进程运行状态、当前连续专注与本地数据目录\n\
-  export      导出 JSON / CSV / Markdown / 矢量 SVG / 高清 PNG 专注分享卡（支持 --since/--until）\n\
+  export      导出 JSON / CSV / Markdown / 矢量 SVG / 高清 PNG 专注分享卡(支持 --since/--until)\n\
               例: daydial export --svg focus.svg --dark --privacy --demo\n\
-  search      本地全文检索历史活动与备注（search <关键词> [--days 30 | --since/--until] [--privacy]）\n\
-  log         追加离线活动补录（log <标题> --from 14:00 --to 14:45 [--cat media_meeting] [--project P]）\n\
-  annotate    非破坏性覆写单段分类或添加备注（annotate --from 10:00 --to 10:30 --cat ... --note ...）\n\
-  purge       预览清理（--app <exe> | --date YYYY-MM-DD | --before 天数或日期），加 --confirm 执行\n\
-  backup      一键打包备份本地数据与配置为标准 ZIP（backup [--out <path.zip>]）\n\
-  doctor      只读健康诊断（可执行体积、数据目录、守护状态、采集开关与零联网隔离）\n\
+  search      本地全文检索历史活动与备注(search <关键词> [--days 30 | --since/--until] [--privacy])\n\
+  log         追加离线活动补录(log <标题> --from 14:00 --to 14:45 [--cat media_meeting] [--project P])\n\
+  annotate    非破坏性覆写单段分类或添加备注(annotate --from 10:00 --to 10:30 --cat ... --note ...)\n\
+  purge       预览清理(--app <exe> | --date YYYY-MM-DD | --before 天数或日期)，加 --confirm 执行\n\
+  backup      一键打包备份本地数据与配置为标准 ZIP (backup [--out <path.zip>])\n\
+  doctor      只读健康诊断(可执行体积、数据目录、守护状态、采集开关与零联网隔离)\n\
 \n\
 常用选项:\n\
-  --demo                               使用内置确定性 20 周演示数据（绝不修改真实数据）\n\
+  --demo                               使用内置确定性 20 周演示数据(绝不修改真实数据)\n\
   --silent, --background               仅静默启动系统托盘后台记录，不自动弹出仪表盘\n\
-  --capsule / --no-capsule             强制显示或隐藏常驻桌面浮条（默认仅按需浮现）\n\
-  --privacy, --redact                  开启零泄露脱敏模式（同步覆盖输出与导出）\n\
+  --capsule / --no-capsule             强制显示或隐藏常驻桌面浮条(默认仅按需浮现)\n\
+  --privacy, --redact                  开启零泄露隐私模式(同步覆盖输出与导出)\n\
   --light / --dark                     浅色纸感 (Paper) / 深色工作室 (Obsidian) 主题\n\
   --tab <today|rhythm|projects|share>  打开面板时直达指定视图\n\
   --date <YYYY-MM-DD>                  查看或导出指定日期\n\
   --since / --until <YYYY-MM-DD>       任意起止日期区间汇总/报告/导出/检索\n\
-  --lang <zh|en|auto>                  指定报告输出语言（默认随配置）\n\
+  --lang <zh|en|auto>                  指定报告输出语言(默认随配置)\n\
   --dock <top-center|top-right|top-left|bottom-right|bottom-left>\n\
   --top-auto-hide / --tray-hover / --mini\n\
   --portable / --data-dir <目录>       便携目录或自定义本地数据目录\n\
@@ -1357,7 +1357,7 @@ fn run_status(opts: &AppOptions) -> i32 {
     if let Some(info) = &recent_domain {
         println!("  Domain:      {}", format_domain_line(info, &mut redactor));
     } else if snap.config.collector.enable_browser_uia {
-        println!("  Domain:      地址栏域名 (UIA): 暂未捕获（浏览器驻留 ≥2s 后自动识别主机名）");
+        println!("  Domain:      地址栏域名 (UIA): 暂未捕获(浏览器驻留 ≥2s 后自动识别主机名)");
     }
     if let Some(l) = &live {
         let cur = l

@@ -116,7 +116,7 @@ fn install_panic_hook(opts: &AppOptions) {
                 )
             } else {
                 format!(
-                    "DayDial 发生未预期的异常并即将退出。\n\n崩溃诊断已保存到：\n{}\n\n已记录的本地活动日志不会丢失，重新启动即可恢复。",
+                    "DayDial 发生未预期的异常并即将退出。\n\n崩溃诊断已保存到: \n{}\n\n已记录的本地活动日志不会丢失，重新启动即可恢复。",
                     log_path.display()
                 )
             });
