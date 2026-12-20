@@ -284,6 +284,25 @@ unsafe fn pick_gdi_family_idx(dc: HDC, candidates: &[(&str, PCWSTR)], fallback_i
     fallback_idx
 }
 
+/// Resolves the GDI UI family, honoring a user font override (when installed) before falling
+/// back to the language default chain. `buf` backs the returned `PCWSTR` for overrides.
+///
+/// # Safety
+/// `dc` must be a valid GDI memory device context handle.
+unsafe fn resolved_gdi_ui_family(dc: HDC, ui_font: &str, buf: &mut Vec<u16>) -> PCWSTR {
+    let name = ui_font.trim();
+    if !name.is_empty() {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let ptr = PCWSTR(wide.as_ptr());
+        if pick_gdi_family_idx(dc, &[(name, ptr)], usize::MAX) != usize::MAX {
+            *buf = wide;
+            return PCWSTR(buf.as_ptr());
+        }
+    }
+    buf.clear();
+    resolved_gdi_families(dc).0
+}
+
 /// # Safety
 /// `dc` must be a valid GDI memory device context handle.
 unsafe fn resolved_gdi_families(dc: HDC) -> (PCWSTR, PCWSTR) {
@@ -335,6 +354,9 @@ struct CpuCapsuleSurface {
     text_h: i32,
 
     ui_family: PCWSTR,
+    /// Backing buffer for `ui_family` when a user font override is active.
+    #[allow(dead_code)]
+    ui_family_buf: Vec<u16>,
     mono_family: PCWSTR,
     font_ui_label_2x: HFONT,
     font_ui_small_2x: HFONT,
@@ -346,6 +368,10 @@ impl CpuCapsuleSurface {
     /// Creates memory DCs and scaled GDI fonts without allocating any DIB bitmaps yet,
     /// allowing callers to measure text and compute exact pixel dimensions before the first DIB alloc.
     fn new_unallocated(dpi: f32) -> Result<Self> {
+        Self::new_unallocated_with_font(dpi, "")
+    }
+
+    fn new_unallocated_with_font(dpi: f32, ui_font: &str) -> Result<Self> {
         // SAFETY: `CreateCompatibleDC(HDC::default())` creates an owned screen-compatible memory DC.
         // On partial failure we destroy `dc` before returning. `resolved_gdi_families` receives a
         // valid memory DC (`text_dc`). All bitmap/pointer fields start null until `resize`/`ensure_text_strip`.
@@ -363,7 +389,9 @@ impl CpuCapsuleSurface {
             SetBkColor(text_dc, COLORREF(0x0000_0000));
             SetTextColor(text_dc, COLORREF(0x00FF_FFFF));
 
-            let (ui_family, mono_family) = resolved_gdi_families(text_dc);
+            let mut ui_family_buf = Vec::new();
+            let ui_family = resolved_gdi_ui_family(text_dc, ui_font, &mut ui_family_buf);
+            let mono_family = resolved_gdi_families(text_dc).1;
 
             let mut surf = Self {
                 dc,
@@ -380,6 +408,7 @@ impl CpuCapsuleSurface {
                 text_w: 0,
                 text_h: 0,
                 ui_family,
+                ui_family_buf,
                 mono_family,
                 font_ui_label_2x: HFONT::default(),
                 font_ui_small_2x: HFONT::default(),
@@ -1895,6 +1924,8 @@ pub struct CapsuleRenderer {
     tooltip_surface: Option<CpuCapsuleSurface>,
     last_px_size: (i32, i32),
     pulse_tick: u32,
+    /// Optional user UI font family override (empty = language default chain).
+    ui_font: String,
 }
 
 impl Default for CapsuleRenderer {
@@ -1919,7 +1950,19 @@ impl CapsuleRenderer {
             tooltip_surface: None,
             last_px_size: (0, 0),
             pulse_tick: 0,
+            ui_font: String::new(),
         }
+    }
+
+    /// Sets the UI font family override (empty = language default). Changing it releases cached
+    /// GDI surfaces so the next render rebuilds fonts with the new family.
+    pub fn set_ui_font(&mut self, ui_font: &str) {
+        let trimmed = ui_font.trim();
+        if self.ui_font == trimmed {
+            return;
+        }
+        self.ui_font = trimmed.to_string();
+        self.release_surfaces();
     }
 
     pub fn last_px_size(&self) -> (i32, i32) {
@@ -1985,7 +2028,7 @@ impl CapsuleRenderer {
         let pulse_phase = (self.pulse_tick % 8) as f32 / 8.0;
 
         if self.surface.is_none() {
-            if let Ok(s) = CpuCapsuleSurface::new_unallocated(dpi) {
+            if let Ok(s) = CpuCapsuleSurface::new_unallocated_with_font(dpi, &self.ui_font) {
                 self.surface = Some(s);
             }
         }
@@ -2098,7 +2141,9 @@ impl CapsuleRenderer {
         let px_w = ((body_w + SHADOW_PAD_DIP * 2.0) * scale).round() as i32;
         let px_h = ((body_h + SHADOW_PAD_DIP * 2.0) * scale).round() as i32;
         if self.tooltip_surface.is_none() {
-            self.tooltip_surface = Some(CpuCapsuleSurface::new(px_w, px_h, dpi)?);
+            let mut s = CpuCapsuleSurface::new_unallocated_with_font(dpi, &self.ui_font)?;
+            s.resize(px_w, px_h, dpi)?;
+            self.tooltip_surface = Some(s);
         }
         let surf = self.tooltip_surface.as_mut().unwrap();
         surf.resize(px_w, px_h, dpi)?;

@@ -1234,6 +1234,10 @@ pub struct AppConfig {
     /// `80..=200` = explicit user override (`Ctrl +` / `Ctrl -` / `Ctrl 0` or Preferences stepper).
     #[serde(default)]
     pub ui_scale_pct: u16,
+    /// Optional UI font family override (system font family name, e.g. `Microsoft YaHei UI`).
+    /// Empty string = follow the language default chain.
+    #[serde(default)]
+    pub ui_font: String,
 }
 
 impl Default for AppConfig {
@@ -1248,6 +1252,7 @@ impl Default for AppConfig {
             language: LanguageMode::Auto,
             hotkeys: HotkeyConfig::default(),
             ui_scale_pct: 0,
+            ui_font: String::new(),
         }
     }
 }

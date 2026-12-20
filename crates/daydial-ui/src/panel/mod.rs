@@ -45,7 +45,7 @@ use crate::theme::{theme_for, Theme};
 use crate::widgets::{
     build_app_or_site_selector_text, build_focus_card_data, draw_category_picker_popover,
     draw_chevron, draw_collapse_icon, draw_daydial_brand_mark, draw_export_icon, draw_h_divider,
-    draw_lock_icon, draw_project_picker_popover, draw_search_icon, draw_settings_icon,
+    draw_lock_icon, draw_project_picker_popover, draw_font_picker_popover, draw_search_icon, draw_settings_icon,
     draw_share_focus_card, draw_theme_icon, draw_toast_banner, draw_tooltip_card_measured,
     fmt_custom_range, fmt_period_nav, month_short_en, reference_today_str,
     resolve_picker_app_context, resolve_picker_scope_choices, tr, CategoryPickerState,
@@ -276,6 +276,7 @@ impl PanelView {
         }
         self.active_tab = tab;
         self.ui.close_cat_picker();
+        self.ui.close_font_picker();
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -698,6 +699,7 @@ impl PanelView {
                 if self.ui.cat_picker.is_none()
                     && self.ui.proj_picker.is_none()
                     && !self.ui.focus_popover_open
+                    && !self.ui.font_picker_open
                     && !self.ui.has_blocking_modal()
                 {
                     if let Some((ax, ay, lbl)) = header_tip {
@@ -866,6 +868,23 @@ impl PanelView {
             } else {
                 self.ui.proj_picker_bounds = None;
                 self.ui.proj_picker_new_edit_rect = None;
+            }
+
+            // 4b. Floating UI Font Family Picker Popover (anchored to Preferences font dropdown)
+            if self.ui.font_picker_open {
+                draw_font_picker_popover(
+                    factories,
+                    rt,
+                    df,
+                    theme,
+                    width_dip,
+                    height_dip,
+                    snapshot,
+                    &mut self.ui,
+                    &mut self.hits,
+                );
+            } else {
+                self.ui.font_picker_bounds = None;
             }
 
             // 5. Floating bottom toast banner (always topmost)
@@ -1393,12 +1412,24 @@ impl PanelView {
     /// Starts optional drag-to-measure tracking when pressing inside View 1's Timeline Ribbon.
     /// Returns `true` if captured for ribbon drag tracking (caller should invoke `on_mouse_up` on release).
     pub fn on_mouse_down(&mut self, x_dip: f32, y_dip: f32) -> bool {
+        if self.ui.font_picker_open {
+            if let Some(HitId::SettingsFontScrollbar) = self.hits.hit_test(x_dip, y_dip) {
+                let (per_px, max_scroll) = self.ui.font_picker_scroll_meta.unwrap_or((0.0, 0.0));
+                if per_px > 0.0 {
+                    self.ui.font_picker_scroll_drag =
+                        Some((y_dip, self.ui.font_picker_scroll, per_px, max_scroll));
+                    return true;
+                }
+            }
+            return false;
+        }
         if self.mode == PanelMode::Expanded
             && self.active_tab == DashboardTab::Today
             && self.ui.period_scope == PeriodScope::Day
             && self.ui.cat_picker.is_none()
             && self.ui.proj_picker.is_none()
             && !self.ui.focus_popover_open
+            && !self.ui.font_picker_open
             && !self.ui.has_blocking_modal()
         {
             if let Some(rib) = self.ui.timeline_ribbon_rect {
@@ -1422,6 +1453,9 @@ impl PanelView {
         y_dip: f32,
         snapshot: &DashboardSnapshot,
     ) -> PanelAction {
+        if self.ui.font_picker_scroll_drag.take().is_some() {
+            return PanelAction::Redraw;
+        }
         if self.ui.timeline_dragging {
             if let Some(rib) = self.ui.timeline_ribbon_rect {
                 self.ui.timeline_drag_cur_x = Some(x_dip.clamp(rib.left, rib.right));
@@ -1438,6 +1472,15 @@ impl PanelView {
 
     pub fn on_mouse_move(&mut self, x_dip: f32, y_dip: f32, _snapshot: &DashboardSnapshot) -> bool {
         self.ui.mouse_dip = Some((x_dip, y_dip));
+
+        // Font picker scrollbar thumb drag
+        if let Some((start_y, start_scroll, per_px, max_scroll)) = self.ui.font_picker_scroll_drag
+        {
+            let next = (start_scroll + (y_dip - start_y) * per_px).clamp(0.0, max_scroll);
+            let changed = (next - self.ui.font_picker_scroll).abs() > 0.01;
+            self.ui.font_picker_scroll = next;
+            return changed;
+        }
 
         // Live ribbon drag-to-measure update
         if self.ui.timeline_dragging {
@@ -1456,6 +1499,17 @@ impl PanelView {
         let hit_changed = next_hit != self.ui.hover_hit;
 
         // While the modal category or project picker is open, suppress underlying hover jitter
+        if self.ui.font_picker_open {
+            let picker_hit = match &next_hit {
+                Some(HitId::SettingsFontSelect(_)) | Some(HitId::SettingsFontPickerToggle) => {
+                    next_hit
+                }
+                _ => None,
+            };
+            let changed = picker_hit != self.ui.hover_hit;
+            self.ui.hover_hit = picker_hit;
+            return changed;
+        }
         if self.ui.proj_picker.is_some() {
             let picker_hit = match &next_hit {
                 Some(HitId::ProjPickerSelect(_))
@@ -1832,6 +1886,40 @@ impl PanelView {
             Some((h, r)) => (Some(h.clone()), Some(r)),
             None => (None, None),
         };
+
+        // Topmost modal intercept: Floating UI Font Family Picker Popover
+        if self.ui.font_picker_open {
+            match hit_opt {
+                Some(HitId::SettingsFontSelect(idx)) => {
+                    let mut cfg = snapshot.config.clone();
+                    cfg.ui_font = if idx == 0 {
+                        String::new()
+                    } else {
+                        self.ui
+                            .font_families
+                            .get(idx - 1)
+                            .map(|f| f.english.clone())
+                            .unwrap_or_default()
+                    };
+                    self.ui.close_font_picker();
+                    return PanelAction::SaveConfig(cfg);
+                }
+                Some(HitId::SettingsFontPickerToggle) => {
+                    self.ui.close_font_picker();
+                    return PanelAction::Redraw;
+                }
+                _ => {
+                    let inside = self
+                        .ui
+                        .font_picker_bounds
+                        .is_some_and(|r| hit_rect(&r, x_dip, y_dip));
+                    if !inside {
+                        self.ui.close_font_picker();
+                    }
+                    return PanelAction::Redraw;
+                }
+            }
+        }
 
         // Topmost modal intercept: Floating Project Picker Popover
         if let Some(picker) = self.ui.proj_picker.clone() {
@@ -2389,6 +2477,10 @@ impl PanelView {
 
     pub fn on_wheel(&mut self, delta: i16) -> bool {
         let step = -(delta as f32 / 120.0) * 38.0;
+        if self.ui.font_picker_open {
+            self.ui.font_picker_scroll = (self.ui.font_picker_scroll + step).max(0.0);
+            return true;
+        }
         if self.ui.proj_picker.is_some() {
             self.ui.proj_picker_scroll = (self.ui.proj_picker_scroll + step).max(0.0);
             return true;
@@ -2472,6 +2564,46 @@ impl PanelView {
         }
     }
 
+    /// Moves the font picker's keyboard highlight by `delta` rows (wraps at both ends).
+    /// When no highlight is active, seeds from the currently applied font (or row 0).
+    /// Returns `true` when the highlight changed.
+    pub fn move_font_picker_highlight(&mut self, delta: i32, snapshot: &DashboardSnapshot) -> bool {
+        if !self.ui.font_picker_open {
+            return false;
+        }
+        let filtered = crate::widgets::filtered_font_indices(&self.ui);
+        let total = 1 + filtered.len();
+        if total == 0 {
+            return false;
+        }
+        let seed = match self.ui.font_picker_highlight {
+            Some(h) => h,
+            None => {
+                let current = snapshot.config.ui_font.trim();
+                if current.is_empty() {
+                    0
+                } else {
+                    filtered
+                        .iter()
+                        .position(|&i| {
+                            self.ui.font_families.get(i).is_some_and(|f| {
+                                f.display.eq_ignore_ascii_case(current)
+                                    || f.english.eq_ignore_ascii_case(current)
+                            })
+                        })
+                        .map(|p| p + 1)
+                        .unwrap_or(0)
+                }
+            }
+        };
+        let next = (seed as i32 + delta).rem_euclid(total as i32) as usize;
+        if self.ui.font_picker_highlight == Some(next) {
+            return false;
+        }
+        self.ui.font_picker_highlight = Some(next);
+        true
+    }
+
     pub fn on_key_down(&mut self, vk: u16, ctrl: bool, snapshot: &DashboardSnapshot) -> PanelAction {
         self.is_en = snapshot.config.language.is_en();
         // Esc always peels off ONLY the single topmost popover/modal/editor layer so underlying
@@ -2521,6 +2653,7 @@ impl PanelView {
             || self.ui.cat_picker.is_some()
             || self.ui.proj_picker.is_some()
             || self.ui.focus_popover_open
+            || self.ui.font_picker_open
         {
             return PanelAction::None;
         }
@@ -2828,6 +2961,29 @@ impl PanelView {
                 }
                 return self.apply_proj_picker_selection(picker.target, Some(name));
             }
+        }
+        if self.ui.font_picker_open {
+            // Enter with no keyboard highlight yet seeds from the currently applied font
+            // (or row 0), so pressing Enter always applies something instead of doing nothing.
+            if self.ui.font_picker_highlight.is_none() {
+                self.move_font_picker_highlight(0, snapshot);
+            }
+            let filtered = crate::widgets::filtered_font_indices(&self.ui);
+            if let Some(slot) = self.ui.font_picker_highlight {
+                let mut cfg = snapshot.config.clone();
+                cfg.ui_font = if slot == 0 {
+                    String::new()
+                } else {
+                    filtered
+                        .get(slot - 1)
+                        .and_then(|&i| self.ui.font_families.get(i))
+                        .map(|f| f.english.clone())
+                        .unwrap_or_default()
+                };
+                self.ui.close_font_picker();
+                return PanelAction::SaveConfig(cfg);
+            }
+            return PanelAction::Redraw;
         }
         if self.ui.search_open {
             if let Some(first) = self.ui.search_hits.first().cloned() {
@@ -3726,6 +3882,72 @@ mod tests {
         ));
         assert!(matches!(view.ui.hover_hit, Some(HitId::FocusGroupRemoveMember(0))));
         assert!(view.cursor_is_hand());
+    }
+    #[test]
+    fn font_picker_enter_applies_highlighted_row_even_after_text_resync() {
+        let snap = build_demo_snapshot(
+            daydial_core::demo::default_demo_date(),
+            ThemeMode::Paper,
+            false,
+        );
+        let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+        view.ui.settings_subpage = SettingsSubpage::Main;
+        view.ui.font_picker_open = true;
+        view.ui.font_picker_anchor = Some(rect_f(200.0, 200.0, 144.0, 24.0));
+        view.ui.font_families = vec![
+            crate::d2d::FontFamily {
+                display: "微软雅黑".into(),
+                english: "Microsoft YaHei".into(),
+            },
+            crate::d2d::FontFamily {
+                display: "等线".into(),
+                english: "DengXian".into(),
+            },
+        ];
+        // Open the picker, type a query, highlight row 2 (DengXian), then press Enter.
+        view.ui.font_picker_query = "deng".into();
+        assert!(view.move_font_picker_highlight(1, &snap));
+        assert_eq!(view.ui.font_picker_highlight, Some(1));
+        // The host re-syncs the EDIT text right before Enter; identical text must NOT wipe it.
+        view.ui.set_active_inline_text("deng".into());
+        assert_eq!(
+            view.ui.font_picker_highlight,
+            Some(1),
+            "identical text resync must keep the keyboard highlight"
+        );
+        match view.on_inline_edit_enter(&snap) {
+            PanelAction::SaveConfig(cfg) => assert_eq!(cfg.ui_font, "DengXian"),
+            other => panic!("expected SaveConfig on Enter, got {other:?}"),
+        }
+        assert!(!view.ui.font_picker_open);
+    }
+
+    #[test]
+    fn font_picker_enter_without_highlight_seeds_from_current_font() {
+        let mut snap = build_demo_snapshot(
+            daydial_core::demo::default_demo_date(),
+            ThemeMode::Paper,
+            false,
+        );
+        snap.config.ui_font = "DengXian".into();
+        let mut view = PanelView::new(DashboardTab::Projects, ThemeMode::Paper, false);
+        view.ui.settings_subpage = SettingsSubpage::Main;
+        view.ui.font_picker_open = true;
+        view.ui.font_picker_anchor = Some(rect_f(200.0, 200.0, 144.0, 24.0));
+        view.ui.font_families = vec![
+            crate::d2d::FontFamily {
+                display: "微软雅黑".into(),
+                english: "Microsoft YaHei".into(),
+            },
+            crate::d2d::FontFamily {
+                display: "等线".into(),
+                english: "DengXian".into(),
+            },
+        ];
+        match view.on_inline_edit_enter(&snap) {
+            PanelAction::SaveConfig(cfg) => assert_eq!(cfg.ui_font, "DengXian"),
+            other => panic!("expected SaveConfig on Enter, got {other:?}"),
+        }
     }
 }
 

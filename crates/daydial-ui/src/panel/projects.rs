@@ -874,7 +874,7 @@ fn draw_calm_preferences(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let c1_off = 84.0_f32;
+    let c1_off = 126.0_f32;
     let c1_h = 274.0_f32 + c1_off;
     let c2_h = 242.0_f32
         + if snapshot.config.hotkeys.enabled { 34.0 } else { 0.0 }
@@ -898,6 +898,7 @@ fn draw_calm_preferences(
         }
     };
     let mouse_in_vp = !ui.has_blocking_modal()
+        && !ui.font_picker_open
         && ui
             .mouse_dip
             .map(|(mx, my)| hit_rect(&vp, mx, my))
@@ -954,8 +955,97 @@ fn draw_calm_preferences(
     }
     draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 42.0, theme.grid);
 
+    // Row 0.4: UI Font Family (dropdown → floating font picker popover)
+    let font_y = c1.top + 52.0;
+    draw_text(
+        rt,
+        tr(is_en, "界面字体", "UI Font"),
+        &fonts.ui_reg_semi,
+        rect_f(x0 + pad, font_y + 2.0, lang_lbl_w, 20.0),
+        theme.text,
+    );
+    let font_seg_w = 144.0;
+    let font_r = rect_f(x0 + col_w - pad - font_seg_w, font_y, font_seg_w, 24.0);
+    let font_override = snapshot.config.ui_font.trim();
+    let font_disp = if font_override.is_empty() {
+        tr(is_en, "跟随语言默认", "Language default").to_string()
+    } else {
+        ui.font_families
+            .iter()
+            .find(|f| {
+                f.english.eq_ignore_ascii_case(font_override)
+                    || f.display.eq_ignore_ascii_case(font_override)
+            })
+            .map(|f| f.display.clone())
+            .unwrap_or_else(|| font_override.to_string())
+    };
+    let font_desc = if font_override.is_empty() {
+        tr(
+            is_en,
+            "跟随界面语言选择默认字体",
+            "Follow the language default font",
+        )
+    } else {
+        tr(
+            is_en,
+            "仅影响界面文字，不改变排版缩放",
+            "UI text only; does not change layout scale",
+        )
+    };
+    draw_text(
+        rt,
+        font_desc,
+        &fonts.ui_micro,
+        rect_f(
+            x0 + pad + lang_lbl_w + 16.0,
+            font_y + 4.0,
+            (font_r.left - 12.0 - (x0 + pad + lang_lbl_w + 16.0)).max(60.0),
+            16.0,
+        ),
+        theme.muted,
+    );
+    let font_hov = mouse_in_vp && ui.is_hovered(&font_r);
+    let font_open = ui.font_picker_open;
+    fill_round_rect(
+        rt,
+        font_r,
+        6.0,
+        if font_hov || font_open {
+            theme.hover
+        } else {
+            theme.surface_subtle
+        },
+    );
+    stroke_round_rect(
+        rt,
+        font_r,
+        6.0,
+        if font_open {
+            theme.accent.with_alpha(0.7)
+        } else {
+            theme.border
+        },
+        0.85,
+    );
+    draw_text(
+        rt,
+        &font_disp,
+        &fonts.ui_small,
+        rect_f(font_r.left + 10.0, font_r.top, font_r.right - font_r.left - 28.0, 24.0),
+        theme.text,
+    );
+    draw_text(
+        rt,
+        if font_open { "▴" } else { "▾" },
+        &fonts.ui_micro_center,
+        rect_f(font_r.right - 22.0, font_r.top, 18.0, 24.0),
+        theme.muted,
+    );
+    push_vp_hit(hits, font_r, HitId::SettingsFontPickerToggle);
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 84.0, theme.grid);
+
     // Row 0.5: UI Scale (`100%` | `115%` | `125%`) — adapts text & layout on 2K / 100% displays
-    let scale_y = c1.top + 52.0;
+    let scale_y = c1.top + 94.0;
     draw_text(
         rt,
         tr(is_en, "界面缩放", "UI Scale"),
@@ -1093,7 +1183,7 @@ fn draw_calm_preferences(
     if can_inc {
         push_vp_hit(hits, inc_r, HitId::SettingsUiScaleStep(UI_SCALE_STEP_PCT as i8));
     }
-    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 84.0, theme.grid);
+    draw_h_divider(rt, x0 + pad, x0 + col_w - pad, c1.top + 126.0, theme.grid);
 
     // Row 1: Autostart
     let r0_y = c1.top + c1_off + 12.0;
@@ -5958,6 +6048,29 @@ pub(crate) fn handle_click_with_anchor(
             } else {
                 (*pct).clamp(UI_SCALE_MIN_PCT, UI_SCALE_MAX_PCT)
             };
+            PanelAction::SaveConfig(cfg)
+        }
+        HitId::SettingsFontPickerToggle => {
+            if ui.font_picker_open {
+                ui.close_font_picker();
+            } else {
+                ui.font_picker_open = true;
+                ui.font_picker_scroll = 0.0;
+                ui.font_picker_anchor = anchor_rect;
+            }
+            PanelAction::Redraw
+        }
+        HitId::SettingsFontSelect(idx) => {
+            let mut cfg = snapshot.config.clone();
+            cfg.ui_font = if *idx == 0 {
+                String::new()
+            } else {
+                ui.font_families
+                    .get(idx - 1)
+                    .map(|f| f.english.clone())
+                    .unwrap_or_default()
+            };
+            ui.close_font_picker();
             PanelAction::SaveConfig(cfg)
         }
         HitId::SettingsUiScaleStep(delta) => {

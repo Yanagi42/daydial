@@ -30,7 +30,8 @@ use daydial_core::report::{
 use daydial_core::rules::{merge_projects, upsert_project, RuleEngine};
 use daydial_core::storage::{build_rule_engine_from_snapshot, DataDir, DataStore};
 use daydial_ui::d2d::{
-    create_d2d_factory, init_dwrite_and_fonts_bg_for_lang, D2DFactories, Fonts, WindowSurface,
+    create_d2d_factory, init_dwrite_and_fonts_bg_for_lang_and_font, D2DFactories, Fonts,
+    WindowSurface,
 };
 use daydial_ui::panel::popover::{POPOVER_H_DIP, POPOVER_W_DIP};
 use daydial_ui::panel::{
@@ -64,7 +65,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -108,6 +109,7 @@ struct RuleEditControl {
     font_dpi: i32,
     font_mono: bool,
     font_is_en: bool,
+    font_small: bool,
     bg_brush: HBRUSH,
     brush_light: bool,
     visible: bool,
@@ -158,18 +160,25 @@ impl RuleEditControl {
         }
     }
 
-    fn ensure_style(&mut self, dpi: f32, light: bool, is_mono: bool, is_en: bool) {
+    fn ensure_style(&mut self, dpi: f32, light: bool, is_mono: bool, is_en: bool, small: bool) {
         self.ensure_brush(light);
         let dpi_i = dpi.round() as i32;
         if self.font.0.is_null()
             || self.font_dpi != dpi_i
             || self.font_mono != is_mono
             || self.font_is_en != is_en
+            || self.font_small != small
         {
             // SAFETY: Create the replacement HFONT and assign it to `self.hwnd` via `WM_SETFONT`
             // BEFORE deleting the previous `HFONT` so the EDIT control never holds a dangling handle.
             unsafe {
-                let base_pt = if is_mono { 12.5 } else { 13.0 };
+                let base_pt = if is_mono {
+                    12.5
+                } else if small {
+                    11.25
+                } else {
+                    13.0
+                };
                 let height = -((base_pt * dpi / 96.0).round() as i32).max(12);
                 let (pitch_family, face) = if is_mono {
                     ((DEFAULT_PITCH.0 | FF_MODERN.0) as u32, w!("Consolas"))
@@ -208,6 +217,7 @@ impl RuleEditControl {
                 self.font_dpi = dpi_i;
                 self.font_mono = is_mono;
                 self.font_is_en = is_en;
+                self.font_small = small;
             }
         }
     }
@@ -246,7 +256,8 @@ impl RuleEditControl {
             active_kind,
             InlineEditKind::Rule | InlineEditKind::FocusGroupSelector
         );
-        self.ensure_style(dpi, light, is_mono, is_en);
+        let small = matches!(active_kind, InlineEditKind::FontSearch);
+        self.ensure_style(dpi, light, is_mono, is_en, small);
         if self.hwnd.0.is_null() {
             unsafe {
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -314,6 +325,11 @@ impl RuleEditControl {
                     is_en,
                     "搜索历史应用、标题、项目、域名或备注…",
                     "Search apps, window titles, projects, domains, or notes…",
+                )),
+                InlineEditKind::FontSearch => to_wide_null(tr(
+                    is_en,
+                    "搜索字体…",
+                    "Search fonts…",
                 )),
                 InlineEditKind::OfflineLog => to_wide_null(tr(
                     is_en,
@@ -1409,6 +1425,9 @@ impl PanelHostState {
         }
         self.view.is_en = self.snapshot.config.language.is_en();
         let _ = self.fonts.sync_language(&self.factories, self.view.is_en);
+        let _ = self
+            .fonts
+            .sync_font(&self.factories, &self.snapshot.config.ui_font);
         self.reload_custom_range_into_snapshot();
         self.reload_open_dossier();
         self.refresh_recorded_apps();
@@ -1484,7 +1503,13 @@ impl PanelHostState {
             return None;
         }
         let (kind, edit_rect) = match self.view.ui.active_inline_edit() {
-            Some((k, _)) if self.view.privacy_mode && k != InlineEditKind::Search => (None, None),
+            Some((k, _))
+                if self.view.privacy_mode
+                    && k != InlineEditKind::Search
+                    && k != InlineEditKind::FontSearch =>
+            {
+                (None, None)
+            }
             Some((k, r)) => (Some(k), Some((r.left, r.top, r.right, r.bottom))),
             None => (None, None),
         };
@@ -1582,6 +1607,11 @@ impl PanelHostState {
         if self.snapshot.config.language != prev.language {
             let _ = self.fonts.sync_language(&self.factories, self.view.is_en);
         }
+        if self.snapshot.config.ui_font != prev.ui_font {
+            let _ = self
+                .fonts
+                .sync_font(&self.factories, &self.snapshot.config.ui_font);
+        }
         if prev_privacy != self.view.privacy_mode {
             self.handle_privacy_mode_changed();
         }
@@ -1614,6 +1644,20 @@ impl PanelHostState {
                     format!("界面缩放已设为 {pct}%")
                 });
             }
+        } else if cur.ui_font != prev.ui_font {
+            let font = cur.ui_font.trim();
+            self.show_toast(if font.is_empty() {
+                tr(
+                    is_en,
+                    "界面字体已恢复跟随语言默认",
+                    "UI font reset to language default",
+                )
+                .to_string()
+            } else if is_en {
+                format!("UI font set to {font}")
+            } else {
+                format!("界面字体已设为 {font}")
+            });
         } else if cur.language != prev.language {
             self.reload_date(self.current_date);
             if ui_set_toast && self.view.toast_text.is_some() {
@@ -2889,6 +2933,8 @@ unsafe extern "system" fn panel_wndproc(
                         } else if p.view.ui.rule_search_open {
                             p.view.ui.rules_scroll = 0.0;
                             p.invalidate();
+                        } else if p.view.ui.font_picker_open {
+                            p.invalidate();
                         } else if p.view.ui.settings_subpage == SettingsSubpage::FocusGroups
                             && (p.view.ui.focus_group_selector_open
                                 || p.view.ui.focus_group_name_open)
@@ -3018,7 +3064,8 @@ unsafe extern "system" fn panel_wndproc(
         }
         WM_CAPTURECHANGED => {
             with_panel(|p| {
-                if p.ribbon_captured || p.view.ui.timeline_dragging {
+                let had_drag = p.view.ui.font_picker_scroll_drag.take().is_some();
+                if p.ribbon_captured || p.view.ui.timeline_dragging || had_drag {
                     p.ribbon_captured = false;
                     p.view.ui.timeline_dragging = false;
                     p.invalidate();
@@ -3127,6 +3174,7 @@ unsafe extern "system" fn panel_wndproc(
                 if !p.is_demo {
                     let prev_privacy = p.view.privacy_mode;
                     let prev_en = p.view.is_en;
+                    let prev_ui_font = p.snapshot.config.ui_font.clone();
                     let prev_ui_scale = p.applied_ui_scale;
                     let mut cfg = p.store.load_config();
                     cfg.autostart = is_autostart_enabled();
@@ -3139,6 +3187,7 @@ unsafe extern "system" fn panel_wndproc(
                     p.snapshot.config = cfg;
                     let priv_changed = prev_privacy != p.view.privacy_mode;
                     let lang_changed = prev_en != p.view.is_en;
+                    let font_changed = prev_ui_font != p.snapshot.config.ui_font;
                     let scale_changed = (p
                         .snapshot
                         .config
@@ -3148,6 +3197,11 @@ unsafe extern "system" fn panel_wndproc(
                         >= 0.001;
                     if lang_changed {
                         let _ = p.fonts.sync_language(&p.factories, p.view.is_en);
+                    }
+                    if font_changed {
+                        let _ = p
+                            .fonts
+                            .sync_font(&p.factories, &p.snapshot.config.ui_font);
                     }
                     if priv_changed {
                         p.handle_privacy_mode_changed();
@@ -3362,6 +3416,7 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             let mut s = build_demo_snapshot(date, theme, privacy);
             s.config.language = resolved_lang;
             s.config.ui_scale_pct = cfg.ui_scale_pct;
+            s.config.ui_font = cfg.ui_font.clone();
             PanelHostState::reclassify_live_segment_in_memory(&mut s);
             LoadedPanelSnapshot {
                 snapshot: s,
@@ -3381,7 +3436,9 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
                 None,
             )
         };
-        let dwrite_init = init_dwrite_and_fonts_bg_for_lang(resolved_lang.is_en());
+        let ui_font = cfg.ui_font.clone();
+        let dwrite_init =
+            init_dwrite_and_fonts_bg_for_lang_and_font(resolved_lang.is_en(), &ui_font);
         (date, loaded, dwrite_init)
     });
 
@@ -3592,6 +3649,8 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
             cursor_hand: hand,
         };
         state.refresh_recorded_apps();
+        state.view.ui.font_families =
+            daydial_ui::d2d::list_system_font_families(&state.factories.dwrite);
         PANEL.with(|cell| *cell.borrow_mut() = Some(state));
 
         let _ = ShowWindow(hwnd, if self_test { SW_SHOWNOACTIVATE } else { SW_SHOW });
@@ -3650,6 +3709,17 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
         let mut msg = MSG::default();
         // `GetMessageW` returns > 0 for normal messages, 0 for WM_QUIT, and -1 on error.
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            // The native EDIT child (font picker search box) would otherwise swallow the wheel
+            // and never let the panel scroll the font list.
+            if msg.message == WM_MOUSEWHEEL {
+                let delta = ((msg.wParam.0 >> 16) & 0xFFFF) as i16;
+                with_panel(|p| {
+                    if p.view.on_wheel(delta) {
+                        p.invalidate();
+                    }
+                });
+                continue;
+            }
             if msg.message == WM_KEYDOWN {
                 let is_rule_edit =
                     with_rule_edit(|ed| !ed.hwnd.0.is_null() && msg.hwnd == ed.hwnd)
@@ -3680,6 +3750,17 @@ fn run_panel_internal(opts: &AppOptions, self_test: bool) -> i32 {
                         // Repaint immediately outside `PANEL` borrow so `sync_native_edit_control`
                         // either hides the native EDIT or re-mounts it onto the preserved parent form.
                         let _ = UpdateWindow(hwnd);
+                        continue;
+                    }
+                    if vk == VK_UP.0 || vk == VK_DOWN.0 {
+                        let delta = if vk == VK_UP.0 { -1 } else { 1 };
+                        with_panel(|p| {
+                            if p.view.ui.font_picker_open
+                                && p.view.move_font_picker_highlight(delta, &p.snapshot)
+                            {
+                                p.invalidate();
+                            }
+                        });
                         continue;
                     }
                     if vk == VK_RETURN.0 {

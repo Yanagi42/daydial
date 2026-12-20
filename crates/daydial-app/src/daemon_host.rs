@@ -2399,6 +2399,7 @@ impl DaemonState {
         }
         self.capsule.privacy_mode = self.config.privacy_mode;
         self.capsule.language = self.config.language;
+        self.renderer.set_ui_font(&self.config.ui_font);
         self.sync_global_hotkeys();
         self.check_retention_if_needed();
         self.sync_tray_icon_and_tip();
@@ -3248,6 +3249,7 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
 
         let init_text_pct = refresh_windows_text_scale_pct();
         let init_ui_scale = config.effective_capsule_scale(init_text_pct);
+        let init_ui_font = config.ui_font.clone();
         let state = DaemonState {
             hwnd,
             tooltip_hwnd: HWND::default(),
@@ -3255,7 +3257,11 @@ pub fn run_daemon(opts: &AppOptions) -> i32 {
             store,
             config,
             collector,
-            renderer: CapsuleRenderer::new(),
+            renderer: {
+                let mut r = CapsuleRenderer::new();
+                r.set_ui_font(&init_ui_font);
+                r
+            },
             capsule: LiveCapsuleState {
                 language: init_lang,
                 ..LiveCapsuleState::default()

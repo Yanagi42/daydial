@@ -29,7 +29,8 @@ use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 use crate::d2d::{
     draw_arc_rad, draw_dashed_line, draw_line, draw_ring_gauge, draw_round_line, draw_text,
     fill_circle, fill_rect, fill_round_rect, hit_rect, pop_clip, push_clip, rect_f, snap_half,
-    stroke_circle, stroke_round_rect, with_solid_brush, D2DFactories, DashFonts, Fonts,
+    stroke_circle, stroke_round_rect, with_solid_brush, D2DFactories, DashFonts, FontFamily,
+    Fonts,
 };
 use crate::platform::FocusTimerIpcCmd;
 use crate::theme::{ColorF, Theme};
@@ -446,6 +447,8 @@ pub enum InlineEditKind {
     RuleSearch,
     Category,
     Search,
+    /// Search box inside the floating UI Font picker popover.
+    FontSearch,
     OfflineLog,
     SegmentNote,
     ProjectEditorName,
@@ -595,6 +598,12 @@ pub enum HitId {
     SettingsToggleAutostart,
     SettingsUiScale(u16),
     SettingsUiScaleStep(i8),
+    /// Opens/closes the UI font family picker popover.
+    SettingsFontPickerToggle,
+    /// Selects a font family by index into `ui.font_families` (0 = follow language default).
+    SettingsFontSelect(usize),
+    /// Scrollbar track of the floating font picker (drag to scroll).
+    SettingsFontScrollbar,
     SettingsRetentionDays(u32),
     SettingsToggleHotkeys,
     SettingsCycleHotkeyPrivacy,
@@ -772,6 +781,27 @@ pub struct PanelUiState {
     pub toast_is_privacy: bool,
     pub toast_until: Option<Instant>,
     pub copied_flash_until: Option<Instant>,
+
+    // UI Font Family Picker Popover (Preferences → UI font)
+    pub font_picker_open: bool,
+    /// Anchor rect of the dropdown trigger (set by Preferences each frame).
+    pub font_picker_anchor: Option<D2D_RECT_F>,
+    /// Popover bounds (for outside-click dismissal).
+    pub font_picker_bounds: Option<D2D_RECT_F>,
+    pub font_picker_scroll: f32,
+    /// Cached system font families (index 0 is reserved for "follow language default").
+    pub font_families: Vec<FontFamily>,
+    /// Search query filtering the font list (matches display name or original English name).
+    pub font_picker_query: String,
+    /// Native `EDIT` rect for the font picker search box (set each frame while open).
+    pub font_picker_edit_rect: Option<D2D_RECT_F>,
+    /// Scrollbar thumb drag state: `(start_mouse_y, start_scroll, scroll_per_px, max_scroll)`.
+    pub font_picker_scroll_drag: Option<(f32, f32, f32, f32)>,
+    /// Scrollbar drag metrics published by the renderer each frame:
+    /// `(scroll_per_px, max_scroll)`.
+    pub font_picker_scroll_meta: Option<(f32, f32)>,
+    /// Keyboard-highlighted row slot (0 = follow language default, n = filtered[n-1]).
+    pub font_picker_highlight: Option<usize>,
 
     // Unified Floating Category Picker Popover
     pub cat_picker: Option<CategoryPickerState>,
@@ -953,6 +983,16 @@ impl Default for PanelUiState {
             toast_is_privacy: false,
             toast_until: None,
             copied_flash_until: None,
+            font_picker_open: false,
+            font_picker_anchor: None,
+            font_picker_bounds: None,
+            font_picker_scroll: 0.0,
+            font_families: Vec::new(),
+            font_picker_query: String::new(),
+            font_picker_edit_rect: None,
+            font_picker_scroll_drag: None,
+            font_picker_scroll_meta: None,
+            font_picker_highlight: None,
             cat_picker: None,
             cat_picker_bounds: None,
             cat_picker_scroll: 0.0,
@@ -1128,6 +1168,9 @@ impl PanelUiState {
         {
             return None;
         }
+        if self.font_picker_open {
+            return Some(InlineEditKind::FontSearch);
+        }
         if self.search_open {
             return Some(InlineEditKind::Search);
         }
@@ -1170,6 +1213,7 @@ impl PanelUiState {
         let rect = match kind {
             InlineEditKind::ProjectQuickNew => self.proj_picker_new_edit_rect,
             InlineEditKind::Search => self.search_edit_rect,
+            InlineEditKind::FontSearch => self.font_picker_edit_rect,
             InlineEditKind::ProjectEditorName => self.proj_editor_name_rect,
             InlineEditKind::ProjectEditorAliases => self.proj_editor_aliases_rect,
             InlineEditKind::OfflineLog => self.offline_log_edit_rect,
@@ -1187,6 +1231,7 @@ impl PanelUiState {
         match self.active_inline_kind() {
             Some(InlineEditKind::ProjectQuickNew) => &self.proj_picker_new_text,
             Some(InlineEditKind::Search) => &self.search_query,
+            Some(InlineEditKind::FontSearch) => &self.font_picker_query,
             Some(InlineEditKind::ProjectEditorName) => &self.proj_editor_name,
             Some(InlineEditKind::ProjectEditorAliases) => &self.proj_editor_aliases,
             Some(InlineEditKind::OfflineLog) => &self.offline_log_title,
@@ -1206,6 +1251,16 @@ impl PanelUiState {
             Some(InlineEditKind::Search) => {
                 self.search_query = text;
                 self.search_scroll = 0.0;
+            }
+            Some(InlineEditKind::FontSearch) => {
+                // Only reset the list state when the query actually changed: the Enter path
+                // re-syncs the same text right before `on_inline_edit_enter`, and wiping the
+                // highlight there would make Enter a no-op.
+                if self.font_picker_query != text {
+                    self.font_picker_query = text;
+                    self.font_picker_scroll = 0.0;
+                    self.font_picker_highlight = None;
+                }
             }
             Some(InlineEditKind::ProjectEditorName) => self.proj_editor_name = text,
             Some(InlineEditKind::ProjectEditorAliases) => self.proj_editor_aliases = text,
@@ -1282,6 +1337,18 @@ impl PanelUiState {
         self.focus_popover_bounds = None;
     }
 
+    pub fn close_font_picker(&mut self) {
+        self.bump_editor_generation();
+        self.font_picker_open = false;
+        self.font_picker_anchor = None;
+        self.font_picker_bounds = None;
+        self.font_picker_scroll = 0.0;
+        self.font_picker_query.clear();
+        self.font_picker_edit_rect = None;
+        self.font_picker_scroll_drag = None;
+        self.font_picker_highlight = None;
+    }
+
     pub fn close_dossier(&mut self) {
         self.dossier_open = false;
         self.dossier_project.clear();
@@ -1350,6 +1417,7 @@ impl PanelUiState {
         self.close_dossier();
         self.close_purge_modal();
         self.close_focus_popover();
+        self.close_font_picker();
     }
 
     pub fn close_inline_editors(&mut self) {
@@ -1390,6 +1458,8 @@ impl PanelUiState {
             self.close_proj_picker();
         } else if self.cat_picker.is_some() {
             self.close_cat_picker();
+        } else if self.font_picker_open {
+            self.close_font_picker();
         } else if self.focus_popover_open {
             self.close_focus_popover();
         } else if self.search_open {
@@ -3251,6 +3321,225 @@ pub fn draw_project_picker_popover(
         hits.push(clr_r, HitId::ProjPickerClear);
     } else {
         ui.proj_picker_new_edit_rect = None;
+    }
+}
+
+// ============================================================================
+// Floating UI Font Family Picker Popover
+// ============================================================================
+
+/// Filters `ui.font_families` by `query` (case-insensitive substring match against either the
+/// localized display name or the original English name). Empty query returns all rows.
+pub fn filtered_font_indices(ui: &PanelUiState) -> Vec<usize> {
+    let q = ui.font_picker_query.trim().to_lowercase();
+    ui.font_families
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            q.is_empty()
+                || f.display.to_lowercase().contains(&q)
+                || f.english.to_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Renders the floating UI font family picker anchored to `ui.font_picker_anchor` (the dropdown
+/// trigger rect stored by Preferences). Row 0 is always "follow language default"; remaining rows
+/// are the filtered `ui.font_families`. Includes a native-EDIT search box and a draggable
+/// scrollbar. Up to 12 rows visible.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_font_picker_popover(
+    factories: &D2DFactories,
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    window_w: f32,
+    window_h: f32,
+    snapshot: &DashboardSnapshot,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    if !ui.font_picker_open {
+        ui.font_picker_bounds = None;
+        ui.font_picker_edit_rect = None;
+        ui.font_picker_scroll_drag = None;
+        return;
+    }
+    let Some(anchor) = ui.font_picker_anchor else {
+        ui.font_picker_edit_rect = None;
+        return;
+    };
+    let is_en = snapshot.config.language.is_en();
+    let pop_w = (anchor.right - anchor.left).max(200.0);
+    let row_h = 27.0_f32;
+    let pad = 6.0_f32;
+    let search_h = 34.0_f32;
+
+    let filtered = filtered_font_indices(ui);
+    let total_rows = 1 + filtered.len();
+    let max_pop_h = (window_h - 68.0).max(200.0);
+    let max_list_h = (max_pop_h - pad * 2.0 - search_h).max(row_h);
+    let max_rows = ((max_list_h / row_h).floor() as usize).clamp(1, 12).min(total_rows.max(1));
+    let list_h = max_rows as f32 * row_h;
+    let content_h = total_rows as f32 * row_h;
+    let max_scroll = (content_h - list_h).max(0.0);
+    if let Some(slot) = ui.font_picker_highlight {
+        let slot = slot.min(total_rows.saturating_sub(1));
+        ui.font_picker_highlight = Some(slot);
+        let top = slot as f32 * row_h;
+        let bottom = top + row_h;
+        if top < ui.font_picker_scroll {
+            ui.font_picker_scroll = top;
+        }
+        if bottom > ui.font_picker_scroll + list_h {
+            ui.font_picker_scroll = bottom - list_h;
+        }
+    }
+    ui.font_picker_scroll = ui.font_picker_scroll.clamp(0.0, max_scroll);
+    let has_scroll = content_h > list_h + 1.0;
+
+    let pop_h = pad + search_h + list_h + pad;
+    let pop_r = compute_popover_rect(anchor, pop_w, pop_h, window_w, window_h);
+    let (px, py) = (pop_r.left, pop_r.top);
+    ui.font_picker_bounds = Some(pop_r);
+    draw_floating_popover_shell(rt, pop_r, theme, false);
+
+    // --- Search box (native Win32 EDIT slot) ---
+    let search_box = rect_f(px + 8.0, py + pad, pop_w - 16.0, search_h - 6.0);
+    draw_inset_well(rt, search_box, 6.0, theme);
+    stroke_round_rect(
+        rt,
+        search_box,
+        6.0,
+        if ui.active_inline_kind() == Some(InlineEditKind::FontSearch) {
+            theme.accent.with_alpha(0.6)
+        } else {
+            theme.border
+        },
+        1.0,
+    );
+    draw_search_icon(
+        factories,
+        rt,
+        search_box.left + 13.0,
+        search_box.top + (search_box.bottom - search_box.top) * 0.5,
+        theme.muted,
+    );
+    let edit_r = rect_f(
+        search_box.left + 26.0,
+        search_box.top + 4.0,
+        (search_box.right - search_box.left - 32.0).max(80.0),
+        (search_box.bottom - search_box.top - 8.0).max(16.0),
+    );
+    ui.font_picker_edit_rect = Some(edit_r);
+    if ui.font_picker_query.is_empty() {
+        draw_text(
+            rt,
+            tr(is_en, "搜索字体…", "Search fonts…"),
+            &fonts.ui_small,
+            edit_r,
+            theme.muted,
+        );
+    } else {
+        draw_text(rt, &ui.font_picker_query, &fonts.ui_small, edit_r, theme.text);
+    }
+
+    // --- Scrollable list ---
+    let list_vp = rect_f(px + 3.0, py + pad + search_h, pop_w - 6.0, list_h);
+    let sb_pad = if has_scroll { 7.0 } else { 0.0 };
+    let row_w = (pop_w - 10.0 - sb_pad).max(120.0);
+    let mouse_in_vp = ui
+        .mouse_dip
+        .map(|(mx, my)| hit_rect(&list_vp, mx, my))
+        .unwrap_or(false);
+
+    let current = snapshot.config.ui_font.trim();
+    let default_lbl = tr(is_en, "跟随语言默认", "Follow language default");
+
+    push_clip(rt, list_vp);
+    for row_slot in 0..total_rows {
+        let ry = list_vp.top + row_slot as f32 * row_h - ui.font_picker_scroll;
+        if ry + row_h <= list_vp.top + 0.5 || ry >= list_vp.bottom - 0.5 {
+            continue;
+        }
+        let rr = rect_f(px + 5.0, ry, row_w, row_h);
+        let (label, is_active): (&str, bool) = if row_slot == 0 {
+            (default_lbl, current.is_empty())
+        } else {
+            let fam = &ui.font_families[filtered[row_slot - 1]];
+            (
+                fam.display.as_str(),
+                !current.is_empty()
+                    && (fam.display.eq_ignore_ascii_case(current)
+                        || fam.english.eq_ignore_ascii_case(current)),
+            )
+        };
+        let is_hov = mouse_in_vp && ui.is_hovered(&rr);
+        let is_hl = ui.font_picker_highlight == Some(row_slot);
+        if is_hl {
+            fill_round_rect(rt, rr, 5.0, theme.accent_soft);
+            stroke_round_rect(rt, rr, 5.0, theme.accent.with_alpha(0.55), 1.0);
+        } else if is_hov {
+            fill_round_rect(rt, rr, 5.0, theme.hover);
+        } else if is_active {
+            fill_round_rect(rt, rr, 5.0, theme.accent_soft);
+        }
+        let mut right_edge = rr.right - 6.0;
+        if is_active {
+            draw_checkmark(factories, rt, right_edge - 6.0, ry + row_h * 0.5, theme.accent);
+            right_edge -= 17.0;
+        }
+        draw_text(
+            rt,
+            label,
+            &fonts.ui_small,
+            rect_f(rr.left + 8.0, ry, (right_edge - rr.left - 12.0).max(60.0), row_h),
+            if is_active || is_hov || is_hl {
+                theme.text
+            } else {
+                theme.sub
+            },
+        );
+        let hit_r = D2D_RECT_F {
+            left: rr.left,
+            top: rr.top.max(list_vp.top),
+            right: rr.right,
+            bottom: rr.bottom.min(list_vp.bottom),
+        };
+        if hit_r.bottom > hit_r.top + 4.0 {
+            let sel_idx = if row_slot == 0 {
+                0
+            } else {
+                filtered[row_slot - 1] + 1
+            };
+            hits.push(hit_r, HitId::SettingsFontSelect(sel_idx));
+        }
+    }
+    pop_clip(rt);
+
+    // --- Draggable scrollbar ---
+    ui.font_picker_scroll_meta = None;
+    if has_scroll {
+        let track_r = rect_f(pop_r.right - 9.0, list_vp.top + 2.0, 5.0, list_h - 4.0);
+        draw_scrollbar(
+            rt,
+            track_r,
+            content_h,
+            list_h,
+            ui.font_picker_scroll,
+            theme,
+        );
+        let th = track_r.bottom - track_r.top;
+        let thumb_h = ((list_h / content_h) * th).clamp(24.0, th);
+        let scroll_per_px = if th > thumb_h {
+            max_scroll / (th - thumb_h)
+        } else {
+            0.0
+        };
+        ui.font_picker_scroll_meta = Some((scroll_per_px, max_scroll));
+        let sb_hit = rect_f(track_r.left - 4.0, track_r.top, 13.0, th);
+        hits.push(sb_hit, HitId::SettingsFontScrollbar);
     }
 }
 

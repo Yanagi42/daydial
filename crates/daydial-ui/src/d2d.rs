@@ -560,10 +560,81 @@ pub fn init_dwrite_and_fonts_bg() -> Result<SendDWriteInit> {
 /// for Chinese UI (eliminating Segoe/YaHei mixed-script metric jumps) and `Segoe UI Variable Text`
 /// first for English UI.
 pub fn init_dwrite_and_fonts_bg_for_lang(is_en: bool) -> Result<SendDWriteInit> {
+    init_dwrite_and_fonts_bg_for_lang_and_font(is_en, "")
+}
+
+/// Language- and font-aware variant of [`init_dwrite_and_fonts_bg`]. `ui_font` is an optional
+/// system font family name override; empty string follows the language default chain.
+pub fn init_dwrite_and_fonts_bg_for_lang_and_font(
+    is_en: bool,
+    ui_font: &str,
+) -> Result<SendDWriteInit> {
     let dwrite = create_dwrite_factory_dynamic()?;
-    let fonts = Fonts::new_from_dwrite_lang(&dwrite, true, is_en)?;
+    let fonts = Fonts::new_from_dwrite_lang_and_font(&dwrite, true, is_en, ui_font)?;
     fonts.prewarm_dwrite_shaping(&dwrite);
     Ok(SendDWriteInit { dwrite, fonts })
+}
+
+/// One installed system font family: `display` is the zh-CN localized name (or the primary
+/// name when no zh-CN name exists), `english` is the en-US name (falling back to `display`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontFamily {
+    pub display: String,
+    pub english: String,
+}
+
+/// Enumerates installed system font families via DirectWrite, sorted by display name and
+/// de-duplicated. Both the localized (zh-CN) display name and the en-US name are captured so
+/// the picker's search box can match either.
+pub fn list_system_font_families(dwrite: &IDWriteFactory) -> Vec<FontFamily> {
+    let mut out: Vec<FontFamily> = Vec::new();
+    let Some(coll) = D2DFactories::get_font_collection_from(dwrite) else {
+        return out;
+    };
+    unsafe {
+        let count = coll.GetFontFamilyCount();
+        for i in 0..count {
+            let Ok(fam) = coll.GetFontFamily(i) else {
+                continue;
+            };
+            let Ok(names) = fam.GetFamilyNames() else {
+                continue;
+            };
+            let pick = |locale: PCWSTR| -> Option<String> {
+                let mut idx = 0u32;
+                let mut exists = BOOL(0);
+                let _ = names.FindLocaleName(locale, &mut idx, &mut exists);
+                let use_idx = if exists.as_bool() { idx } else { 0 };
+                let len = names.GetStringLength(use_idx).ok()?;
+                let mut buf = vec![0u16; (len + 1) as usize];
+                names.GetString(use_idx, &mut buf).ok()?;
+                buf.truncate(len as usize);
+                let s = String::from_utf16_lossy(&buf).trim().to_string();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            };
+            let display = pick(w!("zh-cn"));
+            let english = pick(w!("en-us"));
+            match (display, english) {
+                (Some(d), Some(e)) => out.push(FontFamily { display: d, english: e }),
+                (Some(d), None) => out.push(FontFamily {
+                    english: d.clone(),
+                    display: d,
+                }),
+                (None, Some(e)) => out.push(FontFamily {
+                    display: e.clone(),
+                    english: e,
+                }),
+                _ => {}
+            }
+        }
+    }
+    out.sort_by_key(|f| f.display.to_lowercase());
+    out.dedup_by(|a, b| a.display.eq_ignore_ascii_case(&b.display));
+    out
 }
 
 impl D2DFactories {
@@ -886,6 +957,10 @@ pub struct Fonts {
     mono_family: PCWSTR,
     ui_family: PCWSTR,
     is_en: bool,
+    /// Optional user font-family override (system family name); empty = language default chain.
+    ui_font_override: String,
+    /// Stable UTF-16 buffer backing `ui_family` when `ui_font_override` is active.
+    ui_family_buf: Vec<u16>,
     dash: RefCell<Option<DashFonts>>,
 }
 
@@ -916,6 +991,38 @@ impl Fonts {
         }
     }
 
+    /// Resolves the UI family: user override (when installed) first, then the language default
+    /// chain. When the override is used, its UTF-16 buffer is stored in `buf` and the returned
+    /// `PCWSTR` borrows from it (caller must keep `buf` alive as long as the pointer is used).
+    fn resolve_ui_family(
+        coll: Option<&IDWriteFontCollection>,
+        is_en: bool,
+        ui_font: &str,
+        buf: &mut Vec<u16>,
+    ) -> PCWSTR {
+        let name = ui_font.trim();
+        if !name.is_empty() {
+            let wide = crate::platform::to_wide_null(name);
+            let ptr = PCWSTR(wide.as_ptr());
+            let installed = coll
+                .map(|c| {
+                    unsafe {
+                        let mut idx = 0u32;
+                        let mut exists = BOOL(0);
+                        c.FindFamilyName(ptr, &mut idx, &mut exists).is_ok()
+                            && exists.as_bool()
+                    }
+                })
+                .unwrap_or(false);
+            if installed {
+                *buf = wide;
+                return PCWSTR(buf.as_ptr());
+            }
+        }
+        buf.clear();
+        Self::pick_ui_family(coll, is_en)
+    }
+
     fn locale_for(is_en: bool) -> PCWSTR {
         if is_en {
             w!("en-US")
@@ -925,13 +1032,23 @@ impl Fonts {
     }
 
     fn new_from_dwrite_lang(dwrite: &IDWriteFactory, prewarm: bool, is_en: bool) -> Result<Self> {
+        Self::new_from_dwrite_lang_and_font(dwrite, prewarm, is_en, "")
+    }
+
+    fn new_from_dwrite_lang_and_font(
+        dwrite: &IDWriteFactory,
+        prewarm: bool,
+        is_en: bool,
+        ui_font: &str,
+    ) -> Result<Self> {
         let coll = D2DFactories::get_font_collection_from(dwrite);
         let mono = D2DFactories::pick_from_collection(
             coll.as_ref(),
             &[w!("Cascadia Mono"), w!("Cascadia Code"), w!("Consolas")],
             w!("Consolas"),
         );
-        let ui = Self::pick_ui_family(coll.as_ref(), is_en);
+        let mut buf = Vec::new();
+        let ui = Self::resolve_ui_family(coll.as_ref(), is_en, ui_font, &mut buf);
         let dash = if prewarm {
             Some(DashFonts::new_from_dwrite(
                 dwrite,
@@ -948,6 +1065,8 @@ impl Fonts {
             mono_family: mono,
             ui_family: ui,
             is_en,
+            ui_font_override: ui_font.trim().to_string(),
+            ui_family_buf: buf,
             dash: RefCell::new(dash),
         })
     }
@@ -960,6 +1079,10 @@ impl Fonts {
         Self::new_from_dwrite_lang(&f.dwrite, false, is_en)
     }
 
+    pub fn new_for_lang_and_font(f: &D2DFactories, is_en: bool, ui_font: &str) -> Result<Self> {
+        Self::new_from_dwrite_lang_and_font(&f.dwrite, false, is_en, ui_font)
+    }
+
     /// Switches DirectWrite UI font family & locale when the user toggles Chinese/English UI,
     /// clearing cached text widths so all layout measurements match the new font immediately.
     pub fn sync_language(&mut self, factories: &D2DFactories, is_en: bool) -> Result<()> {
@@ -968,7 +1091,28 @@ impl Fonts {
         }
         let coll = D2DFactories::get_font_collection_from(&factories.dwrite);
         self.is_en = is_en;
-        self.ui_family = Self::pick_ui_family(coll.as_ref(), is_en);
+        let mut buf = std::mem::take(&mut self.ui_family_buf);
+        self.ui_family =
+            Self::resolve_ui_family(coll.as_ref(), is_en, &self.ui_font_override, &mut buf);
+        self.ui_family_buf = buf;
+        *self.dash.get_mut() = None;
+        factories.clear_measure_cache();
+        self.prewarm(factories)
+    }
+
+    /// Switches the UI font family override (empty = language default), clearing cached text
+    /// widths and rebuilding `DashFonts` so layout measurements match the new font immediately.
+    pub fn sync_font(&mut self, factories: &D2DFactories, ui_font: &str) -> Result<()> {
+        let trimmed = ui_font.trim();
+        if self.ui_font_override == trimmed {
+            return Ok(());
+        }
+        let coll = D2DFactories::get_font_collection_from(&factories.dwrite);
+        self.ui_font_override = trimmed.to_string();
+        let mut buf = std::mem::take(&mut self.ui_family_buf);
+        self.ui_family =
+            Self::resolve_ui_family(coll.as_ref(), self.is_en, &self.ui_font_override, &mut buf);
+        self.ui_family_buf = buf;
         *self.dash.get_mut() = None;
         factories.clear_measure_cache();
         self.prewarm(factories)
