@@ -2553,7 +2553,11 @@ impl PanelHostState {
             }
             PanelAction::PreviewPurgeRetention(days) => {
                 self.view.ui.purge_preview = Some(if self.is_demo || self.self_test {
-                    PurgePreview::default()
+                    PurgePreview {
+                        files: 3,
+                        segments: 12,
+                        total_secs: days.saturating_mul(300),
+                    }
                 } else {
                     self.store.preview_purge_before_days(days)
                 });
@@ -2562,7 +2566,14 @@ impl PanelHostState {
             PanelAction::ConfirmPurgeRetention(days) => {
                 let is_en = self.snapshot.config.language.is_en();
                 if self.is_demo || self.self_test {
-                    self.show_toast(tr(is_en, "演示模式不会清理本地事件文件", "Demo mode does not purge local event files"));
+                    let mut cfg = self.snapshot.config.clone();
+                    cfg.collector.retention_days = days;
+                    self.handle_save_config_action(cfg, true);
+                    self.show_toast(tr(
+                        is_en,
+                        "演示模式：已应用保留期设置（不会清理本地事件文件）",
+                        "Demo mode: retention window applied (no local event files purged)",
+                    ));
                 } else if self.view.privacy_mode {
                     self.show_toast(tr(is_en, "请先关闭脱敏再清理数据", "Disable Redaction before purging data"));
                 } else {
@@ -2570,11 +2581,24 @@ impl PanelHostState {
                         Ok(removed) => {
                             let _ = notify_daemon_data_purged();
                             self.reload_date(self.current_date);
-                            self.show_toast(if is_en {
-                                format!("Purged {removed} history files older than {days} days")
+                            if self.snapshot.config.collector.retention_days == days {
+                                self.show_toast(if is_en {
+                                    format!("Purged {removed} history files older than {days} days")
+                                } else {
+                                    format!("已清理超过 {days} 天的 {removed} 个历史文件")
+                                });
                             } else {
-                                format!("已清理超过 {days} 天的 {removed} 个历史文件")
-                            });
+                                let mut cfg = self.snapshot.config.clone();
+                                cfg.collector.retention_days = days;
+                                self.handle_save_config_action(cfg, true);
+                                if self.snapshot.config.collector.retention_days == days {
+                                    self.show_toast(if is_en {
+                                        format!("Auto-purge set to {days} days · purged {removed} old history files")
+                                    } else {
+                                        format!("已设为自动清理：超过 {days} 天的历史已清理（{removed} 个文件）")
+                                    });
+                                }
+                            }
                         }
                         Err(e) => self.show_toast(if is_en {
                             format!("Retention purge failed: {e}")

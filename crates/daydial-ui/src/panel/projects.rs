@@ -30,8 +30,8 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
 use crate::d2d::{
-    draw_text, fill_circle, fill_rect, fill_round_rect, hit_rect, pop_clip, push_clip, rect_f,
-    stroke_circle, stroke_round_rect, D2DFactories, DashFonts,
+    draw_line, draw_text, fill_circle, fill_rect, fill_round_rect, hit_rect, pop_clip, push_clip,
+    rect_f, stroke_circle, stroke_round_rect, D2DFactories, DashFonts,
 };
 pub(crate) use crate::panel::focus_groups::stage_candidate_for_selected_focus_group;
 use crate::panel::focus_groups::{
@@ -5593,6 +5593,257 @@ pub fn render_project_editor_modal(
     hits.push(save_r, HitId::ProjectEditorSave);
 }
 
+/// Groups thousands for KPI counters (`50655` -> `50,655`).
+fn fmt_count_grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Polished confirmation sheet shown before a retention window is applied or any log is deleted.
+#[allow(clippy::too_many_arguments)]
+fn render_retention_purge_modal(
+    rt: &ID2D1RenderTarget,
+    fonts: &DashFonts,
+    theme: &Theme,
+    width_dip: f32,
+    height_dip: f32,
+    snapshot: &DashboardSnapshot,
+    ui: &mut PanelUiState,
+    hits: &mut HitRegistry,
+) {
+    let is_en = snapshot.config.language.is_en();
+    let days = ui.purge_retention_days.unwrap_or(0);
+    let card_w = (width_dip - 64.0).clamp(430.0, 500.0);
+    let card_h = 308.0;
+    let card = draw_modal_frame(rt, width_dip, height_dip, card_w, card_h, 0.45, 36.0, theme);
+    ui.purge_modal_card_bounds = Some(card);
+
+    let pad = 20.0;
+    let x0 = card.left + pad;
+    let x1 = card.right - pad;
+    let iw = x1 - x0;
+
+    // Header: warning glyph tile + title + one-line window summary + close button.
+    let tile = rect_f(x0, card.top + 20.0, 40.0, 40.0);
+    fill_round_rect(rt, tile, 10.0, theme.danger_soft);
+    stroke_round_rect(rt, tile, 10.0, theme.danger.with_alpha(0.35), 1.0);
+    let icx = (tile.left + tile.right) * 0.5;
+    fill_round_rect(rt, rect_f(icx - 1.75, tile.top + 9.0, 3.5, 13.0), 1.75, theme.danger);
+    fill_circle(rt, icx, tile.top + 28.5, 2.1, theme.danger);
+    draw_text(
+        rt,
+        tr(is_en, "开启自动清理？", "Turn on auto-purge?"),
+        &fonts.ui_brand,
+        rect_f(x0 + 52.0, card.top + 19.0, iw - 52.0 - 32.0, 22.0),
+        theme.text,
+    );
+    draw_text(
+        rt,
+        &if is_en {
+            format!("Keep last {days} days · older local history deleted")
+        } else {
+            format!("保留近 {days} 天 · 更早的本地历史将被永久删除")
+        },
+        &fonts.ui_micro,
+        rect_f(x0 + 52.0, card.top + 41.0, iw - 52.0, 16.0),
+        theme.muted,
+    );
+    // Close button: a bordered 28×28 pill with the vector × exactly centered in it.
+    let close_r = rect_f(x1 - 28.0, card.top + 16.0, 28.0, 28.0);
+    let close_hov = ui.is_hovered(&close_r);
+    fill_round_rect(rt, close_r, 8.0, if close_hov { theme.hover } else { theme.surface_subtle });
+    stroke_round_rect(rt, close_r, 8.0, theme.border, 0.8);
+    // Snap the center to a half-pixel so both diagonal strokes anti-alias symmetrically.
+    let ccx = ((close_r.left + close_r.right) * 0.5 * 2.0).round() * 0.5;
+    let ccy = ((close_r.top + close_r.bottom) * 0.5 * 2.0).round() * 0.5;
+    let cross_col = if close_hov { theme.text } else { theme.sub };
+    let cross_d = 4.0;
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0)] {
+        draw_line(
+            rt,
+            ccx - cross_d * sx,
+            ccy - cross_d * sy,
+            ccx + cross_d * sx,
+            ccy + cross_d * sy,
+            cross_col,
+            1.5,
+        );
+    }
+    hits.push(close_r, HitId::PurgeClose);
+    draw_h_divider(rt, x0, x1, card.top + 72.0, theme.grid);
+
+    // Cutoff date row + window pill.
+    let cutoff = chrono::Local::now().date_naive() - chrono::Duration::days(days as i64);
+    let cutoff_txt = cutoff.format("%Y-%m-%d").to_string();
+    draw_text(
+        rt,
+        &if is_en {
+            format!("Removes history dated before {cutoff_txt}")
+        } else {
+            format!("将清理早于 {cutoff_txt} 的历史记录")
+        },
+        &fonts.ui_reg_semi,
+        rect_f(x0, card.top + 82.0, iw - 92.0, 20.0),
+        theme.text,
+    );
+    draw_pill_badge(
+        rt,
+        fonts,
+        rect_f(x1 - 86.0, card.top + 81.0, 86.0, 22.0),
+        &if is_en { format!("{days} days") } else { format!("{days} 天") },
+        theme.danger_soft,
+        theme.danger,
+        Some(theme.danger.with_alpha(0.30)),
+    );
+
+    // Triple KPI tiles.
+    let stats_y = card.top + 112.0;
+    let gap = 8.0;
+    let tile_w = (iw - gap * 2.0) / 3.0;
+    let tile_h = 62.0;
+    let stats: [(String, &str); 3] = match ui.purge_preview.as_ref() {
+        Some(p) => [
+            (fmt_count_grouped(p.files), tr(is_en, "历史文件", "files")),
+            (fmt_count_grouped(p.segments), tr(is_en, "记录条数", "segments")),
+            (fmt_duration(p.total_secs), tr(is_en, "累计时长", "tracked")),
+        ],
+        None => [
+            ("—".to_string(), tr(is_en, "历史文件", "files")),
+            ("—".to_string(), tr(is_en, "记录条数", "segments")),
+            ("—".to_string(), tr(is_en, "累计时长", "tracked")),
+        ],
+    };
+    let num_color = match ui.purge_preview.as_ref() {
+        None => theme.muted,
+        Some(p) if p.files == 0 && p.segments == 0 => theme.text,
+        Some(_) => theme.danger,
+    };
+    for (i, (val, label)) in stats.iter().enumerate() {
+        let tr_r = rect_f(x0 + i as f32 * (tile_w + gap), stats_y, tile_w, tile_h);
+        fill_round_rect(rt, tr_r, 9.0, theme.surface_subtle);
+        stroke_round_rect(rt, tr_r, 9.0, theme.border, 0.8);
+        draw_text(
+            rt,
+            val,
+            &fonts.mono_kpi_center,
+            rect_f(tr_r.left, tr_r.top + 9.0, tile_w, 24.0),
+            num_color,
+        );
+        draw_text(
+            rt,
+            label,
+            &fonts.ui_micro_center,
+            rect_f(tr_r.left, tr_r.top + 36.0, tile_w, 16.0),
+            theme.muted,
+        );
+    }
+
+    // Callout band: scanning / nothing to delete / irreversible warning.
+    let band_y = stats_y + tile_h + 10.0;
+    let band = rect_f(x0, band_y, iw, 36.0);
+    let (band_text, band_fg, band_bg, band_bd) = match ui.purge_preview.as_ref() {
+        None => (
+            tr(is_en, "正在统计将受影响的范围…", "Scanning affected history…").to_string(),
+            theme.sub,
+            theme.surface_subtle,
+            theme.border,
+        ),
+        Some(p) if p.files == 0 && p.segments == 0 => (
+            tr(
+                is_en,
+                "没有超过该窗口的旧记录；仍可开启自动清理",
+                "Nothing older than this window — you can still enable auto-purge",
+            )
+            .to_string(),
+            theme.sub,
+            theme.surface_subtle,
+            theme.border,
+        ),
+        Some(_) => (
+            tr(
+                is_en,
+                "不可恢复 — 建议先导出 ZIP 备份再确认",
+                "Irreversible — consider a ZIP backup first",
+            )
+            .to_string(),
+            theme.amber_text,
+            theme.amber_soft,
+            theme.amber.with_alpha(0.35),
+        ),
+    };
+    fill_round_rect(rt, band, 8.0, band_bg);
+    stroke_round_rect(rt, band, 8.0, band_bd, 0.8);
+    draw_text(rt, &band_text, &fonts.ui_small_center, band, band_fg);
+
+    // Footer: reassurance caption + Cancel + destructive confirm.
+    draw_h_divider(rt, x0, x1, card.bottom - 56.0, theme.grid);
+    let btn_y = card.bottom - 42.0;
+    let confirm_w = if is_en { 142.0 } else { 132.0 };
+    let confirm_r = rect_f(x1 - confirm_w, btn_y, confirm_w, 30.0);
+    let cancel_r = rect_f(confirm_r.left - 8.0 - 68.0, btn_y, 68.0, 30.0);
+    draw_text(
+        rt,
+        tr(is_en, "取消不会改动任何设置", "Cancel changes nothing"),
+        &fonts.ui_micro,
+        rect_f(x0, btn_y, (cancel_r.left - x0 - 10.0).max(40.0), 30.0),
+        theme.muted,
+    );
+    draw_secondary_button(
+        rt,
+        fonts,
+        theme,
+        cancel_r,
+        tr(is_en, "取消", "Cancel"),
+        ui.is_hovered(&cancel_r),
+    );
+    hits.push(cancel_r, HitId::PurgeClose);
+
+    let can_confirm = ui.purge_preview.is_some();
+    let nothing_to_purge = ui
+        .purge_preview
+        .as_ref()
+        .is_some_and(|p| p.files == 0 && p.segments == 0);
+    let confirm_lbl = if nothing_to_purge {
+        if is_en {
+            format!("Enable {days}d only")
+        } else {
+            format!("仅设为 {days} 天")
+        }
+    } else if is_en {
+        format!("Purge & set {days}d")
+    } else {
+        format!("清理并设为 {days} 天")
+    };
+    if can_confirm {
+        let hov = ui.is_hovered(&confirm_r);
+        fill_round_rect(
+            rt,
+            confirm_r,
+            8.0,
+            if hov { theme.danger } else { theme.danger.with_alpha(0.92) },
+        );
+        draw_text(
+            rt,
+            &confirm_lbl,
+            &fonts.ui_small_center,
+            confirm_r,
+            ColorF::rgb(255, 255, 255),
+        );
+        hits.push(confirm_r, HitId::PurgeConfirm);
+    } else {
+        fill_round_rect(rt, confirm_r, 8.0, theme.surface_subtle);
+        stroke_round_rect(rt, confirm_r, 8.0, theme.border, 0.8);
+        draw_text(rt, &confirm_lbl, &fonts.ui_small_center, confirm_r, theme.muted);
+    }
+}
+
 /// Modal dialog for dry-run preview & two-step confirmed purge (per-app OR retention window).
 #[allow(clippy::too_many_arguments)]
 pub fn render_purge_modal(
@@ -5606,6 +5857,10 @@ pub fn render_purge_modal(
     ui: &mut PanelUiState,
     hits: &mut HitRegistry,
 ) {
+    if ui.purge_retention_days.is_some() && !privacy_mode {
+        render_retention_purge_modal(rt, fonts, theme, width_dip, height_dip, snapshot, ui, hits);
+        return;
+    }
     let is_en = snapshot.config.language.is_en();
     let is_retention = ui.purge_retention_days.is_some();
     let card_w = (width_dip - 64.0).clamp(430.0, 500.0);
@@ -6267,9 +6522,30 @@ pub(crate) fn handle_click_with_anchor(
         }
         HitId::SettingsToggleAutostart => PanelAction::SetAutostart(!snapshot.config.autostart),
         HitId::SettingsRetentionDays(days) => {
-            let mut cfg = snapshot.config.clone();
-            cfg.collector.retention_days = *days;
-            PanelAction::SaveConfig(cfg)
+            if *days == 0 {
+                // Turning auto-purge off is non-destructive: apply immediately.
+                let mut cfg = snapshot.config.clone();
+                cfg.collector.retention_days = 0;
+                return PanelAction::SaveConfig(cfg);
+            }
+            if privacy_mode {
+                return PanelAction::ShowToast(
+                    tr(
+                        is_en,
+                        "隐私模式下不可执行历史数据清理，请先按 P 关闭脱敏",
+                        "Disable Redact Mode (P) before purging historical logs",
+                    )
+                    .into(),
+                );
+            }
+            // Selecting a purge window is destructive: preview & confirm before saving anything.
+            ui.close_cat_picker();
+            ui.close_proj_picker();
+            ui.purge_modal_open = true;
+            ui.purge_retention_days = Some(*days);
+            ui.purge_selected_app = None;
+            ui.purge_preview = None;
+            PanelAction::PreviewPurgeRetention(*days)
         }
         HitId::SettingsToggleHotkeys => {
             let mut cfg = snapshot.config.clone();
@@ -7902,9 +8178,22 @@ mod tests {
             handle_click(&HitId::SettingsToggleAutostart, &snap, &mut ui),
             PanelAction::SetAutostart(_)
         ));
+        // Selecting a purge window only opens a preview modal; nothing is saved or deleted yet.
         assert!(matches!(
             handle_click(&HitId::SettingsRetentionDays(180), &snap, &mut ui),
-            PanelAction::SaveConfig(c) if c.collector.retention_days == 180
+            PanelAction::PreviewPurgeRetention(180)
+        ));
+        assert!(ui.purge_modal_open);
+        assert_eq!(ui.purge_retention_days, Some(180));
+        assert!(matches!(
+            handle_click(&HitId::PurgeConfirm, &snap, &mut ui),
+            PanelAction::ConfirmPurgeRetention(180)
+        ));
+        assert!(!ui.purge_modal_open);
+        // Turning auto-purge off is non-destructive and still applies immediately.
+        assert!(matches!(
+            handle_click(&HitId::SettingsRetentionDays(0), &snap, &mut ui),
+            PanelAction::SaveConfig(c) if c.collector.retention_days == 0
         ));
         assert!(matches!(
             handle_click(&HitId::SettingsToggleHotkeys, &snap, &mut ui),
@@ -7948,6 +8237,49 @@ mod tests {
             "w2-adv.png",
         );
         assert!(v.ui.projects_split_x > 300.0 && v.ui.projects_split_x < 500.0);
+    }
+
+    #[test]
+    fn retention_purge_modal_renders_polished_scanned_scanning_and_empty_states() {
+        let factories = crate::d2d::D2DFactories::new().expect("d2d init");
+        let fonts = crate::d2d::Fonts::new(&factories).expect("fonts init");
+        let mut snap = build_demo_snapshot(default_demo_date(), ThemeMode::Paper, false);
+
+        let cases = [
+            (ThemeMode::Paper, LanguageMode::Zh, Some((813usize, 50_655usize, 4_122_000u32)), "ret-purge-light-zh.png"),
+            (ThemeMode::Obsidian, LanguageMode::Zh, Some((813, 50_655, 4_122_000)), "ret-purge-dark-zh.png"),
+            (ThemeMode::Paper, LanguageMode::En, Some((813, 50_655, 4_122_000)), "ret-purge-light-en.png"),
+            (ThemeMode::Obsidian, LanguageMode::En, Some((813, 50_655, 4_122_000)), "ret-purge-dark-en.png"),
+            (ThemeMode::Paper, LanguageMode::Zh, None, "ret-purge-scanning.png"),
+            (ThemeMode::Paper, LanguageMode::Zh, Some((0, 0, 0)), "ret-purge-empty.png"),
+        ];
+        for (theme_mode, lang, preview, file) in cases {
+            snap.config.language = lang;
+            let mut v = crate::panel::PanelView::new(
+                daydial_core::model::DashboardTab::Projects,
+                theme_mode,
+                false,
+            );
+            v.ui.settings_subpage = SettingsSubpage::Main;
+            v.ui.purge_modal_open = true;
+            v.ui.purge_retention_days = Some(365);
+            v.ui.purge_preview = preview.map(|(files, segments, secs)| daydial_core::model::PurgePreview {
+                files,
+                segments,
+                total_secs: secs,
+            });
+            crate::panel::test_support::render_panel_shot(
+                &factories,
+                &fonts,
+                &mut v,
+                &snap,
+                960.0,
+                640.0,
+                96.0,
+                file,
+            );
+            assert!(v.ui.purge_modal_card_bounds.is_some());
+        }
     }
 
     #[test]
