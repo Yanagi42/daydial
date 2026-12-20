@@ -1824,11 +1824,11 @@ fn draw_calm_preferences(
     let c4 = rect_f(x0, y, col_w, c4_h);
     draw_card(rt, c4, 12.0, theme);
 
-    // Row 1: Auto Retention Policy (`永不 | 90天 | 180天 | 365天`) + Preview Purge button
+    // Row 1: Auto-Purge Logs (`永不清理 | 90 天 | 180 天 | 365 天`) + Preview Purge button
     let d1_y = c4.top + 14.0;
     draw_text(
         rt,
-        tr(is_en, "自动保留期", "Auto-Purge Logs"),
+        tr(is_en, "自动清理历史数据", "Auto-Purge Logs"),
         &fonts.ui_reg_semi,
         rect_f(x0 + pad, d1_y, 124.0, 24.0),
         theme.text,
@@ -1854,10 +1854,10 @@ fn draw_calm_preferences(
         theme,
         ret_r,
         &[
-            tr(is_en, "永不", "Never"),
-            tr(is_en, "90天", "90d"),
-            tr(is_en, "180天", "180d"),
-            tr(is_en, "365天", "365d"),
+            tr(is_en, "永不清理", "Never"),
+            tr(is_en, "90 天", "90d"),
+            tr(is_en, "180 天", "180d"),
+            tr(is_en, "365 天", "365d"),
         ],
         ret_idx,
         if mouse_in_vp { ui.mouse_dip } else { None },
