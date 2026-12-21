@@ -5620,6 +5620,9 @@ fn render_retention_purge_modal(
 ) {
     let is_en = snapshot.config.language.is_en();
     let days = ui.purge_retention_days.unwrap_or(0);
+    let is_existing_window = days > 0 && snapshot.config.collector.retention_days == days;
+    let is_changing_window =
+        snapshot.config.collector.retention_days > 0 && snapshot.config.collector.retention_days != days;
     let card_w = (width_dip - 64.0).clamp(430.0, 500.0);
     let card_h = 308.0;
     let card = draw_modal_frame(rt, width_dip, height_dip, card_w, card_h, 0.45, 36.0, theme);
@@ -5637,9 +5640,16 @@ fn render_retention_purge_modal(
     let icx = (tile.left + tile.right) * 0.5;
     fill_round_rect(rt, rect_f(icx - 1.75, tile.top + 9.0, 3.5, 13.0), 1.75, theme.danger);
     fill_circle(rt, icx, tile.top + 28.5, 2.1, theme.danger);
+    let modal_title = if is_existing_window {
+        tr(is_en, "按保留期清理历史数据", "Purge Logs by Retention Window")
+    } else if is_changing_window {
+        tr(is_en, "调整自动清理周期？", "Change auto-purge window?")
+    } else {
+        tr(is_en, "开启自动清理？", "Turn on auto-purge?")
+    };
     draw_text(
         rt,
-        tr(is_en, "开启自动清理？", "Turn on auto-purge?"),
+        modal_title,
         &fonts.ui_brand,
         rect_f(x0 + 52.0, card.top + 19.0, iw - 52.0 - 32.0, 22.0),
         theme.text,
@@ -5756,11 +5766,19 @@ fn render_retention_purge_modal(
             theme.border,
         ),
         Some(p) if p.files == 0 && p.segments == 0 => (
-            tr(
-                is_en,
-                "没有超过该窗口的旧记录；仍可开启自动清理",
-                "Nothing older than this window — you can still enable auto-purge",
-            )
+            if is_existing_window {
+                tr(
+                    is_en,
+                    "当前没有超过该窗口的旧记录，无需执行清理",
+                    "No logs older than this window — nothing to purge",
+                )
+            } else {
+                tr(
+                    is_en,
+                    "没有超过该窗口的旧记录；仍可开启自动清理",
+                    "Nothing older than this window — you can still enable auto-purge",
+                )
+            }
             .to_string(),
             theme.sub,
             theme.surface_subtle,
@@ -5790,7 +5808,11 @@ fn render_retention_purge_modal(
     let cancel_r = rect_f(confirm_r.left - 8.0 - 68.0, btn_y, 68.0, 30.0);
     draw_text(
         rt,
-        tr(is_en, "取消不会改动任何设置", "Cancel changes nothing"),
+        if is_existing_window {
+            tr(is_en, "取消不会删除任何记录", "Cancel deletes nothing")
+        } else {
+            tr(is_en, "取消不会改动任何设置", "Cancel changes nothing")
+        },
         &fonts.ui_micro,
         rect_f(x0, btn_y, (cancel_r.left - x0 - 10.0).max(40.0), 30.0),
         theme.muted,
@@ -5805,12 +5827,14 @@ fn render_retention_purge_modal(
     );
     hits.push(cancel_r, HitId::PurgeClose);
 
-    let can_confirm = ui.purge_preview.is_some();
     let nothing_to_purge = ui
         .purge_preview
         .as_ref()
         .is_some_and(|p| p.files == 0 && p.segments == 0);
-    let confirm_lbl = if nothing_to_purge {
+    let can_confirm = ui.purge_preview.is_some() && !(is_existing_window && nothing_to_purge);
+    let confirm_lbl = if is_existing_window {
+        tr(is_en, "确认永久清理", "Purge Permanently").to_string()
+    } else if nothing_to_purge {
         if is_en {
             format!("Enable {days}d only")
         } else {
@@ -5911,94 +5935,92 @@ pub fn render_purge_modal(
         return;
     }
 
-    let mut preview_y = card.top + 56.0;
-    if !is_retention {
+    let preview_y = card.top + 56.0;
+    draw_text(
+        rt,
+        tr(
+            is_en,
+            "选择要彻底清理历史记录的应用（展示近 30 天已记录进程）：",
+            "Select an app to permanently remove from local history (last 30 days):",
+        ),
+        &fonts.ui_micro,
+        rect_f(card.left + pad, preview_y, card_w - pad * 2.0, 16.0),
+        theme.muted,
+    );
+    let list_vp = rect_f(card.left + pad, preview_y + 20.0, card_w - pad * 2.0, 134.0);
+    draw_inset_well(rt, list_vp, 7.0, theme);
+    if ui.recorded_apps.is_empty() {
         draw_text(
             rt,
-            tr(
-                is_en,
-                "选择要彻底清理历史记录的应用（展示近 30 天已记录进程）：",
-                "Select an app to permanently remove from local history (last 30 days):",
-            ),
-            &fonts.ui_micro,
-            rect_f(card.left + pad, preview_y, card_w - pad * 2.0, 16.0),
+            tr(is_en, "暂无可清理的已记录应用", "No recorded apps found"),
+            &fonts.ui_small_center,
+            list_vp,
             theme.muted,
         );
-        let list_vp = rect_f(card.left + pad, preview_y + 20.0, card_w - pad * 2.0, 134.0);
-        draw_inset_well(rt, list_vp, 7.0, theme);
-        if ui.recorded_apps.is_empty() {
+    } else {
+        let row_h = 26.0;
+        let content_h = ui.recorded_apps.len() as f32 * row_h;
+        let view_h = list_vp.bottom - list_vp.top;
+        ui.purge_modal_scroll = ui.purge_modal_scroll.clamp(0.0, (content_h - view_h).max(0.0));
+        let mouse_in = ui.mouse_dip.map(|(mx, my)| hit_rect(&list_vp, mx, my)).unwrap_or(false);
+        push_clip(rt, list_vp);
+        for (idx, (exe, disp_name, secs)) in ui.recorded_apps.iter().enumerate() {
+            let ry = list_vp.top + idx as f32 * row_h - ui.purge_modal_scroll;
+            if ry + row_h < list_vp.top || ry > list_vp.bottom {
+                continue;
+            }
+            let rr = rect_f(list_vp.left + 4.0, ry + 1.0, list_vp.right - list_vp.left - 14.0, row_h - 2.0);
+            let is_sel = ui
+                .purge_selected_app
+                .as_ref()
+                .is_some_and(|(t, _)| t.eq_ignore_ascii_case(exe));
+            let is_hov = mouse_in && ui.is_hovered(&rr);
+            if is_sel {
+                fill_round_rect(rt, rr, 5.0, theme.danger_soft);
+                stroke_round_rect(rt, rr, 5.0, theme.danger.with_alpha(0.50), 0.8);
+            } else if is_hov {
+                fill_round_rect(rt, rr, 5.0, theme.hover);
+            }
+            let lbl = if disp_name.is_empty() || disp_name.eq_ignore_ascii_case(exe) {
+                exe.clone()
+            } else {
+                format!("{disp_name} ({exe})")
+            };
             draw_text(
                 rt,
-                tr(is_en, "暂无可清理的已记录应用", "No recorded apps found"),
-                &fonts.ui_small_center,
-                list_vp,
+                &lbl,
+                &fonts.mono_small,
+                rect_f(rr.left + 8.0, rr.top, rr.right - rr.left - 80.0, rr.bottom - rr.top),
+                if is_sel { theme.danger } else { theme.text },
+            );
+            draw_text(
+                rt,
+                &fmt_duration(*secs),
+                &fonts.mono_small_right,
+                rect_f(rr.right - 72.0, rr.top, 64.0, rr.bottom - rr.top),
                 theme.muted,
             );
-        } else {
-            let row_h = 26.0;
-            let content_h = ui.recorded_apps.len() as f32 * row_h;
-            let view_h = list_vp.bottom - list_vp.top;
-            ui.purge_modal_scroll = ui.purge_modal_scroll.clamp(0.0, (content_h - view_h).max(0.0));
-            let mouse_in = ui.mouse_dip.map(|(mx, my)| hit_rect(&list_vp, mx, my)).unwrap_or(false);
-            push_clip(rt, list_vp);
-            for (idx, (exe, disp_name, secs)) in ui.recorded_apps.iter().enumerate() {
-                let ry = list_vp.top + idx as f32 * row_h - ui.purge_modal_scroll;
-                if ry + row_h < list_vp.top || ry > list_vp.bottom {
-                    continue;
-                }
-                let rr = rect_f(list_vp.left + 4.0, ry + 1.0, list_vp.right - list_vp.left - 14.0, row_h - 2.0);
-                let is_sel = ui
-                    .purge_selected_app
-                    .as_ref()
-                    .is_some_and(|(t, _)| t.eq_ignore_ascii_case(exe));
-                let is_hov = mouse_in && ui.is_hovered(&rr);
-                if is_sel {
-                    fill_round_rect(rt, rr, 5.0, theme.danger_soft);
-                    stroke_round_rect(rt, rr, 5.0, theme.danger.with_alpha(0.50), 0.8);
-                } else if is_hov {
-                    fill_round_rect(rt, rr, 5.0, theme.hover);
-                }
-                let lbl = if disp_name.is_empty() || disp_name.eq_ignore_ascii_case(exe) {
-                    exe.clone()
-                } else {
-                    format!("{disp_name} ({exe})")
-                };
-                draw_text(
-                    rt,
-                    &lbl,
-                    &fonts.mono_small,
-                    rect_f(rr.left + 8.0, rr.top, rr.right - rr.left - 80.0, rr.bottom - rr.top),
-                    if is_sel { theme.danger } else { theme.text },
-                );
-                draw_text(
-                    rt,
-                    &fmt_duration(*secs),
-                    &fonts.mono_small_right,
-                    rect_f(rr.right - 72.0, rr.top, 64.0, rr.bottom - rr.top),
-                    theme.muted,
-                );
-                let clamped = D2D_RECT_F {
-                    left: rr.left,
-                    top: rr.top.max(list_vp.top),
-                    right: rr.right,
-                    bottom: rr.bottom.min(list_vp.bottom),
-                };
-                if clamped.bottom > clamped.top + 2.0 {
-                    hits.push(clamped, HitId::PurgeSelectApp(idx));
-                }
+            let clamped = D2D_RECT_F {
+                left: rr.left,
+                top: rr.top.max(list_vp.top),
+                right: rr.right,
+                bottom: rr.bottom.min(list_vp.bottom),
+            };
+            if clamped.bottom > clamped.top + 2.0 {
+                hits.push(clamped, HitId::PurgeSelectApp(idx));
             }
-            pop_clip(rt);
-            draw_scrollbar(
-                rt,
-                rect_f(list_vp.right - 5.0, list_vp.top + 2.0, 5.0, view_h - 4.0),
-                content_h,
-                view_h,
-                ui.purge_modal_scroll,
-                theme,
-            );
         }
-        preview_y = list_vp.bottom + 12.0;
+        pop_clip(rt);
+        draw_scrollbar(
+            rt,
+            rect_f(list_vp.right - 5.0, list_vp.top + 2.0, 5.0, view_h - 4.0),
+            content_h,
+            view_h,
+            ui.purge_modal_scroll,
+            theme,
+        );
     }
+    let preview_y = list_vp.bottom + 12.0;
 
     // Impact Preview Box
     let box_r = rect_f(card.left + pad, preview_y, card_w - pad * 2.0, 68.0);
@@ -6027,30 +6049,6 @@ pub fn render_purge_modal(
                     .to_string(),
                 tr(is_en, "无需执行删除操作", "No files will be modified").to_string(),
             )
-        } else if is_retention {
-            if is_en {
-                (
-                    format!(
-                        "Will delete {} files ({} segments) older than {} days",
-                        pv.files, pv.segments, snapshot.config.collector.retention_days
-                    ),
-                    format!(
-                        "Covers {} total · Irreversible — consider exporting a ZIP backup first",
-                        fmt_duration(pv.total_secs)
-                    ),
-                )
-            } else {
-                (
-                    format!(
-                        "将删除超过 {} 天的 {} 个历史文件（{} 条记录）",
-                        snapshot.config.collector.retention_days, pv.files, pv.segments
-                    ),
-                    format!(
-                        "涉及累计时长 {} · 此操作不可撤销，建议先执行 ZIP 备份",
-                        fmt_duration(pv.total_secs)
-                    ),
-                )
-            }
         } else {
             let app_lbl = ui
                 .purge_selected_app
@@ -6077,21 +6075,6 @@ pub fn render_purge_modal(
                     ),
                 )
             }
-        }
-    } else if is_retention {
-        if is_en {
-            (
-                format!(
-                    "Scanning logs older than {} days…",
-                    snapshot.config.collector.retention_days
-                ),
-                "You can confirm deletion once the dry-run completes".to_string(),
-            )
-        } else {
-            (
-                format!("正在统计超过 {} 天的历史记录…", snapshot.config.collector.retention_days),
-                "统计完成后可确认执行清理".to_string(),
-            )
         }
     } else {
         (
@@ -6522,6 +6505,9 @@ pub(crate) fn handle_click_with_anchor(
         }
         HitId::SettingsToggleAutostart => PanelAction::SetAutostart(!snapshot.config.autostart),
         HitId::SettingsRetentionDays(days) => {
+            if *days == snapshot.config.collector.retention_days {
+                return PanelAction::None;
+            }
             if *days == 0 {
                 // Turning auto-purge off is non-destructive: apply immediately.
                 let mut cfg = snapshot.config.clone();
@@ -8178,6 +8164,11 @@ mod tests {
             handle_click(&HitId::SettingsToggleAutostart, &snap, &mut ui),
             PanelAction::SetAutostart(_)
         ));
+        // Clicking the already-active retention option is a no-op.
+        assert_eq!(
+            handle_click(&HitId::SettingsRetentionDays(0), &snap, &mut ui),
+            PanelAction::None
+        );
         // Selecting a purge window only opens a preview modal; nothing is saved or deleted yet.
         assert!(matches!(
             handle_click(&HitId::SettingsRetentionDays(180), &snap, &mut ui),
@@ -8190,9 +8181,17 @@ mod tests {
             PanelAction::ConfirmPurgeRetention(180)
         ));
         assert!(!ui.purge_modal_open);
-        // Turning auto-purge off is non-destructive and still applies immediately.
+        // When already set to 180d, clicking 180d again does not reopen the confirmation modal,
+        // while turning auto-purge off (0d) is non-destructive and applies immediately.
+        let mut snap_ret = snap.clone();
+        snap_ret.config.collector.retention_days = 180;
+        assert_eq!(
+            handle_click(&HitId::SettingsRetentionDays(180), &snap_ret, &mut ui),
+            PanelAction::None
+        );
+        assert!(!ui.purge_modal_open);
         assert!(matches!(
-            handle_click(&HitId::SettingsRetentionDays(0), &snap, &mut ui),
+            handle_click(&HitId::SettingsRetentionDays(0), &snap_ret, &mut ui),
             PanelAction::SaveConfig(c) if c.collector.retention_days == 0
         ));
         assert!(matches!(
@@ -8280,6 +8279,33 @@ mod tests {
             );
             assert!(v.ui.purge_modal_card_bounds.is_some());
         }
+
+        // Opening Preview for an already-active window with 0 matching files must disable PurgeConfirm.
+        snap.config.language = LanguageMode::Zh;
+        snap.config.collector.retention_days = 365;
+        let mut v_existing = crate::panel::PanelView::new(
+            daydial_core::model::DashboardTab::Projects,
+            ThemeMode::Paper,
+            false,
+        );
+        v_existing.ui.settings_subpage = SettingsSubpage::Main;
+        v_existing.ui.purge_modal_open = true;
+        v_existing.ui.purge_retention_days = Some(365);
+        v_existing.ui.purge_preview = Some(daydial_core::model::PurgePreview::default());
+        crate::panel::test_support::render_panel_shot(
+            &factories,
+            &fonts,
+            &mut v_existing,
+            &snap,
+            960.0,
+            640.0,
+            96.0,
+            "ret-purge-existing-empty.png",
+        );
+        assert!(
+            v_existing.hits.find_rect(|h| matches!(h, HitId::PurgeConfirm)).is_none(),
+            "existing-window preview with 0 files must disable the PurgeConfirm button"
+        );
     }
 
     #[test]

@@ -2579,8 +2579,10 @@ impl PanelHostState {
                 } else {
                     match self.store.purge_before_days(days) {
                         Ok(removed) => {
-                            let _ = notify_daemon_data_purged();
-                            self.reload_date(self.current_date);
+                            if removed > 0 {
+                                let _ = notify_daemon_data_purged();
+                                self.reload_date(self.current_date);
+                            }
                             if self.snapshot.config.collector.retention_days == days {
                                 self.show_toast(if is_en {
                                     format!("Purged {removed} history files older than {days} days")
@@ -2592,8 +2594,18 @@ impl PanelHostState {
                                 cfg.collector.retention_days = days;
                                 self.handle_save_config_action(cfg, true);
                                 if self.snapshot.config.collector.retention_days == days {
-                                    self.show_toast(if is_en {
-                                        format!("Auto-purge set to {days} days · purged {removed} old history files")
+                                    self.show_toast(if removed == 0 {
+                                        if is_en {
+                                            format!(
+                                                "Auto-purge enabled (keep last {days} days · no older logs to purge)"
+                                            )
+                                        } else {
+                                            format!("已开启自动清理（保留近 {days} 天，当前无过期文件）")
+                                        }
+                                    } else if is_en {
+                                        format!(
+                                            "Auto-purge set to {days} days · purged {removed} old history files"
+                                        )
                                     } else {
                                         format!("已设为自动清理：超过 {days} 天的历史已清理（{removed} 个文件）")
                                     });
